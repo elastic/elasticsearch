@@ -20,17 +20,18 @@ false                    | two         | 2024-05-10T00:20:00.000Z
 false                    | two         | 2024-05-10T00:22:00.000Z
 ;
 
+// One series per query, with the labels of the selector's equality matchers, at the steps whose window holds no sample.
 absent_over_time_events_received_promql
 required_capability: promql_command_v0
-required_capability: fix_promql_time_bucket_v2
-required_capability: fix_tstep_bucket_rounding
-required_capability: fix_promql_empty_range_is_no_element
+required_capability: fix_promql_absent_over_time_steps
 
-PROMQL index=k8s step=2m is_absent=(max by (pod) (absent_over_time(events_received{cluster="prod",pod="two"}[2m])))
-| SORT step | LIMIT 10;
-ignoreOrder:true
+PROMQL index=k8s step=2m start="2024-05-10T00:02:00.000Z" end="2024-05-10T00:22:00.000Z" is_absent=(max by (pod) (absent_over_time(events_received{cluster="prod",pod="two"}[2m])))
+| SORT step;
 
 is_absent:double | step:datetime            | pod:keyword
+1.0              | 2024-05-10T00:02:00.000Z | two
+1.0              | 2024-05-10T00:06:00.000Z | two
+1.0              | 2024-05-10T00:08:00.000Z | two
 1.0              | 2024-05-10T00:12:00.000Z | two
 1.0              | 2024-05-10T00:14:00.000Z | two
 1.0              | 2024-05-10T00:20:00.000Z | two
@@ -58,7 +59,7 @@ required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_promql_empty_range_is_no_element
 
-PROMQL index=k8s step=10m is_absent=(max by (cluster) (absent_over_time(network.bytes_in[10m])))
+PROMQL index=k8s step=10m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:20:00.000Z" is_absent=(max by (cluster) (absent_over_time(network.bytes_in[10m])))
 | SORT cluster, step | LIMIT 10;
 
 is_absent:double | step:datetime            | cluster:keyword
@@ -90,24 +91,27 @@ required_capability: fix_promql_time_bucket_v2
 required_capability: fix_promql_empty_range_is_no_element
 required_capability: count_present_absent_counter_support
 
-PROMQL index=k8s step=10m is_absent=(max by (cluster) (absent_over_time(network.total_bytes_in[10m])))
+PROMQL index=k8s step=10m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:20:00.000Z" is_absent=(max by (cluster) (absent_over_time(network.total_bytes_in[10m])))
 | SORT cluster, step | LIMIT 10;
 
 is_absent:double | step:datetime            | cluster:keyword
 ;
 
+// No series has a sample in the window of the first step, which ends where the data begins.
 absent_over_time_of_long_promql_collapsed
 required_capability: promql_command_v0
 required_capability: ts_collapse
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_tstep_bucket_rounding
 required_capability: fix_promql_empty_range_is_no_element
+required_capability: fix_promql_absent_over_time_steps
 
 PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" is_absent=(max by (cluster) (absent_over_time(network.bytes_in[10m])))
 | TS_COLLAPSE
 | SORT cluster;
 
-is_absent:double  | step:datetime  | cluster:keyword
+is_absent:double  | step:datetime            | cluster:keyword
+1.0               | 2024-05-10T00:00:00.000Z | null
 ;
 
 absent_over_time_of_boolean
@@ -131,7 +135,7 @@ required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_promql_empty_range_is_no_element
 
-PROMQL index=k8s step=10m is_absent=(max by (cluster) (absent_over_time(network.eth0.up[10m])))
+PROMQL index=k8s step=10m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:20:00.000Z" is_absent=(max by (cluster) (absent_over_time(network.eth0.up[10m])))
 | SORT step, cluster | LIMIT 10;
 
 is_absent:double | step:datetime            | cluster:keyword
@@ -206,7 +210,7 @@ required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_promql_empty_range_is_no_element
 
-PROMQL index=k8s step=10m is_absent=(max by (cluster) (absent_over_time(network.eth0.currently_connected_clients[10m])))
+PROMQL index=k8s step=10m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:20:00.000Z" is_absent=(max by (cluster) (absent_over_time(network.eth0.currently_connected_clients[10m])))
 | SORT step, cluster | LIMIT 10;
 
 is_absent:double | step:datetime            | cluster:keyword
@@ -346,7 +350,7 @@ required_capability: promql_command_v0
 required_capability: fix_promql_time_bucket_v2
 required_capability: fix_promql_empty_range_is_no_element
 
-PROMQL index=k8s step=10m is_absent=(max by (cluster) (absent_over_time(network.bytes_in{pod!="three"}[10m])))
+PROMQL index=k8s step=10m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:20:00.000Z" is_absent=(max by (cluster) (absent_over_time(network.bytes_in{pod!="three"}[10m])))
 | SORT step, cluster | LIMIT 10;
 
 is_absent:double | step:datetime            | cluster:keyword
@@ -437,4 +441,89 @@ false     | staging         | 2024-05-10T00:10:00.000Z
 false     | prod            | 2024-05-10T00:20:00.000Z
 false     | qa              | 2024-05-10T00:20:00.000Z
 false     | staging         | 2024-05-10T00:20:00.000Z
+;
+
+// A metric no index maps has no series: every step is absent, and no series of another metric is returned.
+absent_over_time_of_unmapped_metric_promql
+required_capability: promql_command_v0
+required_capability: fix_promql_absent_over_time_steps
+
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(absent_over_time(does_not_exist[10m]))
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
+1.0           | 2024-05-10T00:10:00.000Z
+1.0           | 2024-05-10T00:20:00.000Z
+;
+
+// The labels are those of the equality matchers; a label matched otherwise is left out.
+absent_over_time_of_unmapped_metric_with_matchers_promql
+required_capability: promql_command_v0
+required_capability: fix_promql_absent_over_time_steps
+
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent_over_time(does_not_exist{cluster="qa", pod=~"one|two"}[5m]));
+
+result:double | step:datetime            | cluster:keyword
+1.0           | 2024-05-10T00:10:00.000Z | qa
+;
+
+// Matchers that select no series of a mapped metric.
+absent_over_time_of_no_selected_series_promql
+required_capability: promql_command_v0
+required_capability: fix_promql_absent_over_time_steps
+
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent_over_time(network.cost{cluster="prod", pod=~"nope"}[5m]));
+
+result:double | step:datetime            | cluster:keyword
+1.0           | 2024-05-10T00:10:00.000Z | prod
+;
+
+// The steps whose window holds no sample of the one selected series.
+absent_over_time_over_a_gap_promql
+required_capability: promql_command_v0
+required_capability: fix_promql_absent_over_time_steps
+
+PROMQL index=k8s step=2m start="2024-05-10T00:02:00.000Z" end="2024-05-10T00:24:00.000Z" result=(absent_over_time(network.cost{cluster="prod", pod="two"}[2m]))
+| SORT step;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+1.0           | 2024-05-10T00:02:00.000Z | prod            | two
+1.0           | 2024-05-10T00:06:00.000Z | prod            | two
+1.0           | 2024-05-10T00:08:00.000Z | prod            | two
+;
+
+absent_over_time_over_a_gap_with_offset_promql
+required_capability: promql_command_v0
+required_capability: fix_promql_absent_over_time_steps
+
+PROMQL index=k8s step=2m start="2024-05-10T00:04:00.000Z" end="2024-05-10T00:24:00.000Z" result=(absent_over_time(network.cost{cluster="prod", pod="two"}[2m] offset 2m))
+| SORT step;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+1.0           | 2024-05-10T00:04:00.000Z | prod            | two
+1.0           | 2024-05-10T00:08:00.000Z | prod            | two
+1.0           | 2024-05-10T00:10:00.000Z | prod            | two
+;
+
+// A step is absent only where no selected series has a sample: the other pods of prod cover the gap of pod two.
+absent_over_time_of_several_series_promql
+required_capability: promql_command_v0
+required_capability: fix_promql_absent_over_time_steps
+
+PROMQL index=k8s step=2m start="2024-05-10T00:02:00.000Z" end="2024-05-10T00:24:00.000Z" result=(absent_over_time(network.cost{cluster="prod"}[2m]))
+| SORT step;
+
+result:double | step:datetime            | cluster:keyword
+;
+
+// Beside a vector with the `or` operator, a scalar operator over it.
+absent_over_time_or_vector_promql
+required_capability: promql_command_v0
+required_capability: fix_promql_absent_over_time_steps
+
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(sum(network.cost{cluster="prod", pod=~"nope"}) or absent_over_time(network.cost{cluster="prod", pod=~"nope"}[5m]) * 2);
+
+result:double | step:datetime            | cluster:keyword
+2.0           | 2024-05-10T00:10:00.000Z | prod
 ;

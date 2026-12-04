@@ -2,7 +2,7 @@
   "comment" : "PromQL function definition for Kibana. See https://prometheus.io/docs/prometheus/latest/querying/functions/",
   "type" : "within_series",
   "name" : "absent_over_time",
-  "description" : "Returns `1` if the range vector has no elements, and nothing otherwise.",
+  "description" : "Returns `1` if the range vector has no elements, and nothing otherwise. The result is a single series with the value `1` at every evaluation step where no selected series has a sample in the range. It carries the labels of the selector's equality matchers, such as `job=\"api\"` for `absent_over_time(http_requests_total{job=\"api\"}[5m])`, as `absent` does.\n\nThe query needs a time range (`start` and `end`, `time`, or a `@timestamp` range filter on the request), because `absent_over_time` returns a value at the evaluation steps where the range vector has no element.",
   "signatures" : [
     {
       "params" : [

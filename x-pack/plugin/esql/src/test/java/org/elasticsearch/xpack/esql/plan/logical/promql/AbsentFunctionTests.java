@@ -158,7 +158,11 @@ public class AbsentFunctionTests extends AbstractNodeTestCase<AbsentFunction, Lo
         assertEquals(Map.of(), labels("sum(x{job=\"a\"})"));
         assertEquals(Map.of(), labels("rate(x{job=\"a\"}[5m])"));
         assertEquals(Map.of(), labels("x{job=\"a\"} > 1"));
-        assertEquals(Map.of(), labels("x{job=\"a\"}[5m]"));
+    }
+
+    /** The argument of {@code absent_over_time}: Prometheus takes the labels of a range selector like an instant one's. */
+    public void testRangeSelectorHasLabels() {
+        assertEquals(Map.of("job", "a"), labels("x{job=\"a\", pod=~\"p.*\"}[5m]"));
     }
 
     public void testMultiValuedEqualityDropsLabel() {

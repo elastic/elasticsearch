@@ -838,13 +838,17 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
     }
 
     /**
-     * {@code absent_over_time} has an element only for a series its selector selects that has no sample: every series of
-     * {@code tx} and of {@code rx{host="a"}} has samples, and the series of the other metric, or those the matchers reject,
-     * are not selected.
+     * {@code absent_over_time} is one series where no selected series has a sample in the window, with the labels of the
+     * selector's equality matchers: nothing for a selector with samples, and neither the series of another metric nor an
+     * empty result for a metric no index maps or matchers that select nothing.
      */
-    public void testInstantAbsentOverTimeOfFusedOperandsIsNoElement() throws Exception {
+    public void testInstantAbsentOverTime() throws Exception {
         ingestTestDataUsingRemoteWrite(QUERY_TIME);
-        assertBinopInstantValues("max by (cluster) (absent_over_time(tx[5m])) - max by (cluster) (absent_over_time(rx{host=\"a\"}[5m]))");
         assertBinopInstantValues("absent_over_time(rx{host=\"a\"}[5m])");
+        assertBinopInstantValues("absent_over_time(tx[5m])");
+        assertBinopInstantValues("absent_over_time(nonexistent_metric[5m])", 1);
+        assertBinopInstantValues("absent_over_time(tx{host=~\"nope\"}[5m])", 1);
+        assertBinopInstantGroups("absent_over_time(nonexistent_metric{host=\"a\"}[5m])", "host", Map.of("a", 1.0));
+        assertBinopInstantGroups("absent_over_time(tx{host=\"a\", cluster=~\"nope\"}[5m])", "host", Map.of("a", 1.0));
     }
 }

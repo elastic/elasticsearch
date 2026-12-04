@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.optimizer.promql;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Present;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
@@ -18,13 +20,16 @@ import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
- * Plan shape of PromQL {@code absent}: every evaluation step of the range, anti-joined against the steps where the argument
+ * Plan shape of PromQL {@code absent} and {@code absent_over_time}: every evaluation step of the range, anti-joined against the steps where the argument
  * has an element. Assertions are on the analyzed plan, because the optimizer replaces an anti join whose right side is known
  * to be empty by its left side.
  */
@@ -97,6 +102,49 @@ public class PromqlPlanAbsentTests extends AbstractPromqlPlanOptimizerTests {
     /** The inner {@code absent} is empty at every step, so the outer one keeps every step. */
     public void testNestedAbsentOfConstant() {
         singleAntiJoin(analyze("PROMQL index=k8s " + RANGE + " result=(absent(absent(vector(1))))"));
+    }
+
+    /**
+     * {@code absent_over_time(v[r])} is one series over the steps where no series of {@code v} has a sample in the window:
+     * the same anti join, against the steps where {@code present_over_time(v[r])} has an element, and the labels of the
+     * range selector's equality matchers.
+     */
+    public void testAbsentOverTimeAntiJoinsStepsAgainstPresenceOverTime() {
+        LogicalPlan plan = analyze(
+            "PROMQL index=k8s " + RANGE + " result=(absent_over_time(network.cost{cluster=\"prod\", pod=~\"nope\"}[10m]))"
+        );
+        assertThat(outputColumns(plan), contains("result", "step", "cluster"));
+        AntiJoin antiJoin = singleAntiJoin(plan);
+        assertThat(antiJoin.left().collect(MvExpand.class), hasSize(1));
+        // present_over_time lowers to the time series aggregate PRESENT over the window
+        List<Present> presence = new ArrayList<>();
+        antiJoin.right().forEachExpressionDown(Present.class, presence::add);
+        assertThat(antiJoin.right().toString(), presence, hasSize(1));
+        assertThat(Expressions.name(presence.getFirst().field()), equalTo("network.cost"));
+        List<AbsentOverTime> perSeries = new ArrayList<>();
+        plan.forEachExpressionDown(AbsentOverTime.class, perSeries::add);
+        assertThat(perSeries, empty());
+    }
+
+    /** A metric no index maps has no series, so every step is absent; the result does not read another metric's series. */
+    public void testAbsentOverTimeOfUnmappedMetric() {
+        LogicalPlan plan = analyze("PROMQL index=k8s " + RANGE + " result=(absent_over_time(nonexistent_metric[5m]))");
+        assertThat(outputColumns(plan), contains("result", "step"));
+        singleAntiJoin(plan);
+    }
+
+    public void testAbsentOverTimeInstantQueryAndOffset() {
+        singleAntiJoin(
+            analyze("PROMQL index=k8s time=\"2024-05-10T00:10:00.000Z\" result=(absent_over_time(network.cost{pod=\"nope\"}[5m]))")
+        );
+        singleAntiJoin(analyze("PROMQL index=k8s " + RANGE + " result=(absent_over_time(network.cost{pod=\"nope\"}[5m] offset 10m))"));
+    }
+
+    public void testAbsentOverTimeByGroupingKeepsDerivedLabel() {
+        LogicalPlan plan = analyze(
+            "PROMQL index=k8s " + RANGE + " result=(max by (pod) (absent_over_time(network.cost{pod=\"nope\"}[5m])))"
+        );
+        assertThat(outputColumns(plan), contains("result", "step", "pod"));
     }
 
     private LogicalPlan analyze(String query) {

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.searchablesnapshots;
 
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.admin.indices.create.CreateIndexRequestBuilder;
@@ -55,6 +56,7 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
  * A snapshot is created of the index, the index is deleted and the snapshot is mounted.
  * All tests run against the mounted snapshot.
  */
+@LuceneTestCase.SuppressCodecs("*") // TSDBSyntheticIdFieldsProducer doesn't implement dotFreq and totalTermFreq to spec
 public class SearchableSnapshotsTSDBSyntheticIdIntegTests extends BaseFrozenSearchableSnapshotsIntegTestCase {
     private static final String REPOSITORY = "synthetic-id-repository";
     private final String INDEX = "synthetic-id-index";

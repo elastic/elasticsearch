@@ -595,7 +595,7 @@ public abstract class ESTestCase extends LuceneTestCase {
         SuppressCodecs codecs = RandomizedContext.current().getTargetClass().getAnnotation(SuppressCodecs.class);
         List<String> suppressed = codecs != null ? Arrays.asList(codecs.value()) : Collections.emptyList();
         boolean assertingSuppressed = suppressed.contains("*") || suppressed.contains("Asserting");
-        if (!assertingSuppressed && randomBoolean()) {
+        if (!assertingSuppressed) {
             USING_ASSERTING_FORMATS = true;
             var wrapper = new AssertingFormatWrapper();
             codec.setWrapper(wrapper);

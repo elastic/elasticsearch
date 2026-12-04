@@ -103,7 +103,7 @@ import static org.elasticsearch.xpack.stateless.commits.BlobHeaders.verifyChecks
 ///   "primary_term": ...,
 ///   "files": [ { "name": ..., "length": ... }, ... ],
 ///   "internal_files_replicated_ranges": [ { "position": ..., "length": ... }, ... ],
-///   "timestamp_field_value_range": { "min_millis": ..., "max_millis": ... }   // only if the files have a @timestamp field
+///   "timestamp_field_value_range": { "min_millis": ..., "max_millis": ... }   // only with a @timestamp field, otherwise absent
 /// }
 /// ```
 ///

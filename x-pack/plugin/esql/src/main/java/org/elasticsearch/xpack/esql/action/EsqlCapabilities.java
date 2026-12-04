@@ -1504,6 +1504,11 @@ public class EsqlCapabilities {
         QUERY_MONITORING,
 
         /**
+         * Getting a query keeps the status of the original failure, so an unknown task returns 404 instead of 500.
+         */
+        QUERY_MONITORING_GET_PRESERVES_FAILURE_STATUS,
+
+        /**
          * Support for FORK out of snapshot
          */
         FORK_V9,

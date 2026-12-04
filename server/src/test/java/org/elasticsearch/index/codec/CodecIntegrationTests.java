@@ -10,6 +10,7 @@
 package org.elasticsearch.index.codec;
 
 import org.apache.lucene.codecs.lucene90.Lucene90StoredFieldsFormat;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.codec.storedfields.TSDBStoredFieldsFormat;
 import org.elasticsearch.index.codec.zstd.Zstd814StoredFieldsFormat;
@@ -18,6 +19,7 @@ import org.elasticsearch.test.ESSingleNodeTestCase;
 import static org.elasticsearch.index.codec.CodecTests.getLucene90StoredFieldsFormatMode;
 import static org.hamcrest.Matchers.equalTo;
 
+@LuceneTestCase.SuppressCodecs("*") // this requires specific codec implementations
 public class CodecIntegrationTests extends ESSingleNodeTestCase {
 
     public void testCanConfigureLegacySettings() {

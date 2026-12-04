@@ -327,6 +327,11 @@ public final class PruningMergePolicy extends OneMergeWrappingMergePolicy {
                     }
 
                     @Override
+                    public int docID() {
+                        return intersection.docID();
+                    }
+
+                    @Override
                     public int advance(int target) {
                         throw new UnsupportedOperationException();
                     }

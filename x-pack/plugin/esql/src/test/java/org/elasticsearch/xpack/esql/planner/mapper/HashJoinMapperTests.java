@@ -172,7 +172,7 @@ public class HashJoinMapperTests extends ESTestCase {
         // No projection to the join's output, which would make the data node load every column of the index.
         FilterExec matched = as(LocalMapper.INSTANCE.map(hashJoin), FilterExec.class);
         HashJoinExec join = as(matched.child(), HashJoinExec.class);
-        assertThat(join.repeatedKeys(), equalTo(true));
+        assertThat(join.repeatedKeys(), equalTo(RowInTableLookup.RepeatedKeys.MATCH));
         as(join.left(), EsSourceExec.class);
         assertThat(as(join.joinData(), LocalSourceExec.class).output(), equalTo(template.right().output()));
     }

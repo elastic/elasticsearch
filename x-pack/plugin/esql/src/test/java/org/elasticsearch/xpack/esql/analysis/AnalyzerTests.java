@@ -143,6 +143,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UriParts;
 import org.elasticsearch.xpack.esql.plan.logical.UserAgent;
 import org.elasticsearch.xpack.esql.plan.logical.fuse.FuseScoreEval;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Completion;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.inference.Rerank;
 import org.elasticsearch.xpack.esql.plan.logical.join.AntiJoin;
@@ -5020,6 +5021,66 @@ public class AnalyzerTests extends AnalyzerTestCase {
             FROM books METADATA _score
             | RERANK rerank_score = 42 ON title WITH { "inference_id" : "reranking-inference-id" }
             """, containsString("query must be a valid string in RERANK, found [42]"));
+    }
+
+    public void testResolveDecision() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        LogicalPlan plan = decisionBooks().query("""
+            FROM books
+            | DECISION fiction = PREDICATE("Is this fiction?"), era = CHOICE("Which era?", ["old", "new"])
+              ON title, year WITH { "inference_id" : "decision-inference-id", "confidence": true }
+            """);
+
+        Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+        assertThat(decision.inferenceId(), equalTo(string("decision-inference-id")));
+        assertThat(decision.inputFields().stream().map(f -> f.child().dataType()).toList(), contains(DataType.TEXT, DataType.INTEGER));
+        List<String> output = Expressions.names(decision.output());
+        assertThat(output.subList(output.size() - 3, output.size()), contains("fiction", "era", "era_confidence"));
+    }
+
+    public void testResolveDecisionSingleNonStringInputIsConvertedToString() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        LogicalPlan plan = decisionBooks().query("""
+            FROM books
+            | DECISION recent = PREDICATE("Is this recent?") ON year WITH { "inference_id" : "decision-inference-id" }
+            """);
+
+        Decision decision = as(as(plan, Limit.class).child(), Decision.class);
+        as(decision.inputFields().getFirst().child(), ToString.class);
+    }
+
+    public void testResolveDecisionInvalidTaskType() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        decisionBooks().error(
+            """
+                FROM books
+                | DECISION p = PREDICATE("P?") ON title WITH { "inference_id" : "completion-inference-id" }
+                """,
+            containsString("cannot use inference endpoint [completion-inference-id] with task type [completion] within a Decision command.")
+        );
+    }
+
+    public void testDecisionConfidenceColumnNameClash() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        String with = " WITH { \"inference_id\" : \"decision-inference-id\", \"confidence\" : true }";
+        decisionBooks().error(
+            "FROM books | DECISION era = CHOICE(\"Era?\", [\"old\", \"new\"]), era_confidence = PREDICATE(\"Sure?\") ON title" + with,
+            containsString("DECISION confidence column [era_confidence] has the same name as question [era_confidence]")
+        );
+        decisionBooks().error(
+            "FROM books | EVAL era_confidence = 1 | DECISION era = SCORE(\"Era?\", [\"old\", \"new\"]) ON title" + with,
+            containsString("DECISION confidence column [era_confidence] has the same name as an existing column; rename that column")
+        );
+        // Without the option there is no confidence column, so nothing clashes
+        decisionBooks().query("""
+            FROM books
+            | EVAL era_confidence = 1
+            | DECISION era = CHOICE("Era?", ["old", "new"]) ON title WITH { "inference_id" : "decision-inference-id" }
+            """);
+    }
+
+    private TestAnalyzer decisionBooks() {
+        return books().minimumTransportVersion(minimumVersionAtLeast(Decision.ESQL_DECISION_COMMAND));
     }
 
     public void testResolveCompletionInferenceId() {

@@ -574,7 +574,8 @@ public class CsvTestsDataLoader {
         new InferenceConfig("test_dense_inference", TaskType.TEXT_EMBEDDING),
         new InferenceConfig("test_embedding_inference", TaskType.EMBEDDING),
         new InferenceConfig("test_reranker", TaskType.RERANK),
-        new InferenceConfig("test_completion", TaskType.COMPLETION)
+        new InferenceConfig("test_completion", TaskType.COMPLETION),
+        new InferenceConfig("test_decision", TaskType.DECISION)
     ).collect(toMap(InferenceConfig::id, Function.identity()));
 
     public static final Map<String, ViewConfig> VIEW_CONFIGS = Stream.of(

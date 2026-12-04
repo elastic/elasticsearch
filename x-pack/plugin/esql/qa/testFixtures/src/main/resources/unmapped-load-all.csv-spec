@@ -8253,6 +8253,39 @@ FROM partial_mapping_sample_data
 2024-10-23T13:33:34.937Z | 173.21.0.5 | 1232381 | 42 | 42 | "{""unmapped_message"":""43"",""unmapped_event_duration"":""1232383"",""unmapped.nested"":""e"",""language_code"":""2""}"
 ;
 
+decisionKeepsUnmappedFields
+required_capability: optional_fields_load_all_single_source_column
+required_capability: optional_fields_load_all_unmapped_fields_last
+required_capability: decision_command
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM partial_mapping_sample_data
+| WHERE message == "42"
+| DECISION complaint = PREDICATE("Is this a complaint?"), team = CHOICE("Which team?", ["billing", "shipping", "other"])
+  ON message
+  WITH { "inference_id" : "test_decision" }
+;
+
+@timestamp:datetime | client_ip:ip | event_duration:long | message:keyword | complaint:double | team:keyword | _unmapped_fields:_source
+2024-10-23T13:33:34.937Z | 173.21.0.5 | 1232381 | 42 | 0.97 | billing | "{""unmapped_message"":""43"",""unmapped_event_duration"":""1232383"",""unmapped.nested"":""e"",""language_code"":""2""}"
+;
+
+decisionOnUnmappedField
+required_capability: optional_fields_load_all_single_source_column
+required_capability: optional_fields_load_all_unmapped_fields_last
+required_capability: decision_command
+
+SET unmapped_fields="LOAD_ALL"\;
+FROM partial_mapping_sample_data
+| WHERE message == "42"
+| DECISION complaint = PREDICATE("Is this a complaint?") ON unmapped_message WITH { "inference_id" : "test_decision" }
+| KEEP message, unmapped_message, complaint
+;
+
+message:keyword | unmapped_message:keyword | complaint:double
+42              | 43                       | 0.23
+;
+
 denseVectorKeepsUnmappedFields
 required_capability: optional_fields_load_all_single_source_column
 required_capability: optional_fields_load_all_unmapped_fields_last

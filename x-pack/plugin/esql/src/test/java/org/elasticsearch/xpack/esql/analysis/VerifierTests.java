@@ -39,6 +39,7 @@ import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.FillNull;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.inference.Decision;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.hamcrest.Matcher;
@@ -6127,6 +6128,16 @@ public class VerifierTests extends AnalyzerTestCase {
             .error(
                 Strings.format("FROM test | DENSE_VECTOR first_name WITH { \"inference_id\": \"%s\" }", TEXT_EMBEDDING_INFERENCE_ID),
                 containsString("DENSE_VECTOR is not supported on every participating node")
+            );
+    }
+
+    public void testDecisionRejectedOnOlderTransportVersion() {
+        assumeTrue("DECISION command required", EsqlCapabilities.Cap.DECISION_COMMAND.isEnabled());
+        defaultAnalyzer().addAnalysisTestsInferenceResolution()
+            .minimumTransportVersion(TransportVersionUtils.randomVersionNotSupporting(Decision.ESQL_DECISION_COMMAND))
+            .error(
+                "FROM test | DECISION p = PREDICATE(\"P?\") ON first_name WITH { \"inference_id\": \"decision-inference-id\" }",
+                containsString("DECISION is not supported on every participating node")
             );
     }
 

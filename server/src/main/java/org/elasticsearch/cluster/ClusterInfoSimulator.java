@@ -24,6 +24,7 @@ import org.elasticsearch.index.shard.ShardId;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -45,6 +46,10 @@ public class ClusterInfoSimulator {
     private final Map<String, NodeHeapMetrics> initialNodeHeapMetrics;
     private final Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages;
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
+    /** Seeded from the routing table in the constructor, then moved only by {@link #simulateShardStarted}. */
+    private final List<RoutingDerivedMetric> derivedMetrics;
+    @Nullable
+    private final NodeHeapUsageCalculator.IncrementalRoutingNodeHeapCalculation nodeHeapCalculation;
     private final ShardMovementWriteLoadSimulator shardMovementWriteLoadSimulator;
     private final ShardMoveNodeCacheCommitmentSimulator shardMoveNodeCacheCommitmentSimulator;
 
@@ -56,6 +61,15 @@ public class ClusterInfoSimulator {
         this.initialNodeHeapMetrics = allocation.clusterInfo().getNodeHeapMetrics();
         this.estimatedShardHeapUsages = allocation.clusterInfo().getEstimatedShardHeapUsages();
         this.defaultShardHeapUsageForShardsWithoutMetrics = allocation.clusterInfo().getDefaultShardHeapUsageForShardsWithoutMetrics();
+        // routing-derived metrics are seeded from allocation.routingNodes() here, before any shard start is simulated.
+        this.nodeHeapCalculation = initialNodeHeapMetrics.isEmpty()
+            ? null
+            : new NodeHeapUsageCalculator.IncrementalRoutingNodeHeapCalculation(
+                allocation.routingNodes(),
+                nonShardHeapUsage(),
+                new ShardHeapUsageEstimates(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
+            );
+        this.derivedMetrics = nodeHeapCalculation == null ? List.of() : List.of(nodeHeapCalculation);
         this.shardMovementWriteLoadSimulator = new ShardMovementWriteLoadSimulator(allocation);
         this.shardMoveNodeCacheCommitmentSimulator = new ShardMoveNodeCacheCommitmentSimulator(allocation.clusterInfo());
     }
@@ -108,7 +122,17 @@ public class ClusterInfoSimulator {
      */
     public void simulateShardStarted(ShardRouting shard) {
         assert shard.initializing() : "expected an initializing shard, but got: " + shard;
+        simulateShardStartedDeltas(shard);
+        for (RoutingDerivedMetric derivedMetric : derivedMetrics) {
+            derivedMetric.onShardStarted(shard);
+        }
+    }
 
+    /**
+     * Simulates a shard start for the metrics that can only be moved by deltas. The {@link RoutingDerivedMetric}s are not updated, so
+     * this is for shard starts that the routing table already reflected when this simulator was created.
+     */
+    void simulateShardStartedDeltas(ShardRouting shard) {
         var project = allocation.metadata().projectFor(shard.index());
         var size = getExpectedShardSize(
             shard,
@@ -137,17 +161,14 @@ public class ClusterInfoSimulator {
     }
 
     /**
-     * Node heap for the shards the current routing table places on each node
+     * Node heap for the shards the routing table placed on each node when this simulator was created, updated as shard starts are
+     * simulated.
      */
     private Map<String, NodeHeapMetrics> computeNodeHeapMetrics() {
-        if (initialNodeHeapMetrics.isEmpty()) {
+        if (nodeHeapCalculation == null) {
             return initialNodeHeapMetrics;
         }
-        final Map<String, NodeHeapEstimates> calculated = NodeHeapUsageCalculator.calculateForRoutingNodes(
-            allocation.routingNodes(),
-            nonShardHeapUsage(),
-            new ShardHeapUsageEstimates(estimatedShardHeapUsages, defaultShardHeapUsageForShardsWithoutMetrics)
-        ).nodeHeapEstimates();
+        final Map<String, NodeHeapEstimates> calculated = nodeHeapCalculation.calculation().nodeHeapEstimates();
         final Map<String, NodeHeapMetrics> updatedMetrics = Maps.newHashMapWithExpectedSize(initialNodeHeapMetrics.size());
         for (var entry : initialNodeHeapMetrics.entrySet()) {
             final NodeHeapEstimates recalculated = calculated.get(entry.getKey());
@@ -255,11 +276,12 @@ public class ClusterInfoSimulator {
                 .moveToStarted(expectedShardSize)
                 .relocate(startedShard.currentNodeId(), expectedShardSize, recoveryPriority)
                 .getTargetRelocatingShard();
-            simulateShardStarted(relocatingShard);
+            // the shard is already active in the routing table, so the routing-derived metrics already account for it
+            simulateShardStartedDeltas(relocatingShard);
         } else {
             final var initializingShard = startedShard.moveToUnassigned(new UnassignedInfo(REINITIALIZED, "simulation"), recoveryPriority)
                 .initialize(startedShard.currentNodeId(), null, expectedShardSize);
-            simulateShardStarted(initializingShard);
+            simulateShardStartedDeltas(initializingShard);
         }
     }
 

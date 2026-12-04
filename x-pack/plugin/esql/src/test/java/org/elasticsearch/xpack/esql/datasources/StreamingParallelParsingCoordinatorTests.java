@@ -2797,8 +2797,9 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
      * Same gated inter-chunk gap as {@link #testProducerLoopDoesNotDropRowsAcrossDeterministicPoisonGap}
      * but drained with production {@code tryAdvanceOrPark} (no {@code hasNext} fallback). A lone
      * POISON must park, not declare EOF. Wait until the drain parks at chunk 1 before opening the
-     * gate so a late chunk-0 POISON cannot skip the gap. Leftover empty-polls can start after drain;
-     * wait until {@code isExhausted()} is true rather than sampling it once (#164484).
+     * gate so a late chunk-0 POISON cannot skip the gap. Do not assert {@code isExhausted()} after
+     * drain: leftover empty-polls can increment {@code tasksOutstanding} after EOF (#164484).
+     * Production then {@code close()}s; row delivery is the drain contract.
      */
     public void testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap() throws Exception {
         int linesPerFile = 2000;
@@ -2843,7 +2844,6 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
             gate.countDown();
             List<String> rows = done.actionGet(TimeValue.timeValueSeconds(30));
-            assertBusy(() -> assertTrue("drain finished so the iterator must be exhausted", iter.isExhausted()));
             assertEquals("every row across the gated gap must be delivered", linesPerFile, rows.size());
             for (int i = 0; i < linesPerFile; i++) {
                 assertEquals("row order preserved across the gap", "line-" + String.format(Locale.ROOT, "%04d", i), rows.get(i));

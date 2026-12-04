@@ -77,8 +77,8 @@ public class DisjunctionWidthGroupingTests extends ESTestCase {
                     }
                     // -1 means no gap limit
                     int maxGaps = randomIntBetween(-1, 5);
-                    IntervalsSource actual = combine(ordered, maxGaps, grouped);
-                    IntervalsSource expected = combine(ordered, maxGaps, ungrouped);
+                    IntervalsSource actual = IntervalBuilder.combineSources(grouped, maxGaps, ordered);
+                    IntervalsSource expected = IntervalBuilder.combineSources(ungrouped, maxGaps, ordered);
                     for (LeafReaderContext ctx : reader.leaves()) {
                         assertEquals(
                             (ordered ? "ordered" : "unordered") + " maxGaps=" + maxGaps + " clauses=" + alternatives,
@@ -89,12 +89,6 @@ public class DisjunctionWidthGroupingTests extends ESTestCase {
                 }
             }
         }
-    }
-
-    private static IntervalsSource combine(boolean ordered, int maxGaps, List<IntervalsSource> clauses) {
-        IntervalsSource[] array = clauses.toArray(IntervalsSource[]::new);
-        IntervalsSource combined = ordered ? Intervals.ordered(array) : Intervals.unordered(array);
-        return maxGaps < 0 ? combined : Intervals.maxgaps(maxGaps, combined);
     }
 
     private static List<SizedSource> randomAlternatives(int clause) {

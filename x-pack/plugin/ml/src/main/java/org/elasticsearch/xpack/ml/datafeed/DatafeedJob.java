@@ -44,6 +44,7 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorUtils;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DatafeedFieldConflictDiagnostics;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DatafeedFieldConflictTracker;
 import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 
@@ -741,7 +742,8 @@ class DatafeedJob {
         String message = Messages.getMessage(
             Messages.DATAFEED_ESQL_INCOMPLETE_CHUNK,
             Instant.ofEpochMilli(interval.startMs()),
-            Instant.ofEpochMilli(interval.endMs())
+            Instant.ofEpochMilli(interval.endMs()),
+            EsqlDataExtractor.INJECTED_ROW_LIMIT
         );
         LOGGER.warn("[{}] {}", jobId, message);
         auditor.warning(jobId, message);

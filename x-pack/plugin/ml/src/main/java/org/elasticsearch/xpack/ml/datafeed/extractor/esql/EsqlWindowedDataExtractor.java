@@ -7,6 +7,9 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.elasticsearch.ElasticsearchStatusException;
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -14,12 +17,14 @@ import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
+import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -96,7 +101,19 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         }
         while (cancelled == false && planner.hasNext()) {
             SearchInterval window = planner.next();
-            List<BucketDocument> documents = readWindow(window);
+            List<BucketDocument> documents;
+            try {
+                documents = readWindow(window);
+            } catch (Exception e) {
+                if (ExceptionsHelper.unwrapCause(e) instanceof CircuitBreakingException breaker) {
+                    if (cancelled) {
+                        break;
+                    }
+                    splitAfterBreaker(window, e, breaker);
+                    continue;
+                }
+                throw e;
+            }
             if (cancelled) {
                 break;
             }
@@ -121,7 +138,27 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         return new EsqlResult(new SearchInterval(context.start(), context.start()), Optional.empty(), linkedClusterStates, 0);
     }
 
-    /** A lookback skips the empty time before the first row with one summary query. A real-time window is one bucket. */
+    /** Re-reads a multi-bucket window as single buckets after a breaker failure. A window of one bucket or less fails. */
+    private void splitAfterBreaker(SearchInterval window, Exception failure, CircuitBreakingException breaker) {
+        if (planner.isCurrentMultiBucket()) {
+            LOGGER.debug("[{}] window [{}, {}) hit the memory breaker, splitting it", context.jobId(), window.startMs(), window.endMs());
+            planner.splitCurrent();
+            planner.pinToSingleBucket();
+            return;
+        }
+        String message = Messages.getMessage(
+            Messages.DATAFEED_ESQL_WINDOW_MEMORY,
+            Instant.ofEpochMilli(window.startMs()),
+            Instant.ofEpochMilli(window.endMs())
+        );
+        throw new ElasticsearchStatusException(message, ExceptionsHelper.status(breaker), failure);
+    }
+
+    /**
+     * A lookback skips the empty time before the first row with one summary query. A real-time window is one bucket. The summary
+     * runs the user query over the whole lookback, so it can trip the memory breaker. The skip is only an optimization, so a breaker
+     * failure means no skip.
+     */
     private void skipToEarliestData() {
         if (multiBucket == false || probed) {
             return;
@@ -130,6 +167,11 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         try {
             DataSummary data = queries.getSummary();
             planner.skipTo(data.hasData() ? Math.floorDiv(data.earliestTime(), bucketSpanMs) * bucketSpanMs : context.end());
+        } catch (Exception e) {
+            if (ExceptionsHelper.unwrapCause(e) instanceof CircuitBreakingException == false) {
+                throw e;
+            }
+            LOGGER.debug(() -> "[" + context.jobId() + "] the summary query hit the memory breaker, reading without a skip", e);
         } finally {
             linkedClusterStates = queries.getLinkedClusterStates();
         }

@@ -28,6 +28,7 @@ final class EsqlWindowPlanner {
 
     private long cursor;
     private long bucketsPerWindow = 1;
+    private boolean pinnedToSingleBucket;
     private SearchInterval current;
 
     EsqlWindowPlanner(
@@ -70,21 +71,26 @@ final class EsqlWindowPlanner {
 
     /** Records how many rows {@code window} returned and sizes the next multi-bucket window from it. */
     void onWindowRead(SearchInterval window, long rows) {
-        if (multiBucket == false) {
+        if (multiBucket == false || pinnedToSingleBucket) {
             return;
         }
         long rowsPerBucket = rows / bucketsCovered(window);
         bucketsPerWindow = rowsPerBucket == 0 ? maxBuckets : Math.max(1, Math.min(maxBuckets, maxRowsPerWindow / 2 / rowsPerBucket));
     }
 
+    /** Whether the last window covers more than one bucket. */
+    boolean isCurrentMultiBucket() {
+        return current != null && bucketsCovered(current) > 1;
+    }
+
     /** Whether the last window reached the row limit and can still be split. */
     boolean isOverWindowLimit(long rows) {
-        return current != null && rows >= maxRowsPerWindow && (bucketsCovered(current) > 1 || canHalve(current));
+        return current != null && rows >= maxRowsPerWindow && (isCurrentMultiBucket() || canHalve(current));
     }
 
     /** Re-queues the last window as smaller windows: single buckets for a multi-bucket window, two halves otherwise. */
     void splitCurrent() {
-        if (bucketsCovered(current) > 1) {
+        if (isCurrentMultiBucket()) {
             splitCurrentIntoSingleBuckets();
             return;
         }
@@ -110,6 +116,11 @@ final class EsqlWindowPlanner {
             from = to;
         }
         bucketsPerWindow = 1;
+    }
+
+    /** Keeps every later window at one bucket, because a wider window failed on memory and row counts do not predict it. */
+    void pinToSingleBucket() {
+        pinnedToSingleBucket = true;
     }
 
     private long bucketsCovered(SearchInterval window) {

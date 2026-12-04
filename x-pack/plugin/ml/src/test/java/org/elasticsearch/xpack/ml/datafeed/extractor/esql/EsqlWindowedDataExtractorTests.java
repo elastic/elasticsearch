@@ -7,17 +7,23 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.index.query.RangeQueryBuilder;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlClusterInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
+import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DataSummary;
@@ -204,6 +210,86 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
     }
 
+    public void testBreakerOnMultiBucketWindowFallsBack() throws IOException {
+        // The first bucket is empty, so the planner then grows the window to three buckets.
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (start < SPAN) {
+                return List.of();
+            }
+            if (end - start > SPAN) {
+                throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return List.of(start);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
+
+        Result second = extractor.next();
+        Result third = extractor.next();
+        Result fourth = extractor.next();
+
+        assertThat(
+            esql.reads,
+            contains(
+                new SearchInterval(0, SPAN),
+                new SearchInterval(SPAN, 4 * SPAN),
+                new SearchInterval(SPAN, 2 * SPAN),
+                new SearchInterval(2 * SPAN, 3 * SPAN),
+                new SearchInterval(3 * SPAN, 4 * SPAN)
+            )
+        );
+        assertThat(times(second), contains(SPAN));
+        assertThat(times(third), contains(2 * SPAN));
+        assertThat(times(fourth), contains(3 * SPAN));
+        assertThat(extractor.hasNext(), equalTo(false));
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testBreakerKeepsWindowsAtOneBucket() throws IOException {
+        // Few rows per bucket would regrow the window to the maximum, so the breaker must pin it at one bucket.
+        FakeEsql esql = new FakeEsql((start, end) -> {
+            if (end - start > SPAN) {
+                throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+            }
+            return List.of(start);
+        });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2000 * SPAN, 10_000);
+
+        while (extractor.hasNext()) {
+            extractor.next();
+        }
+
+        assertThat(esql.reads.stream().filter(r -> r.endMs() - r.startMs() > SPAN).count(), equalTo(1L));
+    }
+
+    public void testBreakerOnSingleBucketFailsOnce() {
+        CircuitBreakingException breaker = new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+        RemoteTransportException wrapper = new RemoteTransportException("wrapper", breaker);
+        FakeEsql esql = new FakeEsql((start, end) -> { throw wrapper; });
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * SPAN, 10_000);
+
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, extractor::next);
+
+        assertThat(e.status(), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertThat(e.getCause(), equalTo(wrapper));
+        assertThat(
+            e.getMessage(),
+            equalTo(Messages.getMessage(Messages.DATAFEED_ESQL_WINDOW_MEMORY, Instant.ofEpochMilli(0), Instant.ofEpochMilli(SPAN)))
+        );
+        assertThat(esql.reads, contains(new SearchInterval(0, SPAN)));
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testSummaryBreakerShouldReadFromStartWithoutSkip() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(start));
+        esql.summaryFailure = new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
+
+        Result first = extractor.next();
+
+        assertThat(esql.reads, contains(new SearchInterval(0, SPAN)));
+        assertThat(times(first), contains(0L));
+    }
+
     private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long effectiveRowLimit) {
         return extractor(esql, start, end, SPAN, effectiveRowLimit);
     }
@@ -257,6 +343,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         final BiFunction<Long, Long, List<Long>> timesForWindow;
         DataSummary summary;
         boolean noSummary;
+        RuntimeException summaryFailure;
         int skippedOnRead = -1;
         Runnable beforeResponse = () -> {};
         EsqlDataExtractor queries;
@@ -297,6 +384,9 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         }
 
         private EsqlQueryResponse summaryResponse() {
+            if (summaryFailure != null) {
+                throw summaryFailure;
+            }
             if (noSummary) {
                 throw new AssertionError("no summary expected");
             }

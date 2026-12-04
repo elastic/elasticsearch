@@ -135,6 +135,9 @@ public final class Messages {
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK =
         "The ES|QL datafeed query for [{0}, {1}) returned {2,number,#} rows, which is its row limit. "
             + "Rows beyond the limit were not retrieved. Group by fewer fields or add a filter to the query.";
+    public static final String DATAFEED_ESQL_WINDOW_MEMORY =
+        "The ES|QL datafeed query for bucket [{0}, {1}) used too much memory and failed. "
+            + "Group by fewer fields, add a filter, or use a shorter bucket span.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
         "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
             + "depend on it, so do not set chunking_config.mode to off.";

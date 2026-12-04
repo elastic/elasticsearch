@@ -760,6 +760,11 @@ public final class StreamingParallelParsingCoordinator {
          */
         volatile IntConsumer afterOfferBeforeDispatchCount;
         /**
+         * Test-only. Invoked on the parser thread when {@link #consumeChunk} sees a leftover empty-poll.
+         * Null in production.
+         */
+        volatile Runnable afterEmptyPoll;
+        /**
          * Bounds how far ahead of the consumer the segmentator may dispatch. {@link #pageQueues} is
          * indexed by {@code chunk.index % pageQueueRingSize}; without this semaphore a fast parser
          * could recycle a buffer (and the segmentator could dispatch a new chunk) before the consumer
@@ -1680,6 +1685,10 @@ public final class StreamingParallelParsingCoordinator {
          */
         private void consumeChunk(@Nullable Chunk chunk) {
             if (chunk == null) {
+                Runnable afterPoll = afterEmptyPoll;
+                if (afterPoll != null) {
+                    afterPoll.run();
+                }
                 return;
             }
             tasksOutstanding.incrementAndGet();

@@ -2876,6 +2876,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         ExecutorService pool = Executors.newFixedThreadPool(6);
         AtomicReference<Runnable> segmentator = new AtomicReference<>();
         List<Runnable> parserTasks = new CopyOnWriteArrayList<>();
+        CountDownLatch releaseEmptyPoll = new CountDownLatch(1);
         Executor executor = command -> {
             if (segmentator.compareAndSet(null, command)) {
                 pool.execute(command);
@@ -2899,12 +2900,31 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             assertEquals(linesPerFile, rows.size());
             assertFalse("dispatch must have submitted leftover parser tasks", parserTasks.isEmpty());
             assertTrue("drain EOF is not waiting on unstarted leftover empty-polls", iter.isExhausted());
+            CountDownLatch emptyPollReached = new CountDownLatch(1);
+            iter.afterEmptyPoll = () -> {
+                emptyPollReached.countDown();
+                try {
+                    if (releaseEmptyPoll.await(30, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("timed out holding leftover empty-poll");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("interrupted holding leftover empty-poll", e);
+                }
+            };
+            pool.execute(parserTasks.remove(0));
+            assertTrue("leftover empty-poll never entered consumeChunk", emptyPollReached.await(30, TimeUnit.SECONDS));
+            assertTrue("in-flight leftover empty-poll must not flip EOF", iter.isExhausted());
+            iter.afterEmptyPoll = null;
+            releaseEmptyPoll.countDown();
             for (Runnable leftover : parserTasks) {
                 leftover.run();
             }
             assertTrue("empty-poll must not revive outstanding work", iter.isExhausted());
         } finally {
+            releaseEmptyPoll.countDown();
             if (it != null) {
+                it.afterEmptyPoll = null;
                 try {
                     it.close();
                 } catch (IOException ignored) {}

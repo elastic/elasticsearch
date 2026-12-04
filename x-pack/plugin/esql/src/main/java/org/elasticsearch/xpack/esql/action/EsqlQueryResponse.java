@@ -19,6 +19,7 @@ import org.elasticsearch.common.xcontent.ChunkedToXContentObject;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockStreamInput;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.PlanProfile;
 import org.elasticsearch.compute.operator.ProfileSchema;
@@ -289,6 +290,11 @@ public class EsqlQueryResponse extends org.elasticsearch.xpack.core.esql.action.
             }
 
             EsqlExecutionInfo executionInfo = in.readOptionalWriteable(EsqlExecutionInfo::new);
+            if (executionInfo != null
+                && profile != null
+                && in.getTransportVersion().supports(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED) == false) {
+                executionInfo.queryProfile().bytesScanned(DriverCompletionInfo.externalBytesReadFromProfiles(profile.drivers()));
+            }
             Boolean approximationApplied = in.getTransportVersion().supports(ESQL_APPROXIMATION_APPLIED) ? in.readOptionalBoolean() : null;
             long driverNanos = in.getTransportVersion().supports(ESQL_DRIVER_NANOS) ? in.readVLong() : 0;
             SearchLoadMetrics searchLoad = SearchLoadMetrics.EMPTY;

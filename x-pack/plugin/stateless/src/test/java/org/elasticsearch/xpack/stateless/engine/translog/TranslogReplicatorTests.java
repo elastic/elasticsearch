@@ -168,6 +168,34 @@ public class TranslogReplicatorTests extends ESTestCase {
         );
     }
 
+    /// A shard registers with the translog replicator when its recovery starts, so a shard closed before that (e.g.
+    /// while its recovery is queued) unregisters without ever having registered.
+    public void testUnregisterShardThatNeverRegistered() throws IOException {
+        final var shardId = new ShardId(new Index("name", "uuid"), 0);
+        final long primaryTerm = randomLongBetween(0, 10);
+
+        final var translogReplicator = new TranslogReplicator(
+            threadPool,
+            getSettings(),
+            mockObjectStoreService(new ArrayList<>()),
+            mockConsistencyService(),
+            false,
+            (sId) -> primaryTerm
+        );
+        translogReplicator.doStart();
+
+        assertFalse(translogReplicator.isRegistered(shardId));
+        translogReplicator.unregister(shardId);
+        assertFalse(translogReplicator.isRegistered(shardId));
+
+        // The shard can still register and unregister afterwards
+        translogReplicator.register(shardId, primaryTerm, seqNo -> {});
+        assertTrue(translogReplicator.isRegistered(shardId));
+        translogReplicator.unregister(shardId);
+        assertFalse(translogReplicator.isRegistered(shardId));
+        expectThrows(AlreadyClosedException.class, () -> translogReplicator.isSyncNeeded(shardId));
+    }
+
     public void testTranslogReplicatorReaderMinMaxSeqNo() throws IOException {
         ShardId shardId = new ShardId(new Index("name", "uuid"), 0);
         long primaryTerm = randomLongBetween(0, 10);

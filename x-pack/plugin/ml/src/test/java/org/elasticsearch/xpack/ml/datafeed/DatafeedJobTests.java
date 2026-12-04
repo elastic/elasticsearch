@@ -61,6 +61,7 @@ import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetector;
 import org.elasticsearch.xpack.ml.datafeed.delayeddatacheck.DelayedDataDetectorFactory.BucketWithMissingData;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
+import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 import org.elasticsearch.xpack.ml.notifications.AnomalyDetectionAuditor;
 import org.elasticsearch.xpack.ml.utils.persistence.ResultsPersisterService;
@@ -890,11 +891,14 @@ public class DatafeedJobTests extends ESTestCase {
             mockLog.assertAllExpectationsMatched();
         }
 
-        String expectedMessage =
-            "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk reached its row limit. "
-                + "Rows beyond the limit were not retrieved and will not be extracted again. "
-                + "Use a smaller grouping interval in esql_query. "
-                + "Aggregate the data or add a filter to reduce the number of rows per chunk.";
+        String expectedMessage = "Within [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) at least one ES|QL datafeed chunk "
+            + "reached its row limit of "
+            + EsqlDataExtractor.INJECTED_ROW_LIMIT
+            + " rows. The datafeed stopped splitting the window, so rows beyond the limit were not retrieved. "
+            + "To avoid this in later windows, recreate the datafeed with a different query. "
+            + "Add a WHERE filter to reduce the rows per chunk. "
+            + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
+            + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
         verify(auditor).warning(jobId, expectedMessage);
         assertThat(datafeedJob.lastEndTimeMs(), equalTo(999L));
     }

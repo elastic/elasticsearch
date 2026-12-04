@@ -352,11 +352,15 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         Request request
     ) throws IOException {
         List<PageDocument> pages = new ArrayList<>();
+        LeafPageReader[] leafReaders = new LeafPageReader[searcher.getLeafContexts().size()];
         long charged = 0;
         try {
             long rows = 0;
             for (PageDocumentLocation location : locations) {
-                PageDocument page = reader.read(searcher, location);
+                if (leafReaders[location.leafOrd] == null) {
+                    leafReaders[location.leafOrd] = reader.open(searcher.getLeafContexts().get(location.leafOrd));
+                }
+                PageDocument page = leafReaders[location.leafOrd].read(location);
                 int length = page.bytes().length();
                 if (pages.isEmpty() == false && (rows + page.size() > request.maxRows || charged + length > request.maxBytes)) {
                     break;
@@ -445,20 +449,52 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             );
         }
 
-        PageDocument read(Engine.Searcher searcher, PageDocumentLocation location) throws IOException {
-            LeafReaderContext leaf = searcher.getLeafContexts().get(location.leafOrd);
-            SortableBinaryDocValues bytesValues = bytes.load(leaf).getBytesValues();
-            return new PageDocument(
-                location.seq,
-                value(offset.load(leaf).getLongValues(), location.docId),
-                (int) value(size.load(leaf).getLongValues(), location.docId),
-                TransportVersion.fromId((int) value(version.load(leaf).getLongValues(), location.docId)),
-                new BytesArray(bytesValues.advanceExact(location.docId) ? bytesValues.nextValue() : new BytesRef())
+        LeafPageReader open(LeafReaderContext leaf) {
+            return new LeafPageReader(
+                offset.load(leaf).getLongValues(),
+                size.load(leaf).getLongValues(),
+                version.load(leaf).getLongValues(),
+                bytes.load(leaf).getBytesValues()
             );
         }
 
         private static IndexNumericFieldData numeric(SearchExecutionContext context, String field) {
             return context.getForField(context.getFieldType(field), MappedFieldType.FielddataOperation.SEARCH);
+        }
+    }
+
+    /**
+     * Doc-values readers of a leaf, advanced forward by the pages of the leaf, which are read in increasing document order.
+     */
+    private static final class LeafPageReader {
+        private final SortedNumericLongValues offset;
+        private final SortedNumericLongValues size;
+        private final SortedNumericLongValues version;
+        private final SortableBinaryDocValues bytes;
+        private int lastDocId = -1;
+
+        private LeafPageReader(
+            SortedNumericLongValues offset,
+            SortedNumericLongValues size,
+            SortedNumericLongValues version,
+            SortableBinaryDocValues bytes
+        ) {
+            this.offset = offset;
+            this.size = size;
+            this.version = version;
+            this.bytes = bytes;
+        }
+
+        PageDocument read(PageDocumentLocation location) throws IOException {
+            assert location.docId > lastDocId : "page document [" + location.docId + "] is not after [" + lastDocId + "]";
+            lastDocId = location.docId;
+            return new PageDocument(
+                location.seq,
+                value(offset, location.docId),
+                (int) value(size, location.docId),
+                TransportVersion.fromId((int) value(version, location.docId)),
+                new BytesArray(bytes.advanceExact(location.docId) ? bytes.nextValue() : new BytesRef())
+            );
         }
     }
 

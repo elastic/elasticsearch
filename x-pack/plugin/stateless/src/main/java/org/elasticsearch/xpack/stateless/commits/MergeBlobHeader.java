@@ -134,6 +134,33 @@ public record MergeBlobHeader(
     private static final ParseField REPLICATED_RANGES = new ParseField("internal_files_replicated_ranges");
     private static final ParseField TIMESTAMP_FIELD_VALUE_RANGE = new ParseField("timestamp_field_value_range");
 
+    @SuppressWarnings("unchecked")
+    private static final ConstructingObjectParser<MergeBlobHeader, Long> PARSER = new ConstructingObjectParser<>(
+        "merge_blob_header",
+        true,
+        (args, headerSizeInBytes) -> new MergeBlobHeader(
+            (ShardId) args[0],
+            mergeBlob((String) args[1], (long) args[2]),
+            (List<InternalFile>) args[3],
+            replicatedRanges((List<InternalFileReplicatedRange>) args[4]),
+            (TimestampFieldValueRange) args[5],
+            headerSizeInBytes
+        )
+    );
+
+    static {
+        PARSER.declareObject(constructorArg(), (p, c) -> SHARD_ID_PARSER.parse(p, null), SHARD_ID);
+        PARSER.declareString(constructorArg(), BLOB_NAME);
+        PARSER.declareLong(constructorArg(), PRIMARY_TERM);
+        PARSER.declareObjectArray(constructorArg(), (p, c) -> InternalFile.PARSER.parse(p, null), FILES);
+        PARSER.declareObjectArray(constructorArg(), (p, c) -> InternalFileReplicatedRange.PARSER.parse(p, null), REPLICATED_RANGES);
+        PARSER.declareObject(
+            optionalConstructorArg(),
+            (p, c) -> TimestampFieldValueRange.TIMESTAMP_FIELD_VALUE_RANGE_PARSER.parse(p, null),
+            TIMESTAMP_FIELD_VALUE_RANGE
+        );
+    }
+
     public MergeBlobHeader {
         if (headerSizeInBytes <= 0) {
             throw new IllegalArgumentException("invalid header size [" + headerSizeInBytes + ']');
@@ -189,33 +216,6 @@ public record MergeBlobHeader(
         return new MergeBlobHeader(shardId, blob, files, replicatedRanges, timestampFieldValueRange, headerSize(xContentLength));
     }
 
-    @SuppressWarnings("unchecked")
-    private static final ConstructingObjectParser<MergeBlobHeader, Long> PARSER = new ConstructingObjectParser<>(
-        "merge_blob_header",
-        true,
-        (args, headerSizeInBytes) -> new MergeBlobHeader(
-            (ShardId) args[0],
-            mergeBlob((String) args[1], (long) args[2]),
-            (List<InternalFile>) args[3],
-            replicatedRanges((List<InternalFileReplicatedRange>) args[4]),
-            (TimestampFieldValueRange) args[5],
-            headerSizeInBytes
-        )
-    );
-
-    static {
-        PARSER.declareObject(constructorArg(), (p, c) -> SHARD_ID_PARSER.parse(p, null), SHARD_ID);
-        PARSER.declareString(constructorArg(), BLOB_NAME);
-        PARSER.declareLong(constructorArg(), PRIMARY_TERM);
-        PARSER.declareObjectArray(constructorArg(), (p, c) -> InternalFile.PARSER.parse(p, null), FILES);
-        PARSER.declareObjectArray(constructorArg(), (p, c) -> InternalFileReplicatedRange.PARSER.parse(p, null), REPLICATED_RANGES);
-        PARSER.declareObject(
-            optionalConstructorArg(),
-            (p, c) -> TimestampFieldValueRange.TIMESTAMP_FIELD_VALUE_RANGE_PARSER.parse(p, null),
-            TIMESTAMP_FIELD_VALUE_RANGE
-        );
-    }
-
     private static InternalFilesReplicatedRanges replicatedRanges(List<InternalFileReplicatedRange> ranges) {
         InternalFileReplicatedRange previous = null;
         for (var range : ranges) {
@@ -232,20 +232,6 @@ public record MergeBlobHeader(
             return blob;
         }
         throw new IllegalArgumentException("[" + blobName + "] is not the name of a merge blob");
-    }
-
-    /// Writes the header with a codec header and checksums, which [#readFromBlob] verifies. The transport layer has its own format, see
-    /// [#writeTo(StreamOutput)].
-    ///
-    /// @throws IllegalStateException before writing anything, if the header would not have its size once written, as it happens to a
-    ///                               header that was read with fields that this version does not write
-    public void writeToBlob(OutputStream outputStream) throws IOException {
-        final var xContent = writeXContentHeader(shardId, blob, files, replicatedRanges, timestampFieldValueRange);
-        final long size = headerSize(xContent.length());
-        if (size != headerSizeInBytes) {
-            throw new IllegalStateException("header of [" + headerSizeInBytes + "] bytes would be written as [" + size + "] bytes");
-        }
-        BlobHeaders.writeFrame(outputStream, CODEC, VERSION, xContent);
     }
 
     private static BytesReference writeXContentHeader(
@@ -274,47 +260,6 @@ public record MergeBlobHeader(
             b.endObject();
         }
         return bytesStreamOutput.bytes();
-    }
-
-    /// @return the length of the content, which is the total length of the files
-    public long contentLength() {
-        long contentLength = 0;
-        for (var file : files) {
-            contentLength = Math.addExact(contentLength, file.length());
-        }
-        return contentLength;
-    }
-
-    /// @return the length of the blob: the header, the replicated bytes and the content. A blob of any other length is truncated or
-    /// corrupted.
-    public long blobLength() {
-        return Math.addExact(contentOffset(), contentLength());
-    }
-
-    /// @return the offset of the content in the blob
-    public long contentOffset() {
-        return Math.addExact(headerSizeInBytes, replicatedRanges.dataSizeInBytes());
-    }
-
-    /// @return the location in the blob of each of its files, in the order of the content
-    public SequencedMap<String, BlobLocation> fileLocations() {
-        long offset = contentOffset();
-        final var locations = new LinkedHashMap<String, BlobLocation>();
-        for (var file : files) {
-            locations.put(file.name(), new BlobLocation(blob, offset, file.length()));
-            offset += file.length();
-        }
-        return locations;
-    }
-
-    @Override
-    public void writeTo(StreamOutput out) throws IOException {
-        shardId.writeTo(out);
-        blob.writeTo(out);
-        out.writeCollection(files);
-        out.writeCollection(replicatedRanges.replicatedRanges());
-        out.writeOptionalWriteable(timestampFieldValueRange);
-        out.writeVLong(headerSizeInBytes);
     }
 
     /// Reads a header written by [#writeTo(StreamOutput)]. [#readFromBlob] reads a different format.
@@ -395,5 +340,60 @@ public record MergeBlobHeader(
         final int xContentLength = input.readInt();
         verifyChecksum(input);
         return xContentLength;
+    }
+
+    /// Writes the header with a codec header and checksums, which [#readFromBlob] verifies. The transport layer has its own format, see
+    /// [#writeTo(StreamOutput)].
+    ///
+    /// @throws IllegalStateException before writing anything, if the header would not have its size once written, as it happens to a
+    ///                               header that was read with fields that this version does not write
+    public void writeToBlob(OutputStream outputStream) throws IOException {
+        final var xContent = writeXContentHeader(shardId, blob, files, replicatedRanges, timestampFieldValueRange);
+        final long size = headerSize(xContent.length());
+        if (size != headerSizeInBytes) {
+            throw new IllegalStateException("header of [" + headerSizeInBytes + "] bytes would be written as [" + size + "] bytes");
+        }
+        BlobHeaders.writeFrame(outputStream, CODEC, VERSION, xContent);
+    }
+
+    /// @return the length of the content, which is the total length of the files
+    public long contentLength() {
+        long contentLength = 0;
+        for (var file : files) {
+            contentLength = Math.addExact(contentLength, file.length());
+        }
+        return contentLength;
+    }
+
+    /// @return the length of the blob: the header, the replicated bytes and the content. A blob of any other length is truncated or
+    /// corrupted.
+    public long blobLength() {
+        return Math.addExact(contentOffset(), contentLength());
+    }
+
+    /// @return the offset of the content in the blob
+    public long contentOffset() {
+        return Math.addExact(headerSizeInBytes, replicatedRanges.dataSizeInBytes());
+    }
+
+    /// @return the location in the blob of each of its files, in the order of the content
+    public SequencedMap<String, BlobLocation> fileLocations() {
+        long offset = contentOffset();
+        final var locations = new LinkedHashMap<String, BlobLocation>();
+        for (var file : files) {
+            locations.put(file.name(), new BlobLocation(blob, offset, file.length()));
+            offset += file.length();
+        }
+        return locations;
+    }
+
+    @Override
+    public void writeTo(StreamOutput out) throws IOException {
+        shardId.writeTo(out);
+        blob.writeTo(out);
+        out.writeCollection(files);
+        out.writeCollection(replicatedRanges.replicatedRanges());
+        out.writeOptionalWriteable(timestampFieldValueRange);
+        out.writeVLong(headerSizeInBytes);
     }
 }

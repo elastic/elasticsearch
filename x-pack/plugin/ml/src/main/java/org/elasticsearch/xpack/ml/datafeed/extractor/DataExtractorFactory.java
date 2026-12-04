@@ -35,6 +35,11 @@ public interface DataExtractorFactory {
 
     DataExtractor newExtractor(long start, long end);
 
+    /** An extractor that reads {@code [start, end)} in windows aligned to {@code bucketSpanMs}. Aggregating ES|QL factories only. */
+    default DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
+        throw new UnsupportedOperationException();
+    }
+
     default void excludeProject(String projectAlias) {}
 
     default void includeProject(String projectAlias) {}

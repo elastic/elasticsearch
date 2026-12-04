@@ -25,6 +25,9 @@ final class EsqlDataExtractorQueryUtils {
      */
     static final long INJECTED_ROW_LIMIT = 10_000L;
 
+    /** Row limit the windowed extractor requests. ES|QL may return fewer, see {@link EsqlRowLimit}. */
+    static final long REQUESTED_ROW_LIMIT = 10_000_000L;
+
     private static final String TIME_SORT = "SORT ??timeField ASC";
     private static final String ROW_LIMIT = "LIMIT " + INJECTED_ROW_LIMIT;
     private static final String SUMMARY_STATS =
@@ -68,6 +71,11 @@ final class EsqlDataExtractorQueryUtils {
      */
     static String buildOrderedQuery(String query) {
         return appendPipe(appendPipe(query, TIME_SORT), ROW_LIMIT);
+    }
+
+    /** Appends only {@link #REQUESTED_ROW_LIMIT}: the extractor buffers by bucket, so row order does not matter. */
+    static String buildWindowQuery(String query) {
+        return appendPipe(query, "LIMIT " + REQUESTED_ROW_LIMIT);
     }
 
     /** One-row MIN/MAX/COUNT over the output of the user query; {@code ??timeField} is the emitted time column. */

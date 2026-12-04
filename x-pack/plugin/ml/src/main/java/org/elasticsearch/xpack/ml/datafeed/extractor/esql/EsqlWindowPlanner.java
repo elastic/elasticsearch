@@ -71,6 +71,8 @@ final class EsqlWindowPlanner {
 
     /** Re-queues the last window as single-bucket windows and resumes planning from one bucket per window. */
     void splitCurrentIntoSingleBuckets() {
+        assert current != null && bucketsCovered(current) > 1 : "only a multi-bucket window can be split";
+        assert requeued.isEmpty() : "the last window must not come from the requeue";
         long from = current.startMs();
         while (from < current.endMs()) {
             long to = Math.min(current.endMs(), (Math.floorDiv(from, bucketSpanMs) + 1) * bucketSpanMs);

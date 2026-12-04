@@ -63,6 +63,13 @@ public class EsqlWindowPlannerTests extends ESTestCase {
         assertFalse(planner.isOverWindowLimit(999));
     }
 
+    public void testSplitOfSingleBucketWindowIsRejected() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 6 * SPAN, 100_000);
+        planner.next();
+
+        expectThrows(AssertionError.class, planner::splitCurrentIntoSingleBuckets);
+    }
+
     public void testSplitCurrentIntoSingleBuckets() {
         EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 6 * SPAN, 100_000);
         SearchInterval first = planner.next();

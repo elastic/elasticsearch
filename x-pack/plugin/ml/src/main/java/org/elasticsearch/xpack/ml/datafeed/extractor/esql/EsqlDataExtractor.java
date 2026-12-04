@@ -17,6 +17,7 @@ import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -220,6 +221,22 @@ public class EsqlDataExtractor implements DataExtractor {
                 data = Optional.of(out.bytes().streamInput());
             }
             return new EsqlResult(searchInterval, data, lastLinkedClusterStates, rowCount);
+        }
+    }
+
+    /** Runs a query with the retry-once policy, checks the remote clusters and reads the response, which is closed on return. */
+    <T> T withResponse(
+        String query,
+        QueryBuilder requestFilter,
+        List<EsqlQueryParam> params,
+        CheckedFunction<EsqlResponse, T, IOException> reader
+    ) throws IOException {
+        long startMs = client.threadPool().relativeTimeInMillis();
+        try (EsqlQueryResponse response = runQueryWithSingleRetry(query, requestFilter, params)) {
+            recordAndCheckClusters(response.response());
+            T result = reader.apply(response.response());
+            timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(client.threadPool().relativeTimeInMillis() - startMs));
+            return result;
         }
     }
 

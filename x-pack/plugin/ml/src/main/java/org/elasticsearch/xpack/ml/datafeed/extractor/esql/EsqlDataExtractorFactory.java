@@ -91,11 +91,33 @@ public record EsqlDataExtractorFactory(
 
     @Override
     public long esqlRowLimit() {
-        return rowLimit.effective(EsqlDataExtractor.INJECTED_ROW_LIMIT, EsqlRowLimit.isTimeSeriesSource(datafeed.getEsqlQuery()));
+        long requested = timeColumn.bucketMillis() > 0
+            ? EsqlDataExtractorQueryUtils.REQUESTED_ROW_LIMIT
+            : EsqlDataExtractor.INJECTED_ROW_LIMIT;
+        return rowLimit.effective(requested, EsqlRowLimit.isTimeSeriesSource(datafeed.getEsqlQuery()));
+    }
+
+    @Override
+    public DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
+        EsqlDataExtractor extractor = newEsqlExtractor(start, end);
+        EsqlDataExtractorContext context = extractor.getContext();
+        return new EsqlWindowedDataExtractor(
+            new EsqlSyncRowSource(extractor, context.timeField()),
+            context,
+            extractor::getSummary,
+            bucketSpanMs,
+            multiBucket,
+            maxSpanMs,
+            esqlRowLimit()
+        );
     }
 
     @Override
     public DataExtractor newExtractor(long start, long end) {
+        return newEsqlExtractor(start, end);
+    }
+
+    private EsqlDataExtractor newEsqlExtractor(long start, long end) {
         EsqlDataExtractorContext ctx = new EsqlDataExtractorContext(
             job.getId(),
             datafeed.getEsqlQuery(),

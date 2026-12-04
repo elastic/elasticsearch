@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.ml.datafeed.extractor.chunked;
 
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
@@ -16,6 +17,8 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import java.util.Objects;
 
 public class ChunkedDataExtractorFactory implements DataExtractorFactory {
+
+    private static final long MAX_WINDOW_BUCKETS = 1000;
 
     private final DatafeedConfig datafeedConfig;
     private final Job job;
@@ -48,6 +51,9 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
         // DSL ceils start and floors end, so a window inside one histogram bucket inverts and is treated as empty.
         assert hasEsqlQuery == false || alignedStart <= alignedEnd
             : "window start [" + alignedStart + "] is after end [" + alignedEnd + "]";
+        if (hasEsqlQuery && dataExtractorFactory.timeBucketMillis() > 0) {
+            return newWindowedExtractor(alignedStart, alignedEnd);
+        }
         ChunkedDataExtractorContext dataExtractorContext = new ChunkedDataExtractorContext(
             job.getId(),
             datafeedConfig.getScrollSize(),
@@ -61,6 +67,14 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
             hasEsqlQuery ? singleChunkSpan() : 0L
         );
         return new ChunkedDataExtractor(dataExtractorFactory, dataExtractorContext);
+    }
+
+    /** Aggregated ES|QL reads bucket-aligned windows. A window longer than the frequency (lookback) may span several buckets. */
+    private DataExtractor newWindowedExtractor(long start, long end) {
+        long bucketSpanMs = job.getAnalysisConfig().getBucketSpan().millis();
+        TimeValue timeSpan = datafeedConfig.getChunkingConfig().getTimeSpan();
+        long maxSpanMs = timeSpan != null ? timeSpan.millis() : MAX_WINDOW_BUCKETS * bucketSpanMs;
+        return dataExtractorFactory.newWindowedExtractor(start, end, bucketSpanMs, end - start > singleChunkSpan(), maxSpanMs);
     }
 
     /**

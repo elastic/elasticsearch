@@ -133,12 +133,8 @@ public final class Messages {
         "Cannot update datafeed [{0}] while a cluster upgrade is in progress ({1}); "
             + "wait for the cluster to finish upgrading and try again.";
     public static final String DATAFEED_ESQL_INCOMPLETE_CHUNK =
-        "Within [{0}, {1}) at least one ES|QL datafeed chunk reached its row limit of {2,number,#} rows. "
-            + "The datafeed stopped splitting the window, so rows beyond the limit were not retrieved. "
-            + "To avoid this in later windows, recreate the datafeed with a different query. "
-            + "Add a WHERE filter to reduce the rows per chunk. "
-            + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
-            + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
+        "The ES|QL datafeed query for [{0}, {1}) returned {2,number,#} rows, which is its row limit. "
+            + "Rows beyond the limit were not retrieved. Group by fewer fields or add a filter to the query.";
     public static final String DATAFEED_ESQL_CHUNKING_MUST_NOT_BE_DISABLED =
         "ES|QL datafeeds require chunking to remain enabled. Time bucket alignment and truncation detection "
             + "depend on it, so do not set chunking_config.mode to off.";

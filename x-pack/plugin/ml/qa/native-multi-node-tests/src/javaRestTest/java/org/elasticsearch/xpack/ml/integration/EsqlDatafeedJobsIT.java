@@ -116,7 +116,7 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
         runLookback(datafeedId, jobId, FIRST_WINDOW_END, SECOND_WINDOW_END, ROW_LIMIT + 1L);
         // the truncated window is posted and audited rather than silently dropped
         assertBusy(
-            () -> assertThat(fetchAllAuditMessages(jobId).toString(), containsString("reached its row limit")),
+            () -> assertThat(fetchAllAuditMessages(jobId).toString(), containsString("which is its row limit")),
             60,
             TimeUnit.SECONDS
         );

@@ -629,6 +629,19 @@ public class TransportShardBulkAction extends TransportWriteAction<BulkShardRequ
 
                     @Override
                     public void onFailure(Exception e) {
+                        if (e instanceof MapperException) {
+                            // the wait only fails with a MapperException when it times out, which means that
+                            // the master accepted the update without the mapping version changing. It is
+                            // possible that this is due to the DocumentParser incorrectly sending an update
+                            // when it should have marked it as a no-op, so we log it for later inspection.
+                            logger.warn(
+                                () -> format(
+                                    "%s timed out waiting for the mapping version to change after the master accepted a dynamic mapping update: %s",
+                                    primary.shardId(),
+                                    mappingUpdate
+                                )
+                            );
+                        }
                         context.failOnMappingUpdate(e);
                     }
                 }, () -> itemDoneListener.onResponse(null)), initialMappingVersion);

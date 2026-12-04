@@ -9,6 +9,7 @@
 
 package org.elasticsearch.action.bulk;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
@@ -60,6 +61,7 @@ import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DynamicMappingUpdate;
+import org.elasticsearch.index.mapper.MapperException;
 import org.elasticsearch.index.mapper.MapperParsingException;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.Mapping;
@@ -73,6 +75,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.threadpool.ThreadPool.Names;
@@ -94,6 +97,7 @@ import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.ObjLongConsumer;
 
 import static org.hamcrest.CoreMatchers.equalTo;
 import static org.hamcrest.CoreMatchers.instanceOf;
@@ -2069,6 +2073,20 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
         MappingUpdatePerformer mappingUpdater,
         Engine.IndexResult... results
     ) throws Exception {
+        return performItemNeedingMappingUpdate(
+            mapperService,
+            mappingUpdater,
+            (listener, mappingVersion) -> listener.onResponse(null),
+            results
+        );
+    }
+
+    private BulkItemResponse performItemNeedingMappingUpdate(
+        MapperService mapperService,
+        MappingUpdatePerformer mappingUpdater,
+        ObjLongConsumer<ActionListener<Void>> waitForMappingUpdate,
+        Engine.IndexResult... results
+    ) throws Exception {
         IndexShard shard = mockShard(null, mapperService);
         when(shard.applyIndexOperationOnPrimary(anyLong(), any(), any(), anyLong(), anyLong(), anyLong(), anyBoolean())).thenReturn(
             results[0],
@@ -2098,7 +2116,7 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
             updateHelper,
             threadPool::absoluteTimeInMillis,
             mappingUpdater,
-            (listener, mappingVersion) -> listener.onResponse(null),
+            waitForMappingUpdate,
             new LatchedActionListener<>(
                 ActionTestUtils.assertNoFailureListener(result -> response[0] = result.replicaRequest().items()[0].getPrimaryResponse()),
                 latch
@@ -2203,6 +2221,70 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
 
         assertTrue(response.isFailed());
         verify(mapperService, never()).onDynamicMappingUpdateRejected();
+    }
+
+    public void testTimeoutWaitingForAnAcceptedUpdateIsLoggedWithTheUpdate() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.mappingLookup()).thenReturn(mappings);
+
+        try (var mockLog = MockLog.capture(TransportShardBulkAction.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "timeout",
+                    TransportShardBulkAction.class.getCanonicalName(),
+                    Level.WARN,
+                    "timed out waiting for the mapping version to change after the master accepted a dynamic mapping update"
+                )
+            );
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "update",
+                    TransportShardBulkAction.class.getCanonicalName(),
+                    Level.WARN,
+                    "\"field\":{\"type\":\"keyword\"}"
+                )
+            );
+
+            BulkItemResponse response = performItemNeedingMappingUpdate(
+                mapperService,
+                (update, shardId, listener) -> listener.onResponse(null),
+                (listener, mappingVersion) -> listener.onFailure(
+                    new MapperException("timed out while waiting for a dynamic mapping update")
+                ),
+                neededUpdateAgainst(mappings)
+            );
+
+            assertTrue(response.isFailed());
+            mockLog.assertAllExpectationsMatched();
+        }
+    }
+
+    public void testOtherFailureWaitingForAnAcceptedUpdateIsNotLogged() throws Exception {
+        MappingLookup mappings = MappingLookup.fromMapping(Mapping.EMPTY, IndexMode.STANDARD);
+        MapperService mapperService = mock(MapperService.class);
+        when(mapperService.mappingLookup()).thenReturn(mappings);
+
+        try (var mockLog = MockLog.capture(TransportShardBulkAction.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no timeout",
+                    TransportShardBulkAction.class.getCanonicalName(),
+                    Level.WARN,
+                    "timed out waiting for the mapping version to change*"
+                )
+            );
+
+            BulkItemResponse response = performItemNeedingMappingUpdate(
+                mapperService,
+                (update, shardId, listener) -> listener.onResponse(null),
+                (listener, mappingVersion) -> listener.onFailure(new ElasticsearchException("node closing")),
+                neededUpdateAgainst(mappings)
+            );
+
+            assertTrue(response.isFailed());
+            mockLog.assertAllExpectationsMatched();
+        }
     }
 
     public void testMasterAcceptingAnUpdateSwitchesOffStrictValidation() throws Exception {

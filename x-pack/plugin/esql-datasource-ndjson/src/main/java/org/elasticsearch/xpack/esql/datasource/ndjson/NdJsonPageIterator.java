@@ -297,10 +297,9 @@ final class NdJsonPageIterator extends BufferingPageIterator {
             this.harvestFileSchema = null;
             this.harvestBlockToFileColumnIndex = null;
         }
-        // byte[] path keeps record offsets exact across parse-error recovery (streaming resets the
-        // parser baseline on recovery). Capped at BYTE_ARRAY_FAST_PATH_MAX_SIZE for whole-file
-        // reads of huge unsplit NDJSON; above the cap, fall back to streaming and accept a
-        // possible offset shift on lenient-mode recovery rather than risk unbounded allocation.
+        // The byte[] path holds the whole input, capped at BYTE_ARRAY_FAST_PATH_MAX_SIZE for whole-file
+        // reads of huge unsplit NDJSON. Above the cap the decoder streams line-aligned chunks instead,
+        // which recover and keep record offsets exact the same way, without allocating the whole file.
         if (canUseByteArrayFastPath(object)) {
             // Pooled ByteArrayStorageObject chunks arrive as ByteRegionInputStream; wrap that region
             // in place after skipToNextLine has advanced position(). Filter wrappers (trim) hide the
@@ -669,15 +668,6 @@ final class NdJsonPageIterator extends BufferingPageIterator {
      */
     private void forEachStripeRun(Page page, StripeRunConsumer consumer) {
         if (stripeCaptureDisabled) {
-            return;
-        }
-        if (pageDecoder.offsetBaselineLost()) {
-            // A streaming-path recovery reset the parser byte baseline; every record offset recorded after it is
-            // short by the pre-recovery bytes, so attribution would commit records to EARLIER stripes. forEachRun's
-            // alignment check is count-only and cannot catch value skew, and NDJSON has no emit-time byte tripwire —
-            // safe-miss the whole file. (Recovery happens during decode; this runs after the page returns, so the
-            // flag is set before the first skewed row is accumulated.)
-            stripeCaptureDisabled = true;
             return;
         }
         long[] offsets = pageDecoder.lastPageRecordOffsets();

@@ -171,6 +171,40 @@ public class NdJsonPageDecoderMaxRecordSizeTests extends ESTestCase {
         }
     }
 
+    /**
+     * A line longer than the cap with no terminator inside the chunk buffer cannot be held, so the read stops there
+     * before any parser sees it. Rows before it are kept and the truncation is flagged, as for a record the parser
+     * measured itself.
+     */
+    public void testLenientStreamingTruncatesAtLineLongerThanBuffer() throws IOException {
+        int cap = 16;
+        byte[] data = ndjson("{\"id\":1}", "{\"id\":2,\"text\":\"" + "x".repeat(4 * cap) + "\"}", "{\"id\":3}");
+        try (NdJsonPageDecoder decoder = streamingDecoder(data, ErrorPolicy.LENIENT)) {
+            decoder.setChunkSizeForTesting(8);
+            decoder.setMaxRecordBytes(cap);
+            Page page = decoder.decodePage();
+            assertNotNull(page);
+            try {
+                assertEquals("only the row before the oversized line is emitted", 1, page.getPositionCount());
+            } finally {
+                page.releaseBlocks();
+            }
+            assertTrue(decoder.truncated());
+            assertNull("no further pages after truncation", decoder.decodePage());
+        }
+    }
+
+    public void testStrictThrowsAtLineLongerThanBuffer() throws IOException {
+        int cap = 16;
+        byte[] data = ndjson("{\"id\":1}", "{\"id\":2,\"text\":\"" + "x".repeat(4 * cap) + "\"}");
+        try (NdJsonPageDecoder decoder = streamingDecoder(data, ErrorPolicy.STRICT)) {
+            decoder.setChunkSizeForTesting(8);
+            decoder.setMaxRecordBytes(cap);
+            IOException ex = expectThrows(IOException.class, () -> consumeAll(decoder));
+            assertThat(ex.getMessage(), Matchers.containsString("record exceeds [" + ByteSizeValue.ofBytes(cap) + "]"));
+        }
+    }
+
     private NdJsonPageDecoder byteArrayDecoder(byte[] data, ErrorPolicy policy) throws IOException {
         return new NdJsonPageDecoder(
             data,

@@ -396,7 +396,8 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         List<Attribute> attributes,
         StorageObject object,
         boolean skipFirstLine,
-        Consumer<String> warningSink
+        Consumer<String> warningSink,
+        int maxRecordBytes
     ) throws IOException {
         if (attributes != null) {
             // Empty schema means the optimizer pruned every column (COUNT(*) etc.); skip inference
@@ -415,7 +416,8 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
                 schemaMaxFields,
                 datetimeFormatter,
                 blockFactory.breaker(),
-                widenings
+                widenings,
+                maxRecordBytes
             );
             refuseEmptySampleAtByteBudget(sampled.sampleRows(), counted.count());
             // No SourceMetadata reaches a reconciliation step from this read-time inference path (unlike
@@ -607,6 +609,8 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
 
     @Override
     public SourceMetadata metadata(StorageObject object) throws IOException {
+        // Planning-time sampling holds lines to the default record limit: the query's external_max_record_size is not
+        // known here, only to the read.
         InputStream stream = object.newStream();
         // Abort rather than close so S3-style providers don't drain the remaining body to reuse
         // the connection (the schema sample touches only a small prefix). Wrapping the abort in
@@ -763,7 +767,7 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
         // that contract and re-reads the file on every chunk. Whoever owns the file's leading bytes resolves
         // any facts the projection does not carry before the read starts.
         List<Attribute> effectiveSchema = context.readSchema() == null
-            ? inferSchemaIfNeeded(resolvedSchema, object, skipFirstLine, context.informationalWarningSink())
+            ? inferSchemaIfNeeded(resolvedSchema, object, skipFirstLine, context.informationalWarningSink(), context.maxRecordBytes())
             : mergeBoundWithProjection(context.readSchema(), resolvedSchema);
         // Whole-file read: first + last split, no parallel slicing. See CsvFormatReader.read for the
         // rationale. mtime is pinned here at open-time so a mid-scan file replacement cannot pair a

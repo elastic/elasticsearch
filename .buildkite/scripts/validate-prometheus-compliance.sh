@@ -567,8 +567,7 @@ run_nightly() (
   promcheck_run "$PWD" "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz" "$OUTPUT_DIR/promcheck.log" \
     || { echo "promcheck failed to complete; see run artifacts" >&2; exit 1; }
   promcheck_summary "$OUTPUT_DIR/promcheck.log" > "$OUTPUT_DIR/counts.json"
-  # One document schema: classic compliance fields plus dashboard="" (global) or a dashboard name.
-  # Per-dashboard rows come from promcheck group_summary for PROMCHECK_GROUP_BY; coverage is queried in ES.
+  # Keep the case-based metrics on the corpus document for existing time series.
   jq -n --slurpfile counts "$OUTPUT_DIR/counts.json" \
     --arg timestamp "$started_at" --arg commit "$revision" --arg branch "${BUILDKITE_BRANCH:-}" \
     --arg version "$PROMCHECK_VER" --arg corpus "$PROMCHECK_WORKLOAD" --arg namespace "$PROMCHECK_RESULTS_NAMESPACE" \
@@ -576,7 +575,7 @@ run_nightly() (
     --arg pipeline "${BUILDKITE_PIPELINE_SLUG:-elasticsearch-pull-request-validate-prometheus-compliance}" \
     --argjson build_number "${BUILDKITE_BUILD_NUMBER:-0}" \
     '$counts[0] as $c | {
-      "@timestamp": $timestamp, status: "ok", dataset: $corpus, dashboard: "",
+      "@timestamp": $timestamp, status: "ok", dataset: $corpus,
       data_stream: {type: "synthetics", dataset: "promql.support", namespace: $namespace},
       git: {commit: $commit, branch: $branch}, promcheck: {version: $version},
       buildkite: {build_id: $build_id, build_number: $build_number, build_url: $build_url, pipeline: $pipeline},
@@ -586,36 +585,15 @@ run_nightly() (
         executed_skip: ($c.response_filtered + $c.flaky), success_pct: ((1000 * $c.match / $c.total | round) / 10)
       }}' > "$OUTPUT_DIR/result.json"
 
-  jq -esc --arg selector "${PROMCHECK_GROUP_BY:-}" --slurpfile result "$OUTPUT_DIR/result.json" '
-    [.[] | select(.type == "group_summary"
-      and ($selector | length > 0) and .label == $selector
-      and (.value | type == "string" and length > 0))] as $groups
-    | if all($groups[];
-        (.query_total | type == "number" and . > 0 and . == floor)
-        and (.query_match | type == "number" and . >= 0 and . == floor)
-        and .query_match <= .query_total)
-      then [$result[0]] + [
-        $groups[] | . as $g | $result[0]
-          | .dashboard = $g.value
-          | .compliance = {
-              input_total: $g.query_total,
-              executed_total: $g.query_total,
-              executed_success: $g.query_match,
-              executed_failure: ($g.query_total - $g.query_match),
-              executed_error: 0,
-              executed_skip: 0,
-              success_pct: ((1000 * $g.query_match / $g.query_total | round) / 10)
-            }
-      ]
-      else error("Invalid promcheck dashboard group summary") end' \
-    "$OUTPUT_DIR/promcheck.log" > "$OUTPUT_DIR/documents.json"
+  python3 "$(dirname "${BASH_SOURCE[0]}")/promcheck-coverage.py" \
+    "$OUTPUT_DIR" "${PROMCHECK_GROUP_BY:-}" > "$OUTPUT_DIR/documents.jsonl"
 
   echo "--- Indexing promcheck results"
   # Overview stores compliance history in a data stream, which requires create operations.
   # Stable build/workload/dashboard IDs allow a partially uploaded run to resume on retry.
   while IFS= read -r document; do
     document_id=$(jq -r --arg base "$BUILDKITE_BUILD_ID-$PROMCHECK_WORKLOAD" \
-      '($base + (if .dashboard != "" then "-dashboard-" + .dashboard else "" end)) | @uri' \
+      '($base + (if has("dashboard") then "-dashboard-" + .dashboard else "" end)) | @uri' \
       <<< "$document")
     document_file="$work_dir/document.json"
     printf '%s\n' "$document" > "$document_file"
@@ -628,7 +606,7 @@ run_nightly() (
       409) jq -e '.error.type == "version_conflict_engine_exception"' "$OUTPUT_DIR/index-response.json" >/dev/null ;;
       *) echo "Results upload failed (HTTP $http_status); see index-response.json" >&2; exit 1 ;;
     esac
-  done < <(jq -c '.[]' "$OUTPUT_DIR/documents.json")
+  done < "$OUTPUT_DIR/documents.jsonl"
   echo "Indexed $PROMCHECK_WORKLOAD results for $revision"
 )
 

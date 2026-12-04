@@ -8,7 +8,9 @@ import { parse } from "yaml";
 const PROMCHECK_ENV = parse(readFileSync(resolve(import.meta.dirname, "../pipelines/pull-request-validate-prometheus-compliance.yml"), "utf8")).env;
 const SCRIPT = resolve(import.meta.dirname, "validate-prometheus-compliance.sh");
 const COUNTS = { type: "summary", total: 6, inspected: 6, match: 1, mismatch: 1, es_4xx: 1, es_5xx: 1, error: 1, request_filtered: 0, response_filtered: 0, flaky: 1 };
-const VERDICT = JSON.stringify(COUNTS);
+const ROOT = { type: "group_summary", label: "$", path: [], value: null, query_total: 4, query_match: 1, success_pct: 25 };
+const verdict = (counts: typeof COUNTS) => [counts, ROOT].map((row) => JSON.stringify(row)).join("\n");
+const VERDICT = verdict(COUNTS);
 
 describe("validate-prometheus-compliance.sh nightly", () => {
   let dir: string;
@@ -84,7 +86,8 @@ esac
     const result = JSON.parse(readFileSync(join(dir, "upload.json"), "utf8"));
     expect(JSON.parse(readFileSync(join(dir, "output", "counts.json"), "utf8"))).toEqual({ ...COUNTS, not_runnable: 0, both_rejected: 0, errors: 3 });
     expect(result).toMatchObject({
-      status: "ok", dataset: "compliance-tester", dashboard: "",
+      status: "ok", dataset: "compliance-tester",
+      query_coverage: { total: 4, matched: 1, success_pct: 25 },
       data_stream: { type: "synthetics", dataset: "promql.support", namespace: "experimental" },
       git: { branch: "main" }, promcheck: { version: PROMCHECK_ENV.PROMCHECK_VER },
       buildkite: { build_id: "build-123", build_number: 123, pipeline: "elasticsearch-pull-request-validate-prometheus-compliance" },
@@ -96,29 +99,23 @@ esac
     expect(r.stdout + r.stderr).not.toContain("fake-results-key");
   });
 
-  test("indexes one classic compliance document per dashboard from group summaries", () => {
+  test("indexes comparable query coverage for the root and every dashboard", () => {
     const dashboards = [
-      { type: "group_summary", label: "$.labels.dashboard[*]", path: [{ selector: "$.labels.dashboard[*]", value: "api" }], value: "api", query_total: 5, query_match: 4, success_pct: 80 },
-      { type: "group_summary", label: "$.labels.dashboard[*]", path: [{ selector: "$.labels.dashboard[*]", value: "infra" }], value: "infra", query_total: 10, query_match: 5, success_pct: 50 },
-      // Root / other selectors are ignored; coverage aggregates are not indexed.
-      { type: "group_summary", label: "$", path: [], value: null, query_total: 15, query_match: 9, success_pct: 60 },
+      { type: "group_summary", label: "$.labels.dashboard[*]", path: [{ selector: "$.labels.dashboard[*]", value: "api" }], value: "api", query_total: 3, query_match: 1, success_pct: 100 / 3 },
+      { type: "group_summary", label: "$.labels.dashboard[*]", path: [{ selector: "$.labels.dashboard[*]", value: "infra" }], value: "infra", query_total: 2, query_match: 0, success_pct: 0 },
       { type: "group_distribution", label: "$.labels.dashboard[*]", path: [], threshold_pct: 80, group_total: 2, group_count: 1, group_pct: 50 },
     ];
     const r = run({ TEST_LOG: [VERDICT, ...dashboards.map((row) => JSON.stringify(row))].join("\n") });
     expect(r.status, r.stderr).toBe(0);
     const documents = readFileSync(join(dir, "uploads.jsonl"), "utf8").trim().split("\n").map((row) => JSON.parse(row));
     expect(documents).toHaveLength(3);
-    expect(documents[0]).toMatchObject({ dashboard: "", compliance: { success_pct: 16.7 } });
-    expect(documents[1]).toMatchObject({
-      dashboard: "api", dataset: "compliance-tester",
-      compliance: { input_total: 5, executed_total: 5, executed_success: 4, executed_failure: 1, executed_error: 0, executed_skip: 0, success_pct: 80 },
+    expect(documents[0]).toMatchObject({
+      query_coverage: { total: 4, matched: 1, success_pct: 25 }, compliance: { success_pct: 16.7 },
     });
-    expect(documents[2]).toMatchObject({
-      dashboard: "infra",
-      compliance: { input_total: 10, executed_total: 10, executed_success: 5, executed_failure: 5, success_pct: 50 },
-    });
-    expect(documents[1].metric).toBeUndefined();
-    expect(documents[1].label_coverage).toBeUndefined();
+    expect(documents[0].dashboard).toBeUndefined();
+    expect(documents[1]).toMatchObject({ dashboard: "api", query_coverage: { total: 3, matched: 1, success_pct: 100 / 3 } });
+    expect(documents[2]).toMatchObject({ dashboard: "infra", query_coverage: { total: 2, matched: 0, success_pct: 0 } });
+    for (const dashboard of documents.slice(1)) expect(dashboard.compliance).toBeUndefined();
     const urls = readFileSync(join(dir, "upload.urls"), "utf8").trim().split("\n").map(decodeURIComponent);
     expect(urls).toEqual([
       "https://results.example/synthetics-promql.support-experimental/_create/build-123-compliance-tester",
@@ -127,10 +124,25 @@ esac
     ]);
   });
 
+  test("without a selector the root is the only coverage group", () => {
+    const r = run({ PROMCHECK_GROUP_BY: "" });
+    expect(r.status, r.stderr).toBe(0);
+    expect(readFileSync(join(dir, "args.log"), "utf8")).not.toContain("--groupby");
+    const rows = readFileSync(join(dir, "uploads.jsonl"), "utf8").trim().split("\n");
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]).query_coverage).toEqual({ total: 4, matched: 1, success_pct: 25 });
+    expect(rows[0]).toMatch(/"success_pct":\s*25\.0/);
+  });
+
+  test.each([JSON.stringify(COUNTS), VERDICT + "\n" + JSON.stringify(ROOT)])("requires exactly one root before upload", (log) => {
+    expect(run({ TEST_LOG: log }).status).not.toBe(0);
+    expect(existsSync(join(dir, "uploads.jsonl"))).toBe(false);
+  });
+
   test("rejects invalid dashboard group summaries before uploading", () => {
     const r = run({
       TEST_LOG: VERDICT + "\n" + JSON.stringify({
-        type: "group_summary", label: "$.labels.dashboard[*]", value: "api", query_total: 1, query_match: 2, success_pct: 200,
+        type: "group_summary", label: "$.labels.dashboard[*]", path: [{ selector: "$.labels.dashboard[*]", value: "api" }], value: "api", query_total: 1, query_match: 2, success_pct: 200,
       }),
     });
     expect(r.status).not.toBe(0);
@@ -138,7 +150,7 @@ esac
   });
 
   test("fails if a dashboard document cannot be uploaded", () => {
-    const group = { type: "group_summary", label: "$.labels.dashboard[*]", value: "api", query_total: 5, query_match: 4, success_pct: 80 };
+    const group = { type: "group_summary", label: "$.labels.dashboard[*]", path: [{ selector: "$.labels.dashboard[*]", value: "api" }], value: "api", query_total: 3, query_match: 1, success_pct: 100 / 3 };
     const r = run({ TEST_LOG: VERDICT + "\n" + JSON.stringify(group), TEST_FAIL_DASHBOARD: "api" });
     expect(r.status).not.toBe(0);
     expect(r.stderr).toContain("Results upload failed (HTTP 500)");
@@ -155,7 +167,7 @@ esac
   });
 
   test("uses input totals for coverage when queries were request-filtered", () => {
-    const r = run({ TEST_LOG: JSON.stringify({ ...COUNTS, total: 8, request_filtered: 2 }) });
+    const r = run({ TEST_LOG: verdict({ ...COUNTS, total: 8, request_filtered: 2 }) });
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(readFileSync(join(dir, "upload.json"), "utf8")).compliance).toMatchObject({
       input_total: 8, executed_total: 6, success_pct: 12.5,
@@ -187,7 +199,7 @@ esac
   });
 
   test("supports successful JSON runs and response filters", () => {
-    const r = run({ TEST_RC: "0", TEST_LOG: JSON.stringify({ ...COUNTS, total: 4, inspected: 4, match: 2, mismatch: 0, es_4xx: 0, es_5xx: 0, error: 0, response_filtered: 1 }) });
+    const r = run({ TEST_RC: "0", TEST_LOG: verdict({ ...COUNTS, total: 4, inspected: 4, match: 2, mismatch: 0, es_4xx: 0, es_5xx: 0, error: 0, response_filtered: 1 }) });
     expect(r.status, r.stderr).toBe(0);
     expect(JSON.parse(readFileSync(join(dir, "output", "counts.json"), "utf8")).response_filtered).toBe(1);
   });

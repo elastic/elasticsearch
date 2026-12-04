@@ -10,6 +10,7 @@
 package org.elasticsearch.action.fieldcaps;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
@@ -18,6 +19,7 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -26,6 +28,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.search.DummyQueryBuilder;
 import org.elasticsearch.search.SearchService;
@@ -52,8 +55,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
@@ -320,7 +325,8 @@ public class TransportFieldCapabilitiesActionTests extends ESTestCase {
 
     /**
      * Tasks submitted to the per-request single-threaded executor that are not force-executed respect the queue limit of the
-     * {@code search_coordination} pool and are notified via {@link AbstractRunnable#onRejection} when it is full.
+     * {@code search_coordination} pool and are notified via {@link AbstractRunnable#onRejection} and then
+     * {@link AbstractRunnable#onAfter} when it is full. They never run.
      */
     public void testNonForcedTaskIsRejectedWhenSearchCoordinationQueueIsFull() {
         final ThreadPool saturatedThreadPool = createSaturatableThreadPool();
@@ -329,32 +335,125 @@ public class TransportFieldCapabilitiesActionTests extends ESTestCase {
             final Executor searchCoordinationExecutor = saturatedThreadPool.executor(ThreadPool.Names.SEARCH_COORDINATION);
             blockAndFillQueue(searchCoordinationExecutor, blocker);
 
-            final AtomicReference<Exception> rejection = new AtomicReference<>();
-            final AtomicReference<Exception> failure = new AtomicReference<>();
-            final AtomicBoolean ran = new AtomicBoolean();
-            TransportFieldCapabilitiesAction.buildSingleThreadedExecutor(searchCoordinationExecutor).execute(new AbstractRunnable() {
-                @Override
-                public void onRejection(Exception e) {
-                    rejection.set(e);
-                }
+            final RecordingRunnable task = new RecordingRunnable(false);
+            TransportFieldCapabilitiesAction.buildSingleThreadedExecutor(searchCoordinationExecutor).execute(task);
 
-                @Override
-                public void onFailure(Exception e) {
-                    failure.set(e);
-                }
-
-                @Override
-                protected void doRun() {
-                    ran.set(true);
-                }
-            });
-
-            assertThat(rejection.get(), instanceOf(EsRejectedExecutionException.class));
-            assertNull(failure.get());
-            assertFalse(ran.get());
+            task.assertRejected();
+            assertFalse(task.rejection.get().isExecutorShutdown());
         } finally {
             blocker.countDown();
             ThreadPool.terminate(saturatedThreadPool, 10, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * A force-executed task submitted to the per-request single-threaded executor after the {@code search_coordination} pool is shut
+     * down is notified via {@link AbstractRunnable#onRejection} and then {@link AbstractRunnable#onAfter}, and never runs.
+     */
+    public void testForcedTaskIsRejectedWhenSearchCoordinationIsShutDown() {
+        final ThreadPool saturatedThreadPool = createSaturatableThreadPool();
+        final Executor searchCoordinationExecutor = saturatedThreadPool.executor(ThreadPool.Names.SEARCH_COORDINATION);
+        ThreadPool.terminate(saturatedThreadPool, 10, TimeUnit.SECONDS);
+
+        final RecordingRunnable task = new RecordingRunnable(true);
+        TransportFieldCapabilitiesAction.buildSingleThreadedExecutor(searchCoordinationExecutor).execute(task);
+
+        task.assertRejected();
+        assertTrue(task.rejection.get().isExecutorShutdown());
+    }
+
+    /**
+     * Plain {@link Runnable}s submitted to the per-request single-threaded executor bypass the queue limit of the
+     * {@code search_coordination} pool. The connection timeout of a linked cluster is such a runnable: it is scheduled by
+     * {@link SubscribableListener#addTimeout} and fails the connection listener once the pool frees up.
+     */
+    public void testLinkedClusterConnectTimeoutFiresWhenSearchCoordinationQueueIsFull() throws Exception {
+        final ThreadPool saturatedThreadPool = createSaturatableThreadPool();
+        final CountDownLatch blocker = new CountDownLatch(1);
+        try {
+            final var searchCoordinationExecutor = (ThreadPoolExecutor) saturatedThreadPool.executor(ThreadPool.Names.SEARCH_COORDINATION);
+            blockAndFillQueue(searchCoordinationExecutor, blocker);
+
+            final SubscribableListener<Void> connectionListener = new SubscribableListener<>();
+            connectionListener.addTimeout(
+                TimeValue.timeValueMillis(randomLongBetween(0, 10)),
+                saturatedThreadPool,
+                TransportFieldCapabilitiesAction.buildSingleThreadedExecutor(searchCoordinationExecutor)
+            );
+            // the filler task and the timeout are both queued behind the blocked thread
+            assertBusy(() -> assertThat(searchCoordinationExecutor.getQueue().size(), equalTo(2)));
+            assertFalse(connectionListener.isDone());
+
+            blocker.countDown();
+            final Exception e = safeAwaitFailure(connectionListener);
+            assertThat(e, instanceOf(ElasticsearchTimeoutException.class));
+        } finally {
+            blocker.countDown();
+            ThreadPool.terminate(saturatedThreadPool, 10, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * A plain {@link Runnable} submitted to the per-request single-threaded executor after the {@code search_coordination} pool is
+     * shut down is dropped without running.
+     */
+    public void testPlainRunnableIsDroppedWhenSearchCoordinationIsShutDown() {
+        final ThreadPool saturatedThreadPool = createSaturatableThreadPool();
+        final Executor searchCoordinationExecutor = saturatedThreadPool.executor(ThreadPool.Names.SEARCH_COORDINATION);
+        ThreadPool.terminate(saturatedThreadPool, 10, TimeUnit.SECONDS);
+
+        final AtomicBoolean ran = new AtomicBoolean();
+        TransportFieldCapabilitiesAction.buildSingleThreadedExecutor(searchCoordinationExecutor).execute(() -> ran.set(true));
+
+        assertFalse(ran.get());
+    }
+
+    /**
+     * Records how an {@link AbstractRunnable} submitted to the per-request single-threaded executor is completed.
+     */
+    private static class RecordingRunnable extends AbstractRunnable {
+        private final boolean forceExecution;
+        private final AtomicReference<EsRejectedExecutionException> rejection = new AtomicReference<>();
+        private final AtomicReference<Exception> failure = new AtomicReference<>();
+        private final AtomicInteger doRunCount = new AtomicInteger();
+        private final AtomicInteger onAfterCount = new AtomicInteger();
+
+        RecordingRunnable(boolean forceExecution) {
+            this.forceExecution = forceExecution;
+        }
+
+        @Override
+        public boolean isForceExecution() {
+            return forceExecution;
+        }
+
+        @Override
+        public void onRejection(Exception e) {
+            assertThat(e, instanceOf(EsRejectedExecutionException.class));
+            assertThat("onRejection runs before onAfter", onAfterCount.get(), equalTo(0));
+            rejection.set((EsRejectedExecutionException) e);
+        }
+
+        @Override
+        public void onFailure(Exception e) {
+            failure.set(e);
+        }
+
+        @Override
+        protected void doRun() {
+            doRunCount.incrementAndGet();
+        }
+
+        @Override
+        public void onAfter() {
+            onAfterCount.incrementAndGet();
+        }
+
+        void assertRejected() {
+            assertNotNull(rejection.get());
+            assertNull(failure.get());
+            assertThat(doRunCount.get(), equalTo(0));
+            assertThat(onAfterCount.get(), equalTo(1));
         }
     }
 

@@ -32,7 +32,7 @@ import java.util.Set;
  * Implements {@link JsonDocumentHandler} by delegating to {@link EscfRowBuffer}
  * for column storage and to {@link LeafSink} for routing/extraction callbacks.
  *
- * <p>Array elements are accumulated into temporary buffers. A top-level array of only strings is
+ * <p>Array elements are accumulated into {@link EscfArrayAccumulators}. A top-level array of only strings is
  * staged as its elements; other arrays are packed via {@link SourceBatchEncodeHelper}. Nested
  * objects within arrays are serialized through {@link KeyValueWriter}.
  *
@@ -40,7 +40,6 @@ import java.util.Set;
  */
 final class EscfDocumentHandler implements JsonDocumentHandler {
 
-    private static final int ARRAY_INIT_CAP = 16;
     /**
      * The {@link #elemTypes} of a string element still held as the {@link Utf8Value} given to {@link #rawArrayElemString}; see
      * {@link #materializeRawElements}. Never packed, so it is outside the {@link SourceValueType} values.
@@ -68,6 +67,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     private boolean floatElements;
 
     // ---- Array accumulation state ----
+    private final EscfArrayAccumulators arrayAccumulators;
+    private EscfArrayAccumulators.Level elemLevel;
     private byte[] elemTypes;
     private long[] elemNumeric;
     private Object[] elemVar;
@@ -79,9 +80,6 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     private int rawElemMaxBytes;
 
     // Stack for nested arrays within arrays
-    private byte[][] nestedElemTypes;
-    private long[][] nestedElemNumeric;
-    private Object[][] nestedElemVar;
     private int[] nestedElemCounts;
     private boolean[] nestedForceUnion;
     private int[] nestedRawElemCounts;
@@ -123,7 +121,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         Set<String> floatElementPaths,
         StringBuilder doubleBuffer
     ) {
-        this(row, backend, sink, rawTextMode, floatElementPaths, false, doubleBuffer);
+        this(row, backend, sink, rawTextMode, floatElementPaths, false, doubleBuffer, new EscfArrayAccumulators());
     }
 
     /**
@@ -137,7 +135,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         boolean rawTextMode,
         Set<String> floatElementPaths,
         boolean floatArrayColumns,
-        StringBuilder doubleBuffer
+        StringBuilder doubleBuffer,
+        EscfArrayAccumulators arrayAccumulators
     ) {
         this.row = row;
         this.backend = backend;
@@ -147,6 +146,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         this.floatElementPaths = floatElementPaths;
         this.floatArrayColumns = floatArrayColumns;
         this.doubleBuffer = doubleBuffer;
+        this.arrayAccumulators = arrayAccumulators;
     }
 
     /** The full path of {@code fieldName} in the current row-level object, or {@code null} when paths are not tracked. */
@@ -218,12 +218,10 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriter.writeStringField(fieldName, kvStringScratch, 0, value.copyTo(kvStringScratch, 0));
             return;
         }
+        int colIdx = row.utf8StringField(fieldName, value);
         if (firePathSink) {
-            // The sink receives the value's bytes during the walk, so they are copied out now rather than on commit.
-            JsonDocumentHandler.super.rawStringField(fieldName, value);
-            return;
+            sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), SourceValueType.STRING, value);
         }
-        row.utf8StringField(fieldName, value);
     }
 
     @Override
@@ -320,7 +318,6 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         }
         arrayFieldName = fieldName;
         initArrayAccumulators();
-        arrayDepth++;
     }
 
     @Override
@@ -516,7 +513,6 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     public void arrayElemStartArray() {
         pushArrayState();
         initArrayAccumulators();
-        arrayDepth++;
     }
 
     @Override
@@ -527,48 +523,43 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     // ---- Array capacity ----
 
     private void initArrayAccumulators() {
-        elemTypes = new byte[ARRAY_INIT_CAP];
-        elemNumeric = new long[ARRAY_INIT_CAP];
-        elemVar = new Object[ARRAY_INIT_CAP];
+        useLevel(arrayAccumulators.level(arrayDepth));
+        arrayDepth++;
         elemCount = 0;
         forceUnion = false;
         rawElemCount = 0;
         rawElemMaxBytes = 0;
     }
 
+    private void useLevel(EscfArrayAccumulators.Level level) {
+        elemLevel = level;
+        elemTypes = level.types;
+        elemNumeric = level.numerics;
+        elemVar = level.vars;
+    }
+
     private void ensureArrayCapacity() {
         if (elemCount >= elemTypes.length) {
-            int newCap = elemTypes.length * 2;
-            elemTypes = Arrays.copyOf(elemTypes, newCap);
-            elemNumeric = Arrays.copyOf(elemNumeric, newCap);
-            elemVar = Arrays.copyOf(elemVar, newCap);
+            elemLevel.grow();
+            useLevel(elemLevel);
         }
     }
 
     private void pushArrayState() {
-        if (nestedElemTypes == null) {
-            nestedElemTypes = new byte[4][];
-            nestedElemNumeric = new long[4][];
-            nestedElemVar = new Object[4][];
+        if (nestedElemCounts == null) {
             nestedElemCounts = new int[4];
             nestedForceUnion = new boolean[4];
             nestedRawElemCounts = new int[4];
             nestedRawElemMaxBytes = new int[4];
         }
         int depth = arrayDepth - 1;
-        if (depth >= nestedElemTypes.length) {
-            int newCap = nestedElemTypes.length * 2;
-            nestedElemTypes = Arrays.copyOf(nestedElemTypes, newCap);
-            nestedElemNumeric = Arrays.copyOf(nestedElemNumeric, newCap);
-            nestedElemVar = Arrays.copyOf(nestedElemVar, newCap);
+        if (depth >= nestedElemCounts.length) {
+            int newCap = nestedElemCounts.length * 2;
             nestedElemCounts = Arrays.copyOf(nestedElemCounts, newCap);
             nestedForceUnion = Arrays.copyOf(nestedForceUnion, newCap);
             nestedRawElemCounts = Arrays.copyOf(nestedRawElemCounts, newCap);
             nestedRawElemMaxBytes = Arrays.copyOf(nestedRawElemMaxBytes, newCap);
         }
-        nestedElemTypes[depth] = elemTypes;
-        nestedElemNumeric[depth] = elemNumeric;
-        nestedElemVar[depth] = elemVar;
         nestedElemCounts[depth] = elemCount;
         nestedForceUnion[depth] = forceUnion;
         nestedRawElemCounts[depth] = rawElemCount;
@@ -577,16 +568,11 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
 
     private void popArrayState() {
         int depth = arrayDepth - 1;
-        elemTypes = nestedElemTypes[depth];
-        elemNumeric = nestedElemNumeric[depth];
-        elemVar = nestedElemVar[depth];
+        useLevel(arrayAccumulators.level(depth));
         elemCount = nestedElemCounts[depth];
         forceUnion = nestedForceUnion[depth];
         rawElemCount = nestedRawElemCounts[depth];
         rawElemMaxBytes = nestedRawElemMaxBytes[depth];
-        nestedElemTypes[depth] = null;
-        nestedElemNumeric[depth] = null;
-        nestedElemVar[depth] = null;
     }
 
     private void finishArrayAccumulation() {
@@ -596,7 +582,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         }
         materializeRawElements();
         PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion);
-        Arrays.fill(elemVar, 0, elemCount, null);
+        elemLevel.finish(elemCount);
 
         arrayDepth--;
 
@@ -624,7 +610,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         for (int i = 0; i < elemCount; i++) {
             elements[i] = (Utf8Value) elemVar[i];
         }
-        Arrays.fill(elemVar, 0, elemCount, null);
+        elemLevel.finish(elemCount);
         arrayDepth--;
         floatElements = false;
         int colIdx = row.utf8StringArrayField(arrayFieldName, elements);
@@ -653,7 +639,6 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         pendingKvArrayFieldName = fieldName;
         pushArrayState();
         initArrayAccumulators();
-        arrayDepth++;
         kvInlineArrayBuild = true;
         kvInlineArrayDepth = arrayDepth;
     }
@@ -661,7 +646,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     private void writeKvEndArray() {
         materializeRawElements();
         PackedArray packed = SourceBatchEncodeHelper.packAccumulatedElements(elemTypes, elemNumeric, elemVar, elemCount, forceUnion);
-        Arrays.fill(elemVar, 0, elemCount, null);
+        elemLevel.finish(elemCount);
 
         arrayDepth--;
         popArrayState();

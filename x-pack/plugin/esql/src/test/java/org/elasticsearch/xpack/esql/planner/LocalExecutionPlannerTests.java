@@ -93,6 +93,7 @@ import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -133,6 +134,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.TableCatalog;
+import org.elasticsearch.xpack.esql.eql.EqlSourceOperator;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -149,6 +151,7 @@ import org.elasticsearch.xpack.esql.inference.textembedding.TextEmbeddingOperato
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.ProjectAwayColumns;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
+import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.inference.DenseVector;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
@@ -158,6 +161,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.physical.DistinctByExec;
+import org.elasticsearch.xpack.esql.plan.physical.EqlSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
@@ -205,8 +209,10 @@ import java.util.stream.LongStream;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.greaterThanOf;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
@@ -822,6 +828,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     public void testExternalReaderRowBytesSampleFloorKeepsMeasuredColumns() {
         SplitStats.Builder builder = new SplitStats.Builder().rowCount(100);
         builder.addColumn("wide", 0, null, null, 80_000);
+        // Present, with no size recorded: unlike an absent column it holds values of unknown width.
+        builder.addColumn("unmeasured", 0, null, null, -1);
         List<Attribute> columns = List.of(
             new ReferenceAttribute(Source.EMPTY, null, "wide", DataType.KEYWORD),
             new ReferenceAttribute(Source.EMPTY, null, "unmeasured", DataType.KEYWORD)
@@ -845,6 +853,58 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 0, 0), nullValue());
         // Every split measuring it keeps the measured width.
         assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(narrow.build()), Map.of(), 500_000, 100), equalTo(100L));
+    }
+
+    /**
+     * UNION_BY_NAME: a column physically absent from a split is a constant null block there, so it adds no width and does
+     * not force the sample fallback; a column that is present without a size still does.
+     */
+    public void testExternalReaderRowBytesColumnAbsentFromOneSplitIsConstantNull() {
+        SplitStats.Builder withColumn = new SplitStats.Builder().rowCount(100);
+        withColumn.addColumn("id", 0, null, null, 800);
+        withColumn.addColumn("message", 0, null, null, 10_000);
+        SplitStats.Builder withoutColumn = new SplitStats.Builder().rowCount(100);
+        withoutColumn.addColumn("id", 0, null, null, 800);
+        List<Attribute> columns = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD)
+        );
+        List<SplitStats> stats = List.of(withColumn.build(), withoutColumn.build());
+        // 8 bytes of id + 100 of message, with no sample to fall back on.
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(columns, stats, Map.of(), 0, 0), equalTo(108L));
+
+        // Present in a split but with no size recorded: still unknown.
+        SplitStats.Builder presentNoSize = new SplitStats.Builder().rowCount(100);
+        presentNoSize.addColumn("id", 0, null, null, 800);
+        presentNoSize.addColumn("message", 0, null, null, -1);
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withColumn.build(), presentNoSize.build()), Map.of(), 0, 0),
+            nullValue()
+        );
+        // A nested leaf may be present in a split whose statistics are keyed by top-level column only: never believed absent.
+        List<Attribute> nested = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "event.message", DataType.KEYWORD)
+        );
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(nested, List.of(withoutColumn.build()), Map.of(), 0, 0), nullValue());
+        // The same holds for a top-level logical name declared as a rename of a nested physical path.
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withoutColumn.build()), Map.of("message", "event.message"), 0, 0),
+            nullValue()
+        );
+        // Two requested columns without sizes: the split is not otherwise fully measured, so neither is believed absent.
+        List<Attribute> twoMissing = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "message", DataType.KEYWORD),
+            new ReferenceAttribute(Source.EMPTY, null, "other", DataType.KEYWORD)
+        );
+        assertThat(LocalExecutionPlanner.externalReaderRowBytes(twoMissing, List.of(withoutColumn.build()), Map.of(), 0, 0), nullValue());
+        // A split with no statistics for any requested column is not evidence of absence.
+        SplitStats rowCountOnly = new SplitStats.Builder().rowCount(100).build();
+        assertThat(
+            LocalExecutionPlanner.externalReaderRowBytes(columns, List.of(withColumn.build(), rowCountOnly), Map.of(), 0, 0),
+            nullValue()
+        );
     }
 
     /** A variable-width column counts its widest per-split width. */
@@ -3019,7 +3079,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             FetchOperatorProvider.UNSUPPORTED,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
             extraNodeSettings,
-            config(queryPragmas)
+            config(queryPragmas),
+            null
         );
     }
 
@@ -3039,7 +3100,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             FetchOperatorProvider.UNSUPPORTED,
             externalCompute,
             Settings.EMPTY,
-            config()
+            config(),
+            null
         );
     }
 
@@ -3077,7 +3139,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             fetchOperators,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
             Settings.EMPTY,
-            config()
+            config(),
+            null
         );
     }
 
@@ -3090,7 +3153,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         FetchOperatorProvider fetchOperators,
         LocalExecutionPlanner.ExternalComputeContext externalCompute,
         Settings extraNodeSettings,
-        Configuration configuration
+        Configuration configuration,
+        EsqlExecutionInfo executionInfo
     ) throws IOException {
         List<EsPhysicalOperationProviders.ShardContext> shardContexts = createShardContexts();
         return new LocalExecutionPlanner(
@@ -3128,7 +3192,70 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             externalCompute,
             null, // escfBulkService - not needed for these tests
             () -> false,
-            null  // executionInfo - not needed for these tests
+            executionInfo
+        );
+    }
+
+    public void testEqlSourceLeavesOutTheRemoteClustersSkippedWhilePlanning() throws IOException {
+        EsqlExecutionInfo executionInfo = eqlExecutionInfo("remote1", "remote2");
+        skipCluster(executionInfo, "remote1");
+        EqlSourceOperator.Factory factory = planEqlSource("logs,remote*:logs", executionInfo, Settings.EMPTY);
+        assertThat(factory.request().indices(), arrayContaining("logs", "remote*:logs", "-remote1:*"));
+        assertThat(factory.request().originalIndices(), arrayContaining("logs", "remote*:logs", "-remote1:*"));
+        assertThat(factory.searchedClusters(), equalTo(Set.of("", "remote2")));
+
+        skipCluster(executionInfo, "remote2");
+        EqlSourceOperator.Factory nothingLeft = planEqlSource("remote*:logs", executionInfo, Settings.EMPTY);
+        assertThat(nothingLeft.request(), nullValue());
+        assertThat(nothingLeft.searchedClusters(), empty());
+
+        Settings crossProject = Settings.builder().put("serverless.cross_project.enabled", true).build();
+        EqlSourceOperator.Factory notNarrowed = planEqlSource("remote*:logs", executionInfo, crossProject);
+        assertThat(notNarrowed.request().indices(), arrayContaining("remote*:logs"));
+        assertThat(notNarrowed.searchedClusters(), empty());
+    }
+
+    private EqlSourceOperator.Factory planEqlSource(String indices, EsqlExecutionInfo executionInfo, Settings nodeSettings)
+        throws IOException {
+        EqlSourceExec eql = new EqlSourceExec(
+            Source.EMPTY,
+            "any where true",
+            indices,
+            Map.of(),
+            EqlRelation.Mode.EVENT,
+            List.of(),
+            null,
+            null,
+            null
+        );
+        LocalExecutionPlanner.LocalExecutionPlan plan = planner(
+            null,
+            true,
+            null,
+            true,
+            null,
+            FetchOperatorProvider.UNSUPPORTED,
+            LocalExecutionPlanner.ExternalComputeContext.NONE,
+            nodeSettings,
+            config(),
+            executionInfo
+        ).plan("test", FoldContext.small(), PlannerSettings.DEFAULTS, eql, EmptyIndexedByShardId.instance(), randomBoolean());
+        return (EqlSourceOperator.Factory) plan.driverFactories.get(0).driverSupplier().physicalOperation().sourceOperatorFactory;
+    }
+
+    private static EsqlExecutionInfo eqlExecutionInfo(String... remotes) {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(alias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.CCS_ONLY);
+        executionInfo.initCluster("", EsqlExecutionInfo.LOCAL_CLUSTER_NAME_REPRESENTATION, "logs");
+        for (String remote : remotes) {
+            executionInfo.initCluster(remote, EsqlExecutionInfo.LOCAL_CLUSTER_NAME_REPRESENTATION, "logs");
+        }
+        return executionInfo;
+    }
+
+    private static void skipCluster(EsqlExecutionInfo executionInfo, String cluster) {
+        executionInfo.swapCluster(
+            cluster,
+            (alias, info) -> new EsqlExecutionInfo.Cluster.Builder(info).setStatus(EsqlExecutionInfo.Cluster.Status.SKIPPED).build()
         );
     }
 

@@ -20,7 +20,7 @@ import java.util.Map;
  * <p>{@code filesScanned} is the number of distinct files that survived coordinator-side pruning
  * and contributed at least one split. It is provider-specific: file-based sources report the real
  * count, while sources without a file concept (e.g. Arrow Flight) report {@code 0}. The other
- * scanned metrics surfaced in the profile — total split count and estimated bytes (sum of
+ * planning metrics surfaced in the profile — total split count and planned bytes (sum of
  * {@link ExternalSplit#estimatedSizeInBytes()}, excluding splits that report an unknown size) —
  * are derived by {@code SplitDiscoveryPhase} from the {@link #splits()} list, so they are not
  * carried here.

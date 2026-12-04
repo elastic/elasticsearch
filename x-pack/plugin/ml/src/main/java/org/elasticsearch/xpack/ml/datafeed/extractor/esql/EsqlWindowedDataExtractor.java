@@ -21,13 +21,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.IDENTIFIER;
 
@@ -45,6 +42,8 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     private final EsqlWindowPlanner planner;
     private final long bucketSpanMs;
     private final long effectiveRowLimit;
+    private final boolean multiBucket;
+    private boolean probed;
     private volatile boolean cancelled;
     private volatile List<LinkedClusterState> linkedClusterStates = List.of();
     private Optional<SearchInterval> incompleteInterval = Optional.empty();
@@ -63,6 +62,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         this.summary = summary;
         this.bucketSpanMs = bucketSpanMs;
         this.effectiveRowLimit = effectiveRowLimit;
+        this.multiBucket = multiBucket;
         long maxRowsPerWindow = Math.min(EsqlWindowPlanner.MAX_BUFFERED_ROWS, effectiveRowLimit);
         this.planner = new EsqlWindowPlanner(context.start(), context.end(), bucketSpanMs, multiBucket, maxSpanMs, maxRowsPerWindow);
     }
@@ -79,10 +79,13 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
 
     @Override
     public Result next() throws IOException {
-        if (hasNext() == false) {
+        if (cancelled == false && planner.hasNext() == false) {
             throw new NoSuchElementException();
         }
-        while (cancelled == false) {
+        if (cancelled == false) {
+            skipToEarliestData();
+        }
+        while (cancelled == false && planner.hasNext()) {
             SearchInterval window = planner.next();
             BucketOrderedBuffer buffer = new BucketOrderedBuffer(bucketSpanMs, (int) Math.min(effectiveRowLimit, Integer.MAX_VALUE));
             long rowsRead = readWindow(window, buffer);
@@ -109,6 +112,24 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         }
         // Cancelled: the buffered rows are dropped, so the result covers no bucket.
         return new Result(new SearchInterval(context.start(), context.start()), Optional.empty(), linkedClusterStates, 0);
+    }
+
+    /** A lookback skips the empty time before the first row with one summary query. A real-time window is one bucket. */
+    private void skipToEarliestData() {
+        if (multiBucket == false || probed) {
+            return;
+        }
+        probed = true;
+        try {
+            DataSummary dataSummary = summary.get();
+            if (dataSummary.hasData()) {
+                planner.skipTo(Math.floorDiv(dataSummary.earliestTime(), bucketSpanMs) * bucketSpanMs);
+            } else {
+                planner.skipTo(context.end());
+            }
+        } finally {
+            linkedClusterStates = rows.linkedClusterStates();
+        }
     }
 
     private long readWindow(SearchInterval window, BucketOrderedBuffer buffer) throws IOException {
@@ -151,9 +172,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
 
         @Override
         public void columns(List<? extends ColumnInfo> columns) throws IOException {
-            Map<String, String> columnTypes = columns.stream()
-                .collect(Collectors.toMap(ColumnInfo::name, ColumnInfo::outputType, (first, second) -> second, LinkedHashMap::new));
-            EsqlDatafeedQueryValidator.checkRequiredColumns(columnTypes, context.timeField(), context.requiredSummaryCountField(), null);
+            EsqlDataExtractor.checkRequiredColumns(columns, context);
             var timeWindow = new EsqlToJsonProcessor.TimeWindow(context.jobId(), context.timeField(), window.startMs(), window.endMs());
             processor = new EsqlToJsonProcessor(columns, timeWindow, scratch);
         }

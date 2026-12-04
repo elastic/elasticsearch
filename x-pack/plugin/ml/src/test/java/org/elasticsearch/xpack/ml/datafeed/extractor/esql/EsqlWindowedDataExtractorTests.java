@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
@@ -14,6 +15,7 @@ import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
+import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.DataSummary;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor.Result;
 
 import java.io.IOException;
@@ -96,19 +98,58 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(rows.cancelled, equalTo(true));
     }
 
-    public void testSkippedClusterIsReportedPerWindow() throws IOException {
+    public void testSkippedClusterFailsTheWindowAndKeepsItsState() throws IOException {
         LinkedClusterState skipped = new LinkedClusterState("remote", LinkedClusterState.Status.SKIPPED, "down", 0);
         FakeRowSource rows = new FakeRowSource((start, end) -> List.of(start));
-        rows.states = List.of(skipped);
+        // The sync row source fails a read whose response has a skipped cluster, after it recorded the state.
+        rows.skippedOnRead = 2;
+        rows.skippedState = skipped;
         EsqlWindowedDataExtractor extractor = extractor(rows, 0, 2 * SPAN, 10_000);
 
         Result first = extractor.next();
-        rows.states = List.of();
-        Result second = extractor.next();
+        expectThrows(ResourceNotFoundException.class, extractor::next);
 
-        assertThat(first.linkedClusterStates(), contains(skipped));
-        assertThat(second.linkedClusterStates(), empty());
-        assertThat(extractor.getLinkedClusterStates(), empty());
+        assertThat(times(first), contains(0L));
+        assertThat(first.linkedClusterStates(), empty());
+        assertThat(extractor.getLinkedClusterStates(), contains(skipped));
+    }
+
+    public void testLookbackSkipsToEarliestData() throws IOException {
+        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(1000 * SPAN + 5));
+        EsqlWindowedDataExtractor extractor = extractor(rows, 0, 2000 * SPAN, 10_000, new DataSummary(1000 * SPAN + 5, 1000 * SPAN + 5, 1));
+
+        Result result = extractor.next();
+
+        assertThat(rows.reads.get(0).startMs(), equalTo(1000 * SPAN));
+        assertThat(times(result), contains(1000 * SPAN + 5));
+    }
+
+    public void testNoDataEndsAfterSummary() throws IOException {
+        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(start));
+        EsqlWindowedDataExtractor extractor = extractor(rows, 0, 2000 * SPAN, 10_000, new DataSummary(null, null, 0));
+
+        Result result = extractor.next();
+
+        assertThat(result.data().isPresent(), equalTo(false));
+        assertThat(rows.reads, empty());
+        assertThat(extractor.hasNext(), equalTo(false));
+    }
+
+    public void testRealtimeWindowIssuesNoSummaryQuery() throws IOException {
+        FakeRowSource rows = new FakeRowSource((start, end) -> List.of(start));
+        EsqlDataExtractorContext context = new EsqlDataExtractorContext("job", "FROM x", TIME_FIELD, 0, SPAN, Map.of(), null, null, null);
+        EsqlWindowedDataExtractor extractor = new EsqlWindowedDataExtractor(rows, context, () -> {
+            throw new AssertionError("no summary expected");
+        }, SPAN, false, 1000 * SPAN, 10_000);
+
+        assertThat(times(extractor.next()), contains(0L));
+    }
+
+    public void testNextAfterCancelReturnsEmptyResult() throws IOException {
+        EsqlWindowedDataExtractor extractor = extractor(new FakeRowSource((start, end) -> List.of(start)), 0, SPAN, 10_000);
+        extractor.cancel();
+
+        assertThat(extractor.next().data().isPresent(), equalTo(false));
     }
 
     public void testFailedReadThrowsAndLeavesNoIncompleteInterval() {
@@ -121,6 +162,16 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     }
 
     private static EsqlWindowedDataExtractor extractor(FakeRowSource rows, long start, long end, long effectiveRowLimit) {
+        return extractor(rows, start, end, effectiveRowLimit, new DataSummary(start, end, 1));
+    }
+
+    private static EsqlWindowedDataExtractor extractor(
+        FakeRowSource rows,
+        long start,
+        long end,
+        long effectiveRowLimit,
+        DataSummary dataSummary
+    ) {
         EsqlDataExtractorContext context = new EsqlDataExtractorContext(
             "job",
             "FROM x",
@@ -133,7 +184,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             null
         );
         boolean multiBucket = end - start > SPAN;
-        return new EsqlWindowedDataExtractor(rows, context, () -> null, SPAN, multiBucket, 1000 * SPAN, effectiveRowLimit);
+        return new EsqlWindowedDataExtractor(rows, context, () -> dataSummary, SPAN, multiBucket, 1000 * SPAN, effectiveRowLimit);
     }
 
     private static List<Long> manyRows(long start, int count) {
@@ -160,6 +211,8 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         final List<SearchInterval> reads = new ArrayList<>();
         final BiFunction<Long, Long, List<Long>> timesForWindow;
         List<LinkedClusterState> states = List.of();
+        int skippedOnRead = -1;
+        LinkedClusterState skippedState;
         Runnable afterFirstRow = () -> {};
         boolean cancelled;
 
@@ -173,6 +226,10 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             long start = ((Number) range.from()).longValue();
             long end = ((Number) range.to()).longValue();
             reads.add(new SearchInterval(start, end));
+            if (reads.size() == skippedOnRead) {
+                states = List.of(skippedState);
+                throw new ResourceNotFoundException("remote cluster skipped");
+            }
             List<Long> times = timesForWindow.apply(start, end).stream().filter(t -> t >= start && t < end).toList();
             consumer.columns(List.of(column(TIME_FIELD, "date"), column("count", "long")));
             long seen = 0;

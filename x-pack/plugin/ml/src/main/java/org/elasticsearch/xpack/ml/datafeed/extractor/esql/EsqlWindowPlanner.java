@@ -40,6 +40,11 @@ final class EsqlWindowPlanner {
         this.maxRowsPerWindow = maxRowsPerWindow;
     }
 
+    /** Moves the start of the remaining windows forward to {@code startMs}; an earlier time has no effect. */
+    void skipTo(long startMs) {
+        cursor = Math.min(end, Math.max(cursor, startMs));
+    }
+
     boolean hasNext() {
         return requeued.isEmpty() == false || cursor < end;
     }

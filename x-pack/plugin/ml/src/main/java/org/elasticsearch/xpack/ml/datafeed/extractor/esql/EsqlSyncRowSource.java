@@ -32,7 +32,7 @@ final class EsqlSyncRowSource implements EsqlRowSource {
         return extractor.withResponse(query, filter, params, response -> {
             List<? extends ColumnInfo> columns = response.columns();
             consumer.columns(columns);
-            Iterator<Object> times = response.column(indexOfTimeColumn(columns)).iterator();
+            Iterator<Object> times = response.column(EsqlToJsonProcessor.indexOfColumn(columns, timeField)).iterator();
             long seen = 0;
             for (Iterable<Object> row : response.rows()) {
                 seen++;
@@ -42,15 +42,6 @@ final class EsqlSyncRowSource implements EsqlRowSource {
             }
             return seen;
         });
-    }
-
-    private int indexOfTimeColumn(List<? extends ColumnInfo> columns) {
-        for (int i = 0; i < columns.size(); i++) {
-            if (timeField.equals(columns.get(i).name())) {
-                return i;
-            }
-        }
-        throw new IllegalStateException("missing time column [" + timeField + "]");
     }
 
     @Override

@@ -199,10 +199,7 @@ public class EsqlDataExtractor implements DataExtractor {
             EsqlResponse esqlResponse = response.response();
             recordAndCheckClusters(esqlResponse);
             List<? extends ColumnInfo> columns = esqlResponse.columns();
-            // Runtime extraction has no datafeed id for column-check messages.
-            Map<String, String> columnTypes = columns.stream()
-                .collect(Collectors.toMap(ColumnInfo::name, ColumnInfo::outputType, (first, second) -> second, LinkedHashMap::new));
-            EsqlDatafeedQueryValidator.checkRequiredColumns(columnTypes, context.timeField(), context.requiredSummaryCountField(), null);
+            checkRequiredColumns(columns, context);
             BytesStreamOutput out = new BytesStreamOutput();
             EsqlToJsonProcessor.TimeWindow timeWindow = new EsqlToJsonProcessor.TimeWindow(
                 context.jobId(),
@@ -222,6 +219,14 @@ public class EsqlDataExtractor implements DataExtractor {
             }
             return new EsqlResult(searchInterval, data, lastLinkedClusterStates, rowCount);
         }
+    }
+
+    /** Fails when the response lacks the time column or the required summary count column. */
+    static void checkRequiredColumns(List<? extends ColumnInfo> columns, EsqlDataExtractorContext context) {
+        // Runtime extraction has no datafeed id for column-check messages.
+        Map<String, String> columnTypes = columns.stream()
+            .collect(Collectors.toMap(ColumnInfo::name, ColumnInfo::outputType, (first, second) -> second, LinkedHashMap::new));
+        EsqlDatafeedQueryValidator.checkRequiredColumns(columnTypes, context.timeField(), context.requiredSummaryCountField(), null);
     }
 
     /** Runs a query with the retry-once policy, checks the remote clusters and reads the response, which is closed on return. */

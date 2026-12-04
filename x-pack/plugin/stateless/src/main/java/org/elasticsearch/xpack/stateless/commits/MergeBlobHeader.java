@@ -236,10 +236,16 @@ public record MergeBlobHeader(
 
     /// Writes the header with a codec header and checksums, which [#readFromBlob] verifies. The transport layer has its own format, see
     /// [#writeTo(StreamOutput)].
+    ///
+    /// @throws IllegalStateException before writing anything, if the header would not have its size once written, as it happens to a
+    ///                               header that was read with fields that this version does not write
     public void writeToBlob(OutputStream outputStream) throws IOException {
         final var xContent = writeXContentHeader(shardId, blob, files, replicatedRanges, timestampFieldValueRange);
-        final long written = BlobHeaders.writeFrame(outputStream, CODEC, VERSION, xContent);
-        assert written == headerSizeInBytes : "wrote [" + written + "] bytes for a header of [" + headerSizeInBytes + "] bytes";
+        final long size = headerSize(xContent.length());
+        if (size != headerSizeInBytes) {
+            throw new IllegalStateException("header of [" + headerSizeInBytes + "] bytes would be written as [" + size + "] bytes");
+        }
+        BlobHeaders.writeFrame(outputStream, CODEC, VERSION, xContent);
     }
 
     private static BytesReference writeXContentHeader(

@@ -250,6 +250,15 @@ public class MergeBlobHeaderSerializationTests extends AbstractWireSerializingTe
         assertThat(parsed.timestampFieldValueRange(), equalTo(header.timestampFieldValueRange()));
     }
 
+    public void testDoesNotWriteAHeaderThatChangesSize() throws IOException {
+        final var parsed = read(withChange(randomHeader(), xContent -> xContent.put("a_future_field", "value")));
+        final var out = new ByteArrayOutputStream();
+
+        expectThrows(IllegalStateException.class, () -> parsed.writeToBlob(out));
+
+        assertThat(out.size(), equalTo(0));
+    }
+
     public void testIgnoresRandomUnknownFields() throws IOException {
         final var header = randomHeader();
 

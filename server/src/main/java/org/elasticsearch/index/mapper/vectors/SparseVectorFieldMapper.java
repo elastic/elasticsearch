@@ -10,6 +10,7 @@
 package org.elasticsearch.index.mapper.vectors;
 
 import org.apache.lucene.document.FeatureField;
+import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.PostingsEnum;
@@ -266,7 +267,7 @@ public class SparseVectorFieldMapper extends FieldMapper {
 
         @Override
         public Query termQuery(Object value, SearchExecutionContext context) {
-            return FeatureField.newLinearQuery(name(), indexedValueForSearch(value), DEFAULT_BOOST);
+            return tokenQuery(indexedValueForSearch(value));
         }
 
         @Override
@@ -281,8 +282,37 @@ public class SparseVectorFieldMapper extends FieldMapper {
             return super.existsQuery(context);
         }
 
+        /**
+         * The query for one token of a sparse vector query. It needs no search context, so block loaders can build it too.
+         */
+        public Query tokenQuery(String token) {
+            return FeatureField.newLinearQuery(name(), token, DEFAULT_BOOST);
+        }
+
         public Query finalizeSparseVectorQuery(
             SearchExecutionContext context,
+            String fieldName,
+            List<WeightedToken> queryVectors,
+            Boolean shouldPruneTokensFromQuery,
+            TokenPruningConfig tokenPruningConfigFromQuery
+        ) throws IOException {
+            return finalizeSparseVectorQuery(
+                context.getIndexReader(),
+                fieldName,
+                queryVectors,
+                shouldPruneTokensFromQuery,
+                tokenPruningConfigFromQuery
+            );
+        }
+
+        /**
+         * Same as {@link #finalizeSparseVectorQuery(SearchExecutionContext, String, List, Boolean, TokenPruningConfig)}, for callers that
+         * have no {@link SearchExecutionContext}, such as block loaders.
+         *
+         * @param indexReader the shard's top-level reader, used for term statistics when tokens are pruned
+         */
+        public Query finalizeSparseVectorQuery(
+            IndexReader indexReader,
             String fieldName,
             List<WeightedToken> queryVectors,
             Boolean shouldPruneTokensFromQuery,
@@ -307,9 +337,9 @@ public class SparseVectorFieldMapper extends FieldMapper {
                     tokenPruningConfig == null ? new TokenPruningConfig() : tokenPruningConfig,
                     queryVectors,
                     this,
-                    context
+                    indexReader
                 )
-                : WeightedTokensUtils.queryBuilderWithAllTokens(fieldName, queryVectors, this, context);
+                : WeightedTokensUtils.queryBuilderWithAllTokens(fieldName, queryVectors, this);
         }
 
         private static String indexedValueForSearch(Object value) {

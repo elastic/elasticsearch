@@ -357,6 +357,17 @@ public class NdJsonSchemaInferrerTests extends ESTestCase {
         }
     }
 
+    /**
+     * Blanks inside a record are kept as they are. A raw tab in a string is not valid JSON, so the line is malformed and
+     * adds no columns, exactly as it is for the decoder.
+     */
+    public void testRawTabInsideAStringStillMakesTheLineMalformed() throws IOException {
+        String ndjson = "{\"a\":1}\n{\"a\":\"x\ty\",\"only_here\":1}\n{\"a\":3}\n";
+        List<Attribute> schema = infer(ndjson, Integer.MAX_VALUE, new LimitedBreaker("test", ByteSizeValue.ofMb(16)));
+        assertThat(schema.stream().map(Attribute::name).toList(), equalTo(List.of("a")));
+        assertThat(schema.get(0).dataType(), equalTo(DataType.INTEGER));
+    }
+
     private static int sampleRowsWithLimit(String ndjson, int maxRecordBytes) throws IOException {
         try (ByteArrayInputStream in = new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))) {
             return NdJsonSchemaInferrer.inferSampledSchema(

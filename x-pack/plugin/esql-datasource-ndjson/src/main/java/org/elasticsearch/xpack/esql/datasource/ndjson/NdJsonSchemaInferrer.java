@@ -323,9 +323,13 @@ public class NdJsonSchemaInferrer {
         private boolean skipLf;
         // One more than the limit, for the opening brace the decoder does not count.
         private final int maxLineBytes = (int) Math.min(maxRecordBytes + 1L, Integer.MAX_VALUE - 8L);
+        // Blanks after the record are buffered until the line ends, so they are bounded too, but they do not count
+        // towards the limit.
+        private final int maxBufferBytes = (int) Math.min(maxLineBytes + 64L * 1024, Integer.MAX_VALUE - 8L);
         private byte[] line = new byte[0];
         private int length;
-        private long pendingBlanks;
+        /** End of the record in {@link #line}: the blanks after it are buffered but not part of it. */
+        private int contentEnd;
         private boolean tooLong;
 
         LineReader(InputStream in) {
@@ -351,7 +355,7 @@ public class NdJsonSchemaInferrer {
         /** Loads the next line into {@link #line}, or returns false when the input is exhausted. */
         boolean next() throws IOException {
             length = 0;
-            pendingBlanks = 0;
+            contentEnd = 0;
             tooLong = false;
             if (skipLf) {
                 skipLf = false;
@@ -370,36 +374,38 @@ public class NdJsonSchemaInferrer {
                 append(start, pos - start);
                 if (pos < limit) {
                     skipLf = chunk[pos++] == '\r';
+                    length = contentEnd;
                     return true;
                 }
             }
+            length = contentEnd;
             return true;
         }
 
         private void append(int from, int count) {
             for (int i = from; i < from + count && tooLong == false; i++) {
                 byte b = chunk[i];
-                if (b == ' ' || b == '\t') {
-                    if (length > 0) {
-                        pendingBlanks++;
-                    }
+                boolean blank = b == ' ' || b == '\t';
+                if (blank && length == 0) {
                     continue;
                 }
-                long needed = pendingBlanks + 1;
-                if (length + needed > maxLineBytes) {
+                // The blanks after the record are buffered too, so one that is followed by more of the record is copied
+                // as it was: a raw tab inside a string must still be rejected by the parser.
+                if (length + 1L > (blank ? maxBufferBytes : maxLineBytes)) {
                     tooLong = true;
                     length = 0;
+                    contentEnd = 0;
                     return;
                 }
-                if (length + needed > line.length) {
-                    int grown = (int) Math.min(Math.max(Math.max(256L, line.length * 2L), length + needed), maxLineBytes);
+                if (length + 1 > line.length) {
+                    int grown = (int) Math.min(Math.max(256L, line.length * 2L), maxBufferBytes);
                     charge(grown - line.length);
                     line = Arrays.copyOf(line, grown);
                 }
-                for (; pendingBlanks > 0; pendingBlanks--) {
-                    line[length++] = ' ';
-                }
                 line[length++] = b;
+                if (blank == false) {
+                    contentEnd = length;
+                }
             }
         }
 

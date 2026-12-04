@@ -371,6 +371,23 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
     }
 
     /**
+     * An aggregate over a constant vector over an index with data: the constant is one series, not a row per document of the
+     * index. The expected answers are Prometheus' own.
+     */
+    public void testAggregateOverConstantVectorReadsNoDocument() throws Exception {
+        ingestTestData("test_gauge_const");
+        for (String promql : List.of("sum(vector(1))", "count(vector(1))", "sum without (pod) (vector(1))", "topk(1, vector(1))")) {
+            List<PromqlResponseSeries> series = PromqlResponseSeries.ofInstant(executeInstantQuery(promql, "2026-01-01T00:05:00Z", null));
+            assertThat(promql, series, contains(constant(1)));
+        }
+        assertThat(PromqlResponseSeries.ofInstant(executeInstantQuery("topk(0, vector(1))", "2026-01-01T00:05:00Z", null)), empty());
+        assertThat(
+            PromqlResponseSeries.ofInstant(executeInstantQuery("vector(1) * scalar(sum(vector(500)))", "2026-01-01T00:05:00Z", null)),
+            contains(constant(500))
+        );
+    }
+
+    /**
      * A range query over no index: a scalar of an aggregate over a constant is the constant at every step, not a sum over
      * the steps.
      */

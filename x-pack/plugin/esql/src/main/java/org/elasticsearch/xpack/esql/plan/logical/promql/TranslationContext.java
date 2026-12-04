@@ -492,7 +492,7 @@ public record TranslationContext(
      * Think of IR as table
      */
     private IntermediateResult translateIntermediate(LogicalPlan branch, NameId valueId) {
-        IntermediateResult ir = doTranslateTryInline(translate(branch));
+        IntermediateResult ir = inline(translate(branch));
 
         var plan = ir.plan();
         var value = ir.value();
@@ -543,8 +543,12 @@ public record TranslationContext(
         return value.references().stream().allMatch(ref -> ref.semanticEquals(step));
     }
 
-    /** Folds a branch whose value depends on nothing but the step column into a compile-time step/value relation. */
-    private IntermediateResult doTranslateTryInline(IntermediateResult result) {
+    /**
+     * Folds a branch whose value depends on nothing but the step column into a compile-time step/value relation. Such a
+     * branch, {@code vector(1)} say, is one series with no labels; over the source relation it would be one row per
+     * document instead, so an operator that reduces across series inlines its operand before reducing it.
+     */
+    IntermediateResult inline(IntermediateResult result) {
         Attribute stepAttr = cmd.stepAttribute();
         if (result.kind().constant
             || cmd.start().value() == null

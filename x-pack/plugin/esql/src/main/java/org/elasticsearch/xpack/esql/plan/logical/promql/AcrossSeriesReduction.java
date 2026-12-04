@@ -154,7 +154,7 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         TranslationSchema childRequired = isLimitRatio
             ? union(context.required(), open())
             : union(union(context.required(), open()), partitioning);
-        IntermediateResult childResult = context.withRequired(childRequired).translate(child());
+        IntermediateResult childResult = context.inline(context.withRequired(childRequired).translate(child()));
         if (childResult.kind() == Kind.EMPTY) {
             return childResult;
         }

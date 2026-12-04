@@ -197,7 +197,7 @@ public sealed class AcrossSeriesAggregate extends PromqlFunctionCall permits Cou
             case NONE -> TranslationSchema.EMPTY;
         };
         TranslationContext childTranslation = context.withRequired(childRequired);
-        IntermediateResult ir = childTranslation.translate(child());
+        IntermediateResult ir = context.inline(childTranslation.translate(child()));
         if (ir.kind() == Kind.EMPTY) {
             return ir;
         }

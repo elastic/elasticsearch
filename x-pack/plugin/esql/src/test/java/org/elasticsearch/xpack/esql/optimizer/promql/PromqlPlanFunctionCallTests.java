@@ -41,12 +41,15 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionReg
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
+import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -64,6 +67,8 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
 public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTests {
+
+    private static final String RANGE = "start=\"2024-05-10T00:00:00.000Z\" end=\"2024-05-10T00:30:00.000Z\" step=5m";
 
     public PromqlPlanFunctionCallTests(VersionMode versionMode) {
         super(versionMode);
@@ -85,6 +90,35 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
             VerificationException.class,
             () -> analyzer.statement("PROMQL index=k8s step=5m result=(absent_over_time(nonexistent{pod=\"one\"}[5m]))")
         );
+    }
+
+    /**
+     * {@code vector(1)} is one series with no labels. An operator that reduces across series takes it as the query's steps,
+     * not as a row per document of the index: {@code sum(vector(1))} is {@code 1} at every step, also at a step without data.
+     */
+    public void testReductionOverConstantReadsNoIndex() {
+        for (String query : List.of(
+            "sum(vector(1))",
+            "count(vector(1))",
+            "sum without (pod) (vector(1))",
+            "sum by (pod) (vector(1) * 2)",
+            "topk(1, vector(1))",
+            "limitk(2, vector(1))",
+            "count_values(\"v\", vector(1))"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s " + RANGE + " " + query);
+            assertThat(query, plan.collect(EsRelation.class), empty());
+            assertThat(query, plan.collect(TimeSeriesAggregate.class), empty());
+        }
+    }
+
+    /** A {@code k} below one keeps no series, also of a constant vector. */
+    public void testReductionOfConstantWithKBelowOneIsEmpty() {
+        for (String query : List.of("topk(0, vector(1))", "bottomk(-1, vector(1))", "limitk(0.5, vector(1))")) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s " + RANGE + " " + query);
+            assertThat(query, plan.collect(EsRelation.class), empty());
+            assertThat(query, plan.collect(LocalRelation.class).getFirst().supplier(), equalTo(EmptyLocalSupplier.EMPTY));
+        }
     }
 
     public void testConstantResults() {

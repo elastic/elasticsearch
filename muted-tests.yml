@@ -493,11 +493,6 @@ tests:
   - :x-pack:plugin:esql:compute:test
   method: testSourcesFinishedUnregistersSink
   issue: https://github.com/elastic/elasticsearch/issues/165591
-- class: org.elasticsearch.index.codec.postings.ES812PostingsFormatTests
-  tasks:
-  - :server:test
-  method: testDocsOnly
-  issue: https://github.com/elastic/elasticsearch/issues/165819
 - class: org.elasticsearch.xpack.vectortile.feature.FeatureFactoryTests
   tasks:
   - :x-pack:plugin:vector-tile:test
@@ -728,11 +723,6 @@ tests:
   tasks:
   - :plugins:discovery-ec2:internalClusterTest
   issue: https://github.com/elastic/elasticsearch/issues/168431
-- class: org.elasticsearch.columnar.string.PlainStringColumnLifecycleTests
-  tasks:
-  - :libs:columnar:test
-  method: testResultsSurviveFlushReopenMergeAndForceMergeAcrossLayoutsAndBounds
-  issue: https://github.com/elastic/elasticsearch/issues/168529
 - class: org.elasticsearch.datastreams.DataStreamsSnapshotsIT
   tasks:
   - :modules:data-streams:internalClusterTest
@@ -753,11 +743,6 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testILMDownsampleMasterFailover
   issue: https://github.com/elastic/elasticsearch/issues/168697
-- class: org.elasticsearch.xpack.rank.rrf.RRFRetrieverSliceIT
-  tasks:
-  - :x-pack:plugin:rank-rrf:internalClusterTest
-  method: testSliceOfTheRequestOverACallerOpenedPointInTime
-  issue: https://github.com/elastic/elasticsearch/issues/168705
 - class: org.elasticsearch.index.SliceRoutingRequiredIT
   tasks:
   - :server:internalClusterTest

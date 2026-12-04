@@ -1034,28 +1034,38 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
     }
 
     /**
-     * The coordination part closes before the caller listener runs. A failure before any shard task then leaves the
-     * query untracked while that listener is still on the stack, which is when a multi-search starts its next item.
+     * The coordination part closes before the listener passed to the search action runs. The node client removes the
+     * search task before its own callback, and that removal closes the part on its own, so this calls the transport
+     * action with a task that is still registered.
      */
     public void testCoordinationClosesBeforeTheCallerListener() {
         createIndex("close-before-listener");
         SearchService searchService = getInstanceFromNode(SearchService.class);
+        TransportSearchAction action = getInstanceFromNode(TransportSearchAction.class);
+        TaskManager taskManager = getInstanceFromNode(TransportService.class).getTaskManager();
+        SearchRequest request = new SearchRequest("close-before-listener");
+        request.source(new SearchSourceBuilder().query(QueryBuilders.wrapperQuery("{")));
+        Task task = taskManager.register("transport", TransportSearchAction.NAME, request);
         CountDownLatch done = new CountDownLatch(1);
         AtomicReference<Throwable> failure = new AtomicReference<>();
-        client().prepareSearch("close-before-listener").setQuery(QueryBuilders.wrapperQuery("{")).execute(ActionListener.wrap(response -> {
-            failure.set(new AssertionError("rewrite failure expected"));
-            done.countDown();
-        }, e -> {
-            try {
-                assertThat(searchService.queryScheduler().queries(), equalTo(0));
-                assertThat(e, instanceOf(XContentParseException.class));
-            } catch (AssertionError assertion) {
-                failure.set(assertion);
-            } finally {
+        try {
+            action.execute(task, request, ActionListener.wrap(response -> {
+                failure.set(new AssertionError("rewrite failure expected"));
                 done.countDown();
-            }
-        }));
-        safeAwait(done);
+            }, e -> {
+                try {
+                    assertThat(searchService.queryScheduler().queries(), equalTo(0));
+                    assertThat(e, instanceOf(XContentParseException.class));
+                } catch (AssertionError assertion) {
+                    failure.set(assertion);
+                } finally {
+                    done.countDown();
+                }
+            }));
+            safeAwait(done);
+        } finally {
+            taskManager.unregister(task);
+        }
         if (failure.get() instanceof Error error) {
             throw error;
         }

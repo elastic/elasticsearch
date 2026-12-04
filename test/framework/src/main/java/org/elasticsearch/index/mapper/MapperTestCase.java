@@ -127,6 +127,7 @@ import static org.mockito.Mockito.when;
 /**
  * Base class for testing {@link Mapper}s.
  */
+@LuceneTestCase.SuppressCodecs("*") // many mapper tests check exact types coming out of the codec
 public abstract class MapperTestCase extends MapperServiceTestCase {
 
     protected abstract void minimalMapping(XContentBuilder b) throws IOException;
@@ -2247,12 +2248,10 @@ public abstract class MapperTestCase extends MapperServiceTestCase {
                 CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
 
                 try (BlockDocValuesReader columnReader = readerCast.apply(blockLoader.columnAtATimeReader(context).apply(breaker))) {
-                    if (!usingAssertingFormats()) {
-                        assertThat(
-                            ((BlockDocValuesReader.NumericDocValuesAccessor) columnReader).numericDocValues(),
-                            instanceOf(BlockLoader.OptionalColumnAtATimeReader.class)
-                        );
-                    }
+                    assertThat(
+                        ((BlockDocValuesReader.NumericDocValuesAccessor) columnReader).numericDocValues(),
+                        instanceOf(BlockLoader.OptionalColumnAtATimeReader.class)
+                    );
                     var docBlock = TestBlock.docs(IntStream.range(0, 3).toArray());
                     var block = (TestBlock) columnReader.read(TestBlock.factory(), docBlock, 0, randomBoolean());
                     for (int i = 0; i < block.size(); i++) {

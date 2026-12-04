@@ -85,10 +85,34 @@ final class TimeSeriesMetadataFilterEvaluator extends AbstractTimeSeriesMetadata
                 copy(parser, object + ".", labelPrefix(object, label + name, roots), writer);
                 writer.endObject();
             } else if (keySet.contains(label + name) != exclude) {
-                writer.field(name).copyCurrentStructure(parser);
+                copyAsText(parser, writer.field(name));
             } else {
                 parser.skipChildren();
             }
+        }
+    }
+
+    /**
+     * Copies the value {@code parser} is on, each value as its text: a Prometheus label value is a string, so a numeric or
+     * boolean dimension read from the source compares equal to the same label written from a column.
+     */
+    private static void copyAsText(XContentParser parser, XContentBuilder builder) throws IOException {
+        if (parser.currentToken() != XContentParser.Token.START_ARRAY) {
+            textValue(parser, builder);
+            return;
+        }
+        builder.startArray();
+        while (parser.nextToken() != XContentParser.Token.END_ARRAY) {
+            textValue(parser, builder);
+        }
+        builder.endArray();
+    }
+
+    private static void textValue(XContentParser parser, XContentBuilder builder) throws IOException {
+        if (parser.currentToken().isValue()) {
+            builder.value(parser.text());
+        } else {
+            builder.copyCurrentStructure(parser);
         }
     }
 

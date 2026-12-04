@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168873
+summary: Constant vectors over an index pattern without indices
+type: bug

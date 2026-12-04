@@ -30,8 +30,6 @@ import org.elasticsearch.xpack.searchablesnapshots.action.cache.TransportSearcha
 import org.elasticsearch.xpack.searchablesnapshots.action.cache.TransportSearchableSnapshotsNodeCachesStatsAction.NodesCachesStatsResponse;
 import org.elasticsearch.xpack.searchablesnapshots.action.cache.TransportSearchableSnapshotsNodeCachesStatsAction.NodesRequest;
 
-import java.util.stream.Collectors;
-
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.core.Strings.format;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -153,75 +151,68 @@ public class NodesCachesStatsIntegTests extends BaseFrozenSearchableSnapshotsInt
 
         final ClusterState stateAfterSearches = clusterAdmin().prepareState(TEST_REQUEST_TIMEOUT).get().getState();
 
-        // We've seen `getWrites` inexplicably return zero. `assertBusy` to test the theory of it being due
-        // to contention on the `LongAdder` at `SharedBlobCacheService#writeCount`.
-        assertBusy(() -> {
-            final NodesCachesStatsResponse response = client().execute(
-                TransportSearchableSnapshotsNodeCachesStatsAction.TYPE,
-                new NodesRequest(nodesWithFrozenShards)
-            ).actionGet();
-            assertThat(
-                response.getNodes().stream().map(r -> r.getNode().getId()).collect(Collectors.toList()),
-                containsInAnyOrder(nodesWithFrozenShards)
-            );
-            assertThat(response.hasFailures(), equalTo(false));
+        final NodesCachesStatsResponse response = client().execute(
+            TransportSearchableSnapshotsNodeCachesStatsAction.TYPE,
+            new NodesRequest(nodesWithFrozenShards)
+        ).actionGet();
+        assertThat(response.getNodes().stream().map(r -> r.getNode().getId()).toList(), containsInAnyOrder(nodesWithFrozenShards));
+        assertThat(response.hasFailures(), equalTo(false));
 
-            // include all nodes' stats and the shard routing in the assertion message so that any failure
-            // provides enough context to debug edge cases not captured in #129863
-            final var allNodesStats = String.join(
-                ",",
-                response.getNodes()
-                    .stream()
-                    .map(
-                        nodeStats -> format(
-                            "[node=[%s], nodeId=[%s], numRegions=[%d], writes=[%d], "
-                                + "bytesWritten=[%d], reads=[%d], bytesRead=[%d], evictions=[%d]]",
-                            nodeStats.getNode().getName(),
-                            nodeStats.getNode().getId(),
-                            nodeStats.getNumRegions(),
-                            nodeStats.getWrites(),
-                            nodeStats.getBytesWritten(),
-                            nodeStats.getReads(),
-                            nodeStats.getBytesRead(),
-                            nodeStats.getEvictions()
-                        )
+        // include all nodes' stats and the shard routing in the assertion message so that any failure
+        // provides enough context to debug edge cases not captured in #129863
+        final var allNodesStats = String.join(
+            ",",
+            response.getNodes()
+                .stream()
+                .map(
+                    nodeStats -> format(
+                        "[node=[%s], nodeId=[%s], numRegions=[%d], writes=[%d], "
+                            + "bytesWritten=[%d], reads=[%d], bytesRead=[%d], evictions=[%d]]",
+                        nodeStats.getNode().getName(),
+                        nodeStats.getNode().getId(),
+                        nodeStats.getNumRegions(),
+                        nodeStats.getWrites(),
+                        nodeStats.getBytesWritten(),
+                        nodeStats.getReads(),
+                        nodeStats.getBytesRead(),
+                        nodeStats.getEvictions()
                     )
-                    .toList()
+                )
+                .toList()
+        );
+        final String failureContext = format(
+            "all stats: [%s], routing before searches:\n%s, routing after searches:\n%s",
+            allNodesStats,
+            stateBeforeSearches.routingTable().index(mountedIndex).prettyPrint(),
+            stateAfterSearches.routingTable().index(mountedIndex).prettyPrint()
+        );
+        response.getNodes().forEach(nodeStats -> {
+            final var nodeName = nodeStats.getNode().getName();
+            assertThat(
+                format("unexpected write stats for node [%s], %s", nodeName, failureContext),
+                nodeStats.getWrites(),
+                nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
             );
-            final String failureContext = format(
-                "all stats: [%s], routing before searches:\n%s, routing after searches:\n%s",
-                allNodesStats,
-                stateBeforeSearches.routingTable().index(mountedIndex).prettyPrint(),
-                stateAfterSearches.routingTable().index(mountedIndex).prettyPrint()
+            assertThat(
+                format("unexpected bytes written stats for node [%s], %s", nodeName, failureContext),
+                nodeStats.getBytesWritten(),
+                nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
             );
-            response.getNodes().forEach(nodeStats -> {
-                final var nodeName = nodeStats.getNode().getName();
-                assertThat(
-                    format("unexpected write stats for node [%s], %s", nodeName, failureContext),
-                    nodeStats.getWrites(),
-                    nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
-                );
-                assertThat(
-                    format("unexpected bytes written stats for node [%s], %s", nodeName, failureContext),
-                    nodeStats.getBytesWritten(),
-                    nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
-                );
-                assertThat(
-                    format("unexpected read stats for node [%s], %s", nodeName, failureContext),
-                    nodeStats.getReads(),
-                    nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
-                );
-                assertThat(
-                    format("unexpected bytes read stats for node [%s], %s", nodeName, failureContext),
-                    nodeStats.getBytesRead(),
-                    nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
-                );
-                assertThat(
-                    format("unexpected evictions stats for node [%s], %s", nodeName, failureContext),
-                    nodeStats.getEvictions(),
-                    nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
-                );
-            });
+            assertThat(
+                format("unexpected read stats for node [%s], %s", nodeName, failureContext),
+                nodeStats.getReads(),
+                nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
+            );
+            assertThat(
+                format("unexpected bytes read stats for node [%s], %s", nodeName, failureContext),
+                nodeStats.getBytesRead(),
+                nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
+            );
+            assertThat(
+                format("unexpected evictions stats for node [%s], %s", nodeName, failureContext),
+                nodeStats.getEvictions(),
+                nodeStats.getNumRegions() > 0 ? greaterThan(0L) : equalTo(0L)
+            );
         });
     }
 }

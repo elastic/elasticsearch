@@ -57,6 +57,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         "pushedExpressions",
         "nestedFilter",
         "forceBaselinePath",
+        "skipFilterLevelUsefulness",
         "optimizedReader",
         "dynamicThreshold",
         "declaredDateFormats",

@@ -45,6 +45,7 @@ import java.time.Duration;
  * not suitable for production, but adequate for this test.
  */
 @ThreadLeakFilters(filters = { GraalVMThreadsFilter.class })
+@LuceneTestCase.SuppressReproduceLine
 @RunWith(ESRandomizedRunner.class)
 public class NamedPipeHelperNoBootstrapTests extends LuceneTestCase {
 

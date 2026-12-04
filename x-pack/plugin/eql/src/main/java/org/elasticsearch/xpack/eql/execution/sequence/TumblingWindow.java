@@ -24,6 +24,7 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchHits;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.sort.SortOrder;
+import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.execution.assembler.BoxedQueryRequest;
 import org.elasticsearch.xpack.eql.execution.assembler.Executable;
 import org.elasticsearch.xpack.eql.execution.assembler.SequenceCriterion;
@@ -56,6 +57,7 @@ import static org.elasticsearch.action.ActionListener.runAfter;
 import static org.elasticsearch.xpack.eql.execution.ExecutionUtils.copySource;
 import static org.elasticsearch.xpack.eql.execution.search.RuntimeUtils.combineFilters;
 import static org.elasticsearch.xpack.eql.util.SearchHitUtils.addShardFailures;
+import static org.elasticsearch.xpack.eql.util.SearchHitUtils.mergeShardFailures;
 import static org.elasticsearch.xpack.eql.util.SearchHitUtils.qualifiedIndex;
 
 /**
@@ -243,7 +245,7 @@ public class TumblingWindow implements Executable {
     private void doCheckMissingEvents(List<Sequence> batchToCheck, MultiSearchResponse p, ActionListener<Payload> listener, Runnable next) {
         MultiSearchResponse.Item[] responses = p.getResponses();
         for (MultiSearchResponse.Item response : responses) {
-            addShardFailures(shardFailures, response.getResponse());
+            addShardFailures(shardFailures, client.searchFailures(response.getResponse()));
         }
         int nextResponse = 0;
         for (Sequence sequence : batchToCheck) {
@@ -389,7 +391,7 @@ public class TumblingWindow implements Executable {
      * Execute the base query.
      */
     private void baseCriterion(int baseStage, SearchResponse r, ActionListener<Payload> listener) {
-        addShardFailures(shardFailures, r);
+        addShardFailures(shardFailures, client.searchFailures(r));
         SequenceCriterion base = criteria.get(baseStage);
         SearchHits hits = r.getHits();
 
@@ -565,6 +567,7 @@ public class TumblingWindow implements Executable {
         log.trace("Querying until stage {}", request);
 
         client.query(request, listener.delegateFailureAndWrap((delegate, r) -> {
+            addShardFailures(shardFailures, client.searchFailures(r));
             List<SearchHit> hits = Arrays.asList(r.getHits().getHits());
 
             log.trace("Found [{}] hits", hits.size());
@@ -596,6 +599,7 @@ public class TumblingWindow implements Executable {
         log.trace("Querying (secondary) stage [{}] {}", criterion.stage(), request);
 
         client.query(request, listener.delegateFailureAndWrap((delegate, r) -> {
+            addShardFailures(shardFailures, client.searchFailures(r));
             List<SearchHit> hits = Arrays.asList(r.getHits().getHits());
 
             // filter hits that are escaping the window (same timestamp but different tiebreaker)
@@ -761,7 +765,15 @@ public class TumblingWindow implements Executable {
         log.trace("Sending payload for [{}] sequences", completed.size());
 
         if (completed.isEmpty() || (allowPartialSequenceResults == false && shardFailures.isEmpty() == false)) {
-            listener.onResponse(new EmptyPayload(Type.SEQUENCE, timeTook(), List.copyOf(shardFailures.values())));
+            List<ShardSearchFailure> failures = mergeShardFailures(shardFailures, client.fetchedShardFailures());
+            listener.onResponse(
+                new EmptyPayload(
+                    Type.SEQUENCE,
+                    timeTook(),
+                    failures,
+                    EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
+                )
+            );
             return;
         }
 
@@ -782,12 +794,20 @@ public class TumblingWindow implements Executable {
             kept,
             keptHits
         );
-        List<ShardSearchFailure> failures = FetchedHits.reportDrops(shardFailures.values(), drops);
-        if (drops.isEmpty() == false && allowPartialSequenceResults == false) {
+        List<ShardSearchFailure> failures = FetchedHits.reportDrops(
+            mergeShardFailures(shardFailures, client.fetchedShardFailures()),
+            drops
+        );
+        List<EqlClusterShards> clusterShards = EqlClusterShards.withSearchFailures(
+            client.clusterShards(),
+            failures,
+            client.pitUnavailableShards()
+        );
+        if (allowPartialSequenceResults == false && failures.isEmpty() == false) {
             FetchedHits.releaseRows(keptHits);
-            return new EmptyPayload(Type.SEQUENCE, timeTook(), failures);
+            return new EmptyPayload(Type.SEQUENCE, timeTook(), failures, clusterShards);
         }
-        return new SequencePayload(kept, addMissingEventPlaceholders(keptHits), false, timeTook(), failures);
+        return new SequencePayload(kept, addMissingEventPlaceholders(keptHits), false, timeTook(), failures, clusterShards);
     }
 
     private List<List<SearchHit>> addMissingEventPlaceholders(List<List<SearchHit>> hitLists) {

@@ -215,6 +215,36 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     }
 
     /**
+     * A {@code date} field holds timestamps before the epoch too, so a range back then is capped like any other rather than
+     * cut off at the epoch, which would leave nothing of it.
+     */
+    public void testRangeBeforeTheEpoch() {
+        for (String command : INFO_COMMANDS) {
+            String within = "TS k8s | WHERE @timestamp >= \"1969-07-20T20:00:00Z\" AND @timestamp <= \"1969-07-20T20:30:00Z\" | " + command;
+            LogicalPlan plan = analyze(k8s(), within);
+            assertSame(plan, cap(plan, within, null));
+
+            String wider = "TS k8s | WHERE @timestamp >= \"1969-07-20T00:00:00Z\" AND @timestamp <= \"1969-07-20T05:00:00Z\" | " + command;
+            plan = analyze(k8s(), wider);
+            assertLimitedFrom(Instant.parse("1969-07-20T04:00:00Z"), cap(plan, wider, null));
+            assertWarnings(WARNING);
+
+            // the upper end of the filter is rounded up to the end of its second
+            QueryBuilder until = QueryBuilders.rangeQuery("@timestamp").lte("1969-07-20T05:00:00Z");
+            plan = analyze(k8s(), "TS k8s | " + command);
+            assertLimitedFrom(
+                Instant.parse("1969-07-20T04:00:00.999Z"),
+                MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, until, QueryTimeRanges.NONE, NOW)
+            );
+            assertWarnings(WARNING);
+
+            // date_nanos holds nothing before the epoch, so there is no bound to add
+            LogicalPlan nanos = analyze(analyzer().addK8sDateNanos(), "TS datenanos-k8s | " + command);
+            assertSame(nanos, MetricsInfoTimeRangeRewriter.capTimeRange(nanos, CAP, until, QueryTimeRanges.NONE, NOW));
+        }
+    }
+
+    /**
      * An upper end with a time zone is rounded up too. Read as the start of the day, it is before the start of the
      * {@code WHERE}, and a range that looks empty is not capped although the query reads most of a day.
      */

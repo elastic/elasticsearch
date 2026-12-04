@@ -672,6 +672,17 @@ public record TranslationContext(
     }
 
     /**
+     * The packing of every label of {@code table} but {@code skip} as a key to group by, beside the table's label container:
+     * a node ranking within the key still outputs every label of the rows it keeps. With the label container functions a key
+     * the table does not carry is derived from its one label container under a name of its own, where {@link #packing}
+     * defines it in place of the container.
+     */
+    public NamedExpression signature(IntermediateResult table, Set<String> skip) {
+        NamedExpression packing = packing(table, skip);
+        return packing instanceof Alias derived ? new Alias(derived.source(), SIGNATURE, derived.child()) : packing;
+    }
+
+    /**
      * The name the packing of every label but {@code skip} travels under. With the label container functions a table carries
      * one label container, always as {@code _timeseries}: a node leaving more labels out of it replaces it.
      */

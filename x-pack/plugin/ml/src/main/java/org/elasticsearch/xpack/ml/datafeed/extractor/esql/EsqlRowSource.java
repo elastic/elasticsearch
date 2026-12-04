@@ -17,7 +17,6 @@ import java.util.List;
 
 /** Runs one ES|QL query and hands its rows to a consumer. */
 interface EsqlRowSource {
-
     interface RowConsumer {
         void columns(List<? extends ColumnInfo> columns) throws IOException;
 
@@ -25,7 +24,6 @@ interface EsqlRowSource {
         boolean row(Iterable<Object> row, Object time) throws IOException;
     }
 
-    /** Returns the number of rows passed to the consumer. */
     long read(String query, QueryBuilder filter, List<EsqlQueryParam> params, RowConsumer consumer) throws IOException;
 
     /** The remote cluster states of the latest read, also when it failed. */

@@ -221,7 +221,6 @@ public class EsqlDataExtractor implements DataExtractor {
         }
     }
 
-    /** Fails when the response lacks the time column or the required summary count column. */
     static void checkRequiredColumns(List<? extends ColumnInfo> columns, EsqlDataExtractorContext context) {
         // Runtime extraction has no datafeed id for column-check messages.
         Map<String, String> columnTypes = columns.stream()
@@ -230,14 +229,10 @@ public class EsqlDataExtractor implements DataExtractor {
     }
 
     /** Runs a query with the retry-once policy, checks the remote clusters and reads the response, which is closed on return. */
-    <T> T withResponse(
-        String query,
-        QueryBuilder requestFilter,
-        List<EsqlQueryParam> params,
-        CheckedFunction<EsqlResponse, T, IOException> reader
-    ) throws IOException {
+    <T> T withResponse(String query, QueryBuilder filter, List<EsqlQueryParam> params, CheckedFunction<EsqlResponse, T, IOException> reader)
+        throws IOException {
         long startMs = client.threadPool().relativeTimeInMillis();
-        try (EsqlQueryResponse response = runQueryWithSingleRetry(query, requestFilter, params)) {
+        try (EsqlQueryResponse response = runQueryWithSingleRetry(query, filter, params)) {
             recordAndCheckClusters(response.response());
             T result = reader.apply(response.response());
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(client.threadPool().relativeTimeInMillis() - startMs));

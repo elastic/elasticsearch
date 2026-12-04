@@ -79,10 +79,10 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
 
     @Override
     public Result next() throws IOException {
-        if (cancelled == false && planner.hasNext() == false) {
-            throw new NoSuchElementException();
-        }
         if (cancelled == false) {
+            if (planner.hasNext() == false) {
+                throw new NoSuchElementException();
+            }
             skipToEarliestData();
         }
         while (cancelled == false && planner.hasNext()) {
@@ -93,12 +93,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
                 break;
             }
             if (planner.isOverWindowLimit(rowsRead)) {
-                LOGGER.debug(
-                    "[{}] window [{}, {}) reached the window row limit, reading it bucket by bucket",
-                    context.jobId(),
-                    window.startMs(),
-                    window.endMs()
-                );
+                LOGGER.debug("[{}] window [{}, {}) reached the row limit, splitting it", context.jobId(), window.startMs(), window.endMs());
                 planner.splitCurrentIntoSingleBuckets();
                 continue;
             }
@@ -107,7 +102,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
             if (rowsRead >= effectiveRowLimit && incompleteInterval.isEmpty()) {
                 incompleteInterval = Optional.of(window);
             }
-            long rowCount = buffer.size();
+            int rowCount = buffer.size();
             return new Result(window, toStream(buffer), linkedClusterStates, rowCount);
         }
         // Cancelled: the buffered rows are dropped, so the result covers no bucket.
@@ -121,12 +116,8 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         }
         probed = true;
         try {
-            DataSummary dataSummary = summary.get();
-            if (dataSummary.hasData()) {
-                planner.skipTo(Math.floorDiv(dataSummary.earliestTime(), bucketSpanMs) * bucketSpanMs);
-            } else {
-                planner.skipTo(context.end());
-            }
+            DataSummary data = summary.get();
+            planner.skipTo(data.hasData() ? Math.floorDiv(data.earliestTime(), bucketSpanMs) * bucketSpanMs : context.end());
         } finally {
             linkedClusterStates = rows.linkedClusterStates();
         }

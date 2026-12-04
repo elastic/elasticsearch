@@ -18,8 +18,6 @@ import java.util.Objects;
 
 public class ChunkedDataExtractorFactory implements DataExtractorFactory {
 
-    private static final long MAX_WINDOW_BUCKETS = 1000;
-
     private final DatafeedConfig datafeedConfig;
     private final Job job;
     private final DataExtractorFactory dataExtractorFactory;
@@ -69,11 +67,10 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
         return new ChunkedDataExtractor(dataExtractorFactory, dataExtractorContext);
     }
 
-    /** Aggregated ES|QL reads bucket-aligned windows. A window longer than the frequency (lookback) may span several buckets. */
     private DataExtractor newWindowedExtractor(long start, long end) {
         long bucketSpanMs = job.getAnalysisConfig().getBucketSpan().millis();
         TimeValue timeSpan = datafeedConfig.getChunkingConfig().getTimeSpan();
-        long maxSpanMs = timeSpan != null ? timeSpan.millis() : MAX_WINDOW_BUCKETS * bucketSpanMs;
+        long maxSpanMs = timeSpan != null ? timeSpan.millis() : 1000 * bucketSpanMs;
         return dataExtractorFactory.newWindowedExtractor(start, end, bucketSpanMs, end - start > singleChunkSpan(), maxSpanMs);
     }
 

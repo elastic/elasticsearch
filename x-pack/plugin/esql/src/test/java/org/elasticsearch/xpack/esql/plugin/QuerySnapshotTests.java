@@ -44,7 +44,6 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpClient;
-import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.transport.AbstractTransportRequest;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.TargetShards;
 
@@ -52,7 +51,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -63,8 +61,6 @@ import static org.hamcrest.Matchers.nullValue;
  * Where a query's snapshot reads each shard of its point in time.
  */
 public class QuerySnapshotTests extends ESTestCase {
-
-    private static final Scheduler.Cancellable NO_RENEWAL = Scheduler.wrapAsCancellable(new CompletableFuture<>());
 
     /**
      * One index with one shard, on a primary and two replicas.
@@ -136,14 +132,8 @@ public class QuerySnapshotTests extends ESTestCase {
      * The counts are those of the point in time, which only covers the shards it targeted.
      */
     public void testCountsAreThoseOfThePointInTime() {
-        TargetShards targets = new QuerySnapshot(
-            new BytesArray("pit"),
-            Map.of(shard, reader(copy(0), null)),
-            4,
-            3,
-            () -> () -> {},
-            NO_RENEWAL
-        ).targetShards(project);
+        TargetShards targets = new QuerySnapshot(new BytesArray("pit"), Map.of(shard, reader(copy(0), null)), 4, 3, () -> () -> {})
+            .targetShards(project);
         assertThat(targets.totalShards(), equalTo(4));
         assertThat(targets.skippedShards(), equalTo(3));
     }
@@ -173,7 +163,7 @@ public class QuerySnapshotTests extends ESTestCase {
     }
 
     /**
-     * An open snapshot is renewed every third of its keep-alive with the same keep-alive, until it's closed, its task is
+     * An open snapshot is renewed every quarter of its keep-alive with the same keep-alive, until it's closed, its task is
      * cancelled, or its task ends.
      */
     public void testRenewedUntilClosed() {
@@ -209,9 +199,9 @@ public class QuerySnapshotTests extends ESTestCase {
         QuerySnapshot snapshot = opened.actionGet();
 
         long start = tasks.getCurrentTimeMillis();
-        tasks.runTasksUpToTimeInOrder(start + 19_999);
+        tasks.runTasksUpToTimeInOrder(start + 14_999);
         assertThat(renewals.size(), equalTo(0));
-        tasks.runTasksUpToTimeInOrder(start + 60_000);
+        tasks.runTasksUpToTimeInOrder(start + 45_000);
         assertThat(renewals.size(), equalTo(3));
         for (RenewPointInTimeRequest renewal : renewals) {
             assertThat(renewal.id(), equalTo(pit));
@@ -231,6 +221,47 @@ public class QuerySnapshotTests extends ESTestCase {
         tasks.runAllTasksInTimeOrder();
         assertThat(closes.get(), equalTo(1));
         assertThat("no renewal once closed", renewals.size(), equalTo(3));
+    }
+
+    /**
+     * The next renewal waits for the previous one to time out, so renewals don't pile up when they don't answer.
+     */
+    public void testRenewalWaitsForThePreviousOne() {
+        DeterministicTaskQueue tasks = new DeterministicTaskQueue();
+        BytesReference pit = SearchContextId.encode(List.of(), Map.of(), TransportVersion.current(), List.of());
+        AtomicInteger renewals = new AtomicInteger();
+        Client client = new NoOpClient(tasks.getThreadPool()) {
+            @Override
+            @SuppressWarnings("unchecked")
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (action == TransportOpenPointInTimeAction.TYPE) {
+                    listener.onResponse((Response) new OpenPointInTimeResponse(pit, 0, 0, 0, 0, SearchResponse.Clusters.EMPTY));
+                } else if (action == TransportRenewPointInTimeAction.TYPE) {
+                    // never answers
+                    renewals.incrementAndGet();
+                }
+            }
+        };
+        TaskManager taskManager = new TaskManager(Settings.EMPTY, tasks.getThreadPool(), Set.of());
+        CancellableTask task = (CancellableTask) taskManager.register("test", "test", new QueryRequest());
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("idx").keepAlive(TimeValue.timeValueSeconds(60));
+        PlainActionFuture<QuerySnapshot> opened = new PlainActionFuture<>();
+        QuerySnapshots.open(client, new NamedWriteableRegistry(List.of()), taskManager, "node", task, request, opened);
+        QuerySnapshot snapshot = opened.actionGet();
+
+        // sent at 15s, times out at 22.5s, so the next one is sent at 37.5s
+        long start = tasks.getCurrentTimeMillis();
+        tasks.runTasksUpToTimeInOrder(start + 37_499);
+        assertThat(renewals.get(), equalTo(1));
+        tasks.runTasksUpToTimeInOrder(start + 37_500);
+        assertThat(renewals.get(), equalTo(2));
+        QuerySnapshots.close(client, snapshot);
+        tasks.runAllTasksInTimeOrder();
+        assertThat(renewals.get(), equalTo(2));
     }
 
     private DiscoveryNode copy(int i) {
@@ -253,6 +284,6 @@ public class QuerySnapshotTests extends ESTestCase {
     }
 
     private static QuerySnapshot snapshot(Map<ShardId, SearchContextIdForNode> shards) {
-        return new QuerySnapshot(new BytesArray("pit"), shards, shards.size(), 0, () -> () -> {}, NO_RENEWAL);
+        return new QuerySnapshot(new BytesArray("pit"), shards, shards.size(), 0, () -> () -> {});
     }
 }

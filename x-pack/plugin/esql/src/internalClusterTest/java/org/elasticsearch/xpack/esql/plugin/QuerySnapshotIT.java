@@ -142,7 +142,7 @@ public class QuerySnapshotIT extends AbstractEsqlIntegTestCase {
      */
     public void testOutlivesItsKeepAlive() throws Exception {
         Query query = startQuery(internalCluster().getRandomNodeName());
-        // renewed every 3.3s, so a renewal can be several seconds late
+        // renewed every 2.5s, so a renewal can be several seconds late
         TimeValue keepAlive = TimeValue.timeValueSeconds(10);
         QuerySnapshot snapshot = query.open(null, keepAlive);
         long opened = System.nanoTime();

@@ -16,6 +16,7 @@ import org.junit.Before;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Logical optimization of {@code LEFT OUTER JOIN} on a subquery that is rejected. The plans of queries that optimize are captured in
@@ -93,6 +94,21 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
                     + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
             )
         );
+    }
+
+    /**
+     * The {@code UNION ALL} defers the check of {@code QSTR} until after optimization, which has replaced the join with a hash join.
+     * The error still names the join.
+     */
+    public void testQueryStringAfterReplacedJoin() {
+        VerificationException e = expectThrows(VerificationException.class, () -> optimizedJoinPlan("""
+            FROM test, (FROM test | WHERE emp_no > 10050)
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE QSTR("first_name: Georgi") OR language_name == "French"
+            """));
+        assertThat(e.getMessage(), containsString("[QSTR] function cannot be used after LEFT OUTER JOIN"));
+        assertThat(e.getMessage(), not(containsString("after LEFT\n")));
     }
 
     /**

@@ -276,6 +276,43 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
+     * A {@code FORK} or {@code UNION ALL} merges the columns of its branches, so the searched column is followed into each branch, as a
+     * field of a {@code LOOKUP JOIN} is. The column of one branch being a subquery column is enough. The {@code LIMIT}s keep the
+     * search above the merge.
+     */
+    public void testFullTextFunctionOnSubqueryColumnAfterMerge() {
+        for (String query : List.of("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(language_name, "French")
+            """, """
+            FROM
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
+            | SORT emp_no
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """, """
+            FROM
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """)) {
+            analyzer().error(
+                query,
+                containsString(
+                    "[MATCH] function cannot operate on [language_name], "
+                        + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+                )
+            );
+        }
+    }
+
+    /**
      * The subquery's column replaces the left column of the same name, so the search is of the subquery's column.
      */
     public void testFullTextFunctionOnSubqueryColumnThatShadowsLeftField() {

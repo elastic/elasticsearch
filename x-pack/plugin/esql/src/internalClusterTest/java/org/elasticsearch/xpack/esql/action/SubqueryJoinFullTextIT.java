@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.junit.Before;
@@ -22,7 +23,8 @@ import static org.hamcrest.Matchers.equalTo;
 
 /**
  * Full-text functions after a {@code JOIN} on a subquery. A search of a left field runs against the left side's documents. A
- * subquery column can't be searched, as a field of a {@code LOOKUP JOIN} can't, unless a conversion asks for a search of its values.
+ * subquery column can't be searched, as a field of a {@code LOOKUP JOIN} can't, unless the search is of computed values: a
+ * conversion that changes how the values match, or a column that {@code FILLNULL} fills.
  */
 public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
 
@@ -54,75 +56,132 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             .get();
     }
 
-    public void testSearchOnLeftFieldIsPushedBelowTheJoin() {
-        for (String join : JOINS) {
-            assertRows(
-                join,
-                "| WHERE match(country, \"States\") | KEEP key, country, info",
-                List.of(List.of("us", "United States", "America"))
-            );
-        }
+    public void testSearchOnLeftField() {
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | WHERE MATCH(country, "States")
+            | KEEP key, country, info
+            """, List.of(List.of("us", "United States", "America")));
     }
 
     /**
      * The search stays above the join: it also reads a subquery column, so it can't be pushed below the join.
      */
     public void testSearchOnLeftFieldOrSubqueryColumn() {
-        for (String join : JOINS) {
-            assertRows(
-                join,
-                "| WHERE match(country, \"States\") OR info == \"Britain\" | KEEP key | SORT key",
-                List.of(List.of("uk"), List.of("us"))
-            );
-        }
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | WHERE MATCH(country, "States") OR info == "Britain"
+            | KEEP key
+            | SORT key
+            """, List.of(List.of("uk"), List.of("us")));
     }
 
     /**
      * A filter of one aggregate function only stays in the aggregation, above the join.
      */
     public void testSearchOnLeftFieldInAggregateFilter() {
-        for (String join : JOINS) {
-            assertRows(join, "| STATS matched = COUNT(*) WHERE match(country, \"States\"), all = COUNT(*)", List.of(List.of(1L, 2L)));
-        }
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | STATS matched = COUNT(*) WHERE MATCH(country, "States"), all = COUNT(*)
+            """, List.of(List.of(1L, 2L)));
     }
 
     public void testScoreOfSearchOnLeftField() {
-        for (String join : JOINS) {
-            assertRows(
-                join,
-                "| EVAL matched = SCORE(match(country, \"States\")) > 0 | KEEP key, matched | SORT key",
-                List.of(List.of("uk", false), List.of("us", true))
-            );
-        }
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | EVAL matched = SCORE(MATCH(country, "States")) > 0
+            | KEEP key, matched
+            | SORT key
+            """, List.of(List.of("uk", false), List.of("us", true)));
     }
 
     public void testSearchOnSubqueryColumnIsRejected() {
+        assertRejectedForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | WHERE MATCH(info, "Britain")
+            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+    }
+
+    /**
+     * The optimizer replaces the copy with the column it copies, and then rejects the search.
+     */
+    public void testSearchOnEvalCopyOfSubqueryColumnIsRejected() {
+        assertRejectedForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | EVAL i = info
+            | WHERE MATCH(i, "Britain")
+            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+    }
+
+    /**
+     * The {@code LIMIT}s keep the search above the {@code FORK}, which merges the subquery's column of each branch.
+     */
+    public void testSearchOnSubqueryColumnAfterForkIsRejected() {
+        assertRejectedForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
+            | WHERE MATCH(info, "Britain")
+            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+    }
+
+    /**
+     * The optimizer would push the search into the branches of the {@code FORK}. It is rejected before that, naming the column the
+     * query searches.
+     */
+    public void testSearchOnSubqueryColumnPushedIntoForkIsRejected() {
+        assertRejectedForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | FORK (WHERE key == "us") (WHERE key == "uk")
+            | WHERE MATCH(info, "Britain")
+            """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
+    }
+
+    public void testSearchOnConvertedSubqueryColumn() {
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | WHERE MATCH(TO_TEXT(info), "Britain")
+            | KEEP key, country, info
+            """, List.of(List.of("uk", "United Kingdom", "Britain")));
+    }
+
+    public void testSearchOnFilledSubqueryColumn() {
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | FILLNULL "none" ON info
+            | WHERE MATCH(info, "Britain")
+            | KEEP key, country, info
+            """, List.of(List.of("uk", "United Kingdom", "Britain")));
+    }
+
+    /**
+     * Runs {@code query} once for each join type, which replaces its {@code %s}.
+     */
+    private void assertRowsForEachJoin(String query, List<List<Object>> expected) {
         for (String join : JOINS) {
-            for (String commands : List.of("| WHERE match(info, \"Britain\")", "| EVAL i = info | WHERE match(i, \"Britain\")")) {
-                VerificationException e = expectThrows(VerificationException.class, () -> run(query(join, commands)));
-                assertThat(e.getMessage(), containsString("supplied by a JOIN on a subquery [" + join + " JOIN"));
+            String joinQuery = Strings.format(query, join);
+            try (EsqlQueryResponse response = run(joinQuery, TIMEOUT)) {
+                assertThat(joinQuery, getValuesList(response), equalTo(expected));
             }
         }
     }
 
-    public void testSearchOnComputedSubqueryColumn() {
+    /**
+     * Runs {@code query} once for each join type, which replaces the {@code %s} of both {@code query} and {@code error}.
+     */
+    private void assertRejectedForEachJoin(String query, String error) {
         for (String join : JOINS) {
-            for (String commands : List.of(
-                "| WHERE match(TO_TEXT(info), \"Britain\")",
-                "| FILLNULL \"none\" ON info | WHERE match(info, \"Britain\")"
-            )) {
-                assertRows(join, commands + " | KEEP key, country, info", List.of(List.of("uk", "United Kingdom", "Britain")));
-            }
+            VerificationException e = expectThrows(VerificationException.class, () -> run(Strings.format(query, join)));
+            assertThat(e.getMessage(), containsString(Strings.format(error, join)));
         }
-    }
-
-    private void assertRows(String join, String commands, List<List<Object>> expected) {
-        try (EsqlQueryResponse response = run(query(join, commands), TIMEOUT)) {
-            assertThat(join + " " + commands, getValuesList(response), equalTo(expected));
-        }
-    }
-
-    private static String query(String join, String commands) {
-        return "FROM data | " + join + " JOIN (FROM lookup) ON key " + commands;
     }
 }

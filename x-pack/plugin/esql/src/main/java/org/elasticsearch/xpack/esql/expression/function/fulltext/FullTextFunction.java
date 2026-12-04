@@ -92,10 +92,12 @@ import org.elasticsearch.xpack.esql.score.ExpressionScoreMapper;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -518,6 +520,15 @@ public abstract class FullTextFunction extends Function
         java.util.function.Function<E, String> typeErrorMsgProvider,
         Failures failures
     ) {
+        // The optimizer replaces a JOIN on a subquery with a hash join and the commands around it, which keep the join's source.
+        Map<String, String> joinCommands = new HashMap<>();
+        plan.forEachDown(lp -> {
+            if (lp instanceof SubqueryJoin subqueryJoin) {
+                joinCommands.put(lp.sourceText(), subqueryJoin.config().type().joinName() + " JOIN");
+            } else if (lp instanceof HashJoin hashJoin && HashJoin.isEsqlJoin(hashJoin)) {
+                joinCommands.put(lp.sourceText(), hashJoin.esqlCommand());
+            }
+        });
         Set<String> inheritedSourceTexts = new HashSet<>();
         plan.forEachDown(UnionAll.class, unionAll -> inheritedSourceTexts.add(unionAll.sourceText()));
         // A filter pushed into a UnionAll branch is checked independently after optimization, when its ancestor
@@ -552,9 +563,9 @@ public abstract class FullTextFunction extends Function
                         // TopN is the optimized SORT + LIMIT. Its source is the SORT command, so the first
                         // token would be "SORT", which is misleading: SORT alone is allowed before full-text.
                         errorMessage = "SORT and LIMIT";
-                    } else if (lp instanceof SubqueryJoin subqueryJoin) {
+                    } else if (joinCommands.containsKey(sourceText)) {
                         // The first token, LEFT or INNER, doesn't name the command.
-                        errorMessage = subqueryJoin.config().type().joinName() + " JOIN";
+                        errorMessage = joinCommands.get(sourceText);
                     } else if (inheritedSourceTexts.contains(sourceText)) {
                         // UnionAll and analyzer-generated nodes around it can inherit the complete multi-source FROM clause. Report that
                         // clause instead of its misleading first token.
@@ -860,6 +871,8 @@ public abstract class FullTextFunction extends Function
                 }
                 if (candidate != null) {
                     resolved.set(candidate);
+                } else if (searchesConvertedValues == false) {
+                    subqueryJoin.set(subqueryJoinOfAnyBranch(mergePlan, currentName));
                 }
                 breakEarly.set(true);
                 return;
@@ -882,6 +895,26 @@ public abstract class FullTextFunction extends Function
 
         });
         return new SearchedColumn(resolved.get(), subqueryJoin.get());
+    }
+
+    /**
+     * The {@code JOIN} on a subquery that supplies the column named {@code name} in a branch of {@code mergePlan}, or {@code null} if
+     * none does. One branch is enough: the merged column holds that branch's subquery values.
+     */
+    @Nullable
+    private Join subqueryJoinOfAnyBranch(MergePlan mergePlan, String name) {
+        for (LogicalPlan branch : mergePlan.children()) {
+            for (Attribute column : branch.output()) {
+                if (column.name().equals(name)) {
+                    Join join = resolveSearchedColumn(branch, column).subqueryJoin();
+                    if (join != null) {
+                        return join;
+                    }
+                    break;
+                }
+            }
+        }
+        return null;
     }
 
     @Override

@@ -142,6 +142,7 @@ public record MergeBlobHeader(
             throw new IllegalArgumentException("negative primary term in [" + blob + ']');
         }
         files = List.copyOf(files);
+        replicatedRanges = InternalFilesReplicatedRanges.from(List.copyOf(replicatedRanges.replicatedRanges()));
         if (files.isEmpty()) {
             throw new IllegalArgumentException("a merge blob has no files");
         }

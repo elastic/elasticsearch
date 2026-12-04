@@ -52,8 +52,8 @@ import static org.hamcrest.Matchers.not;
  * move the master where they need it with voting exclusions.
  * <p>
  * The serverless upgrade tests run this class against a stateless cluster, whose old and current nodes report the same
- * version. There an index needs a replica, its search shard, to be searched. Voting exclusions don't exist there, so the
- * tests of the setting skip themselves.
+ * version. There an index is searched through its replica, its search shard, so the index keeps the default replica. Voting
+ * exclusions don't exist there, so the tests of the setting skip themselves.
  */
 @ThreadLeakFilters(filters = TestClustersThreadFilter.class)
 public class FetchPhaseMixedClusterIT extends ESRestTestCase {
@@ -95,15 +95,12 @@ public class FetchPhaseMixedClusterIT extends ESRestTestCase {
         if (indexExists(INDEX)) {
             return;
         }
-        // a stateless index is searched through its replica, its search shard. A stateful mixed cluster can't always place a
-        // replica, since a replica can't live on a node older than the one of its primary.
-        int replicas = isStateless() ? 1 : 0;
         Request create = new Request("PUT", "/" + INDEX);
-        create.setJsonEntity(Strings.format("""
+        create.setJsonEntity("""
             {
-              "settings": {"number_of_shards": 4, "number_of_replicas": %s},
+              "settings": {"number_of_shards": 4},
               "mappings": {"properties": {"ts": {"type": "long"}, "payload": {"type": "keyword"}}}
-            }""", replicas));
+            }""");
         client().performRequest(create);
         ensureGreen(INDEX);
         StringBuilder bulk = new StringBuilder();

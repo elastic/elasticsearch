@@ -125,6 +125,7 @@ import org.elasticsearch.index.merge.MergeStats;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.CoordinatorRewriteContextProvider;
 import org.elasticsearch.index.query.DataRewriteContext;
+import org.elasticsearch.index.query.LookupReservation;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.recovery.RecoveryStats;
@@ -2076,7 +2077,7 @@ public class IndicesService extends AbstractLifecycleComponent
         final boolean isProfile,
         final boolean allowPartialSearchResults
     ) {
-        return new QueryRewriteContext(
+        final QueryRewriteContext context = new QueryRewriteContext(
             parserConfig,
             client,
             nowInMillis,
@@ -2090,6 +2091,8 @@ public class IndicesService extends AbstractLifecycleComponent
             isProfile,
             allowPartialSearchResults
         );
+        context.setLookupReservation(new LookupReservation(circuitBreakerService.getBreaker(CircuitBreaker.REQUEST)));
+        return context;
     }
 
     public DataRewriteContext getDataRewriteContext(LongSupplier nowInMillis) {

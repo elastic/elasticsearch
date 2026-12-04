@@ -52,6 +52,14 @@ public abstract class QueryRewriteAsyncAction<T, U extends QueryRewriteAsyncActi
      */
     protected abstract void execute(Client client, ActionListener<T> listener);
 
+    /**
+     * Whether this action fetches a document. The actions of a rewrite that do run one after the other instead of all at once, see
+     * {@link QueryRewriteContext#executeAsyncActions(ActionListener)}.
+     */
+    protected boolean fetchesDocument() {
+        return false;
+    }
+
     @Override
     public int hashCode() {
         return Objects.hash(getClass(), doHashCode());

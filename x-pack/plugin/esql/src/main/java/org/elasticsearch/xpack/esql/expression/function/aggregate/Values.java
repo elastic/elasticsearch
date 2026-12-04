@@ -48,7 +48,8 @@ public class Values extends UnaryAggregateFunction implements ToAggregator, AnyN
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "Values", Values::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Values.class)
         .unary(Values::new)
-        .capabilities("flattened")
+        // tsid: VALUES over _tsid failed to plan with "illegal data type [_tsid]"
+        .capabilities("flattened", "tsid")
         .name("values");
 
     private static final Map<DataType, Supplier<AggregatorFunctionSupplier>> SUPPLIERS = Map.ofEntries(
@@ -68,6 +69,7 @@ public class Values extends UnaryAggregateFunction implements ToAggregator, AnyN
         Map.entry(DataType.CARTESIAN_SHAPE, ValuesBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.FLATTENED, ValuesBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.TIME_SERIES_METADATA_DATA_TYPE, ValuesBytesRefAggregatorFunctionSupplier::new),
+        Map.entry(DataType.TSID_DATA_TYPE, ValuesBytesRefAggregatorFunctionSupplier::new),
         Map.entry(DataType.GEOHASH, ValuesLongAggregatorFunctionSupplier::new),
         Map.entry(DataType.GEOTILE, ValuesLongAggregatorFunctionSupplier::new),
         Map.entry(DataType.GEOHEX, ValuesLongAggregatorFunctionSupplier::new),
@@ -97,7 +99,8 @@ public class Values extends UnaryAggregateFunction implements ToAggregator, AnyN
             "keyword",
             "long",
             "unsigned_long",
-            "version" },
+            "version",
+            "_tsid" },
         appliesTo = {
             @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "8.14.0"),
             @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA, version = "9.4.0"), },
@@ -146,7 +149,8 @@ public class Values extends UnaryAggregateFunction implements ToAggregator, AnyN
                 "long",
                 "unsigned_long",
                 "text",
-                "version" }
+                "version",
+                "_tsid" }
         ) Expression v
     ) {
         this(source, v, Literal.TRUE, NO_WINDOW);

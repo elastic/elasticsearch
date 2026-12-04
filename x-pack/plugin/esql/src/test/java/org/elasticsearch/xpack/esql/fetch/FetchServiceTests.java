@@ -12,6 +12,7 @@ import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
@@ -42,11 +43,13 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.search.MockSearchService;
 import org.elasticsearch.search.SearchContextMissingException;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelHelper;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -62,6 +65,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.plugin.FailedComputeUsageHeader;
+import org.elasticsearch.xpack.esql.plugin.QueryDriverExecutor;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.session.ConfigurationBuilder;
@@ -83,6 +87,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -175,7 +180,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
         FetchRequest request = withTaskConcurrency(withShards(everyShard, List.of(largest)), 2);
         AllDriversAtOnce executor = new AllDriversAtOnce(2, computeExecutor());
 
-        try (Fetched fetched = fetch(request, newTask(), executor)) {
+        try (Fetched fetched = fetch(request, newTask(), (queryId, searched, load) -> executor)) {
             assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
         }
         freeAndAssertAllFreed(shards);
@@ -191,7 +196,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
         FetchRequest request = request(shards, allNs());
         PlannerSettings tinyJumbo = PlannerSettings.DEFAULTS.valuesLoadingJumboSize(ByteSizeValue.ofBytes(1));
 
-        try (Fetched fetched = fetch(request, newTask(), computeExecutor(), tinyJumbo)) {
+        try (Fetched fetched = fetch(request, newTask(), throughTheQueryScheduler(), tinyJumbo)) {
             assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
             assertThat(fetched.pages(), hasSize(slices(request.shards()).sliceCount()));
         }
@@ -352,10 +357,17 @@ public class FetchServiceTests extends FetchContextsTestCase {
         AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
         PlainActionFuture<Fetched> future = new PlainActionFuture<>();
         // reads the header where the transport layer sends it, on the thread that fails the request
-        start(withShards(request, withMissing), newTask(), computeExecutor(), PlannerSettings.DEFAULTS, future.delegateResponse((l, e) -> {
-            usage.set(FailedComputeUsageHeader.take(threadContext));
-            l.onFailure(e);
-        }));
+        start(
+            withShards(request, withMissing),
+            newTask(),
+            throughTheQueryScheduler(),
+            PlannerSettings.DEFAULTS,
+            true,
+            future.delegateResponse((l, e) -> {
+                usage.set(FailedComputeUsageHeader.take(threadContext));
+                l.onFailure(e);
+            })
+        );
         expectThrows(SearchContextMissingException.class, () -> future.actionGet(TimeValue.timeValueSeconds(30)));
         assertThat(usage.get().peakMemoryBytes(), greaterThanOrEqualTo(bytes * (withMissing.size() - 1)));
         freeAndAssertAllFreed(shards);
@@ -374,7 +386,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
         ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
         AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
         PlainActionFuture<Fetched> future = new PlainActionFuture<>();
-        start(request, newTask(), computeExecutor(), PlannerSettings.DEFAULTS, future.map(fetched -> {
+        start(request, newTask(), throughTheQueryScheduler(), PlannerSettings.DEFAULTS, true, future.map(fetched -> {
             usage.set(FailedComputeUsageHeader.take(threadContext));
             return fetched;
         }));
@@ -397,7 +409,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
         ThreadContext threadContext = getInstanceFromNode(ThreadPool.class).getThreadContext();
         AtomicReference<DriverCompletionInfo> usage = new AtomicReference<>();
         PlainActionFuture<Fetched> future = new PlainActionFuture<>();
-        start(request, newTask(), computeExecutor(), PlannerSettings.DEFAULTS, false, future.map(fetched -> {
+        start(request, newTask(), throughTheQueryScheduler(), PlannerSettings.DEFAULTS, false, future.map(fetched -> {
             usage.set(FailedComputeUsageHeader.take(threadContext));
             return fetched;
         }));
@@ -461,6 +473,43 @@ public class FetchServiceTests extends FetchContextsTestCase {
             }
             assertThat(fetched.info().planProfiles(), hasSize(1));
         }
+        freeAndAssertAllFreed(shards);
+    }
+
+    /**
+     * The drivers of a request run through the query scheduler under the id of the query, which is the parent of the
+     * request's task, for the shards the request reads. Once the request answered, no slice of those shards is left. The
+     * drivers charge their time to the search load of the shards, and the response reports the load of the request.
+     */
+    public void testDriversRunThroughTheQuerySchedulerAndChargeTheShards() throws Exception {
+        List<OpenShard> shards = openEveryShard();
+        FetchRequest request = withTaskConcurrency(request(shards, allNs()), between(1, 4));
+        CancellableTask task = newTask();
+        SetOnce<TaskId> queryId = new SetOnce<>();
+        SetOnce<List<QueryScheduler.SearchedShard>> searchedShards = new SetOnce<>();
+        FetchDriverExecutors recording = (id, searched, load) -> {
+            queryId.set(id);
+            searchedShards.set(searched);
+            return throughTheQueryScheduler().forRequest(id, searched, load);
+        };
+        long chargedBefore = chargedTo(shards);
+
+        long reported;
+        try (Fetched fetched = fetch(request, task, recording)) {
+            assertThat(rows(fetched.pages()), equalTo(expectedRows(shards, request)));
+            reported = fetched.info().searchLoad().loadNanos();
+        }
+        assertThat(queryId.get(), equalTo(task.getParentTaskId()));
+        assertThat(
+            searchedShards.get().stream().map(searched -> searched.shard().shardId()).toList(),
+            containsInAnyOrder(request.shards().stream().map(FetchRequest.ShardDocs::shardId).toArray())
+        );
+        for (QueryScheduler.SearchedShard searched : searchedShards.get()) {
+            assertFalse("a slice of " + searched.shard().shardId() + " is left", searched.hasWork().getAsBoolean());
+        }
+        assertThat(reported, greaterThan(0L));
+        // the search pool charges the rest of the task that opened the shards once it ends
+        assertBusy(() -> assertThat(chargedTo(shards) - chargedBefore, greaterThanOrEqualTo(reported)));
         freeAndAssertAllFreed(shards);
     }
 
@@ -648,41 +697,39 @@ public class FetchServiceTests extends FetchContextsTestCase {
     }
 
     private Fetched fetch(FetchRequest request, CancellableTask task) {
-        return fetch(request, task, computeExecutor());
+        return fetch(request, task, throughTheQueryScheduler());
     }
 
-    private Fetched fetch(FetchRequest request, CancellableTask task, DriverExecutor driverExecutor) {
-        return fetch(request, task, driverExecutor, PlannerSettings.DEFAULTS);
+    private Fetched fetch(FetchRequest request, CancellableTask task, FetchDriverExecutors driverExecutors) {
+        return fetch(request, task, driverExecutors, PlannerSettings.DEFAULTS);
     }
 
     /**
      * Runs the request on the search pool, where the transport layer runs fetch requests.
      *
-     * @param driverExecutor runs the drivers of the request
+     * @param driverExecutors run the drivers of the request
      */
-    private Fetched fetch(FetchRequest request, CancellableTask task, DriverExecutor driverExecutor, PlannerSettings plannerSettings) {
+    private Fetched fetch(
+        FetchRequest request,
+        CancellableTask task,
+        FetchDriverExecutors driverExecutors,
+        PlannerSettings plannerSettings
+    ) {
         PlainActionFuture<Fetched> future = new PlainActionFuture<>();
-        start(request, task, driverExecutor, plannerSettings, future);
+        start(request, task, driverExecutors, plannerSettings, true, future);
         return future.actionGet(TimeValue.timeValueSeconds(30));
     }
 
-    private void start(
-        FetchRequest request,
-        CancellableTask task,
-        DriverExecutor driverExecutor,
-        PlannerSettings plannerSettings,
-        ActionListener<Fetched> listener
-    ) {
-        start(request, task, driverExecutor, plannerSettings, true, listener);
-    }
-
     /**
+     * Runs the request on the search pool, where the transport layer runs fetch requests.
+     *
+     * @param driverExecutors  run the drivers of the request
      * @param peakMemoryHeader whether the coordinator that sent the request knows the peak memory header
      */
     private void start(
         FetchRequest request,
         CancellableTask task,
-        DriverExecutor driverExecutor,
+        FetchDriverExecutors driverExecutors,
         PlannerSettings plannerSettings,
         boolean peakMemoryHeader,
         ActionListener<Fetched> listener
@@ -697,7 +744,7 @@ public class FetchServiceTests extends FetchContextsTestCase {
             getInstanceFromNode(BigArrays.class),
             blockFactory,
             () -> plannerSettings,
-            driverExecutor
+            driverExecutors
         );
         threadPool.executor(ThreadPool.Names.SEARCH)
             .execute(
@@ -719,9 +766,37 @@ public class FetchServiceTests extends FetchContextsTestCase {
     /**
      * The node of these tests has no worker pool of ES|QL, so the drivers run on the generic pool.
      */
-    private DriverExecutor computeExecutor() {
+    private ComputeExecutor computeExecutor() {
         ThreadPool threadPool = getInstanceFromNode(ThreadPool.class);
         return new ComputeExecutor(threadPool.generic(), threadPool.getThreadContext());
+    }
+
+    /**
+     * Runs the drivers of each request through the query scheduler of the node, like a data node does.
+     */
+    private FetchDriverExecutors throughTheQueryScheduler() {
+        return (queryId, shards, load) -> new QueryDriverExecutor(
+            searchService().queryScheduler(),
+            computeExecutor(),
+            queryId,
+            shards,
+            load
+        );
+    }
+
+    /**
+     * The search load charged to the shards of {@code shards} so far.
+     */
+    private long chargedTo(List<OpenShard> shards) {
+        IndicesService indicesService = getInstanceFromNode(IndicesService.class);
+        long charged = 0;
+        for (OpenShard shard : shards) {
+            charged += indicesService.indexServiceSafe(shard.shardId().getIndex())
+                .getShard(shard.shardId().id())
+                .shardSearchStats()
+                .totalSearchLoadNanos();
+        }
+        return charged;
     }
 
     /**

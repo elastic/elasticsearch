@@ -11,6 +11,7 @@ package org.elasticsearch.xpack.esql.heap_attack;
 
 import org.apache.http.client.config.RequestConfig;
 import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.message.ParameterizedMessage;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
@@ -18,7 +19,11 @@ import org.elasticsearch.client.RestClient;
 import org.elasticsearch.test.rest.ESRestTestCase;
 
 import java.io.Closeable;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -43,7 +48,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * took, see {@link HostPressure}: a node that stops answering while the machine reports none of them stalled by itself, and one that
  * stops while it does was not run by the machine.
  * <p>
- * The lines are logged at {@code INFO} and are shown only when the test fails, or with {@code -Dtests.output=always}.
+ * The lines are logged at {@code INFO} and are shown only when the test fails, or with {@code -Dtests.output=always}. A job of CI that
+ * passes keeps neither, so when the system property {@value #DIRECTORY_PROPERTY} names a directory, every line is also appended to a file in
+ * it, for CI to upload as an artifact whatever the outcome.
  */
 final class NodeStallDiagnostics implements Closeable {
 
@@ -56,6 +63,8 @@ final class NodeStallDiagnostics implements Closeable {
     private static final long SLOW_MILLIS = 1_000;
     private static final int MAX_HOT_THREAD_CAPTURES = 3;
     private static final int HOT_THREADS_CHARS = 12_000;
+    /** The directory for the file that every line is appended to, in addition to the log. Nothing is written if it is not set. */
+    static final String DIRECTORY_PROPERTY = "tests.stall.diagnostics.dir";
 
     private final List<RestClient> nodes;
     private final Logger logger;
@@ -66,10 +75,13 @@ final class NodeStallDiagnostics implements Closeable {
     private final long[] previousGcMillis;
     private final long[] previousGcCount;
     private final HostPressure host = new HostPressure();
+    /** Where the lines are also written, or {@code null}. */
+    private final Path file;
 
     NodeStallDiagnostics(List<RestClient> nodes, Logger logger) {
         this.nodes = List.copyOf(nodes);
         this.logger = logger;
+        this.file = fileInDirectoryOfProperty();
         this.previousGcMillis = new long[nodes.size()];
         this.previousGcCount = new long[nodes.size()];
         this.samplers = Executors.newScheduledThreadPool(nodes.size() + 1, daemon("stall-diagnostics"));
@@ -78,12 +90,51 @@ final class NodeStallDiagnostics implements Closeable {
             samplers.scheduleWithFixedDelay(() -> sample(n), 0, PERIOD_MILLIS, TimeUnit.MILLISECONDS);
         }
         samplers.scheduleWithFixedDelay(this::sampleHost, 0, PERIOD_MILLIS, TimeUnit.MILLISECONDS);
-        logger.info(
-            "stall diagnostics: sampling {} nodes every {} ms, a reading is slow after {} ms",
-            nodes.size(),
-            PERIOD_MILLIS,
-            SLOW_MILLIS
-        );
+        info("stall diagnostics: sampling {} nodes every {} ms, a reading is slow after {} ms", nodes.size(), PERIOD_MILLIS, SLOW_MILLIS);
+    }
+
+    /** Logs a line, and appends it to the file, see {@link #DIRECTORY_PROPERTY}. For the lines of the test about what its clients saw too. */
+    void info(String pattern, Object... args) {
+        logger.info(pattern, args);
+        append(pattern, args);
+    }
+
+    /** Like {@link #info}, at {@code WARN}. */
+    void warn(String pattern, Object... args) {
+        logger.warn(pattern, args);
+        append(pattern, args);
+    }
+
+    private Path fileInDirectoryOfProperty() {
+        String directory = System.getProperty(DIRECTORY_PROPERTY);
+        if (directory == null || directory.isEmpty()) {
+            return null;
+        }
+        try {
+            Path dir = Path.of(directory);
+            Files.createDirectories(dir);
+            return dir.resolve("stall-diagnostics-" + System.currentTimeMillis() + ".log");
+        } catch (IOException | RuntimeException e) {
+            logger.warn("stall diagnostics: cannot write to [{}]: {}", directory, e.toString());
+            return null;
+        }
+    }
+
+    private synchronized void append(String pattern, Object... args) {
+        if (file == null) {
+            return;
+        }
+        try {
+            Files.writeString(
+                file,
+                ParameterizedMessage.format(pattern, args) + "\n",
+                StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE,
+                StandardOpenOption.APPEND
+            );
+        } catch (IOException | RuntimeException e) {
+            // The log has the line too. Do not let a full disk stop the sampling.
+        }
     }
 
     private void sample(int node) {
@@ -95,14 +146,18 @@ final class NodeStallDiagnostics implements Closeable {
             long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin);
             String line = describe(node, ESRestTestCase.entityAsMap(response));
             if (took >= SLOW_MILLIS) {
-                logger.warn("stall diagnostics {} node[{}] SLOW reading, answered after {} ms: {}", elapsed(), node, took, line);
+                warn("stall diagnostics {} node[{}] SLOW reading, answered after {} ms: {}", elapsed(), node, took, line);
                 captureHotThreadsOfOthers(node);
             } else {
-                logger.info("stall diagnostics {} node[{}] {} ms: {}", elapsed(), node, took, line);
+                info("stall diagnostics {} node[{}] {} ms: {}", elapsed(), node, took, line);
             }
         } catch (Exception e) {
+            if (samplers.isShutdown()) {
+                // Interrupted by close(), when the test is over: not a node that did not answer.
+                return;
+            }
             long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin);
-            logger.warn("stall diagnostics {} node[{}] NO ANSWER after {} ms: {}", elapsed(), node, took, e.toString());
+            warn("stall diagnostics {} node[{}] NO ANSWER after {} ms: {}", elapsed(), node, took, e.toString());
             captureHotThreadsOfOthers(node);
         }
     }
@@ -114,7 +169,7 @@ final class NodeStallDiagnostics implements Closeable {
     private void sampleHost() {
         String line = host.sample();
         if (line.isEmpty() == false) {
-            logger.info("stall diagnostics {} host: {}", elapsed(), line);
+            info("stall diagnostics {} host: {}", elapsed(), line);
         }
     }
 
@@ -142,22 +197,10 @@ final class NodeStallDiagnostics implements Closeable {
                     if (text.length() > HOT_THREADS_CHARS) {
                         text = text.substring(0, HOT_THREADS_CHARS) + "\n... (cut)";
                     }
-                    logger.warn(
-                        "stall diagnostics {} hot threads of node[{}], while node[{}] was slow:\n{}",
-                        elapsed(),
-                        node,
-                        stalled,
-                        text
-                    );
+                    warn("stall diagnostics {} hot threads of node[{}], while node[{}] was slow:\n{}", elapsed(), node, stalled, text);
                 } catch (Exception e) {
                     long took = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - begin);
-                    logger.warn(
-                        "stall diagnostics {} hot threads of node[{}]: no answer after {} ms: {}",
-                        elapsed(),
-                        node,
-                        took,
-                        e.toString()
-                    );
+                    warn("stall diagnostics {} hot threads of node[{}]: no answer after {} ms: {}", elapsed(), node, took, e.toString());
                 }
             }
         });

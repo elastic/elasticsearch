@@ -68,6 +68,9 @@ tasks.named('javaRestTest') {
   // HeapAttackExternalIT materializes payloads (multi-GB Parquet/NDJSON/CSV byte arrays)
   // inside the test JVM before pushing them into the in-memory S3 fixture.
   maxHeapSize = '4G'
+  // NodeStallDiagnostics also writes what it logs to a file here, so that CI can upload it from a job that passes, see #168351. The path is
+  // not an input of the task, as it differs by checkout.
+  nonInputProperties.systemProperty 'tests.stall.diagnostics.dir', layout.buildDirectory.dir('stall-diagnostics').map { it.asFile.absolutePath }
   // HeapAttackFillNullSweepIT is a manual benchmark; excluding it avoids starting a cluster only to skip it.
   def runsSweep = providers.systemProperty('tests.heap_attack.fillnull.sweep').getOrElse('false') == 'true'
   if (runsSweep == false) {

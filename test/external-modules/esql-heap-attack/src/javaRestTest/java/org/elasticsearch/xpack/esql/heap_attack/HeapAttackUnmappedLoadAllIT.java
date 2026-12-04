@@ -490,7 +490,7 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
                             long begin = System.nanoTime();
                             try {
                                 boolean circuitBroke = loadAllBrokeTheCircuit(node, index, docs);
-                                logger.info(
+                                clientsOfNodes.diagnostics.info(
                                     "client {} of node[{}] finished after {} ms, circuit broke: {}",
                                     client,
                                     nodeNumber,
@@ -499,7 +499,7 @@ public class HeapAttackUnmappedLoadAllIT extends HeapAttackTestCase {
                                 );
                                 return circuitBroke;
                             } catch (Throwable e) {
-                                logger.warn(
+                                clientsOfNodes.diagnostics.warn(
                                     "client {} of node[{}] failed after {} ms: {}",
                                     client,
                                     nodeNumber,

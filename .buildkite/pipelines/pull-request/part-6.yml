@@ -3,6 +3,8 @@ steps:
     command: |
       .ci/scripts/run-gradle.sh -Dignore.tests.seed checkPart6
     timeout_in_minutes: 300
+    # What NodeStallDiagnostics of the heap-attack tests records, also when they pass, see #168351. Not for merging.
+    artifact_paths: "test/external-modules/esql-heap-attack/build/stall-diagnostics/*.log"
     agents:
       provider: gcp
       image: family/elasticsearch-ubuntu-2404

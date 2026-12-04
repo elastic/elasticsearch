@@ -155,7 +155,8 @@ public final class FakeUsageApi implements Closeable {
      * @param method        the HTTP method
      * @param path          the path of the request
      * @param body          the body as received
-     * @param recordIds     the {@code id} of each record of the body, in order; empty if the body is not an array of objects
+     * @param recordIds     the {@code id} of each record of the body that has a non-empty string id, in order; empty if the body is not
+     *                      an array of objects
      * @param records       the records of the body as maps; empty if the body is not an array of objects
      */
     public record ReceivedRequest(
@@ -372,13 +373,11 @@ public final class FakeUsageApi implements Closeable {
                 if (element instanceof Map<?, ?> map) {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> record = (Map<String, Object>) map;
-                    // a record without a string id has no id: the real API rejects it, and "null" must not look like one
+                    records.add(record);
+                    // a record without a string id has no id, and "null" must not look like one; the other records keep theirs
                     if (record.get("id") instanceof String id && id.isEmpty() == false) {
                         ids.add(id);
-                    } else {
-                        throw new IllegalArgumentException("record without an id");
                     }
-                    records.add(record);
                 } else {
                     throw new IllegalArgumentException("record is not an object");
                 }

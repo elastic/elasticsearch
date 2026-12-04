@@ -157,6 +157,16 @@ public class FakeUsageApiTests extends ESTestCase {
         assertThat(api.acceptedRecordIds(), empty());
     }
 
+    public void testARecordWithoutAnIdDoesNotHideTheIdsOfTheOthers() throws Exception {
+        try (HttpClient client = validClient()) {
+            assertThat(post(client, "[{\"id\":\"r1\"},{\"id\":null},{\"usage\":{}},{\"id\":\"r2\"}]").statusCode(), equalTo(201));
+        }
+        ReceivedRequest request = api.requests().get(0);
+        assertThat(request.recordIds(), equalTo(List.of("r1", "r2")));
+        assertThat("the record without an id is still a record of the request", request.records(), hasSize(4));
+        assertThat(api.acceptedRecordIds(), equalTo(List.of("r1", "r2")));
+    }
+
     /** The fixture serves each request on its own thread, so that a handler that waits does not hold up the others. */
     public void testASlowRequestDoesNotBlockOtherRequests() throws Exception {
         api.setBehavior(

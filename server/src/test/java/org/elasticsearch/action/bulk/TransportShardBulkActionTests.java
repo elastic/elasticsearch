@@ -2271,7 +2271,7 @@ public class TransportShardBulkActionTests extends IndexShardTestCase {
                     "no timeout",
                     TransportShardBulkAction.class.getCanonicalName(),
                     Level.WARN,
-                    "timed out waiting for the mapping version to change*"
+                    "timed out waiting for the mapping version to change"
                 )
             );
 

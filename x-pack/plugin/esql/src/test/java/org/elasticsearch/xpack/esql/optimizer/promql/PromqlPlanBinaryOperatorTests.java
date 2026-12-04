@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
@@ -60,6 +61,7 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.time.Duration;
@@ -1249,22 +1251,51 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     public void testDifferentMetricsInSeparateSeries() {
         for (String promql : List.of(
             "node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes",
+            "node_memory_MemAvailable_bytes > bool node_memory_MemTotal_bytes",
             "rate(node_cpu_seconds_total[5m]) / node_memory_MemTotal_bytes",
             "(node_memory_MemAvailable_bytes + 1) * node_memory_MemTotal_bytes",
+            "sum(node_memory_MemAvailable_bytes) / node_memory_MemTotal_bytes",
             "sum by (instance) (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)"
         )) {
-            if (containerFunctions()) {
-                // the operands join on their label containers without __name__
-                assertNotNull(promql, planPrometheusLayout(promql));
-                continue;
+            if (containerFunctions() == false) {
+                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
+                assertThat(
+                    promql,
+                    e.getMessage(),
+                    containsString(
+                        "binary operations between different metrics require aggregating both operands by the labels to match on"
+                    )
+                );
+            } else if (promql.contains(" > bool ")) {
+                // TODO: Compare vectors below the top level and beside a selector once comparisons support it.
+                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
+                assertThat(promql, e.getMessage(), containsString("comparison operators with non-literal right-hand side"));
+            } else {
+                // The operands join on their labels without __name__, as Prometheus' signatures do.
+                List<HashJoin> joins = planPrometheusLayout(promql).collect(HashJoin.class);
+                assertThat(promql, joins, hasSize(1));
+                for (LogicalPlan side : List.of(joins.getFirst().left(), joins.getFirst().right())) {
+                    assertThat(promql, labelsLeftOutOfSignature(side), equalTo(List.of(LabelMatcher.NAME)));
+                }
             }
-            VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
-            assertThat(
-                promql,
-                e.getMessage(),
-                containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
-            );
         }
+    }
+
+    /** The labels a join side's signature leaves out of its label container. */
+    private static List<String> labelsLeftOutOfSignature(LogicalPlan joinSide) {
+        List<String> labels = new ArrayList<>();
+        joinSide.forEachDown(Eval.class, eval -> {
+            for (Alias field : eval.fields()) {
+                if (field.name().equals(TranslationContext.SIGNATURE)
+                    && field.child() instanceof TimeSeriesMetadataFilter filter
+                    && filter.exclude()) {
+                    for (Expression key : filter.children().subList(1, filter.children().size())) {
+                        labels.add(BytesRefs.toString(((Literal) key).value()));
+                    }
+                }
+            }
+        });
+        return labels;
     }
 
     /** Shapes over a {@code __name__}-dimension index that evaluate correctly and must keep planning. */

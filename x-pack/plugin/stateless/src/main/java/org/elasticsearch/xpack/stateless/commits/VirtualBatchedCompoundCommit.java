@@ -525,10 +525,10 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
 
         assert pendingCompoundCommit.statelessCompoundCommit.hollow() == reference.isHollow()
             : "stateless compound commit hollow flag ["
-            + pendingCompoundCommit.statelessCompoundCommit.hollow()
-            + "] does not match a hollow reference ["
-            + reference.isHollow()
-            + "]";
+                + pendingCompoundCommit.statelessCompoundCommit.hollow()
+                + "] does not match a hollow reference ["
+                + reference.isHollow()
+                + "]";
 
         pendingCompoundCommits.add(pendingCompoundCommit);
         assert currentOffset.get() == headerOffset + pendingCompoundCommit.getSizeInBytes()

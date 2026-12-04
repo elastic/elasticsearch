@@ -36,6 +36,8 @@ import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.routing.allocation.AllocateUnassignedDecision;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
+import org.elasticsearch.cluster.routing.allocation.ShardAllocationDecision;
+import org.elasticsearch.cluster.routing.allocation.SimulatedShardStarter;
 import org.elasticsearch.cluster.routing.allocation.TestRoutingAllocationFactory;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
@@ -64,6 +66,7 @@ import org.elasticsearch.test.gateway.TestGatewayAllocator;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.hamcrest.Matchers;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -72,6 +75,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collector;
 import java.util.stream.Collectors;
@@ -100,6 +104,7 @@ import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
@@ -826,12 +831,31 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         Arrays.stream(modelNodes).forEach(modelNode -> assertThat(modelNode.diskUsageInBytes(), equalTo(0.0)));
     }
 
+    /**
+     * An allocator that stops at its first change, as it does when a simulation does not start the shards it initializes, so that each
+     * call makes at most one assignment, move or rebalance.
+     */
+    static ShardsAllocator stoppingAfterFirstChange(ShardsAllocator delegate) {
+        return new ShardsAllocator() {
+            @Override
+            public void allocate(RoutingAllocation allocation) {
+                allocation.setSimulatedShardStarter(SimulatedShardStarter.stopsAfterFirstChange());
+                delegate.allocate(allocation);
+            }
+
+            @Override
+            public ShardAllocationDecision explainShardAllocation(ShardRouting shard, RoutingAllocation allocation) {
+                return delegate.explainShardAllocation(shard, allocation);
+            }
+        };
+    }
+
     public void testReturnEarlyOnShardAssignmentChanges() {
         var shardWriteLoads = new HashMap<ShardId, Double>();
         var allocationService = new MockAllocationService(
             prefixAllocationDeciders(),
             new TestGatewayAllocator(),
-            new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER),
+            stoppingAfterFirstChange(new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER)),
             () -> ClusterInfo.builder().shardWriteLoads(shardWriteLoads).build(),
             SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES,
             TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY
@@ -1279,7 +1303,7 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         final var allocationService = new MockAllocationService(
             new AllocationDeciders(List.of(decider)),
             new TestGatewayAllocator(),
-            new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER),
+            stoppingAfterFirstChange(new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER)),
             EmptyClusterInfoService.INSTANCE,
             SNAPSHOT_INFO_SERVICE_WITH_NO_SHARD_SIZES,
             TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY
@@ -1347,6 +1371,94 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
                 assertThat(shardsOnSourceNode.stream().map(ShardRouting::getIndexName).toList(), everyItem(startsWith("non_preferred-")));
             }
         }
+    }
+
+    /**
+     * A rebalance that is throttled only changes the weight model, so after a move that the simulation did apply, the allocator must not
+     * start another pass because of it: the next pass would find the model and the routing table disagree about where the shards are.
+     */
+    public void testThrottledRebalanceAfterAnAppliedMoveEndsThePasses() {
+        final var indices = new ArrayList<String>();
+        indices.add("drain-me");
+        for (int i = between(6, 12); i > 0; i--) {
+            indices.add(randomIdentifier("other-"));
+        }
+        final var clusterState = generateClusterStateForSingleShardIndices(indices, "source", "target", "other-target");
+        final var rebalanceDecisions = new AtomicInteger();
+        final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
+            @Override
+            public Decision canRemain(IndexMetadata indexMetadata, ShardRouting shard, RoutingNode node, RoutingAllocation allocation) {
+                // one shard has to leave the source node, which is the only move the simulation applies
+                return shard.getIndexName().equals("drain-me") && node.nodeId().equals("source") ? Decision.NO : Decision.YES;
+            }
+
+            @Override
+            public Decision canRebalance(ShardRouting shard, RoutingAllocation allocation) {
+                // far more decisions than a pass makes, so that passes that never end are noticed
+                assertThat(rebalanceDecisions.incrementAndGet(), lessThan(10_000));
+                return Decision.THROTTLE;
+            }
+        }).build().mutableCloneForSimulation();
+        final var movesApplied = new AtomicInteger();
+        allocation.setSimulatedShardStarter(startingShardsInline(allocation, movesApplied));
+
+        new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER).allocate(allocation);
+
+        assertThat(movesApplied.get(), equalTo(1));
+        assertThat(allocation.routingNodes().getRelocatingShardCount(), equalTo(0));
+        // the throttled rebalances moved nothing
+        assertThat(allocation.routingNodes().node("source").numberOfOwningShards(), equalTo(indices.size() - 1));
+        assertThat(rebalanceDecisions.get(), greaterThan(0));
+    }
+
+    /**
+     * A rebalance that is throttled as the first change of a call only changes the weight model, so the allocator ends there: nothing was
+     * applied for another pass to build on.
+     */
+    public void testThrottledRebalanceAsTheFirstChangeEndsThePasses() {
+        final var indices = new ArrayList<String>();
+        for (int i = between(6, 12); i > 0; i--) {
+            indices.add(randomIdentifier("other-"));
+        }
+        final var clusterState = generateClusterStateForSingleShardIndices(indices, "source", "target", "other-target");
+        final var rebalanceDecisions = new AtomicInteger();
+        final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
+            @Override
+            public Decision canRebalance(ShardRouting shard, RoutingAllocation allocation) {
+                // far more decisions than a pass makes, so that passes that never end are noticed
+                assertThat(rebalanceDecisions.incrementAndGet(), lessThan(10_000));
+                return Decision.THROTTLE;
+            }
+        }).build().mutableCloneForSimulation();
+        final var movesApplied = new AtomicInteger();
+        allocation.setSimulatedShardStarter(startingShardsInline(allocation, movesApplied));
+
+        new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER).allocate(allocation);
+
+        assertThat(movesApplied.get(), equalTo(0));
+        assertThat(allocation.routingNodes().getRelocatingShardCount(), equalTo(0));
+        assertThat(allocation.routingNodes().node("source").numberOfOwningShards(), equalTo(indices.size()));
+        assertThat(rebalanceDecisions.get(), greaterThan(0));
+    }
+
+    private static SimulatedShardStarter startingShardsInline(RoutingAllocation allocation, AtomicInteger movesApplied) {
+        return new SimulatedShardStarter() {
+            @Override
+            public boolean startsShardsInline() {
+                return true;
+            }
+
+            @Override
+            public ShardRouting shardMoved(ShardRouting initializingShard) {
+                movesApplied.incrementAndGet();
+                return allocation.routingNodes().startShard(initializingShard, allocation.changes(), 0L);
+            }
+
+            @Override
+            public boolean shouldContinue() {
+                return true;
+            }
+        };
     }
 
     private ClusterState generateClusterStateForSingleShardIndices(

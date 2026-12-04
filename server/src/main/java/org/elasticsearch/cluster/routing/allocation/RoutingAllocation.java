@@ -410,6 +410,19 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
 
     public abstract void setSimulatedClusterInfo(ClusterInfo clusterInfo);
 
+    /**
+     * Sets how the allocator is told of the shards it assigns and relocates, and asked whether to stop making changes.
+     */
+    public abstract void setSimulatedShardStarter(SimulatedShardStarter simulatedShardStarter);
+
+    /**
+     * @return how the allocator is told of the shards it assigns and relocates, and asked whether to stop making changes. By default it is
+     *         never stopped and the shards it initializes are left in flight.
+     */
+    public SimulatedShardStarter simulatedShardStarter() {
+        return SimulatedShardStarter.NEVER_STOPS;
+    }
+
     public RoutingAllocation immutableClone() {
         GlobalRoutingTable routingTable = clusterState.globalRoutingTable();
         return new ImmutableRoutingAllocation(

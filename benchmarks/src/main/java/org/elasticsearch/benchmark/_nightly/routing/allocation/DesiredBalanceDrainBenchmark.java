@@ -157,6 +157,7 @@ public class DesiredBalanceDrainBenchmark {
             // required by the StatelessPlugin constructor, never used: the benchmark only computes a desired balance
             .put("stateless.object_store.bucket", "benchmark")
             .put("cluster.routing.allocation.desired_balance.enable_balancer_round_summaries", true)
+            .put("cluster.routing.allocation.desired_balance.start_shards_inline", true)
             .put("cluster.routing.allocation.node_concurrent_recoveries", 64)
             .put("cluster.routing.allocation.node_initial_primaries_recoveries", 64)
             .put("cluster.routing.allocation.min_heap_required_for_concurrent_primary_recoveries", "0b")

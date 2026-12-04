@@ -218,7 +218,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     ) {
         this.leastAvailableSpaceUsage = Map.copyOf(leastAvailableSpaceUsage);
         this.mostAvailableSpaceUsage = Map.copyOf(mostAvailableSpaceUsage);
-        this.shardSizes = Map.copyOf(shardSizes);
+        // A simulation hands out snapshots that share their entries, which copying would undo
+        this.shardSizes = shardSizes instanceof LayeredSizeMap ? shardSizes : Map.copyOf(shardSizes);
         this.shardDataSetSizes = Map.copyOf(shardDataSetSizes);
         this.dataPath = Map.copyOf(dataPath);
         this.reservedSpace = Map.copyOf(reservedSpace);

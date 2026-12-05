@@ -165,9 +165,14 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
                 LogicalPlan sampled = emitLimitRatioFilter(context, childResult);
                 return childResult.with(sampled, childResult.schema(), childResult.value());
             }
-            // A constant vector is one series at every step, which a k of at least one keeps.
-            Expression kept = new GreaterThanOrEqual(source(), rankLimit(), new Literal(source(), 1, DataType.INTEGER));
-            return childResult.with(new Filter(source(), childResult.plan(), kept), childResult.schema(), childResult.value());
+            // A constant vector is one series at every step, which a k of at least one keeps, however large: compared as the
+            // folded double, since an integer cast of a k beyond the int range is null. Validated at analysis
+            // (ResolvePromqlFunctions): a foldable numeric literal; a NaN k keeps nothing, as over any other vector.
+            double k = ((Number) parameters().getFirst().fold(FoldContext.small())).doubleValue();
+            if (k >= 1) {
+                return childResult;
+            }
+            return childResult.with(new Filter(source(), childResult.plan(), Literal.FALSE), childResult.schema(), childResult.value());
         }
 
         if (grouping() == WITHOUT) {

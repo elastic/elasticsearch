@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
@@ -83,7 +84,9 @@ import java.util.Map;
  * Only labels named by literals are followed: a label named by anything else may be any label, as LLVM folds only constant
  * indices. A written literal is its value unless it is empty, which removes the label, or holds several values, which may hold
  * an empty one. A written attribute is its value: the translation writes a label column, which holds a label's values as the
- * translation reads them from a dimension field, or a computed label, whose empty value it turns into null.
+ * translation reads them from a dimension field, or a computed label, whose empty value it turns into null. A written
+ * {@link Coalesce} of such values, as {@code group_left} copies a label of the one side or else the metric's name, is that
+ * {@link Coalesce} of their values.
  */
 public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, LogicalPlan> {
 
@@ -138,7 +141,8 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
             for (Expression expression : node.expressions()) {
                 expression.forEachDown(TimeSeriesMetadataPath.class, read -> {
                     String label = name(read.keys().getFirst());
-                    if (label == null) {
+                    if (label == null || values.containsKey(read)) {
+                        // a read inside a written value may have been followed with the read of the written label
                         return;
                     }
                     crossed = new ArrayList<>();
@@ -180,11 +184,10 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
                         }
                         return literal.value() instanceof BytesRef ? literal : null;
                     }
-                    // a column, or the text of a column that isn't a string, which is never empty, is what the write keeps
-                    Expression column = value instanceof ToString text && isNeverEmptyText(text.field().dataType()) ? text.field() : value;
-                    if (column instanceof Attribute attribute
-                        && scope.children().size() == 1
-                        && scope.children().getFirst().outputSet().contains(attribute)) {
+                    if (value instanceof Coalesce coalesce) {
+                        return coalesced(coalesce, scope);
+                    }
+                    if (isColumn(value, scope)) {
                         origin = scope.children().getFirst();
                         return value;
                     }
@@ -219,6 +222,66 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
                     return null;
                 }
             }
+        }
+
+        /**
+         * Whether a write of {@code value}, an expression of {@code scope}, keeps it whole: a column of the input, or the text
+         * of a column that isn't a string, which is never empty.
+         */
+        private static boolean isColumn(Expression value, LogicalPlan scope) {
+            Expression column = value instanceof ToString text && isNeverEmptyText(text.field().dataType()) ? text.field() : value;
+            return column instanceof Attribute attribute
+                && scope.children().size() == 1
+                && scope.children().getFirst().outputSet().contains(attribute);
+        }
+
+        /**
+         * The value a write of {@code coalesce}, an expression of {@code scope}, keeps: the first of its values that isn't
+         * null, as {@code group_left} copies a label of the one side or else the metric's name. Each value is a column the
+         * write keeps whole, a literal that isn't empty, or a read of a label, followed to its value here. Null when any is
+         * something else.
+         */
+        private Expression coalesced(Coalesce coalesce, LogicalPlan scope) {
+            List<Expression> kept = new ArrayList<>();
+            for (Expression child : coalesce.children()) {
+                Expression value = switch (child) {
+                    case TimeSeriesMetadataPath read -> nested(read, scope);
+                    case Literal literal when literal.value() == null || (literal.value() instanceof BytesRef bytes && bytes.length > 0) ->
+                        literal;
+                    default -> isColumn(child, scope) ? child : null;
+                };
+                if (value == null) {
+                    return null;
+                }
+                kept.add(value);
+            }
+            origin = scope.children().getFirst();
+            return new Coalesce(coalesce.source(), kept.getFirst(), kept.subList(1, kept.size()));
+        }
+
+        /**
+         * The value of {@code read}, a read inside a value written in {@code scope}, recorded as the value of that read: a
+         * literal, or a temporary name carried up to the input of {@code scope}. Null when it has none. It is followed as any
+         * read, apart from the read of the written label being followed.
+         */
+        private Expression nested(TimeSeriesMetadataPath read, LogicalPlan scope) {
+            String label = name(read.keys().getFirst());
+            if (label != null && values.containsKey(read) == false && scope.children().size() == 1) {
+                List<LogicalPlan> above = crossed;
+                TimeSeriesAggregate keyed = aggregate;
+                LogicalPlan from = origin;
+                crossed = new ArrayList<>();
+                aggregate = null;
+                origin = null;
+                Expression value = valueOf(read.children().getFirst(), label, scope);
+                if (value != null) {
+                    commit(read, value);
+                }
+                crossed = above;
+                aggregate = keyed;
+                origin = from;
+            }
+            return values.get(read);
         }
 
         /** The value of label {@code label} of container {@code attribute}, which {@code node} outputs. */

@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
@@ -192,6 +193,52 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
 
         assertThat(reads(plan), empty());
         assertEquals(pod, valueOf(plan, "copy"));
+    }
+
+    /**
+     * A label written as the first of several values that isn't null, as {@code group_left} copies the one side's metric
+     * name or else the selector's, reads as that first value, in one run: the read inside the write is replaced too, by the
+     * one side's field carried over the join. A value the rule cannot follow, a read of a {@code long} dimension, leaves both.
+     */
+    public void testReadOfALabelWrittenAsACoalesce() {
+        boolean keyword = randomBoolean();
+        Alias manyLabels = labels();
+        Eval many = new Eval(SOURCE, timeSeriesAggregate(manyLabels), List.of(new Alias(SOURCE, "$many", manyLabels.toAttribute())));
+        Alias oneLabels = labels();
+        Alias oneContainer = new Alias(SOURCE, "$one", oneLabels.toAttribute());
+        Eval one = new Eval(SOURCE, timeSeriesAggregate(oneLabels), List.of(oneContainer));
+        Attribute manyValue = many.output().getFirst();
+        Attribute oneValue = one.output().getFirst();
+        HashJoin join = new HashJoin(
+            SOURCE,
+            many,
+            one,
+            List.of(manyValue),
+            List.of(oneValue),
+            List.of(oneValue, oneContainer.toAttribute()),
+            randomFrom(HashJoin.Kind.values())
+        );
+        Expression copy = new Coalesce(
+            SOURCE,
+            path(oneContainer.toAttribute(), keyword ? "pod" : "shard"),
+            List.of(Literal.keyword(SOURCE, "network.eth0.rx"))
+        );
+        Alias written = new Alias(
+            SOURCE,
+            "written",
+            new TimeSeriesMetadataSet(SOURCE, many.output().getLast(), Literal.keyword(SOURCE, "copy"), copy, List.of("copy"), ROOTS)
+        );
+        Eval writes = new Eval(SOURCE, join, List.of(written));
+        LogicalPlan plan = scalarize(new Eval(SOURCE, writes, List.of(read("copy", written.toAttribute(), "copy"))));
+
+        if (keyword == false) {
+            assertThat(reads(plan), hasSize(2));
+            return;
+        }
+        assertThat(reads(plan), empty());
+        Coalesce value = as(valueOf(plan, "copy"), Coalesce.class);
+        assertEquals(pod, definitionOrSelf(plan, as(value.children().getFirst(), Attribute.class)));
+        assertEquals(Literal.keyword(SOURCE, "network.eth0.rx"), value.children().get(1));
     }
 
     /**

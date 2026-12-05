@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168904
+summary: Reject a PromQL label named `_timeseries`, written or read, with a 400 instead of a 500 or a wrong result
+type: bug

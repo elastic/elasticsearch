@@ -110,6 +110,7 @@ public class EsField implements Writeable {
         Map.entry("MultiTypeEsField", MultiTypeEsField::new),
         Map.entry("CompactMultiTypeEsField", CompactMultiTypeEsField::new),
         Map.entry("PotentiallyUnmappedKeywordEsField", PotentiallyUnmappedKeywordEsField::readField),
+        Map.entry("SemanticChunksEsField", SemanticChunksEsField::readField),
         Map.entry("TextEsField", TextEsField::new),
         Map.entry("UnsupportedEsField", UnsupportedEsField::new)
     );

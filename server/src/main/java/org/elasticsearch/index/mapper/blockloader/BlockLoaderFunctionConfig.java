@@ -14,6 +14,7 @@ import org.elasticsearch.common.geo.GeoBoundingBox;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.lucene.spatial.GeometryDocValueFormat;
 
 import java.io.IOException;
@@ -202,6 +203,51 @@ public interface BlockLoaderFunctionConfig {
         }
     }
 
+    /**
+     * Configuration for loading the best-matching chunks of a {@code semantic_text} field (the chunk mode of {@code TOP_SNIPPETS}).
+     * It lives in the server module so that both ES|QL and the inference plugin can use it. The {@code queryBuilder} is
+     * {@code null} until the query has been resolved, and the {@code clusterAlias} is {@code null} until the data node
+     * sets it.
+     * <p>
+     * The builder is compared by identity. A rewritten builder can be {@code equals} to the one it replaces, and plan
+     * transforms keep the old node when the new one is equal, so value equality could keep the rewrite from taking effect.
+     */
+    record SemanticChunks(
+        String fieldName,
+        int numChunks,
+        boolean scoreOrder,
+        int numWords,
+        String queryText,
+        @Nullable QueryBuilder queryBuilder,
+        @Nullable String clusterAlias
+    ) implements BlockLoaderFunctionConfig {
+        @Override
+        public Function function() {
+            return Function.SEMANTIC_CHUNKS;
+        }
+
+        public SemanticChunks withClusterAlias(String newClusterAlias) {
+            return new SemanticChunks(fieldName, numChunks, scoreOrder, numWords, queryText, queryBuilder, newClusterAlias);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(fieldName, numChunks, scoreOrder, numWords, queryText, System.identityHashCode(queryBuilder), clusterAlias);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return o instanceof SemanticChunks other
+                && fieldName.equals(other.fieldName)
+                && numChunks == other.numChunks
+                && scoreOrder == other.scoreOrder
+                && numWords == other.numWords
+                && queryText.equals(other.queryText)
+                && queryBuilder == other.queryBuilder
+                && Objects.equals(clusterAlias, other.clusterAlias);
+        }
+    }
+
     enum Function {
         AMD_COUNT,
         AMD_DEFAULT,
@@ -225,6 +271,7 @@ public interface BlockLoaderFunctionConfig {
         V_L1NORM,
         V_L2NORM,
         TIME_SERIES_METADATA,
-        EXTRACT_FLATTENED_SUBFIELD
+        EXTRACT_FLATTENED_SUBFIELD,
+        SEMANTIC_CHUNKS
     }
 }

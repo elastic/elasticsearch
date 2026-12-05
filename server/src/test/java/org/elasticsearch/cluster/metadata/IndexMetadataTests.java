@@ -799,6 +799,81 @@ public class IndexMetadataTests extends ESTestCase {
         );
     }
 
+    public void testGetMatchingInferenceFieldsThroughAliases() throws IOException {
+        InferenceFieldMetadata body = randomInferenceFieldMetadata("article.body");
+        InferenceFieldMetadata other = randomInferenceFieldMetadata("other");
+        IndexMetadata metadata = IndexMetadata.builder("aliases")
+            .settings(indexSettings(IndexVersion.current(), 1, 0).putList(DEFAULT_FIELD_SETTING.getKey(), "article.short^2"))
+            .putInferenceFields(Map.of(body.getName(), body, other.getName(), other))
+            .putMapping("""
+                {"_doc":{"runtime":{
+                  "shadowed":{"type":"keyword"},
+                  "computed":{"type":"composite","script":"emit('short', 'value')","fields":{"short":{"type":"keyword"}}}
+                },"properties":{
+                  "article":{"properties":{
+                    "body":{"type":"semantic_text"},
+                    "short":{"type":"alias","path":"article.body"},
+                    "another":{"type":"alias","path":"article.body"}
+                  }},
+                  "dotted.alias":{"type":"alias","path":"other"},
+                  "shadowed":{"type":"alias","path":"article.body"},
+                  "computed.short":{"type":"alias","path":"article.body"},
+                  "ordinary":{"type":"keyword"},
+                  "ordinary_alias":{"type":"alias","path":"ordinary"}
+                }}}
+                """)
+            .build();
+
+        long indexBytes = metadata.ramBytesUsed();
+        long mappingBytes = metadata.mapping().ramBytesUsed();
+        assertEquals(Map.of(body, 1f), metadata.getMatchingInferenceFields(Map.of("article.body", 1f), false, false));
+        assertEquals(mappingBytes, metadata.mapping().ramBytesUsed());
+        assertEquals(Map.of(body, 2f), metadata.getMatchingInferenceFields(Map.of("article.short", 2f), false, false));
+        long aliasBytes = metadata.mapping().ramBytesUsed() - mappingBytes;
+        assertTrue(aliasBytes > 0);
+        assertEquals(indexBytes + aliasBytes, metadata.ramBytesUsed());
+        assertEquals(Map.of(other, 3f), metadata.getMatchingInferenceFields(Map.of("dotted.alias", 3f), false, false));
+        assertEquals(Map.of(), metadata.getMatchingInferenceFields(Map.of("ordinary_alias", 1f), false, false));
+        assertEquals(Map.of(), metadata.getMatchingInferenceFields(Map.of("shadowed", 1f, "computed.short", 1f), false, false));
+        assertEquals(Map.of(), metadata.getMatchingInferenceFields(Map.of("article.*", 2f), false, false));
+        assertEquals(Map.of(body, 2f), metadata.getMatchingInferenceFields(Map.of("article.*", 2f), true, false));
+        assertEquals(Map.of(body, 2f, other, 2f), metadata.getMatchingInferenceFields(Map.of("*", 2f), true, false));
+        assertEquals(Map.of(body, 6f), metadata.getMatchingInferenceFields(Map.of("article.*", 2f, "article.short", 3f), true, false));
+        assertEquals(Map.of(body, 2f), metadata.getMatchingInferenceFields(Map.of(), false, true));
+
+        MappingMetadata transported = copyWriteable(metadata.mapping(), new NamedWriteableRegistry(List.of()), MappingMetadata::new);
+        assertEquals(mappingBytes, transported.ramBytesUsed());
+        assertEquals(metadata.mapping().fieldAliases(), transported.fieldAliases());
+        assertEquals(metadata.mapping().ramBytesUsed(), transported.ramBytesUsed());
+        assertEquals(
+            Map.of(body, 2f),
+            IndexMetadata.builder(metadata)
+                .putMapping(transported)
+                .build()
+                .getMatchingInferenceFields(Map.of("article.short", 2f), false, false)
+        );
+    }
+
+    public void testExactInferenceNamesTakePrecedenceOverWildcards() {
+        InferenceFieldMetadata literal = randomInferenceFieldMetadata("literal*");
+        InferenceFieldMetadata other = randomInferenceFieldMetadata("alias_extra");
+        IndexMetadata metadata = IndexMetadata.builder("literal-names")
+            .settings(indexSettings(IndexVersion.current(), 1, 0))
+            .putInferenceFields(Map.of(literal.getName(), literal, other.getName(), other))
+            .putMapping("""
+                {"_doc":{"properties":{
+                  "literal*":{"type":"semantic_text"},
+                  "literal_alias":{"type":"alias","path":"alias_extra"},
+                  "alias_extra":{"type":"semantic_text"},
+                  "alias*":{"type":"alias","path":"literal*"}
+                }}}
+                """)
+            .build();
+
+        assertEquals(Map.of(literal, 2f), metadata.getMatchingInferenceFields(Map.of("literal*", 2f), true, false));
+        assertEquals(Map.of(literal, 3f), metadata.getMatchingInferenceFields(Map.of("alias*", 3f), true, false));
+    }
+
     public void testReshardingBWCSerialization() throws IOException {
         final int numShards = randomIntBetween(1, 8);
         final var settings = indexSettings(IndexVersion.current(), numShards, 0);

@@ -180,7 +180,7 @@ public class InterceptedInferenceSparseVectorQueryBuilder extends InterceptedInf
         int inferenceFieldsQueried = 0;
         Collection<IndexMetadata> indexMetadataCollection = resolvedIndices.getConcreteLocalIndicesMetadata().values();
         for (IndexMetadata indexMetadata : indexMetadataCollection) {
-            InferenceFieldMetadata inferenceFieldMetadata = indexMetadata.getInferenceFields().get(getField());
+            InferenceFieldMetadata inferenceFieldMetadata = indexMetadata.getInferenceField(getField());
             if (inferenceFieldMetadata == null) {
                 explicitInferenceIdCheck();
             } else {
@@ -276,7 +276,7 @@ public class InterceptedInferenceSparseVectorQueryBuilder extends InterceptedInf
         }
 
         SparseVectorQueryBuilder innerSparseVectorQuery = new SparseVectorQueryBuilder(
-            SemanticTextField.getEmbeddingsFieldName(getField()),
+            SemanticTextField.getEmbeddingsFieldName(semanticTextFieldType.name()),
             queryVector,
             null,
             null,
@@ -284,9 +284,11 @@ public class InterceptedInferenceSparseVectorQueryBuilder extends InterceptedInf
             originalQuery.getTokenPruningConfig()
         );
 
-        return QueryBuilders.nestedQuery(SemanticTextField.getChunksFieldName(getField()), innerSparseVectorQuery, ScoreMode.Max)
-            .boost(originalQuery.boost())
-            .queryName(originalQuery.queryName());
+        return QueryBuilders.nestedQuery(
+            SemanticTextField.getChunksFieldName(semanticTextFieldType.name()),
+            innerSparseVectorQuery,
+            ScoreMode.Max
+        ).boost(originalQuery.boost()).queryName(originalQuery.queryName());
     }
 
     private QueryBuilder queryNonSemanticTextField() {

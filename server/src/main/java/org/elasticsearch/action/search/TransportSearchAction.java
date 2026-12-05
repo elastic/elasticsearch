@@ -579,6 +579,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         );
         rewriteContext.setParentTask(new TaskId(clusterService.localNode().getId(), task.getId()));
         rewriteContext.setCancellationCheck(task::ensureNotCancelled);
+        if (source != null) {
+            rewriteContext.setRequestRuntimeMappings(source.runtimeMappings());
+        }
 
         // Searches run during the rewrite, such as those of compound retrievers, record their phase failures on the rewrite context.
         final ActionListener<SearchResponse> listenerWithRewriteFailures = originalListener.delegateFailureAndWrap((l, response) -> {

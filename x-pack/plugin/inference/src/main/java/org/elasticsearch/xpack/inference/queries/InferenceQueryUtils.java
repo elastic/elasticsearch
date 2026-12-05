@@ -54,6 +54,7 @@ import org.elasticsearch.xpack.inference.mapper.SemanticTextFieldMapper;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -127,7 +128,24 @@ public final class InferenceQueryUtils {
         boolean resolveWildcards,
         boolean useDefaultFields,
         boolean alwaysSkipRemotes
-    ) {}
+    ) {
+        private InferenceInfoRequest withoutRuntimeFields(Set<String> runtimeFields) {
+            if (runtimeFields.isEmpty() || resolveWildcards || Collections.disjoint(fields.keySet(), runtimeFields)) {
+                return this;
+            }
+            Map<String, Float> mappedFields = new HashMap<>(fields);
+            mappedFields.keySet().removeAll(runtimeFields);
+            // These were explicit fields. Removing the last one must not cause default-field expansion on another cluster.
+            return new InferenceInfoRequest(
+                mappedFields,
+                mappedFields.isEmpty() ? null : input,
+                inferenceResultsMap,
+                false,
+                false,
+                alwaysSkipRemotes
+            );
+        }
+    }
 
     private InferenceQueryUtils() {}
 
@@ -172,6 +190,7 @@ public final class InferenceQueryUtils {
         if (resolvedIndices == null) {
             throw new IllegalArgumentException("queryRewriteContext must provide resolved indices");
         }
+        inferenceInfoRequest = inferenceInfoRequest.withoutRuntimeFields(queryRewriteContext.requestRuntimeFields());
 
         SetOnce<InferenceInfo> localInferenceInfoSupplier = new SetOnce<>();
         SetOnce<Map<String, Tuple<GetInferenceFieldsInternalAction.Response, TransportVersion>>> remoteInferenceInfoSupplier =
@@ -585,10 +604,13 @@ public final class InferenceQueryUtils {
         }
 
         if (inferenceIds.isEmpty() == false) {
-            queryRewriteContext.registerUniqueAsyncAction(
-                new LocalInferenceAsyncAction(input, inferenceIds, queryRewriteContext.getLocalClusterAlias()),
-                inferenceResultsMapListener::onResponse
-            );
+            var grouped = createLocalInferenceGroupedActionListener(inferenceResultsMapListener, inferenceIds.size());
+            for (String inferenceId : inferenceIds) {
+                queryRewriteContext.registerUniqueAsyncAction(
+                    new LocalInferenceAsyncAction(input, inferenceId, queryRewriteContext.getLocalClusterAlias()),
+                    grouped::onResponse
+                );
+            }
         } else {
             // Inference results map already contains all necessary inference results
             inferenceResultsMapListener.onResponse(inferenceResultsMap != null ? inferenceResultsMap : Map.of());
@@ -723,72 +745,58 @@ public final class InferenceQueryUtils {
     }
 
     private static final class LocalInferenceAsyncAction extends QueryRewriteAsyncAction<
-        Map<FullyQualifiedInferenceId, InferenceResults>,
+        Tuple<FullyQualifiedInferenceId, InferenceResults>,
         LocalInferenceAsyncAction> {
 
         private final InferenceStringGroup input;
-        private final List<String> inferenceIds;
+        private final String inferenceId;
         private final String clusterAlias;
 
-        private LocalInferenceAsyncAction(InferenceStringGroup input, List<String> inferenceIds, String clusterAlias) {
+        private LocalInferenceAsyncAction(InferenceStringGroup input, String inferenceId, String clusterAlias) {
             this.input = input;
-            this.inferenceIds = inferenceIds;
+            this.inferenceId = inferenceId;
             this.clusterAlias = clusterAlias;
         }
 
         @Override
-        protected void execute(Client client, ActionListener<Map<FullyQualifiedInferenceId, InferenceResults>> listener) {
-            GroupedActionListener<Tuple<String, ModelConfigurations>> getModelGrouped = new GroupedActionListener<>(
-                inferenceIds.size(),
-                listener.delegateFailureAndWrap((l, modelResponses) -> {
-                    GroupedActionListener<Tuple<FullyQualifiedInferenceId, InferenceResults>> inferenceGrouped =
-                        createLocalInferenceGroupedActionListener(l, modelResponses.size());
-                    for (Tuple<String, ModelConfigurations> idAndModel : modelResponses) {
-                        executeInferenceRequest(idAndModel.v1(), idAndModel.v2(), client, inferenceGrouped);
+        protected void execute(Client client, ActionListener<Tuple<FullyQualifiedInferenceId, InferenceResults>> listener) {
+            executeAsyncWithOrigin(
+                client,
+                ML_ORIGIN,
+                GetInferenceModelAction.INSTANCE,
+                new GetInferenceModelAction.Request(inferenceId, TaskType.ANY),
+                listener.delegateFailureAndWrap((l, response) -> {
+                    var endpoints = response.getEndpoints();
+                    if (endpoints.size() != 1) {
+                        throw new IllegalStateException(
+                            endpoints.size() + " inference endpoints found for inference ID [" + inferenceId + "]"
+                        );
                     }
+                    executeInferenceRequest(endpoints.getFirst(), client, l);
                 })
             );
-
-            for (String inferenceId : inferenceIds) {
-                executeAsyncWithOrigin(
-                    client,
-                    ML_ORIGIN,
-                    GetInferenceModelAction.INSTANCE,
-                    new GetInferenceModelAction.Request(inferenceId, TaskType.ANY),
-                    getModelGrouped.delegateFailureAndWrap((l, response) -> {
-                        var endpoints = response.getEndpoints();
-                        if (endpoints.size() > 1) {
-                            throw new IllegalStateException(
-                                endpoints.size() + " inference endpoints found for inference ID [" + inferenceId + "]"
-                            );
-                        }
-                        l.onResponse(Tuple.tuple(inferenceId, endpoints.getFirst()));
-                    })
-                );
-            }
         }
 
         @Override
         public int doHashCode() {
-            return Objects.hash(input, inferenceIds, clusterAlias);
+            return Objects.hash(input, inferenceId, clusterAlias);
         }
 
         @Override
         public boolean doEquals(LocalInferenceAsyncAction other) {
             return Objects.equals(input, other.input)
-                && Objects.equals(inferenceIds, other.inferenceIds)
+                && Objects.equals(inferenceId, other.inferenceId)
                 && Objects.equals(clusterAlias, other.clusterAlias);
         }
 
         private void executeInferenceRequest(
-            String inferenceId,
             ModelConfigurations endpoint,
             Client client,
-            GroupedActionListener<Tuple<FullyQualifiedInferenceId, InferenceResults>> gal
+            ActionListener<Tuple<FullyQualifiedInferenceId, InferenceResults>> listener
         ) {
             FullyQualifiedInferenceId fullyQualifiedInferenceId = new FullyQualifiedInferenceId(clusterAlias, inferenceId);
 
-            ActionListener<InferenceAction.Response> responseListener = gal.delegateFailureAndWrap((l, response) -> {
+            ActionListener<InferenceAction.Response> responseListener = listener.delegateFailureAndWrap((l, response) -> {
                 InferenceResults inferenceResults = validateAndConvertInferenceResults(
                     response.getResults(),
                     endpoint.getServiceSettings().similarity(),

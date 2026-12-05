@@ -29,13 +29,15 @@ public class MappingMetadataRamBytesUsedTests extends AbstractAccountableFieldsT
 
     @Override
     protected Set<String> fieldsAccountedForInRamBytesUsed() {
-        return Set.of("type", "source");
+        return Set.of("type", "source", "fieldAliases");
     }
 
     @Override
     protected Accountable createRandomTestInstance() {
         try {
-            return new MappingMetadata(CompressedXContent.fromJSON(randomMappingJson(randomIntBetween(1, 16))));
+            var mapping = new MappingMetadata(CompressedXContent.fromJSON(randomMappingJson(randomIntBetween(1, 16))));
+            mapping.fieldAliases();
+            return mapping;
         } catch (IOException e) {
             throw new AssertionError(e);
         }
@@ -72,7 +74,12 @@ public class MappingMetadataRamBytesUsedTests extends AbstractAccountableFieldsT
             if (i > 0) {
                 json.append(',');
             }
-            json.append("\"field").append(i).append("\": { \"type\": \"keyword\" }");
+            json.append("\"field").append(i).append("\": ");
+            if (i > 0 && randomBoolean()) {
+                json.append("{ \"type\": \"alias\", \"path\": \"field0\" }");
+            } else {
+                json.append("{ \"type\": \"keyword\" }");
+            }
         }
         json.append("} } }");
         return json.toString();

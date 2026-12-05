@@ -1,0 +1,162 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.plan.logical;
+
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+
+import java.util.List;
+import java.util.function.Consumer;
+
+/**
+ * Follows rows back to the document they came from, for commands that read data stored with the document
+ * ({@code HIGHLIGHT}, {@code TOP_SEMANTIC_CHUNKS}). It is a pure function over a logical plan, so both commands decide
+ * the same way where lineage breaks.
+ * <p>
+ * {@link #walk} and {@link #replacedColumns} are the walk {@code HighlightSupport} uses to borrow an upstream
+ * {@code WHERE}. {@link #trace} walks the other way, from a column to the index field it holds, and follows attribute
+ * ids rather than names so that a reused name cannot send it to the wrong column.
+ */
+public final class DocLineage {
+
+    private DocLineage() {}
+
+    /**
+     * Visits each {@link DocPreserving} node from {@code start} down through {@link DocPreserving#preservingInput()}.
+     *
+     * @return the first node that is not {@link DocPreserving}: the {@link EsRelation} when lineage is intact, otherwise
+     *         the command that merges or multiplies rows
+     */
+    public static LogicalPlan walk(LogicalPlan start, Consumer<LogicalPlan> visitor) {
+        LogicalPlan current = start;
+        while (current instanceof DocPreserving docPreserving) {
+            visitor.accept(current);
+            current = docPreserving.preservingInput();
+        }
+        return current;
+    }
+
+    /** Maps a {@code RENAME} or {@code MV_EXPAND} column to the attribute that now holds its data. */
+    public static void replacedColumns(LogicalPlan node, AttributeMap.Builder<Attribute> into) {
+        if (node instanceof Project project) {
+            AttributeSet output = AttributeSet.of(project.output());
+            for (NamedExpression projection : project.projections()) {
+                if (projection instanceof Alias alias && alias.child() instanceof Attribute source && output.contains(source) == false) {
+                    into.put(source, alias.toAttribute());
+                }
+            }
+        } else if (node instanceof MvExpand mvExpand) {
+            into.put(mvExpand.target().toAttribute(), mvExpand.expanded());
+        }
+    }
+
+    /** Why a trace stopped. */
+    public enum Kind {
+        /** The column is a plain, mapped field of an {@link EsRelation}. */
+        FIELD,
+        /** The column is the output of an expression or command, so it has no stored values of its own. */
+        COMPUTED,
+        /** The column is the output of an {@code MV_EXPAND}, which splits one document's values over several rows. */
+        MV_EXPANDED,
+        /** The rows no longer map to one document each, or the column is not in the relation. */
+        BROKEN
+    }
+
+    /**
+     * Where a column comes from.
+     *
+     * @param kind      why the trace stopped
+     * @param field     the index field, for {@link Kind#FIELD} only
+     * @param relation  the relation that outputs {@code field}, for {@link Kind#FIELD} only
+     * @param stoppedAt the node that ended the trace, for every kind but {@link Kind#FIELD}. It is {@code null} when the
+     *                  column is a computed alias of the call's own {@code Eval}, which is not part of the traced plan.
+     */
+    public record Result(Kind kind, @Nullable FieldAttribute field, @Nullable EsRelation relation, @Nullable LogicalPlan stoppedAt) {}
+
+    /**
+     * Follows {@code column} down from {@code input} to the field it holds, by attribute id.
+     *
+     * @param column          the column the call reads
+     * @param input           the plan the call reads from
+     * @param sameEvalAliases aliases defined before the call in the call's own {@code Eval} (empty otherwise), which are
+     *                        not in {@code input}: {@code EVAL b = body, c = FUNC(b)}
+     */
+    public static Result trace(Attribute column, LogicalPlan input, List<Alias> sameEvalAliases) {
+        Attribute traced = column;
+        Alias alias;
+        while ((alias = aliasFor(sameEvalAliases, traced)) != null) {
+            if (alias.child() instanceof Attribute source) {
+                traced = source;
+            } else {
+                return new Result(Kind.COMPUTED, null, null, null);
+            }
+        }
+
+        LogicalPlan node = input;
+        while (true) {
+            if (node instanceof EsRelation relation) {
+                return atRelation(traced, relation);
+            }
+            if (node instanceof Project || node instanceof Eval) {
+                List<? extends NamedExpression> defined = node instanceof Project project ? project.projections() : ((Eval) node).fields();
+                // An Eval alias can read an earlier alias of the same Eval, so resolve the chain before moving down.
+                while ((alias = aliasFor(defined, traced)) != null) {
+                    if (alias.child() instanceof Attribute source) {
+                        traced = source;
+                    } else {
+                        return new Result(Kind.COMPUTED, null, null, node);
+                    }
+                }
+                node = ((UnaryPlan) node).child();
+            } else if (node instanceof MvExpand mvExpand && mvExpand.expanded().id().equals(traced.id())) {
+                return new Result(Kind.MV_EXPANDED, null, null, node);
+            } else if (node instanceof DocPreserving docPreserving) {
+                LogicalPlan next = docPreserving.preservingInput();
+                // A command that adds the column, such as an INLINE STATS aggregate or an ENRICH output, computes it.
+                if (outputs(next, traced) == false) {
+                    return new Result(Kind.COMPUTED, null, null, node);
+                }
+                node = next;
+            } else {
+                return new Result(Kind.BROKEN, null, null, node);
+            }
+        }
+    }
+
+    private static Result atRelation(Attribute traced, EsRelation relation) {
+        for (Attribute attribute : relation.output()) {
+            if (attribute.id().equals(traced.id())) {
+                // Synthetic columns, such as union-type conversions, and metadata are not stored fields of the document.
+                if (attribute instanceof FieldAttribute field && field.synthetic() == false) {
+                    return new Result(Kind.FIELD, field, relation, null);
+                }
+                return new Result(Kind.COMPUTED, null, null, relation);
+            }
+        }
+        return new Result(Kind.BROKEN, null, null, relation);
+    }
+
+    private static boolean outputs(LogicalPlan plan, Attribute traced) {
+        return plan.output().stream().anyMatch(attribute -> attribute.id().equals(traced.id()));
+    }
+
+    @Nullable
+    private static Alias aliasFor(List<? extends NamedExpression> expressions, Attribute traced) {
+        for (NamedExpression expression : expressions) {
+            if (expression instanceof Alias alias && alias.id().equals(traced.id())) {
+                return alias;
+            }
+        }
+        return null;
+    }
+}

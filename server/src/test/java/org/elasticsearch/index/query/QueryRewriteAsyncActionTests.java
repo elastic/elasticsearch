@@ -11,9 +11,14 @@ package org.elasticsearch.index.query;
 
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ResolvedIndices;
+import org.elasticsearch.action.search.SearchPhaseFailure;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.client.internal.RemoteClusterClient;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.client.NoOpNodeClient;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -24,6 +29,7 @@ import org.junit.BeforeClass;
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -84,6 +90,68 @@ public class QueryRewriteAsyncActionTests extends ESTestCase {
     public void testRewriteWithActionFailure() throws IOException, InterruptedException {
         TestRewritable testRewritable = new TestRewritable(false, true);
         checkRewriteFailure(testRewritable, ACTION_ERROR);
+    }
+
+    public void testScopedContextsShareWorkAndTaskButKeepInferenceStateSeparate() {
+        QueryRewriteContext owner = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), System::currentTimeMillis);
+        ResolvedIndices indices = new ResolvedIndices(Map.of(), null, Map.of());
+        QueryRewriteContext first = owner.withResolvedIndices(indices);
+        QueryRewriteContext second = owner.withResolvedIndices(indices);
+        owner.setHasAnyLocalInferenceFields(true);
+        first.setHasAnyLocalInferenceFields(false);
+        assertNull(second.getHasAnyLocalInferenceFields());
+        assertFalse(first.getHasAnyLocalInferenceFields());
+        assertTrue(owner.getHasAnyLocalInferenceFields());
+        assertSame(indices, first.getResolvedIndices());
+
+        AtomicInteger cancellationChecks = new AtomicInteger();
+        owner.setCancellationCheck(cancellationChecks::incrementAndGet);
+        first.getCancellationCheck().run();
+        assertEquals(1, cancellationChecks.get());
+        TaskId parent = new TaskId("node", 42);
+        owner.setParentTask(parent);
+        AtomicInteger ordinaryActions = new AtomicInteger();
+        first.registerAsyncAction((client, listener) -> {
+            assertEquals(parent, ((ParentTaskAssigningClient) client).getParentTask());
+            ordinaryActions.incrementAndGet();
+            listener.onResponse(null);
+        });
+        AtomicInteger uniqueActions = new AtomicInteger();
+        AtomicInteger consumers = new AtomicInteger();
+        for (QueryRewriteContext context : List.of(owner, first, second)) {
+            context.registerUniqueAsyncAction(new TestQueryRewriteAsyncAction(1, uniqueActions, false), result -> {
+                assertEquals(1, result.intValue());
+                consumers.incrementAndGet();
+            });
+        }
+        PlainActionFuture<Void> completion = new PlainActionFuture<>();
+        owner.executeAsyncActions(completion);
+        assertNull(completion.actionGet());
+        assertEquals(1, ordinaryActions.get());
+        assertEquals(1, uniqueActions.get());
+        assertEquals(3, consumers.get());
+        assertFalse(owner.hasAsyncActions());
+        assertFalse(first.hasAsyncActions());
+
+        SearchPhaseFailure failure = new SearchPhaseFailure("query", new IllegalStateException("partial failure"));
+        first.addPhaseFailures(List.of(failure));
+        assertEquals(List.of(failure), owner.phaseFailures());
+        assertSame(owner.phaseFailures(), second.phaseFailures());
+    }
+
+    public void testScopedAsyncFailureCompletesOwner() {
+        QueryRewriteContext owner = new QueryRewriteContext(null, new NoOpNodeClient(threadPool), null);
+        QueryRewriteContext scope = owner.withResolvedIndices(new ResolvedIndices(Map.of(), null, Map.of()));
+        AtomicInteger actions = new AtomicInteger();
+        scope.registerUniqueAsyncAction(new TestQueryRewriteAsyncAction(1, actions, true), ignored -> fail("must fail"));
+        PlainActionFuture<Void> completion = new PlainActionFuture<>();
+
+        owner.executeAsyncActions(completion);
+
+        assertTrue(completion.isDone());
+        assertEquals(ACTION_ERROR, expectThrows(IllegalStateException.class, completion::actionGet).getMessage());
+        assertEquals(1, actions.get());
+        assertFalse(owner.hasAsyncActions());
     }
 
     private void checkRewriteFailure(TestRewritable testRewritable, String expectedError) throws IOException, InterruptedException {

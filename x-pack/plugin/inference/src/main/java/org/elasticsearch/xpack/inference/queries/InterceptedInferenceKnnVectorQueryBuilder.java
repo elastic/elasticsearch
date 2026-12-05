@@ -255,7 +255,7 @@ public class InterceptedInferenceKnnVectorQueryBuilder extends InterceptedInfere
         int inferenceFieldsQueried = 0;
         Collection<IndexMetadata> indexMetadataCollection = resolvedIndices.getConcreteLocalIndicesMetadata().values();
         for (IndexMetadata indexMetadata : indexMetadataCollection) {
-            InferenceFieldMetadata inferenceFieldMetadata = indexMetadata.getInferenceFields().get(getField());
+            InferenceFieldMetadata inferenceFieldMetadata = indexMetadata.getInferenceField(getField());
             if (inferenceFieldMetadata == null) {
                 nonInferenceFieldsQueried++;
             } else {
@@ -361,7 +361,7 @@ public class InterceptedInferenceKnnVectorQueryBuilder extends InterceptedInfere
         }
 
         KnnVectorQueryBuilder innerKnnQuery = new KnnVectorQueryBuilder(
-            SemanticTextField.getEmbeddingsFieldName(getField()),
+            SemanticTextField.getEmbeddingsFieldName(semanticFieldType.name()),
             queryVector,
             originalQuery.k(),
             originalQuery.numCands(),
@@ -373,7 +373,7 @@ public class InterceptedInferenceKnnVectorQueryBuilder extends InterceptedInfere
         // The filters are built in the chunks nested scope, the knn query evaluates each one at the level of the fields it reads
         innerKnnQuery.addFilterQueries(originalQuery.filterQueries());
 
-        return QueryBuilders.nestedQuery(SemanticTextField.getChunksFieldName(getField()), innerKnnQuery, ScoreMode.Max)
+        return QueryBuilders.nestedQuery(SemanticTextField.getChunksFieldName(semanticFieldType.name()), innerKnnQuery, ScoreMode.Max)
             .boost(originalQuery.boost())
             .queryName(originalQuery.queryName());
     }

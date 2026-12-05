@@ -363,3 +363,27 @@ PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(sum(avg_over
 result:double | step:datetime
 98.39583333333334 | 2024-05-10T00:20:00.000Z
 ;
+
+// A vector without labels has no buckets: like Prometheus, a histogram function gives no element and warns that the
+// bucket label is missing.
+instant_histogram_quantile_of_vector_has_no_buckets
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_histogram_quantile
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" result=(histogram_quantile(0.9, vector(1)));
+warningRegex:.*histogram_quantile: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;
+
+instant_histogram_fraction_of_vector_has_no_buckets
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_histogram_fraction_classic
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:03:00.000Z" result=(histogram_fraction(0, 0.2, abs(vector(1)) * 2));
+warningRegex:.*histogram_fraction: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;

@@ -53,6 +53,20 @@ public class PromqlHistogramFractionTests extends AbstractPromqlPlanOptimizerTes
         assertWarnings("histogram_fraction: input vector has no le label; no buckets to evaluate");
     }
 
+    /**
+     * A vector without labels, as {@code vector(1)} is, has no buckets even where the index maps an {@code le} field: like
+     * Prometheus, the function warns and gives no element.
+     */
+    public void testClassicHistogramFractionOverVectorWithoutLeReturnsWarning() {
+        for (String vector : List.of("vector(1)", "abs(vector(1))", "vector(time())", "vector(1) * 2", "vector(1) + vector(2)")) {
+            LogicalPlan plan = planClassic("PROMQL index=prom_hist step=1m result=(histogram_fraction(0, 1, " + vector + "))", true);
+            assertTrue(vector, plan.resolved());
+            assertThat(vector, collectFractions(plan), hasSize(0));
+            assertThat(vector, outputColumns(plan), equalTo(List.of("result", "step")));
+            assertWarnings("histogram_fraction: input vector has no le label; no buckets to evaluate");
+        }
+    }
+
     public void testNativeHistogramFractionKeepsScalarImplementation() {
         LogicalPlan translated = planNative("PROMQL index=exp_histo step=1m result=(histogram_fraction(0, 1, responseTime))");
         List<org.elasticsearch.xpack.esql.expression.function.scalar.histogram.HistogramFraction> fractions = new ArrayList<>();

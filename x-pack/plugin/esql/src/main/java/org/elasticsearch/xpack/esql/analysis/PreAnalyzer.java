@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.inference.Embedding;
 import org.elasticsearch.xpack.esql.expression.function.inference.InferenceFunction;
 import org.elasticsearch.xpack.esql.expression.function.inference.TextEmbedding;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.DatasetShadowRelation;
@@ -208,6 +209,8 @@ public class PreAnalyzer {
                 useAggregateMetricDoubleWhenNotSupported.set(true);
             }
         });
+        // Null where the type option does not exist, so release builds allocate and track nothing.
+        Holder<Boolean> callsTopSnippets = TopSnippets.TYPE_OPTION_ENABLED ? new Holder<>(false) : null;
         plan.forEachDown(p -> p.forEachExpression(UnresolvedFunction.class, fn -> {
             FunctionDefinition inferenceFunction = inferenceFunctionDefinition(fn.name());
             if (inferenceFunction != null) {
@@ -229,6 +232,9 @@ public class PreAnalyzer {
             if (fn.name().equalsIgnoreCase("to_aggregate_metric_double")) {
                 useAggregateMetricDoubleWhenNotSupported.set(true);
             }
+            if (callsTopSnippets != null && fn.name().equalsIgnoreCase("top_snippets")) {
+                callsTopSnippets.set(true);
+            }
         }));
 
         Holder<Boolean> hasTimeSeriesAggregation = new Holder<>(false);
@@ -240,8 +246,9 @@ public class PreAnalyzer {
         });
         // Only a HIGHLIGHT analyzing with the mapping analyzers reads which indices use which one; skip the cost otherwise.
         boolean needsAnalyzerGroups = plan.anyMatch(p -> p instanceof Highlight h && h.hasAnalyzerOption() == false);
-        // DESCRIBE reads the field semantics; column_metadata asks for them with withFieldSemantics(). Skip them otherwise.
-        boolean needsFieldSemantics = plan.anyMatch(Describe.class::isInstance);
+        // DESCRIBE reads the field semantics; column_metadata asks for them with withFieldSemantics(). TOP_SNIPPETS needs them to tell
+        // semantic_text from text, but only where its type option exists. Skip them otherwise.
+        boolean needsFieldSemantics = plan.anyMatch(Describe.class::isInstance) || (callsTopSnippets != null && callsTopSnippets.get());
 
         // mark plan as preAnalyzed (if it were marked, there would be no analysis)
         plan.forEachUp(LogicalPlan::setPreAnalyzed);

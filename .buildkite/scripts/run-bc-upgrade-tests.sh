@@ -22,28 +22,45 @@ echo "Selecting the most recent build from branch [$BUILDKITE_BRANCH]."
 # We collect snapshots, order by date, then collect BCs, order by date, and concat them; then we select the last.
 # So if we have one (or more) BC, we will always prefer to use that. Otherwise we will use the latest snapshot.
 MANIFEST_URL="$(curl -s https://elastic-release-api.s3.us-west-2.amazonaws.com/public/future-releases.json |
-jq ".releases[] |
-select(.branch == \"$BUILDKITE_BRANCH\") |
-select(.active_release == true) |
-((.snapshots | to_entries | sort_by(.value.completed_at)) +
-(.build_candidates | to_entries | sort_by(.value.completed_at))) |
-last | .value.manifest_url")"
+  jq -r --arg branch "$BUILDKITE_BRANCH" '
+    .releases[] |
+    select(.branch == $branch) |
+    select(.active_release == true) |
+    ((.snapshots | to_entries | sort_by(.value.completed_at)) +
+    (.build_candidates | to_entries | sort_by(.value.completed_at))) |
+    last | .value.manifest_url')"
 
 if [[ -z "$MANIFEST_URL" ]] || [[ "$MANIFEST_URL" == "null" ]]; then
-   echo "No snapshots or build candidates for branch [$BUILDKITE_BRANCH]."
-   echo "Skipping BC upgrade tests."
-   exit 0
+  echo "No snapshots or build candidates for branch [$BUILDKITE_BRANCH]."
+  echo "Skipping BC upgrade tests."
+  exit 0
 fi
+
+fetch_manifest() {
+  local url=$1 attempt response manifest max_attempts=4
+  for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+    # Append the HTTP status so a non-200 response cannot pass validation based on its body alone.
+    if response=$(curl -fsS --globoff --connect-timeout 5 --max-time 10 --write-out $'\n%{http_code}' -- "$url") &&
+      [[ ${response##*$'\n'} == 200 ]]; then
+      manifest=${response%$'\n'*}
+      if jq -es 'length == 1 and (.[0] | all(.version, .build_id, .projects.elasticsearch.commit_hash;
+        type == "string" and test("\\S")))' >/dev/null <<<"$manifest"; then
+        printf '%s\n' "$manifest"
+        return 0
+      fi
+    fi
+
+    if ((attempt < max_attempts)); then
+      echo "No valid build manifest on attempt $attempt/$max_attempts; retrying." >&2
+      sleep "$((1 << (attempt - 1)))"
+    fi
+  done
+  echo "Infrastructure error: cannot get a valid build manifest from [$url] after $max_attempts attempts." >&2
+  return 1
+}
 
 echo "Getting build manifest from [$MANIFEST_URL]"
-
-# Note: we use eval to perform variable substitution for the curl arguments, and command substitution to
-# set the output variable. Double quotes are not enough in this case.
-MANIFEST="$(eval "curl -s $MANIFEST_URL")"
-if [[ -z "$MANIFEST" ]]; then
-   echo "Cannot get the build manifest from [$MANIFEST_URL]"
-   exit 1
-fi
+MANIFEST=$(fetch_manifest "$MANIFEST_URL")
 
 CURRENT_VERSION=$(sed -n 's/^elasticsearch[[:space:]]*=[[:space:]]*\(.*\)/\1/p' build-tools-internal/version.properties)
 

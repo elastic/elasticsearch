@@ -133,7 +133,7 @@ public class S3Configuration extends FileDataSourceConfiguration {
     }
 
     public static S3Configuration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
-        return raw == null || raw.isEmpty() ? null : new S3Configuration(raw, preexistingSecretKeys);
+        return new S3Configuration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }
 
     /**
@@ -286,13 +286,15 @@ public class S3Configuration extends FileDataSourceConfiguration {
         return hasStoredSecret(ACCESS_KEY.name()) && hasStoredSecret(SECRET_KEY.name());
     }
 
+    public static final String UNRESOLVED_AUTH_MESSAGE = "S3 data source requires credentials: set access_key and secret_key "
+        + "(optionally session_token for STS temporary credentials); "
+        + "set auth=anonymous for public buckets; "
+        + "set auth=managed_identity to use the node's instance role "
+        + "(requires the esql.external.managed_identity.enabled cluster setting); "
+        + "or configure federated authentication with role_arn";
+
     @Override
     public String unresolvedAuthMessage() {
-        return "S3 data source requires credentials: set access_key and secret_key "
-            + "(optionally session_token for STS temporary credentials); "
-            + "set auth=anonymous for public buckets; "
-            + "set auth=managed_identity to use the node's instance role "
-            + "(requires the esql.external.managed_identity.enabled cluster setting); "
-            + "or configure federated authentication with role_arn";
+        return UNRESOLVED_AUTH_MESSAGE;
     }
 }

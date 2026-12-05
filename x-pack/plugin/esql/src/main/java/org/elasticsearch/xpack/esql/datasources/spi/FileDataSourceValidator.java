@@ -358,10 +358,10 @@ public class FileDataSourceValidator implements DataSourceValidator {
 
     @Override
     public Map<String, DataSourceSetting> validateDatasource(Map<String, Object> datasourceSettings, Set<String> existingSecretKeys) {
-        if (datasourceSettings == null || datasourceSettings.isEmpty()) {
-            return Map.of();
-        }
-        DataSourceConfiguration config = configFactory.apply(datasourceSettings, existingSecretKeys);
+        DataSourceConfiguration config = configFactory.apply(
+            datasourceSettings == null ? Map.of() : datasourceSettings,
+            existingSecretKeys
+        );
         if (config instanceof FileDataSourceConfiguration fc && fc.isManagedIdentity() && managedIdentityEnabled.getAsBoolean() == false) {
             throw new ValidationException().addValidationError(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
         }
@@ -487,7 +487,8 @@ public class FileDataSourceValidator implements DataSourceValidator {
     }
 
     private boolean isFederatedIdentityUsed(DataSourceConfiguration config) {
-        return (config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth();
+        return config != null
+            && ((config instanceof FileDataSourceConfiguration fc && fc.isFederatedIdentity()) || config.hasFederatedAuth());
     }
 
     /**

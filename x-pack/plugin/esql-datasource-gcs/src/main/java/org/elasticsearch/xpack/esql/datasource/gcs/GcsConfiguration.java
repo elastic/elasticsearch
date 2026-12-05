@@ -84,7 +84,7 @@ public class GcsConfiguration extends FileDataSourceConfiguration {
     }
 
     public static GcsConfiguration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
-        return raw == null || raw.isEmpty() ? null : new GcsConfiguration(raw, preexistingSecretKeys);
+        return new GcsConfiguration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }
 
     /**
@@ -194,13 +194,16 @@ public class GcsConfiguration extends FileDataSourceConfiguration {
         return hasStoredSecret(CREDENTIALS.name()) || hasStoredSecret(ACCESS_TOKEN.name());
     }
 
-    @Override
-    public String unresolvedAuthMessage() {
-        return "GCS data source requires credentials: set credentials (a service-account JSON key) "
+    public static final String UNRESOLVED_AUTH_MESSAGE =
+        "GCS data source requires credentials: set credentials (a service-account JSON key) "
             + "or access_token for short-lived OAuth credentials; "
             + "set auth=anonymous for public buckets; "
             + "set auth=managed_identity to use the node's metadata-server credentials "
             + "(requires the esql.external.managed_identity.enabled cluster setting); "
             + "or configure federated authentication with sts_audience";
+
+    @Override
+    public String unresolvedAuthMessage() {
+        return UNRESOLVED_AUTH_MESSAGE;
     }
 }

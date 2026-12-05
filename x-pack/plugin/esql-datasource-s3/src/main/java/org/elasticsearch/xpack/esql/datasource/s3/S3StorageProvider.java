@@ -144,7 +144,7 @@ public class S3StorageProvider implements StorageProvider {
         try {
             if (config == null) {
                 // The datasource layer always builds a provider from a validated configuration.
-                throw new IllegalArgumentException("S3 data source requires a configuration");
+                throw new IllegalArgumentException(S3Configuration.UNRESOLVED_AUTH_MESSAGE);
             }
             // Select the credential mechanism from the resolved auth mode. Field inference happens only inside
             // resolveAuthMode()'s auto branch; every explicit mode maps straight to its case here.

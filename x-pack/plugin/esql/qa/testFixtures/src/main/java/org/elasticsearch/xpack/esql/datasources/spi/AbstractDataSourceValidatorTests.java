@@ -15,6 +15,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 
+import static org.hamcrest.Matchers.containsString;
+
 /**
  * Per-validator base test. Every {@link DataSourceValidator} implementation should have a sibling
  * test class extending this base.
@@ -175,12 +177,26 @@ public abstract class AbstractDataSourceValidatorTests extends ESTestCase {
         assertEquals(expectedType(), validator().type());
     }
 
+    protected String emptySettingsRejectionMessage() {
+        return null;
+    }
+
     public void testValidateDatasourceEmpty() {
-        assertTrue(validator().validateDatasource(Map.of()).isEmpty());
+        assertEmptySettingsOutcome(Map.of());
     }
 
     public void testValidateDatasourceNullSettings() {
-        assertTrue(validator().validateDatasource(null).isEmpty());
+        assertEmptySettingsOutcome(null);
+    }
+
+    private void assertEmptySettingsOutcome(Map<String, Object> settings) {
+        String rejection = emptySettingsRejectionMessage();
+        if (rejection == null) {
+            assertTrue(validator().validateDatasource(settings).isEmpty());
+        } else {
+            var e = expectThrows(ValidationException.class, () -> validator().validateDatasource(settings));
+            assertThat(e.getMessage(), containsString(rejection));
+        }
     }
 
     /** Validators must be stateless across calls. Catches hidden caches or accumulators. */

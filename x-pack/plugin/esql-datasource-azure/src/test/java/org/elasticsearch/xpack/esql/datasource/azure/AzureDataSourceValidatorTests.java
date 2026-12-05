@@ -75,6 +75,11 @@ public class AzureDataSourceValidatorTests extends AbstractDataSourceValidatorTe
         assertTrue(result.get("key").secret());
     }
 
+    @Override
+    protected String emptySettingsRejectionMessage() {
+        return AzureConfiguration.UNRESOLVED_AUTH_MESSAGE;
+    }
+
     public void testValidateDatasourceRejectsUnknown() {
         expectThrows(org.elasticsearch.common.ValidationException.class, () -> validator.validateDatasource(Map.of("container", "x")));
     }
@@ -84,6 +89,13 @@ public class AzureDataSourceValidatorTests extends AbstractDataSourceValidatorTe
             org.elasticsearch.common.ValidationException.class,
             () -> validator.validateDatasource(Map.of("auth", "managed_identity"))
         );
+    }
+
+    public void testValidateDatasourceAnonymousNeedsNoCredentials() {
+        var result = validator.validateDatasource(Map.of("auth", "anonymous"));
+        assertEquals(Set.of("auth"), result.keySet());
+        assertEquals("anonymous", result.get("auth").nonSecretValue());
+        assertFalse(result.get("auth").secret());
     }
 
     public void testValidateDatasourceAnonymousConflictConnectionString() {

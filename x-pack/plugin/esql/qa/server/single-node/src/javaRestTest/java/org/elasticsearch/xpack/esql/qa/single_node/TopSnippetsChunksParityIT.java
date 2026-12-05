@@ -74,6 +74,8 @@ public class TopSnippetsChunksParityIT extends ESRestTestCase {
 
     private static final String SPARSE_ENDPOINT = "test_sparse_inference";
     private static final String DENSE_ENDPOINT = "test_dense_inference";
+    private static final String DENSE_BYTE_ENDPOINT = "test_dense_byte_inference";
+    private static final String DENSE_BIT_ENDPOINT = "test_dense_bit_inference";
     private static final String QUERY_TEXT = "how do dragons breathe fire";
     private static final int[] NUM_CHUNKS = { 1, 3, 5 };
     private static final String[] ORDERS = { "score", "none" };
@@ -131,12 +133,28 @@ public class TopSnippetsChunksParityIT extends ESRestTestCase {
               "task_settings": {}
             }
             """);
+        createInferenceEndpoint("text_embedding", DENSE_BYTE_ENDPOINT, """
+            {
+              "service": "text_embedding_test_service",
+              "service_settings": {"model": "my_model", "api_key": "abc64", "dimensions": 128, "element_type": "byte"},
+              "task_settings": {}
+            }
+            """);
+        createInferenceEndpoint("text_embedding", DENSE_BIT_ENDPOINT, """
+            {
+              "service": "text_embedding_test_service",
+              "service_settings": {
+                "model": "my_model", "api_key": "abc64", "dimensions": 128, "element_type": "bit", "similarity": "l2_norm"
+              },
+              "task_settings": {}
+            }
+            """);
     }
 
     @After
     public void deleteIndicesAndEndpoints() throws IOException {
         adminClient().performRequest(new Request("DELETE", "*"));
-        for (String endpoint : List.of(SPARSE_ENDPOINT, DENSE_ENDPOINT)) {
+        for (String endpoint : List.of(SPARSE_ENDPOINT, DENSE_ENDPOINT, DENSE_BYTE_ENDPOINT, DENSE_BIT_ENDPOINT)) {
             try {
                 adminClient().performRequest(new Request("DELETE", "/_inference/" + endpoint));
             } catch (ResponseException e) {
@@ -158,6 +176,21 @@ public class TopSnippetsChunksParityIT extends ESRestTestCase {
         createIndex("dense", mapping(DENSE_ENDPOINT, ""));
         indexDocuments("dense", 0, longAndShortTexts());
         assertParityForEveryOption("dense");
+    }
+
+    public void testFlatDenseByte() throws IOException {
+        assertParityOnAFlatIndex("flat_byte", DENSE_BYTE_ENDPOINT);
+    }
+
+    public void testFlatDenseBit() throws IOException {
+        assertParityOnAFlatIndex("flat_bit", DENSE_BIT_ENDPOINT);
+    }
+
+    private void assertParityOnAFlatIndex(String index, String endpoint) throws IOException {
+        createIndex(index, mapping(endpoint, """
+            , "index_options": {"dense_vector": {"type": "flat"}}""", ""));
+        indexDocuments(index, 0, longAndShortTexts());
+        assertParityForEveryOption(index);
     }
 
     public void testMultivaluedField() throws IOException {
@@ -380,15 +413,19 @@ public class TopSnippetsChunksParityIT extends ESRestTestCase {
     }
 
     private static String mapping(String endpoint, String extraProperties) {
+        return mapping(endpoint, "", extraProperties);
+    }
+
+    private static String mapping(String endpoint, String bodyOptions, String extraProperties) {
         return Strings.format("""
             "properties": {
               "body": {
                 "type": "semantic_text",
                 "inference_id": "%s",
-                "chunking_settings": {"strategy": "word", "max_chunk_size": 20, "overlap": 1}
+                "chunking_settings": {"strategy": "word", "max_chunk_size": 20, "overlap": 1}%s
               }%s
             }
-            """, endpoint, extraProperties);
+            """, endpoint, bodyOptions, extraProperties);
     }
 
     private static void createIndex(String index, String mapping) throws IOException {

@@ -3602,3 +3602,22 @@ result:double | _timeseries:keyword
 506.0         | "{""cluster"":""qa"",""pod"":""one""}"
 908.0         | "{""cluster"":""qa"",""pod"":""two""}"
 ;
+
+// A clamp of a metric no index maps has no element at any step, as in Prometheus. Rows from Prometheus.
+clamp_of_unmapped_metric_range
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_promql_clamp_unmapped_metric
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(clamp(nosuchmetric, 0, 1));
+
+result:double | step:datetime
+;
+
+clamp_max_of_unmapped_metric_with_matcher_range
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_promql_clamp_unmapped_metric
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(clamp_max(nosuchmetric{cluster="qa"}, 1));
+
+result:double | step:datetime
+;

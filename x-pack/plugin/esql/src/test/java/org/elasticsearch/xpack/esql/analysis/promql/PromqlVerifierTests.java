@@ -25,10 +25,17 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.TimestampBounds;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.DateEsField;
+import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.promql.TranslatePromqlToEsqlPlan;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlAstTests;
+import org.elasticsearch.xpack.esql.plan.logical.DistinctBy;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
@@ -47,13 +54,16 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -992,7 +1002,7 @@ public class PromqlVerifierTests extends ESTestCase {
     public void testLabelReplaceBareCallRejected() {
         // A relabel must be consumed by an enclosing by(...) aggregation; a bare (non-aggregated) call is rejected because
         // the derived label is materialized as a column rather than written into the series-identity blob.
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\")",
             containsString(
                 "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "
@@ -1002,14 +1012,14 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     public void testLabelReplaceUnderWithoutRejected() {
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m sum without (dst) (label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\"))",
             containsString("[label_replace] is only supported inside a `by(...)` aggregation, but was used with a `without(...)` grouping")
         );
     }
 
     public void testLabelReplaceAsBinaryOperandRejected() {
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\") + network.connections",
             containsString(
                 "[label_replace] is only supported inside a `by(...)` aggregation, but was used as an operand of a binary operator"
@@ -1019,7 +1029,7 @@ public class PromqlVerifierTests extends ESTestCase {
 
     public void testLabelReplaceUnderGroupAllAggregateRejected() {
         // A group-all aggregation (no by/without) collapses all series, so there is no by(dst) to bind the derived label.
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m sum (label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\"))",
             containsString("[label_replace] is only supported inside a `by(...)` aggregation, but was used without a `by(...)` grouping")
         );
@@ -1027,7 +1037,7 @@ public class PromqlVerifierTests extends ESTestCase {
 
     public void testLabelReplaceUnderReductionRejected() {
         // A topk/bottomk reduction consumes the series identity directly rather than through a by(dst) grouping.
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m topk(3, label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\"))",
             containsString(
                 "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "
@@ -1039,23 +1049,23 @@ public class PromqlVerifierTests extends ESTestCase {
     public void testLabelReplaceOverNonByAggregateRejectedWithSpecificReason() {
         // The input is aggregated, but not by a `by(...)`: the message names what the relabel actually sits on instead of
         // calling it non-aggregated.
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(sum (network.bytes_in), \"dst\", \"$1\", \"host\", \"(.+)\")",
             containsString("but was used as a top-level expression over an aggregation without a `by(...)` grouping")
         );
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(sum without (host) (network.bytes_in), \"dst\", \"$1\", \"host\", \"(.+)\")",
             containsString("but was used as a top-level expression over a `without(...)` aggregation")
         );
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(topk(3, sum by (host) (network.bytes_in)), \"dst\", \"$1\", \"host\", \"(.+)\")",
             containsString("but was used as a top-level expression over [topk]")
         );
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(sum by (host) (network.bytes_in) * 2, \"dst\", \"$1\", \"host\", \"(.+)\")",
             containsString("but was used as a top-level expression over a binary operator")
         );
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m "
                 + "bottomk(2, label_replace(sum by (host) (network.bytes_in) * 2, \"dst\", \"$1\", \"host\", \"(.+)\"))",
             containsString("but was used under [bottomk] over a binary operator")
@@ -1114,7 +1124,7 @@ public class PromqlVerifierTests extends ESTestCase {
     public void testLabelJoinOverBinaryOperatorRejected() {
         // A binary operator's output does not materialize the relabel's source labels as readable columns, so the
         // derivation would silently see them as absent and join empty strings instead of the matched label values.
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m "
                 + "label_join(sum by (host) (network.bytes_in) / sum by (host) (network.bytes_in), \"dst\", \"-\", \"host\")",
             containsString(
@@ -1127,14 +1137,14 @@ public class PromqlVerifierTests extends ESTestCase {
     public void testLabelReplaceOverwritingAggregatedIdentityLabelRejected() {
         // Overwriting a label that is part of the aggregate's identity can map two distinct series onto one label set,
         // which needs Prometheus' duplicate-label-set handling and stays rejected.
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(sum by (host) (network.bytes_in), \"host\", \"$1\", \"host\", \"(.+)\")",
             containsString(
                 "[label_replace] used as a top-level expression over a `by(...)` aggregation must add a new label, "
                     + "but destination [host] overwrites a label of the aggregation"
             )
         );
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m topk(3, label_join(sum by (host) (network.bytes_in), \"host\", \"-\", \"host\"))",
             containsString(
                 "[label_join] used under [topk] over a `by(...)` aggregation must add a new label, "
@@ -1146,12 +1156,13 @@ public class PromqlVerifierTests extends ESTestCase {
     public void testRelabelOverAggregatePrefixedDestinationComparedByLabelName() {
         // The analyzer and the translation treat a `labels.`-prefixed name as the same label as its bare form, so the
         // verifier must too: `labels.host` over `sum by (host)` overwrites `host` (and would otherwise silently replace the
-        // grouping column), and `labels.step` collides with the built-in step column.
-        tsdb.error(
+        // grouping column), and `labels.step` collides with the built-in step column. A relabel overwrites a label only
+        // where every node knows the label container functions.
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(sum by (host) (network.bytes_in), \"labels.host\", \"$1\", \"host\", \"(.+)\")",
             containsString("but destination [host] overwrites a label of the aggregation")
         );
-        tsdb.error(
+        mixedTsdb.error(
             "PROMQL index=test step=5m topk(3, label_join(sum by (host) (network.bytes_in), \"labels.host\", \"-\", \"host\"))",
             containsString("but destination [host] overwrites a label of the aggregation")
         );
@@ -1172,6 +1183,168 @@ public class PromqlVerifierTests extends ESTestCase {
             tsdb.query(
                 "PROMQL index=test step=5m label_replace(sum by (host) (network.bytes_in), \"labels.dst\", \"$1\", \"host\", \"(.+)\")"
             ).resolved()
+        );
+    }
+
+    public void testRelabelPrefixedDestinationCollidingWithBuiltInColumnRejectedOverLabelContainers() {
+        // A relabel may sit anywhere once every node knows the label container functions, but a `labels.`-prefixed
+        // destination still names the label of its bare form, which must not collide with a built-in output column.
+        tsdb.minimumTransportVersion(TransportVersion.current());
+        tsdb.error(
+            "PROMQL index=test step=5m label_replace(sum by (host) (network.bytes_in), \"labels.step\", \"$1\", \"host\", \"(.+)\")",
+            containsString("label [step] collides with the built-in [step] output column")
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m result=(label_join(sum by (host) (network.bytes_in), \"labels.result\", \"-\", \"host\"))",
+            containsString("label [result] collides with the built-in [result] output column")
+        );
+    }
+
+    public void testRelabelDestinationCollidingWithReservedColumnRejectedOverLabelContainers() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        // The relabeled table holds its destination as a column beside the label container and the keys derived from it, so
+        // a destination of one of those names is rejected wherever the relabel sits, under a `by(...)` too.
+        tsdb.minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of(
+            "PROMQL index=test step=5m label_replace(network.bytes_in, \"_timeseries\", \"$1\", \"host\", \"(.+)\")",
+            "PROMQL index=test step=5m label_replace(sum without (host) (network.bytes_in), \"_timeseries\", \"x\", \"\", \"\")",
+            "PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"labels._timeseries\", \"x\", \"\", \"\"))"
+        )) {
+            tsdb.error(
+                query,
+                containsString("label [_timeseries] in call to function [label_replace] collides with a reserved column [_timeseries] [")
+            );
+        }
+        tsdb.error(
+            "PROMQL index=test step=5m topk without (host) (1, label_join(network.bytes_in, \"$prom_sig\", \"-\", \"host\"))",
+            containsString("label [$prom_sig] in call to function [label_join] collides with a reserved column")
+        );
+        // The tag of a merge branch and the timestamp field the command reads are columns of that kind too.
+        tsdb.error(
+            "PROMQL index=test step=5m label_replace(network.bytes_in, \"_branch\", \"$1\", \"host\", \"(.+)\") or network.bytes_in",
+            containsString("label [_branch] in call to function [label_replace] collides with a reserved column")
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m label_replace(network.bytes_in, \"@timestamp\", \"$1\", \"host\", \"(.+)\")",
+            containsString("label [@timestamp] in call to function [label_replace] collides with a reserved column")
+        );
+    }
+
+    public void testRelabelPrefixedDestinationNamingHeldLabelRejectedOverLabelContainers() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        // A `labels.`-prefixed destination names the label of its bare form. Where that label is one the operand holds, a
+        // relabel that reaches the output would show it under the written name, so the query has to name the label itself.
+        tsdb.minimumTransportVersion(TransportVersion.current());
+        for (String query : List.of(
+            "PROMQL index=test step=5m label_replace(network.bytes_in, \"labels.host\", \"h-$1\", \"host\", \"(.+)\")",
+            "PROMQL index=test step=5m label_replace(sum by (host) (network.bytes_in), \"labels.host\", \"h-$1\", \"host\", \"(.+)\")",
+            "PROMQL index=test step=5m abs(label_join(sum without (pod) (network.bytes_in), \"labels.host\", \"-\", \"host\"))"
+        )) {
+            tsdb.error(query, containsString("destination [labels.host] in call to function ["));
+            tsdb.error(query, containsString("] names the label [host] of its operand, write it as [host]"));
+        }
+        // A label a relabel below a without() wrote is one the operand holds in its label container, though no output lists it.
+        tsdb.error(
+            "PROMQL index=test step=5m label_replace(sum without (pod) "
+                + "(label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\")),"
+                + " \"labels.dst\", \"x\", \"\", \"\")",
+            containsString("destination [labels.dst] in call to function [label_replace] names the label [dst] of its operand")
+        );
+        // A `by(...)` grouping on the label would group on the relabeled one, where Prometheus groups on the label the series
+        // held and drops the prefixed one. A grouping on other labels drops Prometheus' prefixed label, so the relabel changes
+        // nothing and is left out: no series it would leave alike fail the query. A prefixed name no label has is a new label.
+        tsdb.error(
+            "PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"labels.host\", \"h-$1\", \"host\", \"(.+)\"))",
+            containsString("destination [labels.host] in call to function [label_replace] names the label [host] of its operand")
+        );
+        // Where a function below the aggregate drops a label the relabel reads, the name here, its prefixed label may be what
+        // keeps two series apart at that function's duplicate check: it counts as shown. A relabel reading no dropped label
+        // stays out of it.
+        tsdb.error(
+            "PROMQL index=test step=5m sum by (cluster) "
+                + "(abs(label_replace(network.bytes_in, \"labels.host\", \"$1\", \"__name__\", \"(.*)\")))",
+            containsString("destination [labels.host] in call to function [label_replace] names the label [host] of its operand")
+        );
+        assertTrue(
+            tsdb.query(
+                "PROMQL index=test step=5m sum by (cluster) (abs(label_replace(network.bytes_in, \"labels.host\", \"same\", \"\", \"\")))"
+            ).resolved()
+        );
+        // A relabel above that overwrites the label this one reads checks the series for duplicates too, below the aggregate.
+        tsdb.error(
+            "PROMQL index=test step=5m sum by (cluster) (label_replace(label_replace(network.bytes_in, \"labels.host\", \"$1\", "
+                + "\"pod\", \"(.*)\"), \"pod\", \"same\", \"\", \"\"))",
+            containsString("destination [labels.host] in call to function [label_replace] names the label [host] of its operand")
+        );
+        // A label a relabel below wrote, which no node between drops, leaves the prefixed relabel out as any other.
+        assertTrue(
+            tsdb.query(
+                "PROMQL index=test step=5m sum by (cluster) (label_replace(label_replace(network.bytes_in, \"dst\", \"$1\", "
+                    + "\"pod\", \"(.*)\"), \"labels.host\", \"$1\", \"dst\", \"(.*)\"))"
+            ).resolved()
+        );
+        for (String value : List.of("h-$1", "same")) {
+            LogicalPlan plan = tsdb.query(
+                "PROMQL index=test step=5m sum by (cluster) "
+                    + "(label_replace(network.bytes_in, \"labels.host\", \""
+                    + value
+                    + "\", \"host\", \"(.+)\"))"
+            );
+            assertTrue(plan.resolved());
+            assertThat(value, plan.collect(DistinctBy.class), empty());
+        }
+        assertTrue(
+            tsdb.query("PROMQL index=test step=5m label_replace(network.bytes_in, \"labels.dst\", \"$1\", \"host\", \"(.+)\")").resolved()
+        );
+    }
+
+    public void testRelabelPassthroughDestinationNamingHeldLabelOverLabelContainers() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        // Below the passthrough object attributes the series hold cpu, so a destination attributes.cpu names it, as labels.cpu
+        // does where labels is the object, while Prometheus writes a label of its own: rejected where it would show.
+        TestAnalyzer otel = analyzer().addIndex(passthroughOtelIndex());
+        otel.minimumTransportVersion(TransportVersion.current());
+        String relabel = "label_replace(metrics.system.cpu.time, \"attributes.cpu\", \"same\", \"cpu\", \".*\")";
+        for (String query : List.of(relabel, "sum by (cpu) (" + relabel + ")", "sum by (attributes.cpu) (" + relabel + ")")) {
+            otel.error(
+                "PROMQL index=otel-metrics step=1h " + query,
+                containsString("destination [attributes.cpu] in call to function [label_replace] names the label [cpu] of its operand")
+            );
+        }
+        // A by(...) that leaves cpu out drops Prometheus' attributes.cpu, so the relabel is left out.
+        LogicalPlan plan = otel.query("PROMQL index=otel-metrics step=1h sum by (state) (" + relabel + ")");
+        assertTrue(plan.resolved());
+        assertThat(plan.collect(DistinctBy.class), empty());
+        // A name below no passthrough object of the source is a label of its own.
+        assertTrue(
+            otel.query(
+                "PROMQL index=otel-metrics step=1h "
+                    + "label_replace(metrics.system.cpu.time, \"resource.attributes.cpu\", \"same\", \"cpu\", \".*\")"
+            ).resolved()
+        );
+    }
+
+    /** An OTel index whose attributes are a passthrough object, as the OTel mappings declare it: {@code cpu} below it. */
+    private static EsIndex passthroughOtelIndex() {
+        var attributes = new LinkedHashMap<String, EsField>();
+        for (String label : List.of("cpu", "state")) {
+            attributes.put(label, new KeywordEsField(label, Map.of(), true, 0, false, false, EsField.TimeSeriesFieldType.DIMENSION));
+        }
+        var metrics = new LinkedHashMap<String, EsField>();
+        metrics.put("system.cpu.time", new EsField("system.cpu.time", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.METRIC));
+        var mapping = new LinkedHashMap<String, EsField>();
+        mapping.put("@timestamp", DateEsField.dateEsField("@timestamp", Map.of(), true, EsField.TimeSeriesFieldType.NONE));
+        mapping.put(
+            "attributes",
+            new EsField("attributes", DataType.OBJECT, attributes, false, false, EsField.TimeSeriesFieldType.NONE, true)
+        );
+        mapping.put("metrics", new EsField("metrics", DataType.OBJECT, metrics, false, EsField.TimeSeriesFieldType.NONE));
+        return new EsIndex(
+            "otel-metrics",
+            mapping,
+            Map.of("otel-metrics", new IndexProperties(IndexMode.TIME_SERIES, 0)),
+            Map.of(),
+            Map.of()
         );
     }
 
@@ -1219,11 +1392,10 @@ public class PromqlVerifierTests extends ESTestCase {
 
     public void testRelabelUnderByGroupingMayUseBuiltInColumnName() {
         // Under an enclosing `by(...)` that does not group on it, the derived label is dropped and never reaches the
-        // output, so a built-in column name as destination is harmless there.
-        assertTrue(
-            tsdb.query("PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"step\", \"$1\", \"host\", \"(.+)\"))")
-                .resolved()
-        );
+        // output, so a built-in column name as destination is harmless there, with the label container functions or without.
+        String query = "PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"step\", \"$1\", \"host\", \"(.+)\"))";
+        assertTrue(mixedTsdb.query(query).resolved());
+        assertTrue(tsdb.minimumTransportVersion(TransportVersion.current()).query(query).resolved());
     }
 
     public void testLabelReplaceDottedDestinationResolves() {
@@ -1392,7 +1564,8 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     public void testRelabelOverCountValuesMustAddNewLabel() {
-        tsdb.error(
+        // With the label container functions a relabel may overwrite a label; a node without them keeps the rule.
+        mixedTsdb.error(
             "PROMQL index=test step=5m label_replace(count_values(\"v\", network.connections), \"v\", \"$1\", \"v\", \"(.*)\")",
             containsString(
                 "[label_replace] used as a top-level expression over [count_values] must add a new label, "
@@ -1508,7 +1681,8 @@ public class PromqlVerifierTests extends ESTestCase {
     }
 
     public void testRelabelOverRawSeriesUnderAbsentRejected() {
-        tsdb.error(
+        // With the label container functions a relabel sits anywhere; a node without them keeps the placement rule.
+        mixedTsdb.error(
             ABSENT_RANGE + "absent(label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\"))",
             containsString(
                 "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "

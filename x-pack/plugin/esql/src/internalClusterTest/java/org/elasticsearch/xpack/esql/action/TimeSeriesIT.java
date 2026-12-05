@@ -47,6 +47,7 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -1624,6 +1625,380 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /**
+     * group_left copies the one side's labels over the many side's: two many side series left with the same labels fail the
+     * query, as in Prometheus, rather than come back as two series with one label set. Prometheus matches before it compares,
+     * so a comparison no series passes fails too; copying a label the series agree on keeps them apart.
+     */
+    public void testPromqlGroupLeftLabelCollisionFails() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-group-left-collision";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "optional", "east", "tx", 1.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "optional", "east", "tx", 3.0);
+        refresh(index);
+
+        for (String expression : List.of(
+            "tx * on(cluster) group_left(host) sum by (cluster) (tx)",
+            "tx > on(cluster) group_left(host) (sum by (cluster) (tx) * 100)"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, expression)));
+            assertThat(error.getMessage(), containsString("multiple matches for labels: grouping labels must ensure unique matches"));
+        }
+        try (
+            EsqlQueryResponse response = run(
+                promqlQuery(index, "tx * on(cluster) group_left(optional) sum by (cluster, optional) (tx)")
+                    + " | KEEP result, optional | SORT result"
+            )
+        ) {
+            assertThat(EsqlTestUtils.getValuesList(response), equalTo(List.of(List.of(4.0, "east"), List.of(12.0, "east"))));
+        }
+    }
+
+    /**
+     * label_replace and label_join may overwrite a label of a by() aggregation or of the source series: two series left with
+     * one label set fail the query, as in Prometheus, before an aggregation reads them. A label the source does not map
+     * is only ever added.
+     */
+    public void testPromqlRelabelOverwritingLabelFailsOnRepeatedLabelSets() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-relabel-overwrite";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "region", "east", "tx", 1.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "region", "east", "tx", 3.0);
+        refresh(index);
+
+        assertPromqlColumns(
+            index,
+            "label_replace(sum by (host) (tx), \"host\", \"h-$1\", \"host\", \"(.*)\")",
+            "host",
+            List.of(List.of(1.0, "h-a"), List.of(3.0, "h-b"))
+        );
+        assertPromqlColumns(
+            index,
+            "label_join(sum by (host, region) (tx), \"host\", \"-\", \"host\", \"region\")",
+            "host",
+            List.of(List.of(1.0, "a-east"), List.of(3.0, "b-east"))
+        );
+        assertPromqlColumns(
+            index,
+            "topk(1, label_replace(sum by (host) (tx), \"host\", \"h-$1\", \"host\", \"(.*)\"))",
+            "host",
+            List.of(List.of(3.0, "h-b"))
+        );
+        // Over a without() aggregation and over nodes dropping the metric name the series are checked all the same, and a
+        // label a relabel below wrote is one the series hold.
+        for (String kept : List.of(
+            "label_replace(sum without (cluster) (tx), \"host\", \"h-$1\", \"host\", \"(.*)\")",
+            "label_replace(abs(tx), \"host\", \"h-$1\", \"host\", \"(.*)\")",
+            "label_replace(max_over_time(tx[5m]) * 1, \"host\", \"h-$1\", \"host\", \"(.*)\")"
+        )) {
+            assertPromqlColumns(index, kept, "host", List.of(List.of(1.0, "h-a"), List.of(3.0, "h-b")));
+        }
+        // A label a relabel below a without() wrote is held in the label container, which no output column lists.
+        assertPromqlColumns(
+            index,
+            "label_replace(sum without (host) (label_replace(tx, \"tier\", \"$1\", \"host\", \"(.*)\")), \"tier\", \"t-$1\", \"tier\","
+                + " \"(.*)\")",
+            "tier",
+            List.of(List.of(1.0, "t-a"), List.of(3.0, "t-b"))
+        );
+        for (String merging : List.of(
+            "label_replace(sum without (host) (label_replace(tx, \"tier\", \"$1\", \"host\", \"(.*)\")), \"tier\", \"same\", \"\", \"\")",
+            "label_join(abs(sum without (host) (label_replace(tx, \"tier\", \"$1\", \"host\", \"(.*)\"))), \"tier\", \"-\", \"region\")",
+            "label_replace(sum by (host) (tx), \"host\", \"x\", \"host\", \".*\")",
+            "sum by (region) (label_replace(tx, \"host\", \"x\", \"host\", \".*\"))",
+            "label_replace(sum without (cluster) (tx), \"host\", \"x\", \"host\", \".*\")",
+            "label_join(sum without (cluster) (tx), \"host\", \"-\", \"region\")",
+            "label_replace(abs(tx), \"host\", \"x\", \"host\", \".*\")",
+            "label_replace(max_over_time(tx[5m]) * 1, \"host\", \"x\", \"host\", \".*\")",
+            "label_replace(label_replace(label_replace(tx, \"tier\", \"$1\", \"host\", \"(.*)\"), \"host\", \"\", \"\", \"\"),"
+                + " \"tier\", \"same\", \"\", \"\")"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, merging)));
+            assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+        assertPromqlColumns(
+            index,
+            "sum by (tier) (label_replace(tx, \"tier\", \"t-$1\", \"host\", \"(.*)\"))",
+            "tier",
+            List.of(List.of(1.0, "t-a"), List.of(3.0, "t-b"))
+        );
+
+        // The source stores no name, yet the series of a union of two metrics carry one each: a relabel onto __name__ over it
+        // can leave a series of tx and one of rx alike, which Prometheus fails. Over one metric the series stay apart.
+        String metrics = "promql-relabel-overwrite-metrics";
+        assertAcked(
+            indicesAdmin().prepareCreate(metrics)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster", "host")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "cluster",
+                    "type=keyword,time_series_dimension=true",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "tx",
+                    "type=double,time_series_metric=gauge",
+                    "rx",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        indexPromqlSample(metrics, "cluster", "prod", "host", "a", "tx", 1.0, "rx", 3.0);
+        refresh(metrics);
+        String union = "tx or on (__name__) rx";
+        for (String merging : List.of(
+            "label_replace(" + union + ", \"__name__\", \"same\", \"\", \"\")",
+            "sum by (cluster) (label_replace(" + union + ", \"__name__\", \"same\", \"\", \"\"))",
+            "count(label_replace(" + union + ", \"__name__\", \"same\", \"\", \"\"))",
+            "label_join(" + union + ", \"__name__\", \"-\", \"cluster\")"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(metrics, merging)));
+            assertThat(merging, error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+        assertPromqlColumns(metrics, "label_replace(tx, \"__name__\", \"same\", \"\", \"\")", "__name__", List.of(List.of(1.0, "same")));
+    }
+
+    /**
+     * A relabel keeps every series of its operand, two holding the same sample too: an aggregation over it reads each of them,
+     * whatever labels it groups by.
+     */
+    public void testPromqlRelabelKeepsSeriesHoldingEqualSamples() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-relabel-equal-samples";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "tx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "tx", 2.0);
+        refresh(index);
+
+        assertPromqlColumns(index, "sum by (tier) (label_replace(tx, \"tier\", \"t\", \"\", \"\"))", "tier", List.of(List.of(4.0, "t")));
+        assertPromqlColumns(index, "sum by (tier) (label_join(tx, \"tier\", \"-\", \"cluster\"))", "tier", List.of(List.of(4.0, "prod")));
+        // The label a without() keeps travels in the label container, so the value alone is read here.
+        assertPromqlValue(index, "sum without (host) (label_replace(tx, \"tier\", \"t\", \"\", \"\"))", 4.0);
+        assertPromqlValue(index, "count(label_replace(tx, \"tier\", \"t\", \"\", \"\"))", 2.0);
+        assertPromqlValue(index, "count(label_replace(abs(tx), \"tier\", \"$1\", \"cluster\", \"(.*)\"))", 2.0);
+        assertPromqlValue(index, "count(label_replace(max_over_time(tx[5m]), \"tier\", \"$1\", \"cluster\", \"(.*)\"))", 2.0);
+    }
+
+    /**
+     * A function or an operator drops the metric name. Where the name is a label of its own, as a relabel writes one or a
+     * by (__name__) outputs one, two series it alone kept apart are left with one label set, which fails the query, as in
+     * Prometheus.
+     */
+    public void testPromqlDroppedMetricNameFailsOnRepeatedLabelSets() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-name-drop";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "tx", 1.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "tx", 3.0);
+        refresh(index);
+
+        String named = "label_replace(tx, \"__name__\", \"$1\", \"host\", \"(.*)\")";
+        String onlyNamed = "label_replace(" + named + ", \"host\", \"\", \"\", \"\")";
+        // The name keeps the two series apart, and so does the host under a name drop.
+        assertPromqlColumns(index, onlyNamed, "__name__", List.of(List.of(1.0, "a"), List.of(3.0, "b")));
+        assertRowsAnyOrder(promqlQuery(index, "abs(" + named + ")") + " | KEEP result", List.of(List.of(1.0), List.of(3.0)));
+        assertRowsAnyOrder(promqlQuery(index, named + " * 2") + " | KEEP result", List.of(List.of(2.0), List.of(6.0)));
+        // An aggregation above asks for fewer labels than the series hold: the host still keeps them apart.
+        assertPromqlValue(index, "sum by (__name__) (abs(" + named + "))", 4.0);
+        assertPromqlValue(index, "sum without (host) (abs(" + named + "))", 4.0);
+        assertPromqlValue(index, "sum by (__name__, cluster) (" + named + " * 2)", 8.0);
+        assertPromqlValue(index, "sum(abs(" + named + "))", 4.0);
+        assertPromqlValue(index, "count(" + named + " > bool 0)", 2.0);
+        assertPromqlValue(index, "max by (cluster) (-" + named + ")", -1.0);
+        for (String merging : List.of(
+            "abs(" + onlyNamed + ")",
+            onlyNamed + " * 2",
+            onlyNamed + " > bool 0",
+            "-" + onlyNamed,
+            "abs(topk(2, " + onlyNamed + "))",
+            "abs(sum by (__name__, cluster) (" + named + "))",
+            "sum(abs(" + onlyNamed + "))",
+            "abs(count_values(\"__name__\", tx))"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, merging)));
+            assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+
+        // The same for a name the source stores, once an aggregation outputs it for the series of two metrics.
+        String stored = "promql-name-drop-stored";
+        createOptionalLabelMetricsIndex(stored);
+        indexPromqlSample(stored, "cluster", "prod", "host", "a", "__name__", "tx", "tx", 1.0);
+        indexPromqlSample(stored, "cluster", "prod", "host", "b", "__name__", "rx", "rx", 3.0);
+        refresh(stored);
+        assertPromqlColumns(stored, "sum by (__name__) (tx or rx)", "__name__", List.of(List.of(1.0, "tx"), List.of(3.0, "rx")));
+        var error = expectThrows(Exception.class, () -> run(promqlQuery(stored, "abs(sum by (__name__) (tx or rx))")));
+        assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        // A match on __name__ pairs each branch of a union with its own metric, and the division drops the name it matched on.
+        String union = "(tx{host=\"a\"} or rx{host=\"b\"})";
+        error = expectThrows(Exception.class, () -> run(promqlQuery(stored, union + " / on (__name__, cluster) " + union)));
+        assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        // The same between aggregates that keep the name as a column of their own.
+        String byName = "sum by (__name__, cluster) (tx or rx)";
+        error = expectThrows(Exception.class, () -> run(promqlQuery(stored, byName + " / on (__name__, cluster) " + byName)));
+        assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        // A relabel to labels.host reading the name under abs: abs's duplicate check drops the name, and Prometheus' labels.host
+        // is what keeps tx and rx apart there, so the relabel cannot be left out of the sum.
+        error = expectThrows(
+            Exception.class,
+            () -> run(
+                promqlQuery(
+                    stored,
+                    "sum by (cluster) (abs(label_replace(sum by (__name__, cluster) (tx or rx), \"labels.host\", \"$1\", "
+                        + "\"__name__\", \"(.*)\")))"
+                )
+            )
+        );
+        assertThat(
+            error.getMessage(),
+            containsString("destination [labels.host] in call to function [label_replace] names the label [host]")
+        );
+        // A row without a value is no series: the two an operator folded over both metrics leaves, one for each name, do not
+        // fail the query, with a value drop of the name or with a comparison.
+        for (String folded : List.of(
+            "sum by (__name__, cluster) (tx) / sum by (__name__, cluster) (rx)",
+            "sum by (__name__, cluster) (tx) > bool sum by (__name__, cluster) (rx)"
+        )) {
+            run(promqlQuery(stored, folded)).close();
+        }
+
+        // A match on __name__ pairs each metric's series with its own, and arithmetic drops the name it matched on: the
+        // pairs of two metrics alike in the cluster the result keeps leave one label set twice. A filter comparison keeps it.
+        String families = "promql-name-drop-matched";
+        createOptionalLabelMetricsIndex(families);
+        indexPromqlSample(families, "cluster", "prod", "host", "a", "__name__", "m1", "optional", "x", "tx", 2.0);
+        indexPromqlSample(families, "cluster", "prod", "host", "a", "__name__", "m2", "optional", "y", "tx", 4.0);
+        refresh(families);
+        for (String matched : List.of("tx / on(__name__, cluster) tx", "tx > bool on(__name__, cluster) tx")) {
+            var duplicate = expectThrows(Exception.class, () -> run(promqlQuery(families, matched)));
+            assertThat(matched, duplicate.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+        assertRowsAnyOrder(promqlQuery(families, "tx >= on(__name__, cluster) tx") + " | KEEP result", List.of(List.of(2.0), List.of(4.0)));
+
+        // Where no source stores the name, the series of a union of two metrics carry one each: a node dropping the name leaves
+        // a series of tx and one of rx alike, as in Prometheus. An aggregate, a union deduplicated without the name, and and or
+        // unless keep them apart.
+        String fields = "promql-name-drop-fields";
+        assertAcked(
+            indicesAdmin().prepareCreate(fields)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster", "host")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "cluster",
+                    "type=keyword,time_series_dimension=true",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "tx",
+                    "type=double,time_series_metric=gauge",
+                    "rx",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        indexPromqlSample(fields, "cluster", "qa", "host", "a", "tx", 1.0, "rx", 3.0);
+        refresh(fields);
+        String metrics = "(tx or on (__name__) rx)";
+        for (String dropping : List.of(
+            "abs" + metrics,
+            "ceil" + metrics,
+            metrics + " * 2",
+            "-" + metrics,
+            "sum without (host) (abs" + metrics + ")",
+            // the operator joins its operands here: the join drops the name of the union's series
+            metrics + " > bool 0",
+            "clamp_min(" + metrics + ", 0)",
+            "abs(" + metrics + " and on (cluster, host) tx)"
+        )) {
+            var duplicate = expectThrows(Exception.class, () -> run(promqlQuery(fields, dropping)));
+            assertThat(dropping, duplicate.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+        assertPromqlValue(fields, "sum by (cluster, host) " + metrics, 4.0);
+        assertRowsAnyOrder(promqlQuery(fields, "abs(tx or rx)") + " | KEEP result", List.of(List.of(1.0)));
+        assertRowsAnyOrder(promqlQuery(fields, "abs(tx unless on (__name__) rx)") + " | KEEP result", List.of(List.of(1.0)));
+        assertRowsAnyOrder(promqlQuery(fields, "abs(tx and on (__name__) rx)") + " | KEEP result", List.of());
+        assertRowsAnyOrder(promqlQuery(fields, "abs(sum without (host) " + metrics + ")") + " | KEEP result", List.of(List.of(4.0)));
+    }
+
+    /**
+     * A histogram function directly over a relabel keeps the label the relabel wrote, and two bucket series the relabel leaves
+     * with one label set still fail the query, as in Prometheus.
+     */
+    public void testPromqlHistogramOverRelabel() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-histogram-relabel";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "le", "1", "tx", 1.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "le", "+Inf", "tx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "le", "1", "tx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "le", "+Inf", "tx", 2.0);
+        refresh(index);
+
+        // The median of host a is the bound of its first bucket, the one of host b half way into it.
+        assertPromqlColumns(
+            index,
+            "histogram_quantile(0.5, label_replace(tx, \"tier\", \"t-$1\", \"host\", \"(.*)\"))",
+            "tier",
+            List.of(List.of(0.5, "t-b"), List.of(1.0, "t-a"))
+        );
+        for (String merging : List.of(
+            "histogram_quantile(0.5, label_replace(tx, \"host\", \"x\", \"\", \"\"))",
+            "histogram_fraction(0, 1, label_join(tx, \"host\", \"\", \"region\"))"
+        )) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, merging)));
+            assertThat(error.getMessage(), containsString("vector cannot contain metrics with the same labelset"));
+        }
+    }
+
+    /** A relabel over an aggregated result keeps its series, whether or not the regex matches, and composes under operators. */
+    public void testPromqlLabelReplaceOverAggregatesKeepsSeries() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-relabel-aggregates";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "tx", 10.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "tx", 20.0);
+        refresh(index);
+
+        assertPromqlColumns(
+            index,
+            "label_replace(sum by (cluster)(tx), \"role\", \"$1\", \"cluster\", \"(.+)\")",
+            "cluster, role",
+            List.of(List.of(30.0, "prod", "prod"))
+        );
+        assertPromqlColumns(
+            index,
+            "label_replace(sum by (cluster)(tx), \"role\", \"v\", \"cluster\", \"nomatch\")",
+            "cluster",
+            List.of(List.of(30.0, "prod"))
+        );
+        // "$1" with no capture group expands to empty, which deletes the destination: the result still matches the left side.
+        assertPromqlColumns(
+            index,
+            "(sum by (cluster)(tx)) / label_replace(sum by (cluster)(tx), \"role\", \"$1\", \"cluster\", \".+\")",
+            "cluster",
+            List.of(List.of(1.0, "prod"))
+        );
+        for (String collapsed : List.of(
+            "label_replace(min(sum by (cluster)(tx)), \"role\", \"v\", \"host\", \"nomatch\")",
+            "label_replace(min(ceil(avg(tx))), \"role\", \"v\", \"host\", \"nomatch\")"
+        )) {
+            try (EsqlQueryResponse response = run(promqlQuery(index, collapsed) + " | KEEP result")) {
+                assertThat(EsqlTestUtils.getValuesList(response), hasSize(1));
+            }
+        }
+    }
+
     /** (... or ...) * scalar must pin UnionAll layout before the composed Eval (#158164). */
     public void testPromqlOrUnderArithmetic() {
         assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
@@ -1658,6 +2033,67 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
                     + " + ((max by (cluster)(tx)) or (min by (cluster)(tx))))"
             ) + " | KEEP result, cluster",
             List.of(List.of(0.5, "prod"))
+        );
+    }
+
+    /** Empty right of or (disjoint label_replace/and) must keep left fingerprints. */
+    public void testPromqlOrWithLabelReplaceRightKeepsTierWhenDisjoint() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-or-with-label-replace-right-keeps-tier-when-disjoint";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "tx", "tx", 10.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "__name__", "rx", "rx", 20.0);
+        refresh(index);
+        // Destination is a named column beside rest (not necessarily inside the _timeseries blob).
+        assertRowsAnyOrder(
+            promqlQuery(index, "label_replace(rx, \"tier\", \"x-$1\", \"host\", \"(.*)\")") + " | KEEP result, tier, _timeseries",
+            List.of(List.of(20.0, "x-b", "{\"__name__\":\"rx\",\"cluster\":\"prod\",\"host\":\"b\"}"))
+        );
+        // Different hosts -> or keeps both; right still exposes tier.
+        assertRowsAnyOrder(
+            promqlQuery(index, "(floor(tx)) or (label_replace(rx, \"tier\", \"x-$1\", \"host\", \"(.*)\"))")
+                + " | KEEP result, tier, _timeseries",
+            List.of(
+                Arrays.asList(10.0, null, "{\"cluster\":\"prod\",\"host\":\"a\"}"),
+                Arrays.asList(20.0, "x-b", "{\"__name__\":\"rx\",\"cluster\":\"prod\",\"host\":\"b\"}")
+            )
+        );
+        // Fuzz 050 shape: empty right (label_replace x and-ignoring does not match on tier) must not wipe left labels.
+        assertRowsAnyOrder(
+            promqlQuery(
+                index,
+                "(floor(tx)) or (label_replace(rx, \"tier\", \"x-$1\", \"host\", \".+\") " + "and ((rx) and ignoring (host, cluster) (tx)))"
+            ) + " | KEEP result, _timeseries",
+            List.of(List.of(10.0, "{\"cluster\":\"prod\",\"host\":\"a\"}"))
+        );
+        // Same with bottomk on the left (fuzz wraps bottomk in math); union must still expose left rest.
+        assertRowsAnyOrder(
+            promqlQuery(
+                index,
+                "(bottomk(1, tx)) or (label_replace(rx, \"tier\", \"x-$1\", \"host\", \".+\") "
+                    + "and ((rx) and ignoring (host, cluster) (tx)))"
+            ) + " | KEEP result, _timeseries",
+            List.of(List.of(10.0, "{\"__name__\":\"tx\",\"cluster\":\"prod\",\"host\":\"a\"}"))
+        );
+    }
+
+    /** or with name-dropping label_replace right keeps both limbs; listener finds _timeseries. */
+    public void testPromqlOrWithLabelReplaceIncreaseKeepsBothLimbs() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-or-with-label-replace-increase-keeps-both-limbs";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSampleAt(index, "2024-05-10T00:00:00Z", "cluster", "prod", "host", "a", "__name__", "tx", "tx", 10.0);
+        indexPromqlSampleAt(index, PROMQL_QUERY_TIME, "cluster", "prod", "host", "a", "__name__", "tx", "tx", 10.0);
+        indexPromqlSampleAt(index, "2024-05-10T00:00:00Z", "cluster", "prod", "host", "b", "__name__", "rx", "rx", 0.0);
+        indexPromqlSampleAt(index, PROMQL_QUERY_TIME, "cluster", "prod", "host", "b", "__name__", "rx", "rx", 60.0);
+        refresh(index);
+        assertRowsAnyOrder(
+            promqlQuery(index, "(floor(tx)) or (label_replace(round(increase(rx[5m])), \"tier\", \"x-$1\", \"host\", \"(.*)\"))")
+                + " | KEEP result, tier, _timeseries",
+            List.of(
+                Arrays.asList(10.0, null, "{\"cluster\":\"prod\",\"host\":\"a\"}"),
+                Arrays.asList(60.0, "x-b", "{\"cluster\":\"prod\",\"host\":\"b\"}")
+            )
         );
     }
 
@@ -2009,36 +2445,6 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * group_left copies the one side's labels over the many side's: two many side series left with the same labels fail the
-     * query, as in Prometheus, rather than come back as two series with one label set. Prometheus matches before it compares,
-     * so a comparison no series passes fails too; copying a label the series agree on keeps them apart.
-     */
-    public void testPromqlGroupLeftLabelCollisionFails() {
-        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
-        String index = "promql-group-left-collision";
-        createOptionalLabelMetricsIndex(index);
-        indexPromqlSample(index, "cluster", "prod", "host", "a", "optional", "east", "tx", 1.0);
-        indexPromqlSample(index, "cluster", "prod", "host", "b", "optional", "east", "tx", 3.0);
-        refresh(index);
-
-        for (String expression : List.of(
-            "tx * on(cluster) group_left(host) sum by (cluster) (tx)",
-            "tx > on(cluster) group_left(host) (sum by (cluster) (tx) * 100)"
-        )) {
-            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, expression)));
-            assertThat(error.getMessage(), containsString("multiple matches for labels: grouping labels must ensure unique matches"));
-        }
-        try (
-            EsqlQueryResponse response = run(
-                promqlQuery(index, "tx * on(cluster) group_left(optional) sum by (cluster, optional) (tx)")
-                    + " | KEEP result, optional | SORT result"
-            )
-        ) {
-            assertThat(EsqlTestUtils.getValuesList(response), equalTo(List.of(List.of(4.0, "east"), List.of(12.0, "east"))));
-        }
-    }
-
-    /**
      * A filter comparison against a scalar computed from the source keeps the vector's value, whichever side the scalar is
      * on, as Prometheus does; with bool it keeps every series with 0 or 1.
      */
@@ -2111,6 +2517,18 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             List.of(List.of(1.0, a), List.of(3.0, b))
         );
         assertRowsAnyOrder(promqlQuery(index, "tx unless ignoring(host) (tx > 2)") + " | KEEP result, _timeseries", List.of());
+    }
+
+    /** A label named {@code a$b} leaves out a different view than labels {@code a} and {@code b}. */
+    public void testPromqlDistinctLabelContainerViewsDoNotCollideOnLabelSeparator() {
+        assumeTrue("PromQL label container functions are required", EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled());
+        String index = "promql-label-views";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "tx", 1.0, "rx", 2.0);
+        refresh(index);
+        String expression = "label_join(tx, \"a$b\", \"-\", \"host\") or "
+            + "label_join(label_join(rx, \"a\", \"-\", \"host\"), \"b\", \"-\", \"host\")";
+        assertRowsAnyOrder(promqlQuery(index, expression) + " | KEEP result", List.of(List.of(1.0), List.of(2.0)));
     }
 
     /** Removing the metric name from the output must not merge histogram families before their quantiles. */
@@ -2213,9 +2631,13 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     }
 
     private void indexPromqlSample(String index, Object... fields) {
+        indexPromqlSampleAt(index, PROMQL_QUERY_TIME, fields);
+    }
+
+    private void indexPromqlSampleAt(String index, String timestamp, Object... fields) {
         Object[] source = new Object[fields.length + 2];
         source[0] = "@timestamp";
-        source[1] = PROMQL_QUERY_TIME;
+        source[1] = timestamp;
         System.arraycopy(fields, 0, source, 2, fields.length);
         client().prepareIndex(index).setSource(source).get();
     }
@@ -2235,6 +2657,18 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     private void assertRowsAnyOrder(String query, List<List<Object>> expected) {
         try (EsqlQueryResponse response = run(query)) {
             assertThat(EsqlTestUtils.getValuesList(response), containsInAnyOrder(expected.toArray()));
+        }
+    }
+
+    private void assertPromqlValue(String index, String expression, double expected) {
+        try (EsqlQueryResponse response = run(promqlQuery(index, expression) + " | KEEP result")) {
+            assertThat(EsqlTestUtils.getValuesList(response), equalTo(List.of(List.of(expected))));
+        }
+    }
+
+    private void assertPromqlColumns(String index, String expression, String columns, List<List<Object>> expected) {
+        try (EsqlQueryResponse response = run(promqlQuery(index, expression) + " | KEEP result, " + columns + " | SORT result")) {
+            assertThat(EsqlTestUtils.getValuesList(response), equalTo(expected));
         }
     }
 

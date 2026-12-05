@@ -123,6 +123,13 @@ public abstract sealed class HistogramFunctionCall extends PromqlFunctionCall pe
 
         // Bucket counts are consumed as doubles; counter buckets are frequently integer/long typed, so cast explicitly.
         TranslationSchema schema = context.regroupWithout(result.schema(), le);
+        if (context.enableTsMetaFunctions()) {
+            // A label a relabel below wrote is a column this node outputs, whether or not the enclosing translation asks for it.
+            List<Attribute> columns = output().stream()
+                .filter(a -> MetadataAttribute.isTimeSeriesAttributeName(a.name()) == false)
+                .toList();
+            schema = union(schema, finite(TranslationContext.mapFinite(columns)));
+        }
         Expression count = new ToDouble(source(), result.value());
         return context.regroup(result, schema, true, buildAggregateFunction(count, leColumn));
     }

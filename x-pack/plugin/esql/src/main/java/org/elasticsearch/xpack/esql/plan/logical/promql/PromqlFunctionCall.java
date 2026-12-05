@@ -166,7 +166,7 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
      */
     protected final IntermediateResult translateValueFunction(TranslationContext context) {
         IntermediateResult child = dropsMetricName()
-            ? context.withoutMetricName(context.withoutMetricName().translate(child()))
+            ? context.withoutMetricName(context.withoutMetricName().translate(child()), List.of(child()))
             : context.translate(child());
         if (child.kind().constant) {
             return child;

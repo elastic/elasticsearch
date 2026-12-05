@@ -1244,6 +1244,90 @@ PROMQL index=k8s step=1h result=(rate(unmapped.metric[1h])) | SORT result;
 result:double | step:datetime | _timeseries:keyword
 ;
 
+// An operand over a metric no index maps is an empty vector, as in Prometheus, whatever reads it and on whichever side.
+// A ratio with it has no element.
+unmapped_metric_ratio_of_aggregates
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum(network.eth0.tx) / sum(unmapped.metric));
+
+result:double | step:datetime
+;
+
+unmapped_metric_ratio_of_aggregates_on_the_left
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum(unmapped.metric) / sum(network.eth0.tx));
+
+result:double | step:datetime
+;
+
+unmapped_metric_ratio_of_grouped_aggregates
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum by (cluster) (network.eth0.tx) / sum by (cluster) (unmapped.metric));
+
+result:double | step:datetime | cluster:keyword
+;
+
+unmapped_metric_ratio_of_rates
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum(rate(unmapped.metric[5m])) / sum(rate(network.total_bytes_in[5m])));
+
+result:double | step:datetime
+;
+
+// A match pairs nothing with it, on either side.
+unmapped_metric_matched_on
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+required_capability: promql_vector_matching_v0
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum by (cluster) (network.eth0.tx) * on (cluster) sum by (cluster) (unmapped.metric));
+
+result:double | step:datetime | cluster:keyword
+;
+
+unmapped_metric_matched_group_left
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+required_capability: promql_vector_matching_v0
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum by (cluster) (network.eth0.tx) * on (cluster) group_left sum by (cluster) (unmapped.metric));
+
+result:double | step:datetime | cluster:keyword
+;
+
+unmapped_metric_matched_group_right
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+required_capability: promql_vector_matching_v0
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum by (cluster) (unmapped.metric) * on (cluster) group_right sum by (cluster) (network.eth0.tx));
+
+result:double | step:datetime | cluster:keyword
+;
+
+unmapped_metric_matched_comparison
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+required_capability: promql_vector_matching_v0
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(sum by (cluster) (network.eth0.tx) > on (cluster) sum by (cluster) (unmapped.metric));
+
+result:double | step:datetime | cluster:keyword
+;
+
+// scalar() of it is NaN, and so is the sum with it.
+unmapped_metric_scalar_beside_aggregate
+required_capability: promql_command_v0
+required_capability: fix_promql_operand_over_unmapped_metric
+required_capability: promql_scalar
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(max(network.eth0.tx) + scalar(unmapped.metric))
+| SORT step;
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:10:00.000Z
+NaN           | 2024-05-10T00:20:00.000Z
+;
+
 // nullify doesn't affect PROMQL's handling of unmapped fields inside the command.
 nullify_unmapped_metric_cross_series
 required_capability: promql_command_v0

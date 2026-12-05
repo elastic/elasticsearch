@@ -15,6 +15,7 @@ import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.util.Collections;
@@ -93,8 +94,13 @@ public final class MappingParser {
 
     MappingBuilder parseToBuilder(@Nullable String type, MergeReason reason, CompressedXContent source) throws MapperParsingException {
         try {
+            final long decodeStartNanos = System.nanoTime();
             Map<String, Object> mapping = convertToMap(source);
-            return parseToBuilder(type, reason, mapping);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.MAPPING_PARSE_DECODE, type, decodeStartNanos);
+            final long toBuilderStartNanos = System.nanoTime();
+            final MappingBuilder builder = parseToBuilder(type, reason, mapping);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.MAPPING_PARSE_TO_BUILDER, type, toBuilderStartNanos);
+            return builder;
         } catch (Exception e) {
             throw new MapperParsingException("Failed to parse mapping: {}", e, e.getMessage());
         }
@@ -147,7 +153,9 @@ public final class MappingParser {
 
         MappingParserContext mappingParserContext = mappingParserContextSupplier.apply(reason);
 
+        final long rootParseStartNanos = System.nanoTime();
         RootObjectMapper.Builder rootObjectMapper = RootObjectMapper.parse(type, mappingSource, mappingParserContext);
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.MAPPING_PARSE_TO_BUILDER_ROOT, type, rootParseStartNanos);
 
         Map<String, MetadataFieldMapper.Builder> metadataBuilders = metadataBuildersSupplier.get();
         Map<String, Object> meta = null;

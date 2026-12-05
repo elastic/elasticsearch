@@ -4394,6 +4394,12 @@ public class EsqlCapabilities {
         PROMQL_LABEL_FUNCTIONS_V2(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL {@code histogram_quantile} and {@code histogram_fraction} over a relabel that rewrites a stored label regroup
+         * their buckets by the rewritten value, as Prometheus does, instead of the value the series stores.
+         */
+        FIX_PROMQL_HISTOGRAM_OVER_RELABELED_LABEL(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Gates the tests of PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time},
          * and arithmetic dropping a {@code __name__} stored as a label, as Prometheus does. Only with the label container
          * functions: an {@code or} matches its branches on the labels without the name, which only they derive.

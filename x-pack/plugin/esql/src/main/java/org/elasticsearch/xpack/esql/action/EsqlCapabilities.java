@@ -5305,6 +5305,15 @@ public class EsqlCapabilities {
          */
         SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
 
+        /**
+         * Fix PromQL {@code topk()}, {@code bottomk()} and {@code limitk()} with a {@code k} outside the integer range,
+         * such as {@code bottomk(9999999999, v)}: the limit used to overflow to {@code null} and fail the query with a
+         * {@code NullPointerException}. A {@code k} above the result set size limit of time series queries keeps every
+         * series and emits a warning, and one below the integer range keeps none, like every {@code k} below one. A
+         * {@code NaN} {@code k} and one that overflows an int64 are rejected.
+         */
+        FIX_PROMQL_K_INTEGER_OVERFLOW,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

@@ -28,5 +28,7 @@ limitk(3, http_requests_total)
 :::{note}
 **Differences from {{prom}}**
 
-`without(...)`, such as `limitk without (instance) (1, x)`, isn't supported yet. Within a shard, elements follow storage order (first-k) rather than truly arbitrary order. Across shards the merge keeps k of those partials with no global tsid sort, so the subset is not stable. A `k` close to `Integer.MAX_VALUE` can trip {{es}}'s circuit breaker (the execution engine allocates a buffer sized to `k`, not to the number of matching series), whereas {{prom}} has no equivalent limit.
+`without(...)`, such as `limitk without (instance) (1, x)`, isn't supported yet. Within a shard, elements follow storage order (first-k) rather than truly arbitrary order. Across shards the merge keeps k of those partials with no global tsid sort, so the subset is not stable. A large `k` can trip {{es}}'s circuit breaker (the execution engine allocates a buffer sized to `k` for every step and group, not to the number of matching series), whereas {{prom}} has no equivalent limit.
+
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A `k` above the result set size limit of time series queries (`esql.query.timeseries_result_truncation_max_size`, 10,000,000 by default) keeps every series and emits a warning, even where more than `k` series match.
 :::

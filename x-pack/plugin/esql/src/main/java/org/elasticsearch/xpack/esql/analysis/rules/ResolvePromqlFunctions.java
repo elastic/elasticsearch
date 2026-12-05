@@ -61,6 +61,12 @@ import java.util.Locale;
  */
 public class ResolvePromqlFunctions extends ParameterizedAnalyzerRule<PromqlCommand, AnalyzerContext> {
 
+    /**
+     * Prometheus converts the {@code k} of {@code topk}, {@code bottomk} and {@code limitk} to an int64 and rejects
+     * a value at or above this one, the largest double below {@code 2^63}, as overflowing.
+     */
+    private static final double K_INT64_OVERFLOW = Math.nextDown(0x1p63);
+
     @Override
     protected LogicalPlan rule(PromqlCommand promql, AnalyzerContext context) {
         PromqlFunctionRegistry registry = context.promqlFunctionRegistry();
@@ -140,8 +146,8 @@ public class ResolvePromqlFunctions extends ParameterizedAnalyzerRule<PromqlComm
         }
 
         AcrossSeriesAggregate.Grouping grouping = unresolved.grouping();
-        if (metadata == PromqlBuiltinFunctionDefinitions.LIMIT_RATIO) {
-            validateLimitRatio(unresolved, extraParams);
+        if (metadata.functionType() == FunctionType.ACROSS_SERIES_REDUCTION) {
+            validateReductionParameter(unresolved, metadata, extraParams);
         }
         if (metadata == PromqlBuiltinFunctionDefinitions.COUNT_VALUES) {
             validateCountValues(unresolved, extraParams);
@@ -324,45 +330,66 @@ public class ResolvePromqlFunctions extends ParameterizedAnalyzerRule<PromqlComm
     }
 
     /**
-     * Validates the {@code r} argument of {@code limit_ratio(r, v)} at analysis time.
+     * Validates the numeric argument of an across-series reduction at analysis time: the {@code r} of
+     * {@code limit_ratio(r, v)} and the {@code k} of {@code topk(k, v)}, {@code bottomk(k, v)} and {@code limitk(k, v)}.
      * <p>
      * Like Prometheus, negative ratios select offsets at or above {@code 1 + r}, complementing the
      * selection for that threshold. Only {@code NaN} is rejected; ratios outside {@code [-1, 1]},
      * including infinities, keep every row.
+     * A {@code k} is converted with an integer cast, so like Prometheus {@code NaN} and a {@code k} that overflows
+     * the cast, including {@code +Inf}, are rejected; a {@code k} below one, including {@code -Inf}, keeps no row.
      * Non-numeric literals (e.g. strings) are likewise rejected so a clear verification error surfaces instead of
      * a {@code ClassCastException} in the execution planner.
      */
-    private static void validateLimitRatio(UnresolvedPromqlFunction unresolved, List<Expression> extraParams) {
+    private static void validateReductionParameter(
+        UnresolvedPromqlFunction unresolved,
+        PromqlFunctionDefinition metadata,
+        List<Expression> extraParams
+    ) {
         String name = unresolved.functionName();
         if (extraParams.isEmpty()) {
             return;
         }
-        Expression ratio = extraParams.getFirst();
-        if (ratio.resolved() == false || ratio.dataType().isNumeric() == false) {
+        boolean isLimitRatio = metadata == PromqlBuiltinFunctionDefinitions.LIMIT_RATIO;
+        String parameter = isLimitRatio ? "ratio" : "k";
+        Expression value = extraParams.getFirst();
+        if (value.resolved() == false || value.dataType().isNumeric() == false) {
             throw new VerificationException(
                 List.of(
                     Failure.fail(
                         unresolved,
-                        "expected numeric ratio in call to function [{}], got [{}]",
+                        "expected numeric {} in call to function [{}], got [{}]",
+                        parameter,
                         name,
-                        ratio.resolved() ? ratio.dataType() : "unresolved"
+                        value.resolved() ? value.dataType() : "unresolved"
                     )
                 )
             );
         }
-        if (ratio.foldable() == false) {
-            throw new VerificationException(List.of(Failure.fail(unresolved, "expected literal ratio in call to function [{}]", name)));
+        if (value.foldable() == false) {
+            throw new VerificationException(
+                List.of(Failure.fail(unresolved, "expected literal {} in call to function [{}]", parameter, name))
+            );
         }
         // Any numeric literal is accepted, except NaN which Prometheus rejects: like Prometheus,
         // out-of-range ratios need no clamping (r > 1 and r < -1 keep everything) and negative
         // ratios keep the inverted selection (offsets at or above 1 + r).
-        Object folded = ratio.fold(FoldContext.small());
+        Object folded = value.fold(FoldContext.small());
         if (folded instanceof Number number && Double.isNaN(number.doubleValue())) {
-            throw new VerificationException(List.of(Failure.fail(unresolved, "ratio in call to function [{}] must not be NaN", name)));
+            throw new VerificationException(
+                List.of(Failure.fail(unresolved, "{} in call to function [{}] must not be NaN", parameter, name))
+            );
         }
         if (folded instanceof Number == false) {
             throw new VerificationException(
-                List.of(Failure.fail(unresolved, "expected numeric ratio in call to function [{}], got [{}]", name, folded))
+                List.of(Failure.fail(unresolved, "expected numeric {} in call to function [{}], got [{}]", parameter, name, folded))
+            );
+        }
+        // A k is converted with an integer cast, which Prometheus rejects when it overflows. A k below one needs no
+        // rejection: it keeps no row.
+        if (isLimitRatio == false && ((Number) folded).doubleValue() >= K_INT64_OVERFLOW) {
+            throw new VerificationException(
+                List.of(Failure.fail(unresolved, "k [{}] in call to function [{}] overflows int64", value.sourceText(), name))
             );
         }
     }

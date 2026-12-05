@@ -609,3 +609,97 @@ PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(sort(absent(no_such_met
 result:double | step:datetime
 1.0           | 2024-05-10T00:10:00.000Z
 ;
+
+// k above the result set size limit of time series queries (esql.query.timeseries_result_truncation_max_size), as in
+// `bottomk(9999999999, http_requests{...})` of the Prometheus test corpus (aggregators.test). Prometheus caps k at the
+// number of series, so every series is returned. Such a k is planned without a TopNBy and with a warning: a k above
+// the integer range used to overflow the limit and fail the query. The rows of the cases below are the answers of
+// Prometheus 3.13.1 to the same queries over the same samples.
+instant_topk_k_above_integer_limit
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_topk
+required_capability: fix_promql_k_integer_overflow
+PROMQL index=k8s time="2024-05-10T00:25:00.000Z" result=(topk(9999999999, network.total_bytes_in{cluster="staging"}))
+| SORT result DESC;
+warning:topk: k [9999999999] is above the result set size limit [10000000]; every series is kept
+
+result:double | step:datetime            | _timeseries:keyword
+7403.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+6637.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+5187.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+instant_bottomk_k_above_integer_limit
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_bottomk
+required_capability: fix_promql_k_integer_overflow
+PROMQL index=k8s time="2024-05-10T00:25:00.000Z" result=(bottomk(9999999999, network.total_bytes_in{cluster="qa"}))
+| SORT result;
+warning:bottomk: k [9999999999] is above the result set size limit [10000000]; every series is kept
+
+result:double | step:datetime            | _timeseries:keyword
+7286.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""qa"",""pod"":""one""}"
+8568.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""qa"",""pod"":""two""}"
+10797.0       | 2024-05-10T00:25:00.000Z | "{""cluster"":""qa"",""pod"":""three""}"
+;
+
+instant_limitk_k_above_integer_limit
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_limitk
+required_capability: fix_promql_k_integer_overflow
+PROMQL index=k8s time="2024-05-10T00:25:00.000Z" result=(limitk(9999999999, network.total_bytes_in{cluster!="prod"}))
+| SORT result;
+warning:limitk: k [9999999999] is above the result set size limit [10000000]; every series is kept
+
+result:double | step:datetime            | _timeseries:keyword
+5187.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+6637.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+7286.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""qa"",""pod"":""one""}"
+7403.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+8568.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""qa"",""pod"":""two""}"
+10797.0       | 2024-05-10T00:25:00.000Z | "{""cluster"":""qa"",""pod"":""three""}"
+;
+
+// The largest integer k is above the limit as well: its TopNBy used to reserve memory for 2147483647 rows in every step
+// and partition and trip the circuit breaker.
+instant_topk_k_largest_integer
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_topk
+required_capability: fix_promql_k_integer_overflow
+PROMQL index=k8s time="2024-05-10T00:25:00.000Z" result=(topk(2147483647, network.total_bytes_in{cluster="staging"}))
+| SORT result DESC;
+warning:topk: k [2147483647] is above the result set size limit [10000000]; every series is kept
+
+result:double | step:datetime            | _timeseries:keyword
+7403.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+6637.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+5187.0        | 2024-05-10T00:25:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+// An aggregation over a k above the limit sees every series.
+instant_topk_k_above_integer_limit_aggregated
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_topk
+required_capability: fix_promql_k_integer_overflow
+PROMQL index=k8s time="2024-05-10T00:25:00.000Z" result=(count(topk(9999999999, network.total_bytes_in{cluster!="prod"})));
+warning:topk: k [9999999999] is above the result set size limit [10000000]; every series is kept
+
+result:double | step:datetime
+6.0           | 2024-05-10T00:25:00.000Z
+;
+
+// k below the smallest integer: like every k below one, it keeps no series. This limit used to overflow as well.
+instant_topk_k_below_integer_limit
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_topk
+required_capability: fix_promql_k_integer_overflow
+PROMQL index=k8s time="2024-05-10T00:25:00.000Z" result=(topk(-9999999999, network.total_bytes_in{cluster="staging"}));
+
+result:double | step:datetime | _timeseries:keyword
+;

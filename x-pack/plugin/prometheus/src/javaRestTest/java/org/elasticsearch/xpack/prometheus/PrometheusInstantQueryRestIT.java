@@ -12,6 +12,8 @@ import org.apache.http.util.EntityUtils;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.WarningsHandler;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xpack.prometheus.proto.RemoteWrite;
 
@@ -631,12 +633,26 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
     }
 
     private ObjectPath executeBinopInstantQuery(String expression) throws IOException {
+        return executeBinopInstantQuery(expression, null);
+    }
+
+    /**
+     * @param warning the one warning that the response is to carry, or {@code null} when it is to carry none: the default
+     *                request options fail the request on any warning
+     */
+    private ObjectPath executeBinopInstantQuery(String expression, @Nullable String warning) throws IOException {
         Request request = prometheusReadRequest(
             "/_prometheus/api/v1/query",
             new BasicNameValuePair("query", expression),
             new BasicNameValuePair("time", QUERY_TIME.toString())
         );
+        if (warning != null) {
+            request.setOptions(request.getOptions().toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+        }
         Response response = client().performRequest(request);
+        if (warning != null) {
+            assertThat(expression, response.getWarnings(), contains(warning));
+        }
         assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
         ObjectPath responsePath = ObjectPath.createFromResponse(response);
         assertThat(responsePath.evaluate("status"), equalTo("success"));
@@ -817,6 +833,43 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
         assertBinopInstantValues("bottomk(1.5, tx)", 10);
         assertBinopInstantValues("topk(2.9, tx)", 30, 12);
         assertBinopInstantValues("topk(0.5, tx)");
+    }
+
+    /**
+     * Prometheus caps k at the number of series: {@code bottomk(9999999999, tx)}, a case of its test corpus, keeps every
+     * series. A k above the result set size limit of time series queries, which the largest integer is as well, is not
+     * applied, and the response warns about it. A k below one keeps none however far below it is. Like in Prometheus, a
+     * NaN k and a k that overflows an int64 fail the query, whatever the vector.
+     */
+    public void testInstantKOutsideTheIntegerRange() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_TIME);
+        for (String function : List.of("bottomk", "topk", "limitk")) {
+            for (String k : List.of("9999999999", "2147483647")) {
+                String expression = function + "(" + k + ", tx)";
+                String warning = function + ": k [" + k + "] is above the result set size limit [10000000]; every series is kept";
+                List<Double> values = PromqlResponseSeries.ofInstant(executeBinopInstantQuery(expression, warning))
+                    .stream()
+                    .map(PromqlResponseSeries::value)
+                    .sorted()
+                    .toList();
+                assertThat(expression, values, contains(10.0, 12.0, 30.0));
+            }
+        }
+        assertBinopInstantValues("topk(-9999999999, tx)");
+        for (var queryAndError : List.of(
+            Map.entry("topk(NaN, tx)", "k in call to function [topk] must not be NaN"),
+            Map.entry("limitk(NaN, non_existent)", "k in call to function [limitk] must not be NaN"),
+            Map.entry("bottomk(1e19, tx)", "k [1e19] in call to function [bottomk] overflows int64")
+        )) {
+            Request request = prometheusReadRequest(
+                "/_prometheus/api/v1/query",
+                new BasicNameValuePair("query", queryAndError.getKey()),
+                new BasicNameValuePair("time", QUERY_TIME.toString())
+            );
+            ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(request));
+            assertThat(queryAndError.getKey(), e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+            assertThat(EntityUtils.toString(e.getResponse().getEntity()), containsString(queryAndError.getValue()));
+        }
     }
 
     /**

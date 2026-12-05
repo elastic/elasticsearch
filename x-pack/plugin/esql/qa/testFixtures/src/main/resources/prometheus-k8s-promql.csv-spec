@@ -2851,7 +2851,7 @@ required_capability: fix_promql_clamp_unmapped_metric
 required_capability: fix_ts_block_loader_passthrough_aliasing
 PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(clamp(nosuchmetric, 0, 1));
 
-result:double | step:datetime
+result:double | step:datetime | _timeseries:keyword
 ;
 
 clamp_max_of_unmapped_metric_with_matcher_range
@@ -2861,5 +2861,5 @@ required_capability: fix_promql_clamp_unmapped_metric
 required_capability: fix_ts_block_loader_passthrough_aliasing
 PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:20:00.000Z" result=(clamp_max(nosuchmetric{cluster="qa"}, 1));
 
-result:double | step:datetime
+result:double | step:datetime | _timeseries:keyword
 ;

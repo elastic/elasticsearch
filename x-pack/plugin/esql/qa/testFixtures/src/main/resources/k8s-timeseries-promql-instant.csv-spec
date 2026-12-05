@@ -617,7 +617,7 @@ required_capability: promql_instant_query
 required_capability: fix_promql_clamp_unmapped_metric
 PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(clamp(nosuchmetric, 0, 1));
 
-result:double | step:datetime
+result:double | step:datetime | _timeseries:keyword
 ;
 
 clamp_min_of_unmapped_metric
@@ -626,7 +626,7 @@ required_capability: promql_instant_query
 required_capability: fix_promql_clamp_unmapped_metric
 PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(clamp_min(nosuchmetric, 0));
 
-result:double | step:datetime
+result:double | step:datetime | _timeseries:keyword
 ;
 
 clamp_max_of_unmapped_metric
@@ -635,7 +635,7 @@ required_capability: promql_instant_query
 required_capability: fix_promql_clamp_unmapped_metric
 PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(clamp_max(nosuchmetric, 1));
 
-result:double | step:datetime
+result:double | step:datetime | _timeseries:keyword
 ;
 
 clamp_of_unmapped_metric_with_computed_bounds
@@ -644,7 +644,7 @@ required_capability: promql_instant_query
 required_capability: fix_promql_clamp_unmapped_metric
 PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(clamp(nosuchmetric, -(1), 2 * 3));
 
-result:double | step:datetime
+result:double | step:datetime | _timeseries:keyword
 ;
 
 sum_of_clamp_of_unmapped_metric

@@ -41,7 +41,12 @@ class PromqlQueryPlanBuilder {
 
     private static final Duration DEFAULT_SCRAPE_INTERVAL = Duration.ofMinutes(1);
 
-    record PromqlStatementResult(EsqlStatement esqlStatement, String resultType) {}
+    record PromqlStatementResult(EsqlStatement esqlStatement, String resultType) {
+        /** The statement of an endpoint whose response has no Prometheus result type, such as {@code series}. */
+        PromqlStatementResult(EsqlStatement esqlStatement) {
+            this(esqlStatement, null);
+        }
+    }
 
     /**
      * Builds an {@link EsqlStatement} containing a {@link PromqlCommand} with an {@link Eval} node

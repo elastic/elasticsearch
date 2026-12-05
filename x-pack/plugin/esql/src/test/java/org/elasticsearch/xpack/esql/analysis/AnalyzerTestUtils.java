@@ -13,18 +13,25 @@ import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilities;
 import org.elasticsearch.action.fieldcaps.IndexFieldCapabilitiesBuilder;
 import org.elasticsearch.common.hash.MessageDigests;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.index.EsIndex;
+import org.elasticsearch.xpack.esql.index.FieldSemantics;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -32,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 import static org.elasticsearch.xpack.esql.TestAnalyzer.loadMapping;
 
@@ -99,6 +107,49 @@ public final class AnalyzerTestUtils {
 
     public static String randomInferenceIdOtherThan(String... excludes) {
         return ESTestCase.randomValueOtherThanMany(Arrays.asList(excludes)::contains, AnalyzerTestUtils::randomInferenceId);
+    }
+
+    /**
+     * Loads a mapping file as {@link TestAnalyzer#loadMapping} does, and also fills {@link EsIndex#fieldSemantics} with role
+     * {@link FieldSemantics.Role#SEMANTIC} for every {@code semantic_text} field. Field caps would report that role, but the
+     * mapping file loader maps {@code semantic_text} to plain {@code text}, so without this nothing that needs a
+     * {@code semantic_text} field resolves.
+     */
+    public static IndexResolution loadMappingWithSemanticText(String resource, String indexName) {
+        EsIndex index = loadMapping(resource, indexName).get();
+        Map<String, FieldSemantics> semantics = semanticTextFields(
+            AnalyzerTestUtils.class.getResourceAsStream("/index/mappings/" + resource)
+        );
+        return IndexResolution.valid(
+            new EsIndex(index.name(), index.mapping(), index.indexProperties(), index.originalIndices(), index.concreteIndices(), semantics)
+        );
+    }
+
+    /** The {@link FieldSemantics} field caps would report for the {@code semantic_text} fields of a mapping file. */
+    public static Map<String, FieldSemantics> semanticTextFields(InputStream mapping) {
+        Map<String, FieldSemantics> semantics = new HashMap<>();
+        try (InputStream in = mapping) {
+            collectSemanticText("", XContentHelper.convertToMap(JsonXContent.jsonXContent, in, true), semantics);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return semantics;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void collectSemanticText(String prefix, Map<String, Object> mapping, Map<String, FieldSemantics> into) {
+        Map<String, Object> properties = (Map<String, Object>) mapping.get("properties");
+        if (properties == null) {
+            return;
+        }
+        for (Map.Entry<String, Object> entry : properties.entrySet()) {
+            String path = prefix + entry.getKey();
+            Map<String, Object> field = (Map<String, Object>) entry.getValue();
+            if ("semantic_text".equals(field.get("type"))) {
+                into.put(path, new FieldSemantics(path, FieldSemantics.Role.SEMANTIC, null, new TreeSet<>(), new TreeSet<>()));
+            }
+            collectSemanticText(path + ".", field, into);
+        }
     }
 
     public static IndexResolution indexWithDateDateNanosUnionType() {

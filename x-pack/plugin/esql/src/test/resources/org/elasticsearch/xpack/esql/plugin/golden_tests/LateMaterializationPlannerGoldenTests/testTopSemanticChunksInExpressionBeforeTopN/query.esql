@@ -1,0 +1,5 @@
+FROM semantic_chunks
+| EVAL n = MV_COUNT(TOP_SEMANTIC_CHUNKS(body, "dragons"))
+| SORT title
+| LIMIT 10
+| KEEP title, n

@@ -344,10 +344,13 @@ public class IndexVersions {
      *
      * If a patch version is created, it should be placed sorted among the other existing constants.
      *
+     * On a release branch, add a patch id on main first and backport it. Never renumber main's ids. See docs/internal/Versioning.md
+     *
      * REVERTING AN INDEX VERSION
      *
      * If you revert a commit with an index version change, you MUST ensure there is a NEW index version representing the reverted
      * change. DO NOT let the index version go backwards, it must ALWAYS be incremented.
+     * Keep the reverted change's index version: builds may have created indices with its id, so it must never be removed or reused.
      *
      * DETERMINING INDEX VERSIONS FROM GIT HISTORY
      *

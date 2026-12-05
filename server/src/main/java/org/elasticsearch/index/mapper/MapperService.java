@@ -240,6 +240,7 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
 
     private volatile DocumentMapper mapper;
     private volatile long mappingVersion;
+    private final StrictDynamicUpdateValidation strictDynamicUpdateValidation = new StrictDynamicUpdateValidation();
 
     public MapperService(
         ClusterService clusterService,
@@ -608,22 +609,24 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
     }
 
     /**
-     * Check to see if a mapping update would cause a change to the existing mappings if it were applied.
+     * Validates a dynamic mapping update before it is sent to the master, so that an update
+     * that can't be applied fails on the primary.
+     * <p>
+     * The full serialization check is expensive on large mappings, so we only do this while
+     * the master is rejecting updates (see {@link StrictDynamicUpdateValidation}.
      *
-     * @param update the update to check
+     * @param update the serialized update
+     * @return {@code true} if the update was merged and leaves the mappings unchanged
+     * @throws RuntimeException if the update can't be applied
      */
-    public boolean isNoOpUpdate(CompressedXContent update) {
-        DocumentMapper existing = documentMapper();
-        if (existing == null) {
+    public boolean validateDynamicMappingUpdate(CompressedXContent update) {
+        final DocumentMapper existing = documentMapper();
+        if (existing == null || strictDynamicUpdateValidation.isEnabled() == false) {
             return false;
         }
-        MappingBuilder updateBuilder = mappingParser.parseToBuilder(
-            SINGLE_MAPPING_NAME,
-            MergeReason.MAPPING_AUTO_UPDATE_PREFLIGHT,
-            MappingParser.convertToMap(update)
-        );
-        MergeReason reason = MergeReason.MAPPING_AUTO_UPDATE_PREFLIGHT;
-        MergedMapping merged = mergeBuilders(
+        final MergeReason reason = MergeReason.MAPPING_AUTO_UPDATE_PREFLIGHT;
+        final MappingBuilder updateBuilder = mappingParser.parseToBuilder(SINGLE_MAPPING_NAME, reason, MappingParser.convertToMap(update));
+        final MergedMapping merged = mergeBuilders(
             mappingParser,
             indexSettings,
             List.of(updateBuilder),
@@ -632,6 +635,27 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
             clusterSupportsFeature(clusterSupportsFeature, reason)
         );
         return merged.builder().toCompressedXContent().equals(existing.mappingSource());
+    }
+
+    /**
+     * Called when the master rejects a dynamic mapping update from this MapperService
+     */
+    public void onDynamicMappingUpdateRejected() {
+        strictDynamicUpdateValidation.onRejected();
+    }
+
+    /**
+     * Called when the master accepts a dynamic mapping update from this MapperService
+     */
+    public void onDynamicMappingUpdateAccepted() {
+        strictDynamicUpdateValidation.onAccepted();
+    }
+
+    /**
+     * @return whether dynamic mapping updates are currently validated in full on the primaries of this index
+     */
+    boolean isStrictDynamicUpdateValidation() {
+        return strictDynamicUpdateValidation.isEnabled();
     }
 
     /**

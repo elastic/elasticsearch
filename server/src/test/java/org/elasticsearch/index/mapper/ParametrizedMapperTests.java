@@ -930,12 +930,11 @@ public class ParametrizedMapperTests extends MapperServiceTestCase {
         String expectedMessage =
             "parameter [gated] on mapper [foo] of type [test_mapper] is not supported until all nodes in the cluster support it";
 
-        // primary-side preflight check
-        MapperParsingException e = expectThrows(MapperParsingException.class, () -> mapperService.isNoOpUpdate(update));
-        assertThat(e.getMessage(), containsString(expectedMessage));
-
         // master-side merge
-        e = expectThrows(MapperParsingException.class, () -> mapperService.merge("_doc", update, MAPPING_AUTO_UPDATE));
+        MapperParsingException e = expectThrows(
+            MapperParsingException.class,
+            () -> mapperService.merge("_doc", update, MAPPING_AUTO_UPDATE)
+        );
         assertThat(e.getMessage(), containsString(expectedMessage));
     }
 

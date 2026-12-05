@@ -33,8 +33,8 @@ public record MultipartUpload(
 
     /**
      * Reads HTTP content of MultipartUpload. First part is always json metadata, followed by binary parts. The body must not be
-     * compressed: the Elasticsearch GCS repository and the tests that upload through this fixture turn gzip off, so a
-     * {@code Content-Encoding} header means a client is wasting CPU and the test fails.
+     * compressed. The Elasticsearch GCS repository and the tests that upload through this fixture turn gzip off, so a
+     * {@code Content-Encoding} header other than {@code identity} fails the test.
      */
     public static MultipartUpload parseBody(HttpExchange exchange, InputStream body) throws IOException {
         final var contentEncoding = exchange.getRequestHeaders().getFirst("Content-Encoding");

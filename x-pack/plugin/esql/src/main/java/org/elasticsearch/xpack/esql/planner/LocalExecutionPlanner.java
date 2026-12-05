@@ -1748,7 +1748,8 @@ public class LocalExecutionPlanner {
                 layout,
                 context.shardContexts,
                 context.analysisRegistry(),
-                context.plannerSettings
+                context.plannerSettings,
+                context.timeSeries()
             );
             outputLayout.append(field.toAttribute());
             pendingAliases.add(field.id());

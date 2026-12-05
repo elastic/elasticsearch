@@ -722,3 +722,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-clusters:v9.3.8#csvSpecTests#oldToNew
   method: test {csv-spec:approximation-ts.Exact stats by group and time bucket}
   issue: https://github.com/elastic/elasticsearch/issues/168894
+- class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testStress
+  issue: https://github.com/elastic/elasticsearch/issues/166620

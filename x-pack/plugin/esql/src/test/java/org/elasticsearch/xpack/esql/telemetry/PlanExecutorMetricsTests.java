@@ -284,6 +284,9 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(1, planExecutor.metrics().stats().get("rest_origins." + origin + ".total"));
             assertEquals(0, planExecutor.metrics().stats().get("rest_origins." + otherOrigin + ".total"));
             assertEquals(0, planExecutor.metrics().stats().get("features.stats"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.unknown.total"));
 
             // fix the failing query: foo field does exist
             request.query("from test | stats m = max(foo)");
@@ -327,6 +330,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertEquals(2, planExecutor.metrics().stats().get("rest_origins." + origin + ".total"));
             assertEquals(0, planExecutor.metrics().stats().get("rest_origins." + otherOrigin + ".total"));
             assertEquals(1, planExecutor.metrics().stats().get("features.stats"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.from.failed"));
+            assertEquals(2, planExecutor.metrics().stats().get("source_commands.from.total"));
         }
     }
 
@@ -540,9 +545,37 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             assertThat(failure, instanceOf(VerificationException.class));
             assertThat(failure.getMessage(), containsString("circular view reference 'circular_view'"));
             assertEquals(1, planExecutor.metrics().stats().get("queries._all.failed"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.unknown.total"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.unknown.failed"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.from.total"));
             assertEquals(0, planExecutor.metrics().stats().get("settings.time_zone"));
             assertEquals(0, planExecutor.metrics().stats().get("resolved_settings.time_zone.default"));
             assertEquals(0, planExecutor.metrics().stats().get("resolved_settings.time_zone.set"));
+        }
+    }
+
+    public void testSucceededQueryWithoutDataSourceIsCountedAsOther() throws Exception {
+        try (DataSourceModule dataSourceModule = makeDataSourceModule()) {
+            var planExecutor = buildPlanExecutor(mockIndexResolver(), dataSourceModule);
+            var request = new EsqlQueryRequest();
+            request.query("ROW x = 1");
+            request.allowPartialResults(false);
+            var executionInfo = createEsqlExecutionInfo(randomBoolean());
+
+            safeAwait(
+                (ActionListener<Versioned<Result>> listener) -> executeEsql(
+                    planExecutor,
+                    request,
+                    executionInfo,
+                    planRunnerFor(executionInfo),
+                    listener
+                )
+            );
+
+            assertEquals(1, planExecutor.metrics().stats().get("queries.rest.total"));
+            assertEquals(1, planExecutor.metrics().stats().get("source_commands.other.total"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.other.failed"));
+            assertEquals(0, planExecutor.metrics().stats().get("source_commands.unknown.total"));
         }
     }
 

@@ -12,7 +12,7 @@ this section and the next describe how splitting would work if it were turned on
 
 | File | Edited by | Content |
 |---|---|---|
-| `config.json` | hand | part count, effective workers per job, whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache), and how to split long test tasks: `shardTargetSeconds` (longest a shard should take, fixed cost included), `maxShards`, `shardOverheadSeconds` (the fixed cost every shard of a split task pays again, where `durations.json` has no measured `overheads` entry), and optional `pinnedSplits` (tasks always split as given) and `neverSplit` |
+| `config.json` | hand | part count, effective workers per job, whether the part jobs run a project's tasks in parallel (`parallelProjectTasks`, true when they use the configuration cache), `heavyTestLimit` (cluster test tasks a part runs at once, see below), and how to split long test tasks: `shardTargetSeconds` (longest a shard should take, fixed cost included), `maxShards`, `shardOverheadSeconds` (the fixed cost every shard of a split task pays again, where `durations.json` has no measured `overheads` entry), and optional `pinnedSplits` (tasks always split as given) and `neverSplit` |
 | `durations.json` | export script | measured only: median executed duration (s) of each test task, of each project's non-test tasks (without compilation and jars), the fixed cost of one execution of a test task (`overheads`), and for long test tasks the duration of each test class or YAML file they could be split by (`items`) |
 | `assignment.json` | `./gradlew generateCiPartAssignment` | the generated assignment: each project's home part, the split test tasks, and each shard's part; do not edit |
 
@@ -35,7 +35,12 @@ part job that runs such a project logs a warning naming it.
 When part tasks are requested, a test task only runs if its own project's home part is requested, so a test task that
 another project's `check` depends on still runs in exactly one part.
 
-When the part count changes, every pipeline that runs `checkPartN` must list all parts.
+When part tasks are requested, test tasks that start clusters (REST, cluster and spec tests) share a throttle, by default
+half the Gradle workers (8 on PR agents); `-Dtests.ci.maxParallelHeavyTests=N` overrides it and 0 turns it off. Keep
+`heavyTestLimit` in `config.json` in line with it.
+
+When the part count changes, every pipeline that runs `checkPartN` must list all parts;
+`.buildkite/scripts/ci-parts.test.ts` checks that.
 
 ## Refreshing
 

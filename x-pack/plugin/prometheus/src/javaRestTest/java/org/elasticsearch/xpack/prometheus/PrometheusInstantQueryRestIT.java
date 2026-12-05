@@ -345,6 +345,97 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
         assertThat(value.get(1), instanceOf(String.class));
     }
 
+    /**
+     * Constant vectors over an index pattern that matches no index: a constant is one series without labels whatever the
+     * pattern holds, while a selector over the pattern has no series. The expected answers are Prometheus' own.
+     */
+    public void testConstantVectorsOverNoIndex() throws Exception {
+        assertNoIndexSeries("vector(1) + 1", constant(2));
+        assertNoIndexSeries("-vector(1)", constant(-1));
+        assertNoIndexSeries("vector(1) * vector(2)", constant(2));
+        assertNoIndexSeries("time() + vector(1) - time()", constant(1));
+        assertNoIndexSeries("vector(1) > bool 2", constant(0));
+        assertNoIndexSeries("abs(vector(-1))", constant(1));
+        assertNoIndexSeries("count(vector(5))", constant(1));
+        assertNoIndexSeries("max(vector(1)) + sum(vector(2))", constant(3));
+        assertNoIndexSeries("vector(1) * scalar(sum(vector(500)))", constant(500));
+        assertNoIndexSeries("count_values(\"v\", vector(7))", of("v", "7", 1));
+        assertNoIndexSeries("topk(1, vector(1))", constant(1));
+        assertNoIndexSeries("topk(0, vector(1))");
+        assertNoIndexSeries("bottomk(0.5, vector(1))");
+        assertNoIndexSeries("limitk(-1, vector(1))");
+        assertNoIndexSeries("sum by (dst) (label_replace(vector(1), \"dst\", \"x\", \"\", \"\"))", of("dst", "x", 1));
+        assertNoIndexSeries("nonexistent or vector(0)", constant(0));
+        assertNoIndexSeries("nonexistent + vector(1)");
+        assertNoIndexSeries("sum(nonexistent) + scalar(max(vector(2)))");
+        // scalar() of a vector without elements is NaN, as Prometheus answers.
+        assertNoIndexSeries("vector(scalar(nonexistent))", constant(Double.NaN));
+        assertNoIndexSeries("vector(1) + scalar(nonexistent)", constant(Double.NaN));
+    }
+
+    /**
+     * An aggregate over a constant vector over an index with data: the constant is one series, not a row per document of the
+     * index. The expected answers are Prometheus' own.
+     */
+    public void testAggregateOverConstantVectorReadsNoDocument() throws Exception {
+        ingestTestData("test_gauge_const");
+        for (String promql : List.of("sum(vector(1))", "count(vector(1))", "sum without (pod) (vector(1))", "topk(1, vector(1))")) {
+            List<PromqlResponseSeries> series = PromqlResponseSeries.ofInstant(executeInstantQuery(promql, "2026-01-01T00:05:00Z", null));
+            assertThat(promql, series, contains(constant(1)));
+        }
+        assertThat(PromqlResponseSeries.ofInstant(executeInstantQuery("topk(0, vector(1))", "2026-01-01T00:05:00Z", null)), empty());
+        assertThat(
+            PromqlResponseSeries.ofInstant(executeInstantQuery("vector(1) * scalar(sum(vector(500)))", "2026-01-01T00:05:00Z", null)),
+            contains(constant(500))
+        );
+        // The data starts at 00:00: the steps before it have a constant too.
+        for (String promql : List.of("sum(vector(1))", "sum by (dst) (label_replace(vector(1), \"dst\", \"x\", \"\", \"\"))")) {
+            Request range = prometheusReadRequest(
+                "/_prometheus/api/v1/query_range",
+                new BasicNameValuePair("query", promql),
+                new BasicNameValuePair("start", "2025-12-31T23:50:00Z"),
+                new BasicNameValuePair("end", "2026-01-01T00:00:00Z"),
+                new BasicNameValuePair("step", "300")
+            );
+            ObjectPath response = ObjectPath.createFromResponse(client().performRequest(range));
+            assertThat(promql, response.evaluate("data.result"), hasSize(1));
+            List<List<Object>> values = response.evaluate("data.result.0.values");
+            assertThat(promql, values, hasSize(3));
+        }
+    }
+
+    /**
+     * A range query over no index: a scalar of an aggregate over a constant is the constant at every step, not a sum over
+     * the steps.
+     */
+    public void testScalarOfConstantAggregateOverNoIndexRange() throws Exception {
+        Request request = prometheusReadRequest(
+            "/_prometheus/" + NO_INDEX + "/api/v1/query_range",
+            new BasicNameValuePair("query", "vector(1) * scalar(sum(vector(500)))"),
+            new BasicNameValuePair("start", "2026-01-01T00:00:00Z"),
+            new BasicNameValuePair("end", "2026-01-01T00:02:00Z"),
+            new BasicNameValuePair("step", "60")
+        );
+        ObjectPath response = ObjectPath.createFromResponse(client().performRequest(request));
+        assertThat(response.evaluate("data.result"), hasSize(1));
+        List<List<Object>> values = response.evaluate("data.result.0.values");
+        assertThat(values, hasSize(3));
+        for (List<Object> value : values) {
+            assertThat(value.get(1), equalTo("500.0"));
+        }
+    }
+
+    private static final String NO_INDEX = "metrics-nothing.prometheus-*";
+
+    private void assertNoIndexSeries(String promql, PromqlResponseSeries... expected) throws Exception {
+        List<PromqlResponseSeries> series = PromqlResponseSeries.ofInstant(executeInstantQuery(promql, "2026-01-01T00:05:00Z", NO_INDEX));
+        assertThat(promql, series, expected.length == 0 ? empty() : contains(expected));
+    }
+
+    private static PromqlResponseSeries constant(double value) {
+        return new PromqlResponseSeries(Map.of(), value);
+    }
+
     private ObjectPath executeInstantQuery(String index) throws Exception {
         return executeInstantQuery("test_gauge_iq{job=\"test_job\"}", "2026-01-01T00:05:00Z", index);
     }

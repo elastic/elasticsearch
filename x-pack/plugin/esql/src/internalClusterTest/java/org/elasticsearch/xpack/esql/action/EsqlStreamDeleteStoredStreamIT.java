@@ -23,6 +23,7 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.tasks.Task;
+import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -56,6 +57,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ID_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -119,9 +121,18 @@ public class EsqlStreamDeleteStoredStreamIT extends AbstractPausableIntegTestCas
         for (String node : internalCluster().getNodeNames()) {
             MockTransportService.getInstance(node).clearAllRules();
         }
-        scriptPermits.drainPermits();
+        try {
+            assertBusy(() -> assertThat(streamTasks(), empty()));
+            scriptPermits.drainPermits();
+        } catch (Exception | AssertionError e) {
+            logger.warn("failed to wait for the stream task to end after releasing script permits", e);
+        }
         scriptWaits.drainPermits();
         terminate(executor);
+    }
+
+    private List<TaskInfo> streamTasks() {
+        return client().admin().cluster().prepareListTasks().setActions(EsqlStreamQueryAction.NAME).get().getTasks();
     }
 
     public void testWriterIsCancelledWithTheStreamTask() throws Exception {

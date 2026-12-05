@@ -41,6 +41,7 @@ import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesAction;
 import org.elasticsearch.xpack.core.security.action.user.HasPrivilegesResponse;
 import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.core.security.user.User;
+import org.elasticsearch.xpack.esql.action.ColumnInfoImpl;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import org.elasticsearch.xpack.esql.plugin.EsqlQueryStatus;
@@ -48,9 +49,11 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_PRIMARY_TERM;
@@ -74,8 +77,8 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     private CancelStreamTaskService service;
     /** What the privilege lookup answers. */
     private volatile boolean cancelTaskPrivilege = false;
-    /** How many times the privilege was looked up. */
-    private final AtomicInteger privilegeLookups = new AtomicInteger();
+    /** The metadata the stream index holds for every stream id, or null for none. */
+    private volatile StreamMetadata storedStream = null;
 
     @Before
     public void setUpService() {
@@ -102,12 +105,11 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
                     ActionListener<Response> listener
                 ) {
                     assertThat(action, equalTo(HasPrivilegesAction.INSTANCE));
-                    privilegeLookups.incrementAndGet();
                     listener.onResponse((Response) new HasPrivilegesResponse("user", cancelTaskPrivilege, Map.of(), List.of(), Map.of()));
                 }
             }
         );
-        service = new CancelStreamTaskService(security, taskManager, noStoredStreamClient());
+        service = new CancelStreamTaskService(security, taskManager, storeClient());
     }
 
     @After
@@ -118,11 +120,27 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
 
     // Which stream task is cancelled
 
-    public void testNoStreamTaskRunning() throws IOException {
-        StreamId unknown = StreamId.newStreamId(new TaskId(NODE_ID, randomNonNegativeLong()));
-        assertThat(cancel(unknown), is(false));
-        assertThat(runAs(realmAuthentication("user"), () -> cancel(unknown)), is(false));
-        assertThat(privilegeLookups.get(), equalTo(0));
+    public void testNoStreamTaskRunningAndTheCallerHasTheCancelTaskPrivilege() throws Exception {
+        // nothing is stored either: the privilege covers every stream
+        assertThat(cancelAsAdmin(unknownStreamId()), is(false));
+    }
+
+    public void testNoStreamTaskRunningAndTheCallerOwnsTheStoredStream() throws Exception {
+        Authentication owner = realmAuthentication("owner");
+        storedStream = storedStreamOf(owner);
+        assertThat(runAs(owner, () -> cancel(StreamId.decode(storedStream.streamId()))), is(false));
+    }
+
+    /** The answer {@code false} says that a stream exists, so another caller gets the not found of an unknown stream. */
+    public void testNoStreamTaskRunningAndTheCallerIsNotTheOwnerOfTheStoredStream() throws Exception {
+        storedStream = storedStreamOf(realmAuthentication("owner"));
+        StreamId id = StreamId.decode(storedStream.streamId());
+        assertNotFoundAs(realmAuthentication("other"), id);
+        assertNotFound(id);
+    }
+
+    public void testNoStreamTaskRunningAndNothingStoredIsNotFoundWithoutThePrivilege() throws Exception {
+        assertNotFoundAs(realmAuthentication("user"), unknownStreamId());
     }
 
     public void testTheOwnerCancelsTheStreamTaskAndItHasEnded() throws Exception {
@@ -133,47 +151,43 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertThat(taskManager.getTask(task.getId()), nullValue());
     }
 
-    public void testTheTaskIsFoundByTheWholeStreamId() {
+    public void testTheTaskIsFoundByTheWholeStreamId() throws Exception {
         EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), true);
         StreamId ofAnotherStream = StreamId.newStreamId(task.streamId().taskId());
-        assertThat(cancel(ofAnotherStream), is(false));
+        assertThat(cancelAsAdmin(ofAnotherStream), is(false));
         assertThat(task.isCancelled(), is(false));
     }
 
-    public void testTaskOfAnotherActionIsNotCancelled() {
+    public void testTaskOfAnotherActionIsNotCancelled() throws Exception {
         CancellableTask other = registerTask("indices:data/read/search", true);
-        assertThat(cancel(StreamId.newStreamId(new TaskId(NODE_ID, other.getId()))), is(false));
+        assertThat(cancelAsAdmin(StreamId.newStreamId(new TaskId(NODE_ID, other.getId()))), is(false));
         assertThat(other.isCancelled(), is(false));
     }
 
-    public void testTaskNumberOnAnotherNodeMeansNothingHere() {
+    public void testTaskNumberOnAnotherNodeMeansNothingHere() throws Exception {
         EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), true);
         StreamId ofAnotherNode = new StreamId(new TaskId("another-node", task.getId()), UUIDs.randomBase64UUID(random()));
-        assertThat(cancel(ofAnotherNode), is(false));
+        assertThat(cancelAsAdmin(ofAnotherNode), is(false));
         assertThat(task.isCancelled(), is(false));
     }
 
     // Who may cancel
 
     public void testAnotherUserGetsNotFound() throws Exception {
-        EsqlStreamQueryRequestTask task = registerStreamTask(headers(realmAuthentication("owner")), true);
-        runAs(realmAuthentication("other"), () -> {
-            assertNotFound(task.streamId());
-            return null;
-        });
+        EsqlStreamQueryRequestTask task = registerStreamTaskOf("owner");
+        assertNotFoundAs(realmAuthentication("other"), task.streamId());
         assertThat(task.isCancelled(), is(false));
     }
 
     public void testACallerThatIsNotAuthenticatedGetsNotFound() throws Exception {
-        EsqlStreamQueryRequestTask task = registerStreamTask(headers(realmAuthentication("owner")), true);
+        EsqlStreamQueryRequestTask task = registerStreamTaskOf("owner");
         assertNotFound(task.streamId());
         assertThat(task.isCancelled(), is(false));
     }
 
     public void testCancelTaskPrivilegeCancelsTheStreamTaskOfAnotherUser() throws Exception {
-        EsqlStreamQueryRequestTask task = registerStreamTask(headers(realmAuthentication("owner")), true);
-        cancelTaskPrivilege = true;
-        assertThat(runAs(realmAuthentication("admin"), () -> cancel(task.streamId())), is(true));
+        EsqlStreamQueryRequestTask task = registerStreamTaskOf("owner");
+        assertThat(cancelAsAdmin(task.streamId()), is(true));
         assertThat(task.isCancelled(), is(true));
     }
 
@@ -187,8 +201,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         EsqlStreamQueryRequestTask task = registerStreamTask(null, true);
         assertNotFound(task.streamId());
         assertThat(task.isCancelled(), is(false));
-        cancelTaskPrivilege = true;
-        assertThat(runAs(realmAuthentication("admin"), () -> cancel(task.streamId())), is(true));
+        assertThat(cancelAsAdmin(task.streamId()), is(true));
         assertThat(task.isCancelled(), is(true));
     }
 
@@ -196,29 +209,22 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
 
     /** A stream task that has been cancelled and has not stopped yet: the cancel completes only when its task ends. */
     public void testWaitsForTheTaskToEnd() throws Exception {
-        EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), false);
-        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        service.cancel(task.streamId(), result);
-        assertBusy(() -> assertThat(task.isCancelled(), is(true)));
-        assertThat(result.isDone(), is(false));
-        taskManager.unregister(task);
-        assertThat(result.actionGet(), is(true));
+        assertCancelWaitsForTheTaskToEnd(registerStreamTask(Map.of(), false));
     }
 
-    public void testWaitsForATaskThatIsAlreadyCancelled() {
+    public void testWaitsForATaskThatIsAlreadyCancelled() throws Exception {
         EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), false);
         taskManager.cancel(task, "cancelled by something else", () -> {});
-        assertThat(task.isCancelled(), is(true));
         assertCancelWaitsForTheTaskToEnd(task);
     }
 
     // Test support
 
     /**
-     * A client for the stream index that stores nothing: a get finds no document, so there is nothing to mark. What the cancel does to a
-     * stored stream is tested in {@code CancelStreamTaskServiceIT}.
+     * A client for the stream index that holds {@link #storedStream}, or nothing: a get finds that document, and a stream task that is
+     * running has none, so nothing is marked. What the cancel does to a stored stream is tested in {@code CancelStreamTaskServiceIT}.
      */
-    private Client noStoredStreamClient() {
+    private Client storeClient() {
         return new NoOpClient(threadPool) {
             @Override
             @SuppressWarnings("unchecked") // the response type of a get is GetResponse
@@ -229,26 +235,70 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
             ) {
                 assertThat(action, equalTo(TransportGetAction.TYPE));
                 GetRequest get = (GetRequest) request;
-                GetResult notFound = new GetResult(
-                    get.index(),
-                    get.id(),
-                    UNASSIGNED_SEQ_NO,
-                    UNASSIGNED_PRIMARY_TERM,
-                    -1,
-                    false,
-                    null,
-                    null,
-                    null
-                );
-                listener.onResponse((Response) new GetResponse(notFound));
+                StreamMetadata stored = storedStream;
+                final GetResult result;
+                try {
+                    result = stored == null
+                        ? new GetResult(get.index(), get.id(), UNASSIGNED_SEQ_NO, UNASSIGNED_PRIMARY_TERM, -1, false, null, null, null)
+                        : new GetResult(
+                            get.index(),
+                            get.id(),
+                            1,
+                            1,
+                            1,
+                            true,
+                            StreamMetadataDocument.indexRequest(stored).source(),
+                            null,
+                            null
+                        );
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                listener.onResponse((Response) new GetResponse(result));
             }
         };
+    }
+
+    /** Cancels as a caller with the {@code cancel_task} privilege, which covers every stream, so that only the stream task is looked up. */
+    private boolean cancelAsAdmin(StreamId streamId) throws IOException {
+        cancelTaskPrivilege = true;
+        return runAs(realmAuthentication("admin"), () -> cancel(streamId));
     }
 
     private boolean cancel(StreamId streamId) {
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
         service.cancel(streamId, result);
         return result.actionGet();
+    }
+
+    /** The metadata of a stream that the authentication started, with a stream id that has no stream task here. */
+    private static StreamMetadata storedStreamOf(Authentication owner) throws IOException {
+        StreamId streamId = unknownStreamId();
+        return StreamMetadata.started(
+            streamId.encoded(),
+            streamId.taskId(),
+            Instant.now().plusSeconds(3600),
+            ZoneOffset.UTC,
+            List.of(new ColumnInfoImpl("a", "integer", null)),
+            headers(owner),
+            List.of()
+        );
+    }
+
+    private void assertNotFoundAs(Authentication caller, StreamId streamId) throws IOException {
+        runAs(caller, () -> {
+            assertNotFound(streamId);
+            return null;
+        });
+    }
+
+    private static StreamId unknownStreamId() {
+        return StreamId.newStreamId(new TaskId(NODE_ID, randomNonNegativeLong()));
+    }
+
+    /** A stream task that started by this user and ends when it is cancelled. */
+    private EsqlStreamQueryRequestTask registerStreamTaskOf(String user) throws IOException {
+        return registerStreamTask(headers(realmAuthentication(user)), true);
     }
 
     /** The caller gets a not found for the stream, whose message is its id. */
@@ -258,10 +308,11 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         expectThrows(ResourceNotFoundException.class, equalTo(streamId.encoded()), result::actionGet);
     }
 
-    /** Cancels the stream task that has been cancelled and has not stopped yet: the result is done only when the task ends. */
-    private void assertCancelWaitsForTheTaskToEnd(EsqlStreamQueryRequestTask task) {
+    /** Cancels a stream task that does not stop by itself: the result is done only when the task has ended and is unregistered. */
+    private void assertCancelWaitsForTheTaskToEnd(EsqlStreamQueryRequestTask task) throws Exception {
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
         service.cancel(task.streamId(), result);
+        assertBusy(() -> assertThat(task.isCancelled(), is(true)));
         assertThat(result.isDone(), is(false));
         taskManager.unregister(task);
         assertThat(result.actionGet(), is(true));

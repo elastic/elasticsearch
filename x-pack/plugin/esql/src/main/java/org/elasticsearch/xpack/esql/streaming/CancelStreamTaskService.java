@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.streaming;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
@@ -24,7 +23,6 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 
-import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
 
@@ -35,7 +33,9 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
  * deleting a stream, as the async delete first cancels the task of an async search. The stream task is the task of
  * {@code POST /_query/stream}: it runs the query and stores its results into {@code .esql-stream-results}.
  * <p>
- * The caller may cancel it if they sent the POST that started it, or have the {@code cancel_task} privilege, the rule of the async delete.
+ * The caller is checked first, as in the async delete: with the {@code cancel_task} privilege, or as the owner. The owner is the user who
+ * sent the POST: it is read from the stream task, or from the stored metadata when no stream task is running here. Any other caller gets
+ * a not found, whether or not the stream exists, so an answer of {@code false} is given to those who are allowed to know it.
  * <p>
  * The steps:
  * <ol>
@@ -81,21 +81,26 @@ public class CancelStreamTaskService {
      * <p>
      * The listener gets {@code true} when the stream task was cancelled and has ended. It gets {@code false} when nothing was cancelled:
      * the stream has no stream task on this node (it ended, or its node has left the cluster or restarted), or it has a final status
-     * already. A caller who neither started the stream task nor has the {@code cancel_task} privilege gets a
-     * {@link ResourceNotFoundException} with the id as its message, as for an unknown stream. A failure to cancel, or to write the
-     * metadata, is passed on and logged; the task has been cancelled in the second case.
+     * already. {@code false} is given only to a caller with the {@code cancel_task} privilege or the owner of the stream. Any other caller
+     * gets a {@link ResourceNotFoundException} with the id as its message, also for a stream that is not stored. For a stream that has no
+     * stream task here, the owner is read from the stored metadata, and a failure to read it is passed on. A failure to cancel, or to write
+     * the metadata, is passed on and logged; the task has been cancelled in the second case.
      * <p>
      * A status that cannot be read counts as {@code RUNNING}, and the task is cancelled. The metadata is read again to mark the stream, and
      * if that read fails too, its failure is passed on and nothing is marked.
      */
     public void cancel(StreamId streamId, ActionListener<Boolean> listener) {
-        final EsqlStreamQueryRequestTask task = findStreamTask(streamId);
-        if (task == null) {
-            listener.onResponse(false);
-            return;
-        }
+        final String id = streamId.encoded();
         security.currentUserHasCancelTaskPrivilege(hasCancelTaskPrivilege -> {
-            final String id = streamId.encoded();
+            final EsqlStreamQueryRequestTask task = findStreamTask(streamId);
+            if (task == null) {
+                if (hasCancelTaskPrivilege) {
+                    listener.onResponse(false);
+                } else {
+                    checkStoredStreamOwner(id, listener);
+                }
+                return;
+            }
             if (hasCancelTaskPrivilege == false) {
                 final boolean isOwner;
                 try {
@@ -124,6 +129,17 @@ public class CancelStreamTaskService {
                 cancelAndMark(task, id, listener);
             }));
         });
+    }
+
+    /**
+     * Completes with {@code false}, as there is no stream task to cancel, if the current user owns the stored stream. The owner of a stream
+     * that is not stored is nobody, so that stream is not found, as it is for the async delete of a result that is not stored.
+     */
+    private void checkStoredStreamOwner(String id, ActionListener<Boolean> listener) {
+        readStoredMetadata(id, listener.delegateFailureAndWrap((l, stored) -> {
+            security.getStreamForDeleteAndCheckAuthentication(id, stored == null ? null : stored.metadata());
+            l.onResponse(false);
+        }));
     }
 
     private void cancelAndMark(EsqlStreamQueryRequestTask task, String id, ActionListener<Boolean> listener) {
@@ -175,33 +191,20 @@ public class CancelStreamTaskService {
     private record StoredMetadata(StreamMetadata metadata, long seqNo, long primaryTerm) {}
 
     private void readStoredMetadata(String id, ActionListener<StoredMetadata> listener) {
-        storeClient.prepareGet(INDEX, id).setRouting(id).execute(new ActionListener<>() {
-            @Override
-            public void onResponse(GetResponse get) {
-                try {
-                    listener.onResponse(
-                        get.isExists()
-                            ? new StoredMetadata(
-                                StreamMetadataDocument.fromSource(get.getSourceAsMap()),
-                                get.getSeqNo(),
-                                get.getPrimaryTerm()
-                            )
-                            : null
-                    );
-                } catch (IOException e) {
-                    listener.onFailure(e);
-                }
+        storeClient.prepareGet(INDEX, id).setRouting(id).execute(ActionListener.wrap(get -> {
+            // a document that cannot be parsed fails the read, as an unreadable one does
+            listener.onResponse(
+                get.isExists()
+                    ? new StoredMetadata(StreamMetadataDocument.fromSource(get.getSourceAsMap()), get.getSeqNo(), get.getPrimaryTerm())
+                    : null
+            );
+        }, e -> {
+            if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
+                listener.onResponse(null);
+            } else {
+                listener.onFailure(e);
             }
-
-            @Override
-            public void onFailure(Exception e) {
-                if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
-                    listener.onResponse(null);
-                } else {
-                    listener.onFailure(e);
-                }
-            }
-        });
+        }));
     }
 
     @Nullable

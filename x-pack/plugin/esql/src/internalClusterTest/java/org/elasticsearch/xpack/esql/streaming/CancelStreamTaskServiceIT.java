@@ -14,6 +14,7 @@ import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.TransportIndexAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
@@ -22,6 +23,7 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.Task;
@@ -49,6 +51,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntPredicate;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 
@@ -186,6 +189,23 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
             failure
         );
         assertThat(ExceptionsHelper.status(thrown), equalTo(RestStatus.TOO_MANY_REQUESTS));
+    }
+
+    public void testStoredMetadataThatCannotBeParsedFailsTheCancelAfterTheTaskWasCancelled() throws IOException {
+        EsqlStreamQueryRequestTask task = registerStreamTask();
+        IndexRequest unparsable = StreamMetadataDocument.indexRequest(started(task));
+        Map<String, Object> source = XContentHelper.convertToMap(unparsable.source(), false, unparsable.getContentType()).v2();
+        source.put(STREAM_STATUS, "FROM_A_NEWER_NODE");
+        nodeClient.index(unparsable.source(source)).actionGet();
+
+        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
+        service(nodeClient).cancel(task.streamId(), result);
+
+        // the first read fails, so the task is cancelled; the read to mark the stream fails too, and nothing is marked
+        expectThrows(IllegalArgumentException.class, result::actionGet);
+        assertThat(task.isCancelled(), is(true));
+        GetResponse stored = nodeClient.prepareGet(INDEX, task.streamId().encoded()).setRouting(task.streamId().encoded()).get();
+        assertThat(stored.getSourceAsMap().get(STREAM_STATUS), equalTo("FROM_A_NEWER_NODE"));
     }
 
     // helpers

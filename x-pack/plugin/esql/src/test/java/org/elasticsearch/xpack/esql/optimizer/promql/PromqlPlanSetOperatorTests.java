@@ -11,13 +11,21 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -124,6 +132,32 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
                 .anyMatch(c -> c instanceof IsNotNull notNull && notNull.field() instanceof Attribute a && a.name().equals("v"));
             assertTrue("each branch must drop null values on the value column [v]: " + branch, dropsNullValues);
         }
+    }
+
+    /**
+     * The union's columns share their ids with the columns of the operand that brings them, and an operand may hold a
+     * constant there, as {@code vector(1)} does its value and {@code absent} its value and its labels. The commands after
+     * the union read every operand's rows, so they must not be folded to that constant.
+     */
+    public void testCommandsAfterUnionReadEveryOperand() {
+        LogicalPlan filtered = planPromql(
+            "PROMQL index=k8s step=1m result=(vector(1) or sum by (cluster) (network.eth0.tx)) | WHERE result == 1.0"
+        );
+        Filter filter = as(as(as(filtered, Project.class).child(), Limit.class).child(), Filter.class);
+        as(filter.child(), TopNBy.class);
+        List<Expression> onValue = Predicates.splitAnd(filter.condition()).stream().filter(Equals.class::isInstance).toList();
+        assertThat(onValue, hasSize(1));
+        assertThat(as(as(onValue.getFirst(), Equals.class).left(), Attribute.class).name(), equalTo("result"));
+
+        LogicalPlan evaluated = planPromql(
+            "PROMQL index=k8s step=10m start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:20:00Z\" "
+                + "result=(absent(no_such_metric{cluster=\"x\"}) or sum by (cluster) (network.eth0.tx)) "
+                + "| EVAL doubled = result * 2, tag = CONCAT(cluster, \"!\")"
+        );
+        Eval eval = as(as(evaluated, Project.class).child(), Eval.class);
+        assertThat(eval.fields(), hasSize(2));
+        assertThat(as(as(eval.fields().get(0).child(), Mul.class).left(), Attribute.class).name(), equalTo("result"));
+        assertThat(as(as(eval.fields().get(1).child(), Concat.class).children().getFirst(), Attribute.class).name(), equalTo("cluster"));
     }
 
     /**

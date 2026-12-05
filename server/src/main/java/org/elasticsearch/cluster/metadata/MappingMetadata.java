@@ -19,11 +19,14 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.mapper.DocumentMapper;
+import org.elasticsearch.index.mapper.FieldAliasMapper;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
+import org.elasticsearch.index.mapper.RuntimeField;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -46,6 +49,9 @@ public class MappingMetadata implements SimpleDiffable<MappingMetadata>, Account
     private final CompressedXContent source;
 
     private final boolean routingRequired;
+
+    private volatile Map<String, String> fieldAliases;
+    private volatile long fieldAliasBytes;
 
     private volatile long ramBytesUsed = -1;
 
@@ -128,19 +134,61 @@ public class MappingMetadata implements SimpleDiffable<MappingMetadata>, Account
     }
 
     /**
-     * Returns an estimated heap footprint for this mapping metadata instance. The result is memoized because
-     * {@link MappingMetadata} is immutable.
+     * Includes any field aliases materialized since the immutable part of the footprint was measured.
      */
     @Override
     public long ramBytesUsed() {
+        return baseRamBytesUsed() + fieldAliasBytes;
+    }
+
+    long baseRamBytesUsed() {
         if (ramBytesUsed == -1L) {
-            ramBytesUsed = computeRamBytesUsed();
+            ramBytesUsed = BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(type) + source.ramBytesUsed();
         }
         return ramBytesUsed;
     }
 
-    private long computeRamBytesUsed() {
-        return BASE_RAM_BYTES_USED + RamUsageEstimator.sizeOf(type) + source.ramBytesUsed();
+    long fieldAliasBytes() {
+        return fieldAliasBytes;
+    }
+
+    /** Discover aliases on first use, never while receiving a cluster-state publication. */
+    Map<String, String> fieldAliases() {
+        var cached = fieldAliases;
+        return cached != null ? cached : loadFieldAliases();
+    }
+
+    private synchronized Map<String, String> loadFieldAliases() {
+        if (fieldAliases == null) {
+            var mapping = sourceAsMap();
+            Map<String, String> aliases = new HashMap<>();
+            collectFieldAliases(mapping.get("properties"), "", aliases);
+            if (aliases.isEmpty() == false && mapping.get("runtime") instanceof Map<?, ?> runtime) {
+                // Runtime field types take precedence over aliases in FieldTypeLookup.
+                RuntimeField.forEachDeclaredFieldName(runtime, aliases::remove);
+            }
+            var immutable = Map.copyOf(aliases);
+            // sizeOfMap alone misses the backing array of immutable JDK maps, including the empty map.
+            fieldAliasBytes = RamUsageEstimator.sizeOfMap(immutable) + 2L * RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) immutable
+                .size() * RamUsageEstimator.NUM_BYTES_OBJECT_REF;
+            fieldAliases = immutable;
+        }
+        return fieldAliases;
+    }
+
+    private static void collectFieldAliases(Object properties, String parent, Map<String, String> aliases) {
+        if (properties instanceof Map<?, ?> fields) {
+            fields.forEach((name, value) -> {
+                if (name instanceof String fieldName && value instanceof Map<?, ?> field) {
+                    String path = parent.isEmpty() ? fieldName : parent + "." + fieldName;
+                    if (FieldAliasMapper.CONTENT_TYPE.equals(field.get("type")) && field.get("path") instanceof String target) {
+                        aliases.put(path, target);
+                    }
+                    collectFieldAliases(field.get("properties"), path, aliases);
+                    collectFieldAliases(field.get("fields"), path, aliases);
+                }
+            });
+        }
     }
 
     /**

@@ -1387,6 +1387,26 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
         return inferenceFields;
     }
 
+    /** Resolves a literal query field against this index, including aliases to inference fields. */
+    @Nullable
+    public InferenceFieldMetadata getInferenceField(String name) {
+        return getInferenceField(inferenceFields, mapping, name);
+    }
+
+    @Nullable
+    private static InferenceFieldMetadata getInferenceField(
+        Map<String, InferenceFieldMetadata> fields,
+        @Nullable MappingMetadata mapping,
+        String name
+    ) {
+        InferenceFieldMetadata exact = fields.get(name);
+        if (exact != null || mapping == null || fields.isEmpty()) {
+            return exact;
+        }
+        String target = mapping.fieldAliases().get(name);
+        return target == null ? null : fields.get(target);
+    }
+
     @Nullable
     public IndexMetadataStats getStats() {
         return stats;
@@ -1423,7 +1443,7 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
             effectiveFields = QueryParserHelper.parseFieldsAndWeights(defaultFields);
         }
 
-        return getMatchingInferenceFields(inferenceFields, effectiveFields, resolveWildcards);
+        return getMatchingInferenceFields(inferenceFields, effectiveFields, resolveWildcards, mapping);
     }
 
     public static final String INDEX_RESIZE_SOURCE_UUID_KEY = "index.resize.source.uuid";
@@ -3382,23 +3402,52 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
         Map<String, Float> fieldMap,
         boolean resolveWildcards
     ) {
+        return getMatchingInferenceFields(inferenceFieldMetadataMap, fieldMap, resolveWildcards, null);
+    }
+
+    private static Map<InferenceFieldMetadata, Float> getMatchingInferenceFields(
+        Map<String, InferenceFieldMetadata> inferenceFieldMetadataMap,
+        Map<String, Float> fieldMap,
+        boolean resolveWildcards,
+        @Nullable MappingMetadata mapping
+    ) {
         Map<InferenceFieldMetadata, Float> matches = new HashMap<>();
+        if (inferenceFieldMetadataMap.isEmpty()) {
+            return matches;
+        }
         for (var entry : fieldMap.entrySet()) {
             String field = entry.getKey();
             Float weight = entry.getValue();
 
-            if (inferenceFieldMetadataMap.containsKey(field)) {
-                // No wildcards in field name
-                addToMatchingInferenceFieldsMap(matches, inferenceFieldMetadataMap.get(field), weight);
-            } else if (resolveWildcards) {
-                if (Regex.isMatchAllPattern(field)) {
-                    inferenceFieldMetadataMap.values().forEach(ifm -> addToMatchingInferenceFieldsMap(matches, ifm, weight));
-                } else if (Regex.isSimpleMatchPattern(field)) {
-                    inferenceFieldMetadataMap.values()
-                        .stream()
-                        .filter(ifm -> Regex.simpleMatch(field, ifm.getName()))
-                        .forEach(ifm -> addToMatchingInferenceFieldsMap(matches, ifm, weight));
-                }
+            InferenceFieldMetadata exact = getInferenceField(inferenceFieldMetadataMap, mapping, field);
+            if (exact != null) {
+                addToMatchingInferenceFieldsMap(matches, exact, weight);
+                continue;
+            }
+            if (resolveWildcards == false || Regex.isSimpleMatchPattern(field) == false) {
+                continue;
+            }
+            Map<String, String> aliases = mapping == null ? Map.of() : mapping.fieldAliases();
+            if (aliases.containsKey(field)) {
+                // An exact alias to a non-inference field is still a literal, not a wildcard pattern.
+                continue;
+            }
+            if (Regex.isMatchAllPattern(field)) {
+                inferenceFieldMetadataMap.values().forEach(ifm -> addToMatchingInferenceFieldsMap(matches, ifm, weight));
+            } else {
+                Set<InferenceFieldMetadata> patternMatches = new HashSet<>();
+                inferenceFieldMetadataMap.values()
+                    .stream()
+                    .filter(ifm -> Regex.simpleMatch(field, ifm.getName()))
+                    .forEach(patternMatches::add);
+                aliases.forEach((alias, target) -> {
+                    InferenceFieldMetadata inferenceField = inferenceFieldMetadataMap.get(target);
+                    if (inferenceField != null && Regex.simpleMatch(field, alias)) {
+                        patternMatches.add(inferenceField);
+                    }
+                });
+                // An alias and its target, or several aliases for one target, contribute this pattern's weight once.
+                patternMatches.forEach(ifm -> addToMatchingInferenceFieldsMap(matches, ifm, weight));
             }
         }
 
@@ -3432,7 +3481,7 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
         if (ramBytesUsed == -1L) {
             ramBytesUsed = computeRamBytesUsed();
         }
-        return ramBytesUsed;
+        return ramBytesUsed + (mapping == null ? 0L : mapping.fieldAliasBytes());
     }
 
     private long computeRamBytesUsed() {
@@ -3444,7 +3493,7 @@ public class IndexMetadata implements Diffable<IndexMetadata>, ToXContentFragmen
         size += RamUsageEstimator.sizeOf(primaryTerms);
         size += aliases.ramBytesUsed();
         size += settings.estimatedRamBytesUsed();
-        size += RamUsageEstimates.safeSizeOfObject(mapping);
+        size += mapping == null ? 0L : mapping.baseRamBytesUsed();
         size += inferenceFields.ramBytesUsed();
         size += customData.ramBytesUsed();
         size += RamUsageEstimator.sizeOfMap(inSyncAllocationIds);

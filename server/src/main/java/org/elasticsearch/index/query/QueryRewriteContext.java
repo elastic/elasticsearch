@@ -41,6 +41,7 @@ import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MetadataFieldMapper;
 import org.elasticsearch.index.mapper.RoutingFieldMapper;
+import org.elasticsearch.index.mapper.RuntimeField;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.plugins.internal.rewriter.QueryRewriteInterceptor;
 import org.elasticsearch.script.ScriptCompiler;
@@ -115,6 +116,7 @@ public class QueryRewriteContext {
     private boolean trackTimeRangeFilterFrom = true;
     @Nullable
     private Boolean hasAnyLocalInferenceFields;
+    private Set<String> requestRuntimeFields = Set.of();
     private final boolean allowPartialSearchResults;
     @Nullable
     private TaskId parentTaskId;
@@ -862,6 +864,120 @@ public class QueryRewriteContext {
 
     public ResolvedIndices getResolvedIndices() {
         return resolvedIndices;
+    }
+
+    /** A coordinator needs only the names to exclude request-shadowed fields from mapping-based rewrites. */
+    public void setRequestRuntimeMappings(Map<String, Object> mappings) {
+        if (mappings.isEmpty()) {
+            requestRuntimeFields = Set.of();
+        } else {
+            Set<String> names = new HashSet<>();
+            RuntimeField.forEachDeclaredFieldName(mappings, names::add);
+            requestRuntimeFields = Set.copyOf(names);
+        }
+    }
+
+    public Set<String> requestRuntimeFields() {
+        return requestRuntimeFields;
+    }
+
+    /**
+     * Creates a request-level coordinator context for a subset of this request's indices. Inference-field discovery is scoped to
+     * those indices, while async work remains owned by this context so it can be deduplicated with other queries and executed with
+     * the same parent task. The lookup reservation and shared state stay with this context too, so the limits they place on the whole
+     * request also cover the scope. The interceptor and cached inference-field presence remain local to the scope. Shard and can-match
+     * contexts must retain their specialised mapping and rewrite behaviour.
+     */
+    public QueryRewriteContext withResolvedIndices(ResolvedIndices indices) {
+        if (mappingLookup != MappingLookup.EMPTY || getClass() != QueryRewriteContext.class) {
+            throw new IllegalStateException("Only a request-level coordinator rewrite context can be scoped to indices");
+        }
+        QueryRewriteContext owner = this;
+        QueryRewriteContext scoped = new QueryRewriteContext(
+            parserConfiguration,
+            client,
+            nowInMillis,
+            minTransportVersion,
+            localClusterAlias,
+            indices,
+            pit,
+            queryRewriteInterceptor,
+            ccsMinimizeRoundTrips,
+            isExplain,
+            isProfile,
+            allowPartialSearchResults
+        ) {
+            @Override
+            public void registerAsyncAction(BiConsumer<Client, ActionListener<?>> action) {
+                owner.registerAsyncAction(action);
+            }
+
+            @Override
+            public <T, U extends QueryRewriteAsyncAction<T, U>> void registerUniqueAsyncAction(
+                QueryRewriteAsyncAction<T, U> action,
+                Consumer<T> consumer
+            ) {
+                owner.registerUniqueAsyncAction(action, consumer);
+            }
+
+            @Override
+            public boolean hasAsyncActions() {
+                return owner.hasAsyncActions();
+            }
+
+            @Override
+            public void executeAsyncActions(ActionListener<Void> listener) {
+                owner.executeAsyncActions(listener);
+            }
+
+            @Override
+            public Runnable getCancellationCheck() {
+                return owner.getCancellationCheck();
+            }
+
+            @Override
+            public void setCancellationCheck(Runnable check) {
+                owner.setCancellationCheck(check);
+            }
+
+            @Override
+            public void setParentTask(TaskId task) {
+                owner.setParentTask(task);
+            }
+
+            @Override
+            public void addPhaseFailures(List<SearchPhaseFailure> failures) {
+                owner.addPhaseFailures(failures);
+            }
+
+            @Override
+            public List<SearchPhaseFailure> phaseFailures() {
+                return owner.phaseFailures();
+            }
+
+            @Override
+            public void setLookupReservation(LookupReservation lookupReservation) {
+                owner.setLookupReservation(lookupReservation);
+            }
+
+            @Override
+            @Nullable
+            public LookupReservation lookupReservation() {
+                return owner.lookupReservation();
+            }
+
+            @Override
+            public <T> ActionListener<T> holdLookupsUntilCompleted(ActionListener<T> listener) {
+                return owner.holdLookupsUntilCompleted(listener);
+            }
+
+            @Override
+            public <T> T getOrCreateSharedState(Class<T> type, Supplier<T> factory) {
+                return owner.getOrCreateSharedState(type, factory);
+            }
+        };
+        scoped.requestRuntimeFields = requestRuntimeFields;
+        return scoped;
     }
 
     /**

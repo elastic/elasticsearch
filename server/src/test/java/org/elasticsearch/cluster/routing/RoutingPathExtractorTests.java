@@ -18,13 +18,17 @@ import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.simdjson.Utf8Value;
+import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
+import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -96,6 +100,30 @@ public class RoutingPathExtractorTests extends ESTestCase {
         doc.put("other.zone", "az-2");
         doc.put("ignored", "value");
         assertExtractorMatchesSourceParser(doc, "dim.*,other.*");
+    }
+
+    public void testUnreadValueRoutesLikeAReadOne() {
+        IndexRouting.ExtractFromSource.ForRoutingPath strategy = forRoutingPath("dim.*", 1024);
+        assertEquals(shardOfReadValue(strategy, "node-1"), shardOfUnreadValue(strategy, "node-1"));
+        assertNotEquals(shardOfReadValue(strategy, "node-1"), shardOfUnreadValue(strategy, "node-2"));
+    }
+
+    private static int shardOfReadValue(IndexRouting.ExtractFromSource.ForRoutingPath strategy, String value) {
+        RoutingPathExtractor extractor = new RoutingPathExtractor(strategy);
+        extractor.onTextPrimitive(
+            0,
+            "dim.host",
+            SourceValueType.STRING,
+            new XContentString.UTF8Bytes(value.getBytes(StandardCharsets.UTF_8))
+        );
+        return extractor.computeShardId(new IndexRequest("test"));
+    }
+
+    private static int shardOfUnreadValue(IndexRouting.ExtractFromSource.ForRoutingPath strategy, String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        RoutingPathExtractor extractor = new RoutingPathExtractor(strategy);
+        extractor.onTextPrimitive(0, "dim.host", SourceValueType.STRING, Utf8Value.of(bytes, 0, bytes.length));
+        return extractor.computeShardId(new IndexRequest("test"));
     }
 
     public void testThrowsOnArrayAtRoutingField() throws IOException {

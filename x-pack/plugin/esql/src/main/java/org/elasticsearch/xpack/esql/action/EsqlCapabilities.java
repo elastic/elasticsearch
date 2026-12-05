@@ -18,6 +18,7 @@ import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
@@ -1503,6 +1504,11 @@ public class EsqlCapabilities {
         QUERY_MONITORING,
 
         /**
+         * Getting a query keeps the status of the original failure, so an unknown task returns 404 instead of 500.
+         */
+        QUERY_MONITORING_GET_PRESERVES_FAILURE_STATUS,
+
+        /**
          * Support for FORK out of snapshot
          */
         FORK_V9,
@@ -2853,6 +2859,12 @@ public class EsqlCapabilities {
          * Gates regression specs on older nodes that do not implement this parsing behavior.
          */
         FIX_PROMQL_OFFSET_PRECEDENCE(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * Gates the tests of PromQL plans that read and rewrite labels in {@code _timeseries} with the label container functions.
+         * Follows {@link PromqlCommand#TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG}, which the translation checks.
+         */
+        PROMQL_TIMESERIES_METADATA_FUNCTIONS(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
 
         /**
          * Support for the {@code TS_COLLAPSE} pipe command, which collapses PromQL results
@@ -4374,6 +4386,19 @@ public class EsqlCapabilities {
         PROMQL_LABEL_FUNCTIONS_V2(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Gates the tests of PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time},
+         * and arithmetic dropping a {@code __name__} stored as a label, as Prometheus does. Only with the label container
+         * functions: an {@code or} matches its branches on the labels without the name, which only they derive.
+         */
+        FIX_PROMQL_DROP_STORED_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+
+        /**
+         * A PromQL {@code without} drops the metric name, as Prometheus does: a {@code __name__} the source stores and one a
+         * function derives.
+         */
+        FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.
          */
         PROMQL_SORT(PROMQL_COMMAND_V0.isEnabled()),
@@ -4397,10 +4422,30 @@ public class EsqlCapabilities {
         PROMQL_ABSENT(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL label matchers {@code =~} and {@code !~} read their regex in RE2 syntax, as Prometheus does, rather than in
+         * Lucene's regexp syntax.
+         */
+        PROMQL_RE2_LABEL_MATCHERS(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Fix PromQL {@code count_values} over a metric the index does not map: like Prometheus, it gives no element rather than
          * failing to plan.
          */
         FIX_PROMQL_COUNT_VALUES_ABSENT_METRIC(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
+         * by every label of a series but the listed ones and the metric name. It takes the label container functions, so it is
+         * on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
+         */
+        PROMQL_REDUCTION_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
+         * PromQL {@code without(...)} over another {@code without(...)}: each level leaves out its own labels from what the level
+         * below kept. It takes the label container functions, so it is on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS}
+         * is.
+         */
+        PROMQL_NESTED_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
 
         /**
          * Fix PromQL {@code count_over_time} and {@code present_over_time} over a series without a sample in the window,
@@ -4546,7 +4591,7 @@ public class EsqlCapabilities {
         /**
          * Support for the FILLNULL command that replaces null values with defaults or with user-specified value.
          */
-        FILLNULL(Build.current().isSnapshot()),
+        FILLNULL,
 
         /**
          * {@code FILLNULL} under {@code unmapped_fields="LOAD_ALL"}, where {@code ON *} leaves {@code _unmapped_fields} alone, and filled
@@ -4565,6 +4610,13 @@ public class EsqlCapabilities {
          * See <a href="https://github.com/elastic/elasticsearch/issues/163730">#163730</a>.
          */
         FILLNULL_INLINE_STATS_PASS_THROUGH(FILLNULL.isEnabled()),
+
+        /**
+         * {@code FILLNULL} fills an {@code unsigned_long} column with a whole-number value such as {@code 7}, where it used to leave
+         * the column unchanged and warn that the value could not be applied; a negative value is still refused.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/162987">#162987</a>.
+         */
+        FILLNULL_WHOLE_NUMBER_INTO_UNSIGNED_LONG(FILLNULL.isEnabled()),
 
         /**
          * {@code FILLNULL ... ON *} leaves alone every column whose name starts with an underscore, such as {@code _index} or
@@ -5179,6 +5231,12 @@ public class EsqlCapabilities {
         FIX_TS_GROUP_BY_SAME_DIMENSION_TWICE,
 
         /**
+         * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
+         * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
+         */
+        PARAM_ANY_VALUE(Build.current().isSnapshot()),
+
+        /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
          * field is missing from some indices, as it does without that setting.
          * <p>
@@ -5216,6 +5274,28 @@ public class EsqlCapabilities {
          * The usage information for ESQL has a {@code source_commands} section.
          */
         USAGE_SOURCE_COMMANDS,
+
+        /**
+         * The usage information for ESQL reports the size of the files found by external-source listing as
+         * {@code datasources.discovery.bytes_listed.*}. It was {@code datasources.discovery.bytes_scanned.*}, a name that
+         * suggested bytes read: nothing is read to list files, and what a query reads is
+         * {@code datasources.storage.bytes_read.total.*}.
+         */
+        USAGE_CONTAINS_DATASOURCES_DISCOVERY_BYTES_LISTED,
+
+        /**
+         * The {@code _score} column merged by {@code FORK} stays as live score, classified from the branches as it is for a
+         * subquery union (see {@link #FROM_SUBQUERY_MERGE_KEEPS_METADATA_SCORE}), so a scoring search that stays above the
+         * {@code FORK}, such as a runtime {@code MATCH}, adds to it instead of being dropped.
+         */
+        FORK_MERGE_KEEPS_METADATA_SCORE,
+
+        /**
+         * Spatial functions such as {@code ST_ENVELOPE}, {@code ST_XMAX} and {@code ST_SIMPLIFY} read {@code geo_shape} and
+         * {@code shape} fields from doc values, at index precision, when the field can be reconstructed from them and the
+         * original field is not returned.
+         */
+        SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

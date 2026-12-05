@@ -2,7 +2,7 @@ LimitExec[1000[INTEGER],null]
 \_AggregateExec[[language_name{r}#0],[COUNT(*[KEYWORD],true[BOOLEAN],PT0S[TIME_DURATION]) AS c#1, language_name{r}#0],SINGLE,[language_name{r}#0, $$c$count{r}#2, $$c$seen{r}#3],null]
   \_ProjectExec[[language_name{r}#0]]
     \_ProjectExec[[language_name{f}#0, languages{f}#4]]
-      \_HashJoinExec[[languages{f}#4],[language_code{f}#5],[language_name{r}#0, $$_join_marker$temp_name$0{r$}#6],true]
+      \_HashJoinExec[[languages{f}#4],[language_code{f}#5],[language_name{r}#0, $$_join_marker$temp_name$0{r$}#6],MATCH]
         |_ExchangeExec[[languages{f}#4],false]
         | \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
 Project[[languages{f}#4]]

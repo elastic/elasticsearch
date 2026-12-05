@@ -5305,6 +5305,13 @@ public class EsqlCapabilities {
          */
         SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
 
+        /**
+         * A PromQL vector match whose "one" side holds two series of one match group fails only at a step where the other side
+         * has a series, as in Prometheus. Where the other side has none the step has no result, and the query no longer fails
+         * with {@code found a duplicate row}.
+         */
+        FIX_PROMQL_MATCH_BESIDE_EMPTY_OPERAND,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

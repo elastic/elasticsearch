@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.planner.mapper;
 
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.table.RowInTableLookup;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -327,7 +328,7 @@ public class Mapper {
                     config.leftFields(),
                     config.rightFields(),
                     join.rightOutputFields(),
-                    false
+                    RowInTableLookup.RepeatedKeys.FAIL
                 );
             }
             if (right instanceof FragmentExec fragment) {

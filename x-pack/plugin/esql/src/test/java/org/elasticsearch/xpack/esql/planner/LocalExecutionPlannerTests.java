@@ -35,6 +35,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.TaskExecutionTimeTrackingEsThreadPoolExecutor;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.table.RowInTableLookup;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.BytesRefBlock;
@@ -2008,12 +2009,59 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     public void testHashJoinDuplicateBuildKeyThrows() {
-        // A duplicate key on the build ("one") side is rejected when the lookup table is built.
+        // A duplicate key on the build ("one") side is rejected once a probe row has its first key.
         var e = expectThrows(
             IllegalArgumentException.class,
             () -> runHashJoin(hashJoinExec(false, new long[] { 10 }, new long[] { 10, 10, 20 }, new long[] { 100, 100, 200 }))
         );
         assertThat(e.getMessage(), containsString("found a duplicate row"));
+    }
+
+    /**
+     * The first key of a PromQL match is its step. Two build rows of one key at a step fail the probe rows of that step,
+     * also those of another key, as Prometheus fails a match group with two series on the "one" side wherever the other
+     * side has a series at the step.
+     */
+    public void testHashJoinDuplicateBuildKeyThrowsForAProbeRowOfItsStep() {
+        for (boolean unique : new boolean[] { true, false }) {
+            var e = expectThrows(
+                IllegalArgumentException.class,
+                () -> runHashJoin(
+                    hashJoinExec(
+                        unique,
+                        List.of(new long[] { 1, 2 }, new long[] { 10, 99 }),         // probe (step, key): a row at step 2
+                        List.of(new long[] { 1, 2, 2 }, new long[] { 10, 20, 20 }),  // build (step, key): step 2 repeats a key
+                        List.of(new long[] { 100, 200, 201 })                        // build v0
+                    )
+                )
+            );
+            assertThat(e.getMessage(), containsString("found a duplicate row"));
+        }
+    }
+
+    /**
+     * Where the probe side has no row at the step of a repeated build key nothing fails, as Prometheus returns no result
+     * for a step at which the other vector is empty. The other steps match the rows that hold their keys.
+     */
+    public void testHashJoinDuplicateBuildKeyBesideNoProbeRowOfItsStep() throws IOException {
+        for (boolean unique : new boolean[] { true, false }) {
+            PhysicalPlan hashJoin = hashJoinExec(
+                unique,
+                List.of(new long[] { 1, 3, 3 }, new long[] { 10, 30, 99 }),                 // probe (step, key): none at step 2
+                List.of(new long[] { 2, 1, 2, 2, 3 }, new long[] { 20, 10, 20, 21, 30 }),    // build (step, key): step 2 repeats a key
+                List.of(new long[] { 200, 100, 201, 210, 300 })                             // build v0
+            );
+            // Output after Project: [v0, k0, k1] per HashJoin.output(). The rows after the repeated key keep their values.
+            assertHashJoinRows(runHashJoin(hashJoin), List.of(List.of(100L, 1L, 10L), List.of(300L, 3L, 30L)));
+        }
+    }
+
+    /** A probe side without any row fails nothing, whatever the build side repeats. */
+    public void testHashJoinDuplicateBuildKeyBesideEmptyProbe() throws IOException {
+        List<Page> results = runHashJoin(
+            hashJoinExec(randomBoolean(), new long[] {}, new long[] { 10, 10, 20 }, new long[] { 100, 101, 200 })
+        );
+        assertHashJoinOutput(results, List.of(), List.of());
     }
 
     public void testHashJoinManyToOneFanOutAllowsProbeDuplicates() throws IOException {
@@ -2345,7 +2393,15 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         ReferenceAttribute ordinal = Mapper.newJoinMarker(Source.EMPTY);
         List<Attribute> addedFields = new ArrayList<>(buildValueAttrs);
         addedFields.add(ordinal);
-        PhysicalPlan join = new HashJoinExec(Source.EMPTY, probe, build, probeKeyAttrs, buildKeyAttrs, addedFields, false);
+        PhysicalPlan join = new HashJoinExec(
+            Source.EMPTY,
+            probe,
+            build,
+            probeKeyAttrs,
+            buildKeyAttrs,
+            addedFields,
+            RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP
+        );
         join = new FilterExec(Source.EMPTY, join, new IsNotNull(Source.EMPTY, ordinal));
         if (unique) {
             join = new DistinctByExec(Source.EMPTY, join, ordinal, true);

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.compute.aggregation.table.RowInTableLookup;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
@@ -33,6 +34,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
@@ -52,6 +54,8 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
+import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -59,6 +63,7 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -1007,5 +1012,52 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             .unmappedResolution(UnmappedResolution.NULLIFY)
             .query("PROMQL index=remote_write step=1h result=(" + promql + ")");
         return logicalOptimizer.optimize(analyzed);
+    }
+
+    /**
+     * Prometheus fails two series of one match group on the "one" side only at a step where the other side has a series:
+     * where it has none the step has no result. So the join of either translation is keyed on the step first and fails a
+     * repeated key when a row of its step is looked up rather than when it reads the "one" side. A row without a value is no
+     * series there, and neither side of the join keeps one.
+     */
+    public void testVectorMatchFailsARepeatedKeyBesideARowOfItsStep() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        Map<String, HashJoin.Kind> queries = new LinkedHashMap<>();
+        queries.put(
+            "sum by (cluster) (network.eth0.tx) / on (cluster) sum by (cluster, pod) (network.eth0.rx)",
+            HashJoin.Kind.PROMQL_ONE_TO_ONE
+        );
+        queries.put(
+            "sum by (cluster, pod) (network.eth0.tx) / on (cluster) group_left sum by (cluster, pod) (network.eth0.rx)",
+            HashJoin.Kind.PROMQL_MANY_TO_ONE
+        );
+        queries.put(
+            "sum by (cluster, pod) (network.eth0.tx) / on (cluster) group_right sum by (cluster, pod) (network.eth0.rx)",
+            HashJoin.Kind.PROMQL_MANY_TO_ONE
+        );
+        for (var query : queries.entrySet()) {
+            String promql = "PROMQL index=k8s step=5m result=(" + query.getKey() + ")";
+            for (boolean optimize : new boolean[] { false, true }) {
+                List<HashJoin> joins = planPromql(promql, optimize).collect(HashJoin.class);
+                assertThat(promql, joins, hasSize(1));
+                HashJoin join = joins.getFirst();
+                assertThat(promql, join.kind(), equalTo(query.getValue()));
+                assertThat(promql, join.repeatedKeys(), equalTo(RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP));
+                assertThat(promql, join.leftFields().getFirst().name(), equalTo("step"));
+                assertThat(promql, join.rightFields().getFirst().name(), equalTo("step"));
+            }
+            HashJoin join = planPromql(promql, false).collect(HashJoin.class).getFirst();
+            assertThat(promql, keepsRowsWithAValue(join.left()), equalTo(true));
+            assertThat(promql, keepsRowsWithAValue(join.right()), equalTo(true));
+        }
+    }
+
+    /** Whether the side of a join, below the columns it defines and projects for the join, keeps only the rows with a value. */
+    private static boolean keepsRowsWithAValue(LogicalPlan joinSide) {
+        LogicalPlan plan = joinSide;
+        while (plan instanceof Project || plan instanceof Eval || plan instanceof PackDims || plan instanceof TopNBy) {
+            plan = ((UnaryPlan) plan).child();
+        }
+        return plan instanceof Filter filter && filter.condition() instanceof IsNotNull;
     }
 }

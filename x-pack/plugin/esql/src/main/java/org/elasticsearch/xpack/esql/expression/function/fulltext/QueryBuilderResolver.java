@@ -11,12 +11,17 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ResolvedIndices;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xpack.esql.capabilities.RewriteableAware;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
@@ -27,8 +32,12 @@ import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.Executor;
 
 /**
  * Some {@link RewriteableAware} implementations such as {@link org.elasticsearch.xpack.esql.expression.function.fulltext.Match}
@@ -41,7 +50,34 @@ public final class QueryBuilderResolver {
     private QueryBuilderResolver() {}
 
     public static void resolveQueryBuilders(LogicalPlan plan, TransportActionServices services, ActionListener<LogicalPlan> listener) {
-        var hasRewriteableAwareFunctions = plan.anyMatch(p -> {
+        if (needsQueryBuilderRewrite(plan)) {
+            resolveQueryBuilders(
+                plan,
+                queryRewriteContext(services, indexNames(plan)),
+                services.transportService().getThreadPool().executor(ThreadPool.Names.SEARCH_COORDINATION),
+                listener
+            );
+        } else {
+            listener.onResponse(plan);
+        }
+    }
+
+    /** Separate from the public entry point so tests can run the rewrite without transport services. */
+    static void resolveQueryBuilders(LogicalPlan plan, QueryRewriteContext ctx, Executor executor, ActionListener<LogicalPlan> listener) {
+        Rewriteable.rewriteAndFetch(
+            new FunctionsRewriteable(plan),
+            ctx,
+            executor,
+            listener.delegateFailureAndWrap((l, r) -> l.onResponse(r.plan))
+        );
+    }
+
+    /** A semantic chunks column needs a builder even when the query has no {@code MATCH}. */
+    static boolean needsQueryBuilderRewrite(LogicalPlan plan) {
+        return plan.anyMatch(p -> {
+            if (p instanceof EsRelation relation && relation.output().stream().anyMatch(QueryBuilderResolver::isChunkColumn)) {
+                return true;
+            }
             Holder<Boolean> hasRewriteable = new Holder<>(false);
             p.forEachExpression(expr -> {
                 if (expr instanceof RewriteableAware rewriteableAware && rewriteableAware.requiresQueryBuilderRewrite()) {
@@ -50,16 +86,10 @@ public final class QueryBuilderResolver {
             });
             return hasRewriteable.get();
         });
-        if (hasRewriteableAwareFunctions) {
-            Rewriteable.rewriteAndFetch(
-                new FunctionsRewriteable(plan),
-                queryRewriteContext(services, indexNames(plan)),
-                services.transportService().getThreadPool().executor(ThreadPool.Names.SEARCH_COORDINATION),
-                listener.delegateFailureAndWrap((l, r) -> l.onResponse(r.plan))
-            );
-        } else {
-            listener.onResponse(plan);
-        }
+    }
+
+    private static boolean isChunkColumn(Attribute attribute) {
+        return attribute instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField;
     }
 
     private static QueryRewriteContext queryRewriteContext(TransportActionServices services, Set<String> indexNames) {
@@ -93,12 +123,13 @@ public final class QueryBuilderResolver {
         return indexNames;
     }
 
-    private record FunctionsRewriteable(LogicalPlan plan) implements Rewriteable<FunctionsRewriteable> {
+    record FunctionsRewriteable(LogicalPlan plan) implements Rewriteable<FunctionsRewriteable> {
         @Override
         public FunctionsRewriteable rewrite(QueryRewriteContext ctx) throws IOException {
             Holder<IOException> exceptionHolder = new Holder<>();
             Holder<Boolean> updated = new Holder<>(false);
-            LogicalPlan newPlan = plan.transformDown(
+            LogicalPlan withChunkColumns = rewriteChunkColumns(plan, ctx, updated);
+            LogicalPlan newPlan = withChunkColumns.transformDown(
                 node -> node.transformExpressionsOnly(
                     Expression.class,
                     expr -> rewriteExpression(node, expr, ctx, exceptionHolder, updated)
@@ -108,6 +139,38 @@ public final class QueryBuilderResolver {
                 throw exceptionHolder.get();
             }
             return updated.get() ? new FunctionsRewriteable(newPlan) : this;
+        }
+
+        /**
+         * Rewrites the builder of each semantic chunks column once and puts the result into every copy of the column, under
+         * every node, {@link Highlight} included, so none keeps a builder that is still waiting for its embedding. Columns compare their
+         * builder by identity, so the plan transform keeps the new column instead of treating it as equal to the old one.
+         */
+        private static LogicalPlan rewriteChunkColumns(LogicalPlan plan, QueryRewriteContext ctx, Holder<Boolean> updated)
+            throws IOException {
+            Map<NameId, FieldAttribute> columns = new LinkedHashMap<>();
+            plan.forEachDown(EsRelation.class, relation -> {
+                for (Attribute attribute : relation.output()) {
+                    if (isChunkColumn(attribute)) {
+                        columns.putIfAbsent(attribute.id(), (FieldAttribute) attribute);
+                    }
+                }
+            });
+            Map<NameId, FieldAttribute> replacements = new HashMap<>();
+            for (FieldAttribute column : columns.values()) {
+                SemanticChunksEsField field = (SemanticChunksEsField) column.field();
+                QueryBuilder initial = field.queryBuilder();
+                // The field's config holds only the leaf name; the query needs the full path.
+                QueryBuilder builder = initial != null ? initial : QueryBuilders.matchQuery(column.fieldName().string(), field.queryText());
+                QueryBuilder rewritten = builder.rewrite(ctx);
+                if (rewritten != initial) {
+                    replacements.put(column.id(), column.withField(field.withQueryBuilder(rewritten)));
+                    updated.set(true);
+                }
+            }
+            return plan.transformDown(
+                node -> node.transformExpressionsOnly(FieldAttribute.class, fa -> replacements.getOrDefault(fa.id(), fa))
+            );
         }
 
         private static Expression rewriteExpression(

@@ -13,12 +13,11 @@
 #   GH_TOKEN or GITHUB_TOKEN         GitHub token for release asset downloads.
 #   GRADLEW                          CI Gradle command from the pre-command hook; its options are reused.
 # Shared release, workload, and startup timeout are supplied by .buildkite/pipelines/pull-request-validate-prometheus-compliance.yml.
-# Nightly also requires BUILDKITE_BUILD_ID and the results namespace, URL, and Vault secret
+# Nightly uses the Buildkite job ID, build number and the results namespace, URL, and Vault secret
 # configured by that YAML (or PROMCHECK_RESULTS_API_KEY in place of the Vault secret).
 # Optional environment:
 #   GITHUB_PR_COMMENT_VAR_WORKLOAD   Corpus named in the PR comment, set by the build bot from the workload group of
 #                                    trigger_comment_regex in .buildkite/pull-requests.json; replaces PROMCHECK_WORKLOAD.
-#   PROMCHECK_GROUP_BY               JSONPath for per-dashboard summaries (nightly: $.labels.dashboard[*]).
 #   PROMCHECK_CONCURRENCY            Cases and seeding writes promcheck keeps in flight (default: the CPU count).
 #   PROMETHEUS_COMPLIANCE_TMPDIR     Scratch/artifact parent directory (default /tmp).
 #   BUILDKITE_BUILD_URL              Build link included in the report.
@@ -111,11 +110,10 @@ promcheck_download() {
 # JSONL stdout and diagnostic stderr have separate artifacts.
 promcheck_run() {
   local workspace="$1" binary="$2" bundle="$3" log_file="$4"
+  shift 4 # Remaining arguments are promcheck options supplied by the calling step.
   # Keep the FIFO beside the temporary binary, outside the artifact glob.
   local stderr_log="${log_file%.log}.stderr.log" fifo="$binary.stderr.fifo"
   local stderr_pid stderr_status=0
-  local -a group_args=()
-  if [[ -n "${PROMCHECK_GROUP_BY:-}" ]]; then group_args=(--groupby "$PROMCHECK_GROUP_BY"); fi
   local -a statuses gradle_args=(
     "${GRADLEW_OPTIONS[@]}"
     --configuration-cache
@@ -133,7 +131,7 @@ promcheck_run() {
     --elasticsearch-timeout "${PROMCHECK_TEST_INSTANCE_TIMEOUT}s" \
     --output json \
     --concurrency "$PROMCHECK_CONCURRENCY" \
-    "${group_args[@]}" \
+    "$@" \
     -- "${gradle_args[@]}" \
     < "$bundle" 2> "$fifo" | tee -- "$log_file"
   statuses=("${PIPESTATUS[@]}")
@@ -554,6 +552,11 @@ run_nightly() (
   fi
   [[ "$PROMCHECK_RESULTS_URL" == https://* ]] || { echo "Results URL must use HTTPS" >&2; exit 1; }
 
+  # A retried job still belongs to the original build on the coverage timeline.
+  build_url="https://api.buildkite.com/v2/organizations/$BUILDKITE_ORGANIZATION_SLUG/pipelines/$BUILDKITE_PIPELINE_SLUG/builds/$BUILDKITE_BUILD_NUMBER"
+  scheduled_at=$(printf 'Authorization: Bearer %s\n' "$BUILDKITE_API_TOKEN" |
+    curl -fsS --retry 3 --max-time 30 -H @- "$build_url" | jq -er '.scheduled_at')
+
   readonly OUTPUT_DIR="${PROMCHECK_OUTPUT_DIR:-/tmp/prometheus-nightly-output}"
   mkdir -p "$OUTPUT_DIR"
   work_dir=$(mktemp -d)
@@ -561,27 +564,28 @@ run_nightly() (
   echo "--- Downloading promcheck v$PROMCHECK_VER"
   promcheck_download "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz"
 
-  started_at=${BUILDKITE_BUILD_CREATED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
   echo "--- Running promcheck"
-  promcheck_run "$PWD" "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz" "$OUTPUT_DIR/promcheck.log" \
+  promcheck_run "$PWD" "$work_dir/promcheck" "$work_dir/$PROMCHECK_WORKLOAD.tar.gz" "$OUTPUT_DIR/promcheck.log" "$@" \
     || { echo "promcheck failed to complete; see run artifacts" >&2; exit 1; }
   # Event types have different schemas (query.error is text, summary.error is a count).
   # Keep each event intact under its type. A job ID identifies one execution, including retries.
-  jq -c --arg timestamp "$started_at" --arg run "$BUILDKITE_JOB_ID" --arg corpus "$PROMCHECK_WORKLOAD" \
+  jq -c --arg timestamp "$scheduled_at" --arg run "$BUILDKITE_JOB_ID" --arg corpus "$PROMCHECK_WORKLOAD" \
     --argjson build "$BUILDKITE_BUILD_NUMBER" '
       {create: {_id: ($run + "-" + (input_line_number | tostring))}},
       {"@timestamp": $timestamp, run_id: $run, dataset: $corpus, buildkite: {build_number: $build}, promcheck: {(.type): .}}
     ' "$OUTPUT_DIR/promcheck.log" | split -l 1000 - "$work_dir/bulk-"
 
   echo "--- Indexing promcheck results"
+  bulk_url="${PROMCHECK_RESULTS_URL%/}/$PROMCHECK_RESULTS_INDEX/_bulk?filter_path=errors,items.create.error"
   for batch in "$work_dir"/bulk-*; do
-    curl -fsS --retry 3 --connect-timeout 30 --max-time 120 \
+    curl --fail-with-body -sS --retry 3 --connect-timeout 30 --max-time 120 \
       -H "Authorization: ApiKey $PROMCHECK_RESULTS_API_KEY" -H 'Content-Type: application/x-ndjson' \
-      --data-binary "@$batch" -o "$OUTPUT_DIR/index-response.json" "${PROMCHECK_RESULTS_URL%/}/$PROMCHECK_RESULTS_INDEX/_bulk"
+      --data-binary "@$batch" -o "$OUTPUT_DIR/index-response.json" "$bulk_url"
     # Retrying the same bulk request can encounter records already created by its first attempt.
-    jq -e '.errors == false or (.errors == true and (.items | all(.create.status == 201 or
-      (.create.status == 409 and .create.error.type == "version_conflict_engine_exception"))))' \
-      "$OUTPUT_DIR/index-response.json" >/dev/null || { echo "Bulk upload failed; see index-response.json" >&2; exit 1; }
+    jq -e '
+      .errors == false or
+      (.errors == true and ([.items[].create.error.type] | unique) == ["version_conflict_engine_exception"])
+    ' "$OUTPUT_DIR/index-response.json" >/dev/null || { echo "Bulk upload failed; see index-response.json" >&2; exit 1; }
   done
 )
 
@@ -592,6 +596,6 @@ case "${1:-}" in
       run) run_oneshot ;;
       *) die "Unknown oneshot action: $2 (expected run or notify)" ;;
     esac ;;
-  nightly) run_nightly ;;
+  nightly) shift; run_nightly "$@" ;;
   *) die "Unknown promcheck mode: ${1:-<unset>} (expected oneshot or nightly)" ;;
 esac

@@ -52,10 +52,30 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     private int[][] intPages;
     private long[][] longPages;
     /**
-     * The groups below this were each counted once, by ranges of new ids, and no other group was counted: such counts
-     * split into {@link #ALL_ONES} without copying anything. It is -1 once anything else was counted.
+     * The groups below this were each counted once, by ranges of new ids, and no other group was counted. Nothing is
+     * written for them until something else is counted or the counts are read, see {@link #writeOnes}: such counts
+     * split into {@link #ALL_ONES} without copying anything, and any of them are the top groups. It is -1 once the
+     * counts were written.
      */
     private int onesTo;
+
+    private void writeOnes() {
+        final int to = onesTo;
+        onesTo = -1;
+        if (to <= 0) {
+            return;
+        }
+        ensureCapacity(to);
+        if (longPages != null) {
+            for (int from = 0; from < to; from += LONGS_PER_PAGE) {
+                Arrays.fill(longPages[from >>> LONG_PAGE_SHIFT], 0, Math.min(to - from, LONGS_PER_PAGE), 1);
+            }
+            return;
+        }
+        for (int from = 0; from < to; from += INTS_PER_PAGE) {
+            Arrays.fill(intPages[from >>> INT_PAGE_SHIFT], 0, Math.min(to - from, INTS_PER_PAGE), 1);
+        }
+    }
 
     private final List<Integer> channels;
     private final DriverContext driverContext;
@@ -90,7 +110,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         Block valuesBlock = page.getBlock(blockIndex());
         if (countAll == false) {
             if (valuesBlock.areAllValuesNull()) {
-                onesTo = -1;
+                writeOnes();
                 return null;
             }
             Vector valuesVector = valuesBlock.asVector();
@@ -136,7 +156,11 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             public void addRange(int positionOffset, IntVector groupIds) {
                 final int from = groupIds.getInt(0);
                 final int to = from + groupIds.getPositionCount();
-                onesTo = from == onesTo ? to : -1;
+                if (from == onesTo) {
+                    onesTo = to;
+                    return;
+                }
+                writeOnes();
                 incrementRange(from, to);
             }
 
@@ -314,6 +338,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         IntVector selected,
         GroupingAggregatorEvaluationContext ctx
     ) {
+        writeOnes();
         return this::evaluateIntermediate;
     }
 
@@ -329,12 +354,15 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         IntVector selected,
         GroupingAggregatorEvaluationContext ctx
     ) {
+        writeOnes();
         return this::evaluateFinal;
     }
 
     private void accumulateCount(int groupId, long value) {
         assert (longPages == null) != (intPages == null);
-        onesTo = -1;
+        if (onesTo >= 0) {
+            writeOnes();
+        }
         if (longPages != null) {
             accumulateLongCount(groupId, value);
             return;
@@ -515,6 +543,11 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             selected.incRef();
             return selected;
         }
+        if (onesTo > 0 && selected.max() < onesTo) {
+            // every group counts one: any of them are the top groups
+            return selected.slice(0, limit);
+        }
+        writeOnes();
         record GroupIdAndCount(int groupId, long count) {
 
         }
@@ -800,6 +833,10 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             return;
         }
         if (source == ALL_ONES) {
+            if (appendOnly && dstIds[0] == onesTo) {
+                onesTo += length;
+                return;
+            }
             for (int i = 0; i < length; i++) {
                 accumulateCount(dstIds[i], 1);
             }
@@ -824,7 +861,7 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
     }
 
     private void appendInts(int[] src, int firstId, int length) {
-        onesTo = -1;
+        writeOnes();
         final int end = firstId + length;
         ensureCapacity(end);
         for (int id = firstId, i = 0; id < end;) {
@@ -841,8 +878,10 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         if (longPages != null) {
             return false;
         }
-        for (int from = 0, end = Math.min(groups, capacity); from < end; from += INTS_PER_PAGE) {
-            Arrays.fill(intPages[from >>> INT_PAGE_SHIFT], 0, Math.min(end - from, INTS_PER_PAGE), 0);
+        if (onesTo < 0) {
+            for (int from = 0, end = Math.min(groups, capacity); from < end; from += INTS_PER_PAGE) {
+                Arrays.fill(intPages[from >>> INT_PAGE_SHIFT], 0, Math.min(end - from, INTS_PER_PAGE), 0);
+            }
         }
         onesTo = 0;
         return true;

@@ -208,6 +208,7 @@ public class PreAnalyzer {
                 useAggregateMetricDoubleWhenNotSupported.set(true);
             }
         });
+        Holder<Boolean> callsTopSemanticChunks = new Holder<>(false);
         plan.forEachDown(p -> p.forEachExpression(UnresolvedFunction.class, fn -> {
             FunctionDefinition inferenceFunction = inferenceFunctionDefinition(fn.name());
             if (inferenceFunction != null) {
@@ -229,6 +230,9 @@ public class PreAnalyzer {
             if (fn.name().equalsIgnoreCase("to_aggregate_metric_double")) {
                 useAggregateMetricDoubleWhenNotSupported.set(true);
             }
+            if (fn.name().equalsIgnoreCase("top_semantic_chunks")) {
+                callsTopSemanticChunks.set(true);
+            }
         }));
 
         Holder<Boolean> hasTimeSeriesAggregation = new Holder<>(false);
@@ -240,8 +244,9 @@ public class PreAnalyzer {
         });
         // Only a HIGHLIGHT analyzing with the mapping analyzers reads which indices use which one; skip the cost otherwise.
         boolean needsAnalyzerGroups = plan.anyMatch(p -> p instanceof Highlight h && h.hasAnalyzerOption() == false);
-        // DESCRIBE reads the field semantics; column_metadata asks for them with withFieldSemantics(). Skip them otherwise.
-        boolean needsFieldSemantics = plan.anyMatch(Describe.class::isInstance);
+        // DESCRIBE and TOP_SEMANTIC_CHUNKS read the field semantics; column_metadata asks for them with withFieldSemantics().
+        // Skip them otherwise.
+        boolean needsFieldSemantics = plan.anyMatch(Describe.class::isInstance) || callsTopSemanticChunks.get();
 
         // mark plan as preAnalyzed (if it were marked, there would be no analysis)
         plan.forEachUp(LogicalPlan::setPreAnalyzed);

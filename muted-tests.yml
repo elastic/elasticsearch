@@ -630,3 +630,8 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testMixedOperationsDuringSplit
   issue: https://github.com/elastic/elasticsearch/issues/157847
+- class: org.elasticsearch.indices.stats.IndexStatsIT
+  tasks:
+  - :server:internalClusterTest
+  method: testSimpleStats
+  issue: https://github.com/elastic/elasticsearch/issues/168905

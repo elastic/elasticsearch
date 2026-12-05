@@ -189,7 +189,7 @@ public class PersistedClusterStateService {
     );
 
     private static final Comparator<OnDiskState> ON_DISK_STATE_ORDER = Comparator
-        // last-accepted position, then current term, then cluster-UUID-committed flag
+        // last-accepted term/version, then current term, then cluster-UUID-committed flag
         .<OnDiskState>comparingLong(state -> state.metadata.coordinationMetadata().term())
         .thenComparingLong(state -> state.lastAcceptedVersion)
         .thenComparingLong(state -> state.currentTerm)

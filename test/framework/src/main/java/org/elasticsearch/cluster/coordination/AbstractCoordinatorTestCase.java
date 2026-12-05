@@ -442,8 +442,7 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
             }
             if (hasDataOnlyDemotedNode == false && randomBoolean() && remainingVotersFormQuorum(clusterNode)) {
                 // Safe because a master-ineligible node's votes are ignored, so losing its asynchronous writes cannot lose anything that
-                // the
-                // cluster relied on, as long as the other voters can still elect a master without it: restarting it as master-eligible
+                // the cluster relied on, as long as the other voters can still elect a master without it: restarting it as master-eligible
                 // later results in a stale voting configuration which prevents it from winning an election itself.
                 rolesChangedNodeIds.add(clusterNode.getId());
                 hasDataOnlyDemotedNode = true;

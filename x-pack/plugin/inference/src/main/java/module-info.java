@@ -17,6 +17,7 @@ module org.elasticsearch.inference {
     requires org.apache.httpcomponents.core5.httpcore5.reactive;
     requires org.apache.lucene.core;
     requires org.apache.lucene.join;
+    requires org.apache.lucene.highlighter;
     requires com.google.auth.oauth2;
     requires com.google.auth;
     requires com.google.api.client;

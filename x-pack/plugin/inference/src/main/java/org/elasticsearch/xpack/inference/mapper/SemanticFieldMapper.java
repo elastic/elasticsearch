@@ -1222,8 +1222,9 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
         }
 
         /**
-         * Fetches only the values assigned directly to this field, leaving out the values copied in through {@code copy_to}.
-         * Chunk offsets are relative to these values.
+         * Fetches the field's original values without expanding its source paths to include {@code copy_to} sources. A multi-field's
+         * binary input store can still inherit values copied to its parent; chunk readers must select the representation through
+         * {@link SemanticFieldContent#chunkContentSource} first.
          */
         protected ValueFetcher directValueFetcher(SearchExecutionContext context) {
             return directValueFetcher(
@@ -1254,7 +1255,8 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
             IgnoredSourceFieldMapper.IgnoredSourceFormat ignoredSourceFormat
         ) {
             if (readsFromDocValues) {
-                // The binary store never holds copy_to values
+                // Direct copies are excluded, but a multi-field can inherit values copied to its parent. Chunk readers must
+                // select the preserved parent source for those documents before choosing this fetcher.
                 return new OriginalValuesDocValuesFetcher(this, inputDecoder());
             }
 
@@ -1278,7 +1280,7 @@ public class SemanticFieldMapper extends FieldMapper implements InferenceFieldMa
             return readsOriginalValuesFromDocValues(blContext.mappingLookup());
         }
 
-        private boolean readsOriginalValuesFromDocValues(MappingLookup mappingLookup) {
+        boolean readsOriginalValuesFromDocValues(MappingLookup mappingLookup) {
             return storesOriginalValuesInDocValues && (mappingLookup.isSourceSynthetic() || mappingLookup.isSourceColumnarStored());
         }
 

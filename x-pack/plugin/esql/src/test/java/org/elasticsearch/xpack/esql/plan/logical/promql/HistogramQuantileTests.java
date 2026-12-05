@@ -54,7 +54,8 @@ public class HistogramQuantileTests extends AbstractNodeTestCase<HistogramQuanti
             source,
             randomChildWithLeLabel(),
             PromqlHistogramQuantile.PROMQL_DEFINITION,
-            List.of(randomQuantile(source))
+            List.of(randomQuantile(source)),
+            randomBoolean()
         );
     }
 
@@ -102,13 +103,22 @@ public class HistogramQuantileTests extends AbstractNodeTestCase<HistogramQuanti
                     instance.source(),
                     randomValueOtherThan(instance.child(), () -> randomChildWithLeLabel()),
                     instance.definition(),
-                    instance.parameters()
+                    instance.parameters(),
+                    instance.enableTsMetaFunctions()
                 ),
                 () -> new HistogramQuantile(
                     instance.source(),
                     instance.child(),
                     instance.definition(),
-                    List.of(randomValueOtherThan(instance.quantile(), () -> randomQuantile(instance.source())))
+                    List.of(randomValueOtherThan(instance.quantile(), () -> randomQuantile(instance.source()))),
+                    instance.enableTsMetaFunctions()
+                ),
+                () -> new HistogramQuantile(
+                    instance.source(),
+                    instance.child(),
+                    instance.definition(),
+                    instance.parameters(),
+                    instance.enableTsMetaFunctions() == false
                 )
             )
         );
@@ -117,7 +127,13 @@ public class HistogramQuantileTests extends AbstractNodeTestCase<HistogramQuanti
 
     @Override
     protected HistogramQuantile copy(HistogramQuantile instance) {
-        return new HistogramQuantile(instance.source(), instance.child(), instance.definition(), instance.parameters());
+        return new HistogramQuantile(
+            instance.source(),
+            instance.child(),
+            instance.definition(),
+            instance.parameters(),
+            instance.enableTsMetaFunctions()
+        );
     }
 
     @Override
@@ -126,13 +142,13 @@ public class HistogramQuantileTests extends AbstractNodeTestCase<HistogramQuanti
 
         List<Expression> newParameters = List.of(randomValueOtherThan(node.quantile(), () -> randomQuantile(node.source())));
         assertEquals(
-            new HistogramQuantile(node.source(), node.child(), node.definition(), newParameters),
+            new HistogramQuantile(node.source(), node.child(), node.definition(), newParameters, node.enableTsMetaFunctions()),
             node.transformPropertiesOnly(Object.class, p -> Objects.equals(p, node.parameters()) ? newParameters : p)
         );
 
         PromqlFunctionDefinition newDefinition = randomValueOtherThan(node.definition(), () -> Rate.PROMQL_DEFINITION);
         assertEquals(
-            new HistogramQuantile(node.source(), node.child(), newDefinition, node.parameters()),
+            new HistogramQuantile(node.source(), node.child(), newDefinition, node.parameters(), node.enableTsMetaFunctions()),
             node.transformPropertiesOnly(Object.class, p -> Objects.equals(p, node.definition()) ? newDefinition : p)
         );
     }
@@ -141,7 +157,10 @@ public class HistogramQuantileTests extends AbstractNodeTestCase<HistogramQuanti
     public void testReplaceChildren() {
         HistogramQuantile node = randomHistogramQuantile();
         LogicalPlan newChild = randomValueOtherThan(node.child(), () -> randomChildWithLeLabel());
-        assertEquals(new HistogramQuantile(node.source(), newChild, node.definition(), node.parameters()), node.replaceChild(newChild));
+        assertEquals(
+            new HistogramQuantile(node.source(), newChild, node.definition(), node.parameters(), node.enableTsMetaFunctions()),
+            node.replaceChild(newChild)
+        );
     }
 
     public void testOutputPreservesTimeseriesInsteadOfRelationDimensions() {
@@ -153,10 +172,39 @@ public class HistogramQuantileTests extends AbstractNodeTestCase<HistogramQuanti
             source,
             child,
             PromqlHistogramQuantile.PROMQL_DEFINITION,
-            List.of(randomQuantile(source))
+            List.of(randomQuantile(source)),
+            randomBoolean()
         );
 
         assertEquals(List.of(MetadataAttribute.TIMESERIES), node.output().stream().map(Attribute::name).toList());
+    }
+
+    /** The result has neither {@code le} nor, with the label container functions, the metric name of its buckets. */
+    public void testOutputDropsMetricNameOnlyWithTheLabelContainerFunctions() {
+        Source source = randomSource();
+        EsRelation relation = randomEsRelation();
+        LogicalPlan child = new EsRelation(
+            source,
+            relation.indexPattern(),
+            relation.indexMode(),
+            relation.originalIndices(),
+            relation.concreteIndices(),
+            relation.indexProperties(),
+            List.of(dimension(source, "labels.__name__"), dimension(source, "labels.job"), dimension(source, "labels.le"))
+        );
+        for (boolean enableTsMetaFunctions : new boolean[] { true, false }) {
+            HistogramQuantile node = new HistogramQuantile(
+                source,
+                child,
+                PromqlHistogramQuantile.PROMQL_DEFINITION,
+                List.of(randomQuantile(source)),
+                enableTsMetaFunctions
+            );
+            assertEquals(
+                enableTsMetaFunctions ? List.of("labels.job") : List.of("labels.__name__", "labels.job"),
+                node.output().stream().map(Attribute::name).toList()
+            );
+        }
     }
 
     private static EsRelation randomEsRelationWithLeAndIrrelevantLabel(Source source) {

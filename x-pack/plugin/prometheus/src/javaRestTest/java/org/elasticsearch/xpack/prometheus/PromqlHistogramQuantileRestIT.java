@@ -72,6 +72,30 @@ public class PromqlHistogramQuantileRestIT extends AbstractPrometheusRestIT {
         assertThat(metric, not(hasKey("le")));
     }
 
+    /**
+     * A histogram function drops the metric name of its buckets with {@code le}, as Prometheus does: over the buckets
+     * themselves, and over an aggregate that outputs the name as a label of its own.
+     */
+    public void testHistogramFunctionsDropMetricName() throws Exception {
+        assumeTrue(
+            "requires histogram functions that drop the metric name",
+            clusterHasCapability("POST", "/_query", List.of(), List.of("fix_promql_histogram_drops_metric_name")).orElse(false)
+        );
+        ingestClassicHistogram();
+
+        for (String query : List.of(
+            "histogram_quantile(0.5, " + METRIC + ")",
+            "histogram_fraction(0.5, 1.5, " + METRIC + ")",
+            "histogram_quantile(0.5, sum by (__name__, job, instance, le) (" + METRIC + "))"
+        )) {
+            ObjectPath response = executeQueryRange(query);
+            List<Map<String, Object>> results = response.evaluate("data.result");
+            assertThat(query + " returned " + results, results, hasSize(1));
+            Map<String, Object> metric = response.evaluate("data.result.0.metric");
+            assertThat(query, metric, equalTo(Map.of("job", "test_job", "instance", "localhost:9090")));
+        }
+    }
+
     @AwaitsFix(bugUrl = "implicit le wiring deferred to follow-up; requires explicit by (le)")
     public void testSumHistogramQuantileByIntegration() throws Exception {
         ingestClassicHistogramWithIntegration();

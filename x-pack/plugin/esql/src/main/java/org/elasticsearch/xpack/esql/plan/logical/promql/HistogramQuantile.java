@@ -24,8 +24,14 @@ import java.util.List;
 public final class HistogramQuantile extends HistogramFunctionCall {
     private final Expression quantile;
 
-    public HistogramQuantile(Source source, LogicalPlan child, PromqlFunctionDefinition definition, List<Expression> parameters) {
-        super(source, child, definition, parameters);
+    public HistogramQuantile(
+        Source source,
+        LogicalPlan child,
+        PromqlFunctionDefinition definition,
+        List<Expression> parameters,
+        boolean enableTsMetaFunctions
+    ) {
+        super(source, child, definition, parameters, enableTsMetaFunctions);
         this.quantile = parameters.getFirst();
     }
 
@@ -40,12 +46,12 @@ public final class HistogramQuantile extends HistogramFunctionCall {
 
     @Override
     protected NodeInfo<PromqlFunctionCall> info() {
-        return NodeInfo.create(this, HistogramQuantile::new, child(), definition(), parameters());
+        return NodeInfo.create(this, HistogramQuantile::new, child(), definition(), parameters(), enableTsMetaFunctions());
     }
 
     @Override
     public HistogramQuantile replaceChild(LogicalPlan newChild) {
-        return new HistogramQuantile(source(), newChild, definition(), parameters());
+        return new HistogramQuantile(source(), newChild, definition(), parameters(), enableTsMetaFunctions());
     }
 
 }

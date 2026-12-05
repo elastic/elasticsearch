@@ -7,14 +7,19 @@
 
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PromqlHistogramFraction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -64,6 +69,32 @@ public class PromqlHistogramFractionTests extends AbstractPromqlPlanOptimizerTes
         assertThat(collectFractions(translated), hasSize(0));
         assertThat(fractions, hasSize(1));
         assertThat(outputColumns(translated), equalTo(List.of("result", "step", MetadataAttribute.TIMESERIES)));
+    }
+
+    /**
+     * With the label container functions a histogram function drops the metric name a source stores, as Prometheus does. The
+     * buckets of two metrics are two histograms, so they regroup by a {@code _timeseries} that holds the name, and the result
+     * leaves it out. With a node that predates the functions the name stays, as before.
+     */
+    public void testClassicHistogramFractionDropsStoredMetricNameWithTheLabelContainerFunctions() {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+            boolean drops = PromqlCommand.enableTsMetaFunctions(version);
+            LogicalPlan plan = planPrometheusBuckets("histogram_fraction(0, 0.2, request_duration_seconds_bucket)", version);
+            assertThat(leavesOutMetricName(plan), equalTo(false));
+            assertThat(leftOutOfLabelContainer(plan), equalTo(drops ? List.of(LabelMatcher.NAME) : List.of()));
+            assertThat(outputColumns(plan), equalTo(List.of("result", "step", MetadataAttribute.TIMESERIES)));
+            // a metric name the buckets hold as a label of their own
+            assertThat(
+                outputColumns(
+                    planPrometheusBuckets(
+                        "histogram_fraction(0, 0.2, sum by (__name__, job, le) (request_duration_seconds_bucket))",
+                        version
+                    )
+                ),
+                equalTo(drops ? List.of("result", "step", "job") : List.of("result", "step", "__name__", "job"))
+            );
+        }
     }
 
     private LogicalPlan planClassic(String query, boolean optimize) {

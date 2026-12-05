@@ -21,8 +21,14 @@ public final class HistogramFraction extends HistogramFunctionCall {
     private final Expression lower;
     private final Expression upper;
 
-    public HistogramFraction(Source source, LogicalPlan child, PromqlFunctionDefinition definition, List<Expression> parameters) {
-        super(source, child, definition, parameters);
+    public HistogramFraction(
+        Source source,
+        LogicalPlan child,
+        PromqlFunctionDefinition definition,
+        List<Expression> parameters,
+        boolean enableTsMetaFunctions
+    ) {
+        super(source, child, definition, parameters, enableTsMetaFunctions);
         this.lower = parameters.get(0);
         this.upper = parameters.get(1);
     }
@@ -42,11 +48,11 @@ public final class HistogramFraction extends HistogramFunctionCall {
 
     @Override
     protected NodeInfo<PromqlFunctionCall> info() {
-        return NodeInfo.create(this, HistogramFraction::new, child(), definition(), parameters());
+        return NodeInfo.create(this, HistogramFraction::new, child(), definition(), parameters(), enableTsMetaFunctions());
     }
 
     @Override
     public HistogramFraction replaceChild(LogicalPlan newChild) {
-        return new HistogramFraction(source(), newChild, definition(), parameters());
+        return new HistogramFraction(source(), newChild, definition(), parameters(), enableTsMetaFunctions());
     }
 }

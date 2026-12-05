@@ -69,6 +69,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -680,6 +681,31 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                     assertThat(promql, metric.dataType(), equalTo(DataType.NULL));
                 }
                 planPromql(promql);
+            }
+        }
+    }
+
+    /**
+     * {@code _timeseries} is the label container of the source, which the translation adds to it. A label written under that
+     * name is one no series has, so a {@code without} naming it changes nothing, as in Prometheus. It is not nullified into a
+     * field of the source, where it would collide with the container.
+     */
+    public void testWithoutLabelNamedLikeTheLabelContainer() {
+        var queries = new ArrayList<>(List.of("sum without (_timeseries) (network.eth0.tx)"));
+        if (containerFunctions()) {
+            queries.add("topk without (_timeseries) (1, network.eth0.tx)");
+        }
+        for (String query : queries) {
+            for (String time : List.of("step=5m", "time=\"2024-05-10T00:20:00.000Z\"")) {
+                String promql = "PROMQL index=k8s " + time + " result=(" + query + ")";
+                for (EsRelation relation : planPromql(promql).collect(EsRelation.class)) {
+                    List<String> containers = relation.output()
+                        .stream()
+                        .map(Attribute::name)
+                        .filter(MetadataAttribute::isTimeSeriesAttributeName)
+                        .toList();
+                    assertThat(promql, containers.size(), lessThanOrEqualTo(1));
+                }
             }
         }
     }

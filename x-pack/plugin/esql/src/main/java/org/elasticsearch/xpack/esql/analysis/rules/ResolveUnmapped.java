@@ -615,7 +615,13 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // The promqlPlan is a separate tree, and nothing has resolved it yet: what stays unresolved once it is resolved
             // against the command's source, as it will be after this rule, is what no index maps.
             LogicalPlan resolved = Analyzer.ResolveAndVerifyPromqlRefs.resolvePromql(promqlCommand, promqlCommand.child().output());
-            ((PromqlCommand) resolved).promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, sink);
+            // _timeseries is the source's label container, which the translation adds to the source: a label written under
+            // that name is one no series has, and a null field of that name would collide with the container.
+            ((PromqlCommand) resolved).promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, ua -> {
+                if (MetadataAttribute.isTimeSeriesAttributeName(ua.name()) == false) {
+                    sink.accept(ua);
+                }
+            });
         } else {
             ViewUtils.forEachOutsideViews(plan, node -> collectLoadCandidates(node, sink));
         }

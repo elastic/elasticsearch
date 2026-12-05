@@ -11,6 +11,7 @@ package org.elasticsearch.swisshash;
 
 import org.apache.lucene.util.ArrayUtil;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.LongLongHashTable;
@@ -141,5 +142,18 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
             results.add(new KeyAndSum(hash.getKey1(id), hash.getKey2(id), agg.sums[id]));
         }
         return results;
+    }
+
+    public void testRecentKeysMostlyDistinct() {
+        try (var keys = new LongLongRecentKeys(new NoopCircuitBreaker("test"))) {
+            final int count = between(20_000, 100_000);
+            // a key repeats 5,000 keys later, which is too far for it to be found
+            final boolean repeating = randomBoolean();
+            for (int i = 0; i < count; i++) {
+                keys.add(repeating && i % 10 == 0 && i >= 5_000 ? i - 5_000 : i, i % 7);
+            }
+            assertEquals(count, keys.size());
+            assertEquals(repeating == false, keys.mostlyDistinct());
+        }
     }
 }

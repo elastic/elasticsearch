@@ -48,11 +48,9 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     boolean seenBlocks = false;
     /**
      * A table that was split had mostly new keys, so after the first split the keys are no longer looked up among all
-     * keys, see {@link LongLongRecentKeys}. The table that looked every key up tells how many keys a row adds, and the
-     * hash goes back to looking keys up for good, marked by a negative value here, once more than 5% of the keys it stores are repeats.
+     * keys, see {@link LongLongRecentKeys}, until too many of them repeat.
      */
-    private double keysPerRow;
-    private long rows;
+    private boolean manyRepeats;
     boolean split;
 
     public LongIntBlockHash(List<GroupSpec> specs, BlockFactory blockFactory, int emitBatchSize, boolean reverseOutput) {
@@ -94,7 +92,6 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     void addBlock(LongBlock longBlock, IntBlock intBlock, GroupingAggregatorFunction.AddInput addInput) {
-        rows += longBlock.getPositionCount();
         seenBlocks = true;
         try (
             LongBlock dedupedLongs = new MultivalueDedupeLong(longBlock).dedupeToBlockAdaptive(blockFactory);
@@ -106,7 +103,6 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     void addVector(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
-        rows += longVector.getPositionCount();
         if (hash.supportBulkAdd()) {
             addBatch(longVector, intVector, addInput);
         } else {
@@ -594,19 +590,18 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public void clear() {
-        final long keys = hash.size();
-        hash.clear();
-        if (split && keysPerRow >= 0) {
-            if (hash instanceof LongLongSwissHash) {
-                keysPerRow = (double) keys / rows;
+        if (split && manyRepeats == false) {
+            if (hash instanceof LongLongRecentKeys recent) {
+                if (recent.mostlyDistinct() == false) {
+                    manyRepeats = true;
+                    replaceHash(HashImplFactory.newLongLongHash(blockFactory));
+                }
+            } else {
                 replaceHash(new LongLongRecentKeys(blockFactory.breaker()));
-            } else if (keys - rows * keysPerRow > keys / 20) {
-                keysPerRow = -1;
-                replaceHash(HashImplFactory.newLongLongHash(blockFactory));
             }
         }
         split = false;
-        rows = 0;
+        hash.clear();
     }
 
     private void replaceHash(LongLongHashTable newHash) {

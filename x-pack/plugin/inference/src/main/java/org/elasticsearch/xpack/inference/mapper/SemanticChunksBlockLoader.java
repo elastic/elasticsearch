@@ -56,6 +56,8 @@ import java.util.Set;
  * text is hidden too, which {@code ChunkReader#isHidden} decides from what the filtered reader returns.
  */
 class SemanticChunksBlockLoader implements BlockLoader {
+    private static final String ORIGINAL_VALUES_LABEL = "semantic chunks original values";
+
     private final SemanticTextFieldType fieldType;
     private final SemanticChunks config;
     private final BlockLoaderContext blContext;
@@ -120,7 +122,7 @@ class SemanticChunksBlockLoader implements BlockLoader {
         if (parentBitSet == null) {
             return ConstantNull.ROW_READER;
         }
-        return new ChunkReader(leaf, parentBitSet, List.of(scoringQuery), hidden, hasFieldLevelSecurity(leaf.reader()));
+        return new ChunkReader(breaker, leaf, parentBitSet, List.of(scoringQuery), hidden, hasFieldLevelSecurity(leaf.reader()));
     }
 
     /** Whether field-level security filters the segment, see {@code ChunkReader#isHidden}. */
@@ -237,6 +239,7 @@ class SemanticChunksBlockLoader implements BlockLoader {
     }
 
     private class ChunkReader implements RowStrideReader {
+        private final CircuitBreaker breaker;
         private final LeafReaderContext leaf;
         private final BitSet parentBitSet;
         private final List<Query> scoringQueries;
@@ -247,12 +250,14 @@ class SemanticChunksBlockLoader implements BlockLoader {
         private final Thread creationThread = Thread.currentThread();
 
         ChunkReader(
+            CircuitBreaker breaker,
             LeafReaderContext leaf,
             BitSet parentBitSet,
             List<Query> scoringQueries,
             Set<String> hidden,
             boolean fieldLevelSecurity
         ) {
+            this.breaker = breaker;
             this.leaf = leaf;
             this.parentBitSet = parentBitSet;
             this.scoringQueries = scoringQueries;
@@ -264,12 +269,20 @@ class SemanticChunksBlockLoader implements BlockLoader {
         public void read(int docId, StoredFields storedFields, Builder builder) throws IOException {
             // Each source field is loaded at most once per row, see content
             Map<String, SemanticFieldContent> contents = new HashMap<>();
-            List<OffsetAndScore> topChunks = topChunks(docId, storedFields, contents);
-            if (topChunks.isEmpty()) {
-                builder.appendNull();
-                return;
+            List<String> texts;
+            try {
+                List<OffsetAndScore> topChunks = topChunks(docId, storedFields, contents);
+                if (topChunks.isEmpty()) {
+                    builder.appendNull();
+                    return;
+                }
+                texts = chunkTexts(topChunks, docId, storedFields, contents);
+            } finally {
+                // Only charged contents are in the map. Under field-level security choosing the chunks can load some already.
+                for (SemanticFieldContent content : contents.values()) {
+                    breaker.addWithoutBreaking(-content.ramBytesUsed());
+                }
             }
-            List<String> texts = chunkTexts(topChunks, docId, storedFields, contents);
             if (texts == null) {
                 warn("Chunk loading returns null for [" + fieldType.name() + "]: it has chunks of a non-text input");
                 builder.appendNull();
@@ -377,6 +390,9 @@ class SemanticChunksBlockLoader implements BlockLoader {
             SemanticFieldContent content = contents.get(sourceField);
             if (content == null) {
                 content = loadContent(sourceField, needsSource ? storedFields.source() : Source.empty(null), docId);
+                // The values are user-sized and held until the row is cut, but the block builder charges only the chunks. Charged
+                // after the load, as the size is only known then.
+                breaker.addEstimateBytesAndMaybeBreak(content.ramBytesUsed(), ORIGINAL_VALUES_LABEL);
                 contents.put(sourceField, content);
             }
             return content;

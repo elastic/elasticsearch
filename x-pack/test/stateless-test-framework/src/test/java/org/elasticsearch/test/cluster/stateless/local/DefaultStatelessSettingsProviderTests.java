@@ -7,7 +7,9 @@
 
 package org.elasticsearch.test.cluster.stateless.local;
 
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.cluster.stateless.local.DefaultStatelessSettingsProvider.RecoveryThrottlingMode;
 
@@ -35,5 +37,12 @@ public class DefaultStatelessSettingsProviderTests extends ESTestCase {
 
         assertThat(heapBasedRecoveries, greaterThanOrEqualTo(Math.round(1 * 1.5)));
         assertThat(heapBasedRecoveries, lessThanOrEqualTo(Math.round(31 * 1.5)));
+    }
+
+    public void testMasterSideRecoveryLimitsAreBounded() {
+        for (final var mode : RecoveryThrottlingMode.values()) {
+            final var settings = DefaultStatelessSettingsProvider.dataNodeRecoveryThrottlingSettings(mode, random());
+            DataNodeRecoveryThrottlingSettings.validateMasterSideRecoveryLimits(Settings.builder().loadFromMap(settings).build());
+        }
     }
 }

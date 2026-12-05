@@ -4434,6 +4434,13 @@ public class EsqlCapabilities {
         FIX_PROMQL_COUNT_VALUES_ABSENT_METRIC(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Fix PromQL constant vectors such as {@code vector(1)}: like Prometheus, one series without labels at every step, under
+         * an aggregate, a reduction, {@code count_values}, a relabel or {@code scalar()} too, rather than a row per document of
+         * the index, so {@code sum(vector(1))} is {@code 1} and {@code scalar(vector(time()))} is the step's time.
+         */
+        FIX_PROMQL_CONSTANT_VECTOR_ONE_SERIES(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
          * by every label of a series but the listed ones and the metric name. It takes the label container functions, so it is
          * on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.

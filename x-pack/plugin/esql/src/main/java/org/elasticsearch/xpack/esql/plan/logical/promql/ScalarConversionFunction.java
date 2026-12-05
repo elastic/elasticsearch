@@ -58,8 +58,10 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
     @Override
     public IntermediateResult translate(TranslationContext context) {
         // The result has no labels, so the child's label set is irrelevant: it exposes none.
-        IntermediateResult child = context.withRequired(TranslationSchema.EMPTY).translate(child());
-        if (child.value().foldable()) {
+        // A vector that reads nothing but the step, such as vector(time()), is one series at every step: its element is the
+        // scalar, an expression of the step like time(). Collapsing it would read a row per document of the index instead.
+        IntermediateResult child = context.inline(context.withRequired(TranslationSchema.EMPTY).translate(child()));
+        if (TranslationContext.readsOnlyStep(child.value(), child.step())) {
             Expression value = new ToDouble(source(), child.value());
             // A constant child keeps its kind: its relation has a row per step, which an aggregate must not sum.
             return child.with(child.plan(), TranslationSchema.EMPTY, value);

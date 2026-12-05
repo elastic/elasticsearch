@@ -1,5 +1,5 @@
 area: PromQL
 issues: []
 pr: 168873
-summary: Constant vectors over an index pattern without indices
+summary: Constant vectors are one series at every step
 type: bug

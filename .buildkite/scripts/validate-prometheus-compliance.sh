@@ -578,12 +578,12 @@ run_nightly() (
 )
 
 case "${1:-}" in
-  --on-demand|oneshot)
+  --on-demand)
     case "${2:-run}" in
       notify) notify ;;
       run) run_on_demand ;;
       *) die "Unknown on-demand action: $2 (expected run or notify)" ;;
     esac ;;
-  --nightly|nightly) shift; run_nightly "$@" ;;
+  --nightly) shift; run_nightly "$@" ;;
   *) die "Unknown promcheck mode: ${1:-<unset>} (expected --on-demand or --nightly)" ;;
 esac

@@ -205,6 +205,14 @@ public class PreAnalyzerTests extends ESTestCase {
         assertNeedsAnalyzerGroups("FROM books | WHERE MATCH(title, \"ring\")", false);
     }
 
+    /** DESCRIBE and TOP_SEMANTIC_CHUNKS read the field semantics, whatever the case of the name; nothing else does. */
+    public void testNeedsFieldSemanticsForDescribeAndTopSemanticChunks() {
+        assertNeedsFieldSemantics("FROM books | EVAL c = TOP_SEMANTIC_CHUNKS(title, \"ring\")", true);
+        assertNeedsFieldSemantics("FROM books | EVAL c = top_semantic_chunks(title, \"ring\")", true);
+        assertNeedsFieldSemantics("FROM books | WHERE LENGTH(TOP_SEMANTIC_CHUNKS(title, \"ring\")) > 0", true);
+        assertNeedsFieldSemantics("FROM books | WHERE title:\"ring\" | EVAL x = LENGTH(title)", false);
+    }
+
     /** One index pattern cannot be resolved as both a standard and a time-series index, whichever source comes first. */
     public void testSameIndexPatternWithDifferentIndexModesFails() {
         expectThrows(
@@ -212,6 +220,10 @@ public class PreAnalyzerTests extends ESTestCase {
             containsString("index pattern 'p' found with different index mode"),
             () -> new PreAnalyzer().preAnalyze(TEST_PARSER.parseQuery(randomFrom("FROM (FROM p), (TS p)", "FROM (TS p), (FROM p)")))
         );
+    }
+
+    private static void assertNeedsFieldSemantics(String query, boolean expected) {
+        assertThat(new PreAnalyzer().preAnalyze(TEST_PARSER.parseQuery(query)).needsFieldSemantics(), equalTo(expected));
     }
 
     private static void assertNeedsAnalyzerGroups(String query, boolean expected) {

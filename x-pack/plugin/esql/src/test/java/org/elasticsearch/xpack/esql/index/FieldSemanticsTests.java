@@ -101,6 +101,36 @@ public class FieldSemanticsTests extends ESTestCase {
         );
     }
 
+    public void testSemanticTextFromTheTypeNameWhenInferenceIsNotReported() {
+        assertThat(
+            of(caps("body", "semantic_text", false, true, false, false, false, null, Map.of())).role(),
+            equalTo(FieldSemantics.Role.SEMANTIC)
+        );
+    }
+
+    public void testSemanticTextMixedWithText() {
+        assertThat(
+            of(
+                caps("body", "semantic_text", false, true, false, true, false, null, Map.of()),
+                caps("body", "text", false, true, false, false, false, null, Map.of())
+            ).role(),
+            equalTo(FieldSemantics.Role.MIXED)
+        );
+    }
+
+    public void testSemanticInEveryIndexThatMapsTheField() {
+        FieldCapabilitiesResponse response = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(
+                List.of(
+                    indexResponse("one", Map.of("body", caps("body", "semantic_text", false, true, false, true, false, null, Map.of()))),
+                    indexResponse("two", Map.of("body", caps("body", "semantic_text", false, true, false, false, false, null, Map.of()))),
+                    indexResponse("three", Map.of("other", caps("other", "keyword", false, null, Map.of())))
+                )
+            )
+            .build();
+        assertThat(resolve(response, true).get("body").role(), equalTo(FieldSemantics.Role.SEMANTIC));
+    }
+
     public void testDescriptionFromMeta() {
         FieldSemantics field = of(caps("latency", "double", false, null, Map.of("unit", "ms", "description", "Request latency")));
         assertThat(field.units(), contains("ms"));
@@ -172,6 +202,10 @@ public class FieldSemanticsTests extends ESTestCase {
             .build();
         assertThat(resolve(response, true).get("bytes").metricType(), equalTo("counter"));
         assertThat(resolve(response, false), anEmptyMap());
+    }
+
+    private static FieldCapabilitiesIndexResponse indexResponse(String index, Map<String, IndexFieldCapabilities> fields) {
+        return new FieldCapabilitiesIndexResponse(index, index, fields, true, IndexMode.STANDARD, 1, 0, 1L, 1L, null);
     }
 
     private static Map<String, FieldSemantics> resolve(FieldCapabilitiesResponse response, boolean needsFieldSemantics) {

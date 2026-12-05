@@ -9,6 +9,9 @@
 
 package org.elasticsearch.gradle.internal.ci;
 
+import org.elasticsearch.gradle.internal.ElasticsearchTestBasePlugin;
+import org.elasticsearch.gradle.internal.test.rest.RestTestBasePlugin;
+import org.gradle.api.Action;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
 import org.gradle.api.Task;
@@ -166,7 +169,7 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
             }
         }
         if (requestedSuite != null) {
-            throttleHeavyTests(project);
+            throttleHeavyTests(project, requestedSuite, assignmentService(project, requestedSuite).get().assignment());
         }
     }
 
@@ -302,25 +305,89 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
     }
 
     /**
-     * Part tasks are what CI runs, so only then are test tasks that start clusters limited to
-     * {@link CiHeavyTestThrottle}'s share of the workers; other builds (a developer's, say) are not throttled.
+     * Part tasks are what CI runs, so only then are test tasks that start clusters limited by {@link CiHeavyTestThrottle}:
+     * by their forks when the assignment has a fork budget, else by count to half the workers. Other builds (a
+     * developer's, say) are not throttled and keep their forks.
      */
-    private void throttleHeavyTests(Project project) {
-        int maxWorkers = project.getGradle().getStartParameter().getMaxWorkerCount();
+    private void throttleHeavyTests(Project project, Suite suite, CiPartAssignment assignment) {
         Provider<String> override = getProviders().systemProperty(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY);
-        int limit = override.isPresent() ? Integer.parseInt(override.get()) : CiHeavyTestThrottle.defaultLimit(maxWorkers);
-        if (limit < 0) {
-            throw new IllegalArgumentException(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY + " must not be negative but was " + limit);
-        }
-        if (limit == 0) {
+        if (override.isPresent() || assignment.forkBudget().isEmpty()) {
+            int maxWorkers = project.getGradle().getStartParameter().getMaxWorkerCount();
+            int limit = override.isPresent() ? Integer.parseInt(override.get()) : CiHeavyTestThrottle.defaultLimit(maxWorkers);
+            if (limit < 0) {
+                throw new IllegalArgumentException(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY + " must not be negative but was " + limit);
+            }
+            if (limit > 0) {
+                Provider<CiHeavyTestThrottle> throttle = registerThrottle(project, CiHeavyTestThrottle.FLAT_NAME, limit);
+                project.getTasks().withType(Test.class).configureEach(test -> {
+                    if (CiHeavyTestThrottle.isHeavy(test.getName())) {
+                        test.usesService(throttle);
+                    }
+                });
+            }
             return;
         }
-        Provider<CiHeavyTestThrottle> throttle = project.getGradle()
-            .getSharedServices()
-            .registerIfAbsent("ciHeavyTestThrottle", CiHeavyTestThrottle.class, spec -> spec.getMaxParallelUsages().set(limit));
+        List<Integer> budget = assignment.forkBudget();
+        List<Provider<CiHeavyTestThrottle>> layers = new ArrayList<>();
+        for (int layer = 1; layer <= budget.size(); layer++) {
+            layers.add(registerThrottle(project, CiHeavyTestThrottle.layerName(layer), budget.get(layer - 1)));
+        }
         project.getTasks().withType(Test.class).configureEach(test -> {
             if (CiHeavyTestThrottle.isHeavy(test.getName())) {
-                test.usesService(throttle);
+                int forks = assignment.forksOf(keysOf(suite, test.getName()).key(test.getPath()));
+                layers.subList(0, forks).forEach(test::usesService);
+                warnAboveReservedForks(test, forks);
+            }
+        });
+        // The test plugins set maxParallelForks in configure actions of their own, registered when they are applied,
+        // which is after this plugin (applied with lifecycle-base); only actions registered after theirs run after
+        // them. A build script's own maxParallelForks still comes later and wins.
+        Action<Plugin<?>> setForks = plugin -> project.getTasks().withType(Test.class).configureEach(test -> {
+            if (CiHeavyTestThrottle.isHeavy(test.getName())) {
+                test.setMaxParallelForks(assignment.forksOf(keysOf(suite, test.getName()).key(test.getPath())));
+            }
+        });
+        project.getPlugins().withType(ElasticsearchTestBasePlugin.class, setForks::execute);
+        project.getPlugins().withType(RestTestBasePlugin.class, setForks::execute);
+    }
+
+    private static Provider<CiHeavyTestThrottle> registerThrottle(Project project, String name, int capacity) {
+        return project.getGradle()
+            .getSharedServices()
+            .registerIfAbsent(name, CiHeavyTestThrottle.class, spec -> spec.getMaxParallelUsages().set(capacity));
+    }
+
+    /** The keys of a test task of {@code suite}: those of its BWC version for a versioned suite's {@code v<version>#} task. */
+    private static Keys keysOf(Suite suite, String taskName) {
+        if (suite.versioned()) {
+            Matcher matcher = VERSIONED_TASK_NAME.matcher(taskName);
+            if (matcher.find()) {
+                return new Keys(matcher.group(1));
+            }
+        }
+        return Keys.NONE;
+    }
+
+    /**
+     * Warns when a task runs more forks than its share of the fork budget, which happens when its build script sets
+     * {@code maxParallelForks} above what the assignment gives it: the budget then undercounts the leases such tasks
+     * hold. Fewer forks than reserved only leave some of the budget unused.
+     */
+    private static void warnAboveReservedForks(Test test, int reserved) {
+        test.doFirst(new Action<Task>() {
+            @Override
+            public void execute(Task task) {
+                int forks = ((Test) task).getMaxParallelForks();
+                if (forks > reserved) {
+                    task.getLogger()
+                        .warn(
+                            "[{}] runs {} forks but the CI fork budget reserves {} for it; regenerate the assignment, see "
+                                + ".ci/test-parts/README.md.",
+                            task.getPath(),
+                            forks,
+                            reserved
+                        );
+                }
             }
         });
     }

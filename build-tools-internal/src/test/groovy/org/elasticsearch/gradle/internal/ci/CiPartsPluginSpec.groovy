@@ -356,6 +356,64 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         runs(other.tasks.getByName("javaRestTest"))
     }
 
+    def "without a fork budget, test tasks that start clusters share one throttle by count"() {
+        given:
+        project.gradle.startParameter.taskNames = ["checkPart1"]
+        project.tasks.register("test2", Test)
+
+        when:
+        applyPluginUnderTest(project)
+
+        then:
+        services("yamlRestTest") == [CiHeavyTestThrottle.FLAT_NAME] as Set
+        services("internalClusterTest") == [CiHeavyTestThrottle.FLAT_NAME] as Set
+        services("test2").isEmpty()
+    }
+
+    def "with a fork budget, a test task that starts clusters uses one layer per fork the assignment gives it"() {
+        given:
+        writeAssignmentWithForkBudget()
+        project.gradle.startParameter.taskNames = ["checkPart1"]
+
+        when:
+        applyPluginUnderTest(project)
+
+        then:
+        services("yamlRestTest") == [CiHeavyTestThrottle.layerName(1), CiHeavyTestThrottle.layerName(2), CiHeavyTestThrottle.layerName(3)] as Set
+        // not in the assignment's forks: the least weight
+        services("internalClusterTest") == [CiHeavyTestThrottle.layerName(1)] as Set
+        project.gradle.sharedServices.registrations.getByName(CiHeavyTestThrottle.layerName(1)).maxParallelUsages.get() == 4
+        project.gradle.sharedServices.registrations.getByName(CiHeavyTestThrottle.layerName(3)).maxParallelUsages.get() == 1
+    }
+
+    def "a positive override limits test tasks that start clusters by count, even with a fork budget"() {
+        given:
+        writeAssignmentWithForkBudget()
+        System.setProperty(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY, "3")
+        project.gradle.startParameter.taskNames = ["checkPart1"]
+
+        when:
+        applyPluginUnderTest(project)
+
+        then:
+        services("yamlRestTest") == [CiHeavyTestThrottle.FLAT_NAME] as Set
+        project.gradle.sharedServices.registrations.getByName(CiHeavyTestThrottle.FLAT_NAME).maxParallelUsages.get() == 3
+
+        cleanup:
+        System.clearProperty(CiHeavyTestThrottle.MAX_PARALLEL_PROPERTY)
+    }
+
+    def "test tasks are not throttled when no part task is requested"() {
+        given:
+        writeAssignmentWithForkBudget()
+
+        when:
+        applyPluginUnderTest(project)
+
+        then:
+        services("yamlRestTest").isEmpty()
+    }
+
     def "part tasks of two suites cannot be requested in one build"() {
         given:
         project.gradle.startParameter.taskNames = ["checkPart1", "bcUpgradeTestPart1"]
@@ -366,6 +424,23 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         then:
         def e = thrown(Exception)
         (e instanceof IllegalArgumentException ? e : e.cause).message.contains("cannot run in one build")
+    }
+
+    private void writeAssignmentWithForkBudget() {
+        new File(workspace, CiPartsPlugin.ASSIGNMENT_FILE).text = new CiPartAssignment(
+            3,
+            [(":lib"): 1],
+            [:],
+            [:],
+            [:],
+            [(":lib:yamlRestTest"): 3],
+            [4, 2, 1]
+        ).toJson()
+    }
+
+    private Set<String> services(String taskName) {
+        def task = project.tasks.getByName(taskName) as TaskInternal
+        return task.requiredServices.elements.collect { it.name } as Set
     }
 
     private int homeOf(String projectPath) {

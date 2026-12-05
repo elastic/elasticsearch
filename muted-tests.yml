@@ -441,3 +441,8 @@ tests:
   - :x-pack:plugin:esql-datasource-parquet:test
   method: testConcurrentReadsAgainstSmallCap
   issue: https://github.com/elastic/elasticsearch/issues/168889
+- class: org.elasticsearch.xpack.esql.CsvIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: test {csv-spec:prometheus-k8s-increase.increase_of_double_no_grouping_promql}
+  issue: https://github.com/elastic/elasticsearch/issues/168907

@@ -11,11 +11,14 @@ package org.elasticsearch.action.admin.indices.create;
 
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.action.admin.indices.alias.Alias;
+import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.RandomCreateIndexGenerator;
+import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
@@ -23,6 +26,7 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Set;
 
 import static org.hamcrest.CoreMatchers.equalTo;
@@ -185,6 +189,46 @@ public class CreateIndexRequestTests extends AbstractWireSerializingTestCase<Cre
 
     @Override
     protected CreateIndexRequest mutateInstance(CreateIndexRequest instance) {
-        return null;// TODO implement https://github.com/elastic/elasticsearch/issues/25929
+        String cause = instance.cause();
+        String index = instance.index();
+        Settings settings = instance.settings();
+        String mappings = instance.mappings();
+        Set<Alias> aliases = new HashSet<>(instance.aliases());
+        ActiveShardCount waitForActiveShards = instance.waitForActiveShards();
+        String origin = instance.origin();
+        switch (randomIntBetween(0, 6)) {
+            case 0 -> cause = randomValueOtherThan(cause, () -> randomAlphaOfLengthBetween(1, 10));
+            case 1 -> index = randomValueOtherThan(index, () -> randomAlphaOfLength(5));
+            case 2 -> settings = randomValueOtherThan(settings, RandomCreateIndexGenerator::randomIndexSettings);
+            case 3 -> mappings = randomValueOtherThan(mappings, CreateIndexRequestTests::randomMappings);
+            case 4 -> {
+                // As Alias#equals only looks at name, an alias has to be added or removed rather than modified
+                if (aliases.isEmpty() || randomBoolean()) {
+                    aliases.add(randomValueOtherThanMany(aliases::contains, RandomCreateIndexGenerator::randomAlias));
+                } else {
+                    aliases.remove(randomFrom(aliases));
+                }
+            }
+            case 5 -> waitForActiveShards = randomValueOtherThan(
+                waitForActiveShards,
+                () -> randomFrom(ActiveShardCount.DEFAULT, ActiveShardCount.ALL, ActiveShardCount.from(randomIntBetween(0, 5)))
+            );
+            case 6 -> origin = randomValueOtherThan(origin, () -> randomAlphaOfLengthBetween(1, 10));
+            default -> throw new AssertionError("Illegal randomisation branch");
+        }
+        CreateIndexRequest mutated = new CreateIndexRequest(index, settings).cause(cause)
+            .innerMapping(mappings)
+            .waitForActiveShards(waitForActiveShards)
+            .origin(origin)
+            .requireDataStream(instance.isRequireDataStream())
+            .initializeFailureStore(instance.isInitializeFailureStore())
+            .masterNodeTimeout(instance.masterNodeTimeout())
+            .ackTimeout(instance.ackTimeout());
+        aliases.forEach(mutated::alias);
+        return mutated;
+    }
+
+    private static String randomMappings() {
+        return new CreateIndexRequest().mapping(RandomCreateIndexGenerator.randomMapping(MapperService.SINGLE_MAPPING_NAME)).mappings();
     }
 }

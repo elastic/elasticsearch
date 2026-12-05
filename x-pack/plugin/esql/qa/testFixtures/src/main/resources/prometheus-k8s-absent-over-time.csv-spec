@@ -113,7 +113,7 @@ required_capability: promql_command_v0
 required_capability: fix_promql_absent_over_time_steps
 required_capability: fix_ts_block_loader_passthrough_aliasing
 
-PROMQL index=prometheus-k8s time="2024-05-10T00:10:00.000Z" result=(absent_over_time(does_not_exist{cluster="qa", pod=~"one|two"}[5m]));
+PROMQL index=prometheus-k8s time="2024-05-10T00:10:00.000Z" result=(absent_over_time(does_not_exist{cluster="qa", pod=~"o.*"}[5m]));
 
 result:double | step:datetime            | cluster:keyword
 1.0           | 2024-05-10T00:10:00.000Z | qa

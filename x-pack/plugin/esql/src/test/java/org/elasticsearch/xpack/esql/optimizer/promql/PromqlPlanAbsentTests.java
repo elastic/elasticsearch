@@ -126,6 +126,18 @@ public class PromqlPlanAbsentTests extends AbstractPromqlPlanOptimizerTests {
         assertThat(perSeries, empty());
     }
 
+    /**
+     * Over a counter the presence side is present_over_time of the counter itself, the plan whose pushed down {@code exists}
+     * query {@code IgnoreNullMetricsPhysicalPlannerTests} asserts.
+     */
+    public void testAbsentOverTimeOfCounterReadsItsPresence() {
+        AntiJoin antiJoin = singleAntiJoin(analyze("PROMQL index=k8s " + RANGE + " result=(absent_over_time(network.total_bytes_in[1h]))"));
+        List<Present> presence = new ArrayList<>();
+        antiJoin.right().forEachExpressionDown(Present.class, presence::add);
+        assertThat(antiJoin.right().toString(), presence, hasSize(1));
+        assertThat(Expressions.name(presence.getFirst().field()), equalTo("network.total_bytes_in"));
+    }
+
     /** A metric no index maps has no series, so every step is absent; the result does not read another metric's series. */
     public void testAbsentOverTimeOfUnmappedMetric() {
         LogicalPlan plan = analyze("PROMQL index=k8s " + RANGE + " result=(absent_over_time(nonexistent_metric[5m]))");

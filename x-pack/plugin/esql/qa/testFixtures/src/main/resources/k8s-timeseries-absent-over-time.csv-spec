@@ -462,7 +462,7 @@ absent_over_time_of_unmapped_metric_with_matchers_promql
 required_capability: promql_command_v0
 required_capability: fix_promql_absent_over_time_steps
 
-PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent_over_time(does_not_exist{cluster="qa", pod=~"one|two"}[5m]));
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent_over_time(does_not_exist{cluster="qa", pod=~"o.*"}[5m]));
 
 result:double | step:datetime            | cluster:keyword
 1.0           | 2024-05-10T00:10:00.000Z | qa

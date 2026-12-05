@@ -102,6 +102,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.FieldNameUtils;
 import org.elasticsearch.xpack.esql.telemetry.FeatureMetric;
+import org.elasticsearch.xpack.esql.telemetry.FillNullMetric;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
@@ -109,6 +110,7 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -200,7 +202,10 @@ public class Verifier {
         checkHighlightSupported(plan, failures, context.minimumVersion());
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
-        checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
+        if (checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields()) && metrics != null) {
+            // Count the rejected query once, however many of its FILLNULL commands - or its subqueries' - crossed the cap.
+            metrics.incFillNull(FillNullMetric.REJECTED);
+        }
 
         // collect plan checkers
         QueryPragmas pragmas = context.configuration() == null ? QueryPragmas.EMPTY : context.configuration().pragmas();
@@ -246,11 +251,14 @@ public class Verifier {
     /**
      * Rejects a query whose {@code FILLNULL} commands fill more columns than {@link EsqlFlags#ESQL_MAX_FILLNULL_FIELDS} allows. It must run
      * before optimization rewrites each FILLNULL into a Project over an Eval. Columns a command cannot fill do not count.
+     *
+     * @return whether this query is rejected - because this plan or one of its independent subqueries crossed the cap - so the caller
+     *         can count the rejection once for the whole query.
      */
-    private static void checkFillNullFieldCount(LogicalPlan plan, Failures failures, int maxFields) {
+    private boolean checkFillNullFieldCount(LogicalPlan plan, Failures failures, int maxFields) {
         Holder<Long> total = new Holder<>(0L);
         Holder<FillNull> overflowing = new Holder<>();
-        countFillNullFields(plan, failures, maxFields, total, overflowing);
+        boolean subqueryOverflowed = countFillNullFields(plan, failures, maxFields, total, overflowing);
         if (overflowing.get() != null) {
             failures.add(
                 fail(
@@ -264,24 +272,27 @@ public class Verifier {
                 )
             );
         }
+        return overflowing.get() != null || subqueryOverflowed;
     }
 
     // Children first, so the failure points at the first-written command that crosses the cap. An IN subquery runs as a query of its
-    // own, so it gets a cap of its own, as UnionAll#checkNestedSubqueryLimits does for branches.
-    private static void countFillNullFields(
+    // own, so it gets a cap of its own, as UnionAll#checkNestedSubqueryLimits does for branches. Returns whether an independent subquery
+    // crossed its own cap, which the caller propagates so the query is counted as rejected once.
+    private boolean countFillNullFields(
         LogicalPlan plan,
         Failures failures,
         int maxFields,
         Holder<Long> total,
         Holder<FillNull> overflowing
     ) {
+        boolean subqueryOverflowed = false;
         if (plan instanceof IndependentSubqueryJoin subqueryJoin) {
-            countFillNullFields(subqueryJoin.left(), failures, maxFields, total, overflowing);
-            checkFillNullFieldCount(subqueryJoin.right(), failures, maxFields);
-            return;
+            subqueryOverflowed |= countFillNullFields(subqueryJoin.left(), failures, maxFields, total, overflowing);
+            subqueryOverflowed |= checkFillNullFieldCount(subqueryJoin.right(), failures, maxFields);
+            return subqueryOverflowed;
         }
         for (LogicalPlan child : plan.children()) {
-            countFillNullFields(child, failures, maxFields, total, overflowing);
+            subqueryOverflowed |= countFillNullFields(child, failures, maxFields, total, overflowing);
         }
         if (plan instanceof FillNull fillNull) {
             total.set(total.get() + fillNull.fillAliases().size());
@@ -289,6 +300,26 @@ public class Verifier {
                 overflowing.setIfAbsent(fillNull);
             }
         }
+        return subqueryOverflowed;
+    }
+
+    /**
+     * Records finer-grained FILLNULL usage from the pre-analysis plan, where a target pattern is still told apart from an explicit name:
+     * analysis resolves both to plain attributes. Call once per query, after verification succeeds, so only valid queries are counted -
+     * the way {@link #gatherMetrics} counts the coarse feature. Each label is counted at most once per query, however many FILLNULL
+     * commands contribute it. A no-op for a {@link #withoutMetrics()} verifier, whose diagnostic walks must not count as usage.
+     */
+    public void recordFillNullUsage(LogicalPlan preAnalysisPlan) {
+        if (metrics == null) {
+            return;
+        }
+        EnumSet<FillNullMetric> used = EnumSet.noneOf(FillNullMetric.class);
+        preAnalysisPlan.forEachDown(p -> {
+            if (p instanceof FillNull fillNull) {
+                used.addAll(FillNullMetric.usageOf(fillNull));
+            }
+        });
+        used.forEach(metrics::incFillNull);
     }
 
     /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */

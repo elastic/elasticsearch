@@ -593,7 +593,8 @@ public class FileSplitProvider implements SplitProvider {
      * swaps in empty rather than listing again. A prefix — {@code first_file_wins}, whose schema needed one file —
      * is not complete, so this lists the dataset with the query's own filters. Continuing from the prefix rather
      * than listing again is the obvious refinement and is not done yet: the page the schema read is listed twice,
-     * one request against the full listing's many.
+     * one request against the full listing's many. Paged listing does not consult the shared listing cache, so a
+     * later paged {@code LIMIT} still pays one LIST for page 1.
      */
     private SplitDiscoveryContext overTheQuerysFileSet(SplitDiscoveryContext handed, ListingExtents extents, boolean forceRelist)
         throws Exception {

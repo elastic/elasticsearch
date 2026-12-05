@@ -187,7 +187,8 @@ public final class SplitDiscoveryPhase {
     /**
      * Scan accounting collected while resolving splits, surfaced at the root of the query profile. The
      * counts reflect what survived coordinator-side pruning and is handed to the runtime, before any later
-     * split coalescing.
+     * split coalescing. They are planned, not opened: a {@code LIMIT} that reads one 8 KB range still reports
+     * the first listing page (or the whole listing on the eager path).
      *
      * @param plan          the split-enriched physical plan
      * @param filesScanned  distinct files contributing splits; a source that falls through to a whole-list read

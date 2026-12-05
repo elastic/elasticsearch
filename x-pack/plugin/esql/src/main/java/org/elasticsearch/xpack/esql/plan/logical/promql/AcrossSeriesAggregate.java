@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
+import org.elasticsearch.xpack.esql.VerificationException;
+import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.core.capabilities.Resolvables;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -199,6 +201,21 @@ public sealed class AcrossSeriesAggregate extends PromqlFunctionCall permits Cou
         IntermediateResult ir = childTranslation.translate(child());
         if (ir.kind().constant) {
             return ir;
+        }
+        if (grouping() == WITHOUT && context.enableTsMetaFunctions() == false && ir.schema().skips().size() > 1) {
+            // A node below packs the labels of the same series another way: a reduction ranks whole series, a histogram
+            // function regroups buckets by every label but le. Each packing is a _timeseries of its own for the source to
+            // load, which loads one: only the label container functions derive one packing from another.
+            throw new VerificationException(
+                List.of(
+                    Failure.fail(
+                        this,
+                        "WITHOUT over topk, bottomk, limitk, limit_ratio or a histogram function is not supported at this time "
+                            + "unless the input is first aggregated with BY [{}]",
+                        sourceText()
+                    )
+                )
+            );
         }
         TranslationSchema schema = switch (grouping()) {
             case BY -> finite(TranslationContext.mapFinite(output()));

@@ -7,6 +7,9 @@
 
 package org.elasticsearch.xpack.esql.datasource.lance;
 
+import com.google.protobuf.CodedInputStream;
+import com.google.protobuf.WireFormat;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -22,7 +25,10 @@ record LanceManifest(long version, List<Field> fields, List<Fragment> fragments)
 
     record Field(int id, String name, String type) {}
 
-    record Fragment(String file, int minor, long rows, Map<Integer, Integer> columns) {}
+    /** The manifest entry is a split boundary; firstRow remains relative to the complete pinned snapshot. */
+    record Fragment(String file, int minor, long rows, Map<Integer, Integer> columns, long offset, int length, long firstRow) {}
+
+    private record FragmentRange(long offset, int length) {}
 
     static LanceManifest open(LanceInput input) throws IOException {
         long size = input.length();
@@ -37,7 +43,8 @@ record LanceManifest(long version, List<Field> fields, List<Fragment> fragments)
         if (length < 0 || offset > size - 20 - length) {
             throw new IOException("Invalid Lance manifest size");
         }
-        LanceProto manifest = LanceProto.parse(input.bytes(offset + 4, length));
+        ByteBuffer bytes = input.bytes(offset + 4, length);
+        LanceProto manifest = LanceProto.parse(bytes.duplicate());
         long version = manifest.number(3);
         long flags = manifest.number(9);
         if ((flags & 1) != 0) {
@@ -64,6 +71,8 @@ record LanceManifest(long version, List<Field> fields, List<Fragment> fragments)
         }
         var fragments = new ArrayList<Fragment>();
         var fragmentIds = new HashSet<Long>();
+        List<FragmentRange> ranges = fragmentRanges(bytes, offset + 4);
+        long firstRow = 0;
         for (LanceProto fragment : manifest.messages(2)) {
             if (fragment.has(3) || fragment.has(11)) {
                 throw new IOException("Lance deletion files and overlays are not supported");
@@ -102,8 +111,35 @@ record LanceManifest(long version, List<Field> fields, List<Fragment> fragments)
             if (rows < 0 || fragment.has(4) == false) {
                 throw new IOException("Missing or invalid Lance fragment row count");
             }
-            fragments.add(new Fragment(path, minor, rows, Map.copyOf(columns)));
+            FragmentRange range = ranges.get(fragments.size());
+            fragments.add(new Fragment(path, minor, rows, Map.copyOf(columns), range.offset(), range.length(), firstRow));
+            try {
+                firstRow = Math.addExact(firstRow, rows);
+            } catch (ArithmeticException e) {
+                throw new IOException("Lance snapshot row count exceeds the supported range", e);
+            }
         }
         return new LanceManifest(version, List.copyOf(fields), List.copyOf(fragments));
+    }
+
+    /** Preserve real wire offsets so existing file splits can address independently readable fragment entries. */
+    private static List<FragmentRange> fragmentRanges(ByteBuffer bytes, long base) throws IOException {
+        var ranges = new ArrayList<FragmentRange>();
+        CodedInputStream input = CodedInputStream.newInstance(bytes.duplicate());
+        while (input.isAtEnd() == false) {
+            int start = input.getTotalBytesRead();
+            int tag = input.readTag();
+            boolean fragment = WireFormat.getTagFieldNumber(tag) == 2;
+            if (fragment && WireFormat.getTagWireType(tag) != WireFormat.WIRETYPE_LENGTH_DELIMITED) {
+                throw new IOException("Invalid Lance fragment entry");
+            }
+            if (input.skipField(tag) == false) {
+                throw new IOException("Unexpected end group in Lance manifest");
+            }
+            if (fragment) {
+                ranges.add(new FragmentRange(base + start, input.getTotalBytesRead() - start));
+            }
+        }
+        return ranges;
     }
 }

@@ -61,6 +61,22 @@ def generate_multipage(target):
             ], schema=fields))
 
 
+def generate_multipage_current(target):
+    from lance.file import LanceFileReader, LanceFileWriter
+    tables = []
+    with LanceFileWriter(str(target.resolve()), data_cache_bytes=1024, max_page_bytes=65536, version="2.2") as writer:
+        for page in range(3):
+            table = pa.table({
+                "id": pa.array(range(page * 1024, (page + 1) * 1024), pa.int64()),
+                "model": [None if row % 9 == 0 else "page%d-%d" % (page, row % 3) for row in range(1024)],
+            })
+            writer.write_batch(table)
+            tables.append(table)
+    reader = LanceFileReader(str(target.resolve()))
+    assert reader.read_all().to_table().equals(pa.concat_tables(tables))
+    assert len(reader.metadata().columns[1].pages) == 3
+
+
 def generate_large_current(directory):
     rows = 8192
     with TemporaryDirectory() as staging:
@@ -77,13 +93,72 @@ def generate_large_current(directory):
         copy_snapshot(sample, directory)
 
 
+def packed_value(i, bits):
+    group = i // 1024
+    if group == 0:
+        return 0
+    if group == 1 or group == 4:
+        return i
+    if group == 2:
+        return -(2 ** (bits - 1)) if i % 1024 == 0 else -i
+    return 2 ** (bits - 2) + i
+
+
+def generate_fragmented_current(directory):
+    # Repartition the original 8192-row table without changing values or nulls.
+    table = lance.dataset(str(resources / "large22.lance")).to_table()
+    with TemporaryDirectory() as staging:
+        sample = Path(staging) / "fragmented.lance"
+        first = lance.write_dataset(table.slice(0, 6144), sample, max_rows_per_file=1024, max_rows_per_group=1024)
+        assert first.to_table().equals(table.slice(0, 6144))
+        assert len(first.get_fragments()) == 6
+        latest = lance.write_dataset(table.slice(6144), sample, mode="append", max_rows_per_file=1024, max_rows_per_group=1024)
+        assert latest.to_table().equals(table)
+        assert len(latest.get_fragments()) == 8
+        assert latest.version == 2
+        copy_snapshot(sample, directory)
+
+
+def generate_packed_current(directory, tail):
+    # Mix zero-width, narrow, full-width signed and high-bit positive blocks.
+    # The two tail sizes exercise raw and padded bitpacked definition levels.
+    rows = 4096 + tail
+    table = pa.table({
+        "id": pa.array(range(rows), pa.int64()),
+        "i32": pa.array([None if i % 17 == 0 else packed_value(i, 32) for i in range(rows)], pa.int32()),
+        "i64": pa.array([None if i % 19 == 0 else packed_value(i, 64) for i in range(rows)], pa.int64()),
+        "model": [None if i % 9 == 0 else ["", "中文", "m2"][i % 3] for i in range(rows)],
+    })
+    with TemporaryDirectory() as staging:
+        sample = Path(staging) / "packed.lance"
+        dataset = lance.write_dataset(table, sample)
+        assert dataset.to_table().equals(table)
+        copy_snapshot(sample, directory)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--current", action="store_true")
+    parser.add_argument("--encodings", action="store_true", help="Generate only the PyLance 15 bitpacking/dictionary edge cases")
+    parser.add_argument("--fragments", action="store_true", help="Repartition large22 into six fragments, then append two")
+    parser.add_argument("--multipage-current", action="store_true", help="Generate a three-page PyLance 15 dictionary file")
     parser.add_argument("--output", type=Path, default=resources)
     options = parser.parse_args()
     resources = options.output
     resources.mkdir(parents=True, exist_ok=True)
+    if options.multipage_current:
+        assert lance.__version__ == "15.0.0", lance.__version__
+        generate_multipage_current(resources / "multipage22.lance")
+        raise SystemExit(0)
+    if options.fragments:
+        assert lance.__version__ == "15.0.0", lance.__version__
+        generate_fragmented_current(resources / "fragmented22.lance")
+        raise SystemExit(0)
+    if options.encodings:
+        assert lance.__version__ == "15.0.0", lance.__version__
+        generate_packed_current(resources / "packed22.lance", 197)
+        generate_packed_current(resources / "tail22.lance", 7)
+        raise SystemExit(0)
     if options.current:
         generate_structural(resources / "v22.lance", None)
         generate_large_current(resources / "large22.lance")

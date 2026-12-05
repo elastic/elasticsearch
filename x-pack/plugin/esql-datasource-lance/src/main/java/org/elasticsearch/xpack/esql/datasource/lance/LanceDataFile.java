@@ -108,7 +108,7 @@ final class LanceDataFile {
         return new Column(type, pages);
     }
 
-    /** Each projected column advances independently because page boundaries can differ across columns. */
+    /** Columns advance only forwards and independently because page boundaries can differ across columns. */
     final class Column {
         private final String type;
         private final List<ColumnPage> pages;
@@ -124,7 +124,8 @@ final class LanceDataFile {
             int out = 0;
             while (out < count) {
                 while (currentPage < pages.size() && first >= pages.get(currentPage).end()) {
-                    currentPage++;
+                    // Drop decoded dictionaries and mini-blocks as soon as their page is consumed.
+                    pages.set(currentPage++, null);
                 }
                 if (currentPage >= pages.size()) {
                     throw new IOException("Read past Lance column end");

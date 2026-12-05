@@ -28,6 +28,8 @@ import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeAwareFormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.RangeReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.RelatedFileReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
@@ -44,7 +46,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
-final class LanceFormatReader implements RelatedFileReader {
+/** Resolves immutable manifest fragments into independent scans using the query's validated storage resolver. */
+final class LanceFormatReader implements RelatedFileReader, RangeAwareFormatReader {
     private final BlockFactory blocks;
     private final Function<StoragePath, StorageObject> objects;
 
@@ -143,10 +146,46 @@ final class LanceFormatReader implements RelatedFileReader {
 
     @Override
     public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
+        return read(object, manifest(object), context.projectedColumns(), context.batchSize(), context.rowLimit());
+    }
+
+    @Override
+    public List<SplitRange> discoverSplitRanges(StorageObject object) throws IOException {
+        return manifest(object).fragments().stream().map(f -> new SplitRange(f.offset(), f.length())).toList();
+    }
+
+    @Override
+    public CloseableIterator<Page> readRange(StorageObject object, RangeReadContext context) throws IOException {
+        long start = context.rangeStart();
+        long end = context.rangeEnd();
+        if (start < 0 || end < start || end > object.length()) {
+            throw new IOException("Invalid Lance manifest range");
+        }
+        var snapshot = manifest(object);
+        var selected = new ArrayList<LanceManifest.Fragment>();
+        for (var fragment : snapshot.fragments()) {
+            long fragmentEnd = fragment.offset() + fragment.length();
+            if (start < end && fragment.offset() < end && fragmentEnd > start) {
+                if (fragment.offset() < start || fragmentEnd > end) {
+                    throw new IOException("Lance range cuts through a fragment entry");
+                }
+                selected.add(fragment);
+            }
+        }
+        return read(
+            object,
+            new LanceManifest(snapshot.version(), snapshot.fields(), List.copyOf(selected)),
+            context.projectedColumns(),
+            context.batchSize(),
+            context.rowLimit()
+        );
+    }
+
+    private CloseableIterator<Page> read(StorageObject object, LanceManifest snapshot, List<String> projection, int batchSize, int rowLimit)
+        throws IOException {
         if (objects == null) {
             throw new IOException("Missing query-scoped storage resolver for Lance fragments");
         }
-        var snapshot = manifest(object);
         StoragePath data = object.path().parentDirectory().parentDirectory().appendPath("data");
         var scan = new LanceScan(snapshot, basename -> {
             StorageObject child = objects.apply(data.appendPath(basename));
@@ -160,7 +199,7 @@ final class LanceFormatReader implements RelatedFileReader {
                 }
                 throw failure;
             }
-        }, context.projectedColumns(), context.batchSize(), context.rowLimit());
+        }, projection, batchSize, rowLimit);
         return new CloseableIterator<>() {
             @Override
             public boolean hasNext() {

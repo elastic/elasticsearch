@@ -88,6 +88,7 @@ final class LanceScan implements Closeable {
             var fragment = fragments.get(nextFragment++);
             fragmentRows = fragment.rows();
             fragmentRow = 0;
+            globalRow = fragment.firstRow();
             LanceDataFile file = null;
             columns = new ArrayList<>(projection.size());
             for (var field : projection) {

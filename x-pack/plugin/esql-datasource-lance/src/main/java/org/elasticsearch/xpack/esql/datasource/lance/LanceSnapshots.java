@@ -7,6 +7,8 @@
 
 package org.elasticsearch.xpack.esql.datasource.lance;
 
+import org.elasticsearch.core.PathUtils;
+import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 
@@ -47,6 +49,10 @@ final class LanceSnapshots {
             while (listing.hasNext()) {
                 checkCancelled.run();
                 StoragePath entry = listing.next().path();
+                // Blob providers may return recursive prefix listings even when recursive=false.
+                if (directChild(versions, entry) == false) {
+                    continue;
+                }
                 // Build the result from the requested dataset, keeping the snapshot on the same storage origin.
                 String name = entry.objectName();
                 if (name.endsWith(".manifest") == false) {
@@ -70,6 +76,19 @@ final class LanceSnapshots {
             );
         }
         return selected;
+    }
+
+    /** Local listings canonicalize URI aliases, while object-store key components must remain literal. */
+    @SuppressForbidden(reason = "Compare already authorized local listing paths without performing filesystem access")
+    private static boolean directChild(StoragePath directory, StoragePath entry) {
+        if (directory.scheme().equalsIgnoreCase("file")) {
+            return entry.scheme().equalsIgnoreCase("file")
+                && PathUtils.get(directory.localPath())
+                    .toAbsolutePath()
+                    .normalize()
+                    .equals(PathUtils.get(entry.localPath()).toAbsolutePath().normalize().getParent());
+        }
+        return directory.equals(entry.parentDirectory());
     }
 
     static long version(StoragePath manifest) throws IOException {

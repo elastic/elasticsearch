@@ -72,6 +72,7 @@ public record FormatSpec(
     FormatConfigValidator configValidator,
     SnapshotResolver snapshotResolver
 ) {
+    /** Defines a file format that does not need a table snapshot resolution step. */
     public FormatSpec(String format, Set<String> extensions, Set<String> configKeys, FormatConfigValidator configValidator) {
         this(format, extensions, configKeys, configValidator, null);
     }
@@ -79,6 +80,11 @@ public record FormatSpec(
     /** Pins a table resource to a concrete manifest before schema discovery, cache lookup and split planning. */
     @FunctionalInterface
     public interface SnapshotResolver {
+        /**
+         * Resolves an immutable manifest beneath the registered resource so all workers use the same snapshot.
+         * The caller owns {@code storage}; implementations must not close it and should invoke {@code checkCancelled}
+         * while enumerating candidates or doing other potentially lengthy work.
+         */
         StoragePath resolve(StoragePath resource, StorageProvider storage, Map<String, Object> config, Runnable checkCancelled)
             throws IOException;
     }

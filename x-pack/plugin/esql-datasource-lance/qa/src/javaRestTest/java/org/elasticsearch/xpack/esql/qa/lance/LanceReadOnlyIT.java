@@ -17,6 +17,8 @@ import org.junit.AfterClass;
 import org.junit.ClassRule;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
@@ -88,5 +90,71 @@ public class LanceReadOnlyIT extends ESRestTestCase {
     private List<?> rows(String query) throws Exception {
         Map<String, Object> response = runEsqlSync(requestObjectBuilder().query(query), new AssertWarnings.NoWarnings(), null);
         return (List<?>) response.get("values");
+    }
+
+    /** Compressed scalar columns must retain their values and null semantics through registered dataset queries. */
+    public void testDefaultWriterCompressedProjectionAndFilters() throws Exception {
+        DatasetRegistry.ensureDataSource(client(), "lance_local", "local", Map.of());
+        DatasetRegistry.ensureDataset(
+            client(),
+            "lance_large",
+            "lance_local",
+            FIXTURES.resolve("large22.lance").toUri().toString(),
+            "{\"format\":\"lance\"}"
+        );
+        var expected = new ArrayList<List<Object>>();
+        var nullIds = new ArrayList<List<Integer>>();
+        for (int id = 0; id < 8192; id++) {
+            String model = id % 9 == 0 ? null : "m" + id % 3;
+            expected.add(Arrays.asList(model, id, 17, (id + 1) * 0x9e3779b97f4a7c15L));
+            if (model == null) {
+                nullIds.add(List.of(id));
+            }
+        }
+        assertEquals(expected, rows("FROM lance_large | KEEP model, id, tag, wide | SORT id | LIMIT 10000"));
+        assertEquals(nullIds, rows("FROM lance_large | WHERE model IS NULL | KEEP id | SORT id | LIMIT 10000"));
+        assertEquals(List.of(List.of(2731)), rows("FROM lance_large | WHERE model == \"m1\" | STATS n = COUNT(*)"));
+        assertEquals(List.of(List.of(8192, 7281)), rows("FROM lance_large | STATS n = COUNT(*), models = COUNT(model)"));
+        assertEquals(
+            List.of(List.of("m1", 8191)),
+            rows("FROM lance_large | WHERE id >= 8189 AND model == \"m1\" | KEEP model, id | SORT id")
+        );
+    }
+
+    /** Fragment splits must preserve each registered snapshot and gather aggregates and limits across all fragments. */
+    public void testFragmentedSnapshots() throws Exception {
+        DatasetRegistry.ensureDataSource(client(), "lance_local", "local", Map.of());
+        for (int version : List.of(1, 2)) {
+            String name = "lance_fragments_v" + version;
+            DatasetRegistry.ensureDataset(
+                client(),
+                name,
+                "lance_local",
+                FIXTURES.resolve("fragmented22.lance").toUri().toString(),
+                "{\"format\":\"lance\",\"lance_version\":" + version + "}"
+            );
+            int count = version == 1 ? 6144 : 8192;
+            var expected = new ArrayList<List<Object>>();
+            for (int id = 0; id < count; id++) {
+                expected.add(Arrays.asList(id % 9 == 0 ? null : "m" + id % 3, id, 17, (id + 1) * 0x9e3779b97f4a7c15L));
+            }
+            assertEquals(expected, rows("FROM " + name + " | KEEP model, id, tag, wide | SORT id | LIMIT 10000"));
+            assertEquals(
+                List.of(List.of(count, count - (count + 8) / 9)),
+                rows("FROM " + name + " | STATS n = COUNT(*), models = COUNT(model)")
+            );
+            assertEquals(List.of(List.of(1026)), rows("FROM " + name + " | WHERE id >= 1020 AND id <= 1030 AND model IS NULL | KEEP id"));
+            assertEquals(List.of(List.of(count - 1)), rows("FROM " + name + " | SORT id DESC | KEEP id | LIMIT 1"));
+            int nulls = (count + 8) / 9;
+            assertEquals(
+                List.of(
+                    Arrays.asList(null, nulls),
+                    List.of("m0", (count + 2) / 3 - nulls),
+                    List.of("m1", (count + 1) / 3),
+                    List.of("m2", count / 3)
+                ),
+                rows("FROM " + name + " | STATS n = COUNT(*) BY model | KEEP model, n | SORT model ASC NULLS FIRST")
+            );
+        }
     }
 }

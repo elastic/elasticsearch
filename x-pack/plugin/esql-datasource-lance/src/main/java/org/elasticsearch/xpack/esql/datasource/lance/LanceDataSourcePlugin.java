@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatSpec;
 import java.util.Map;
 import java.util.Set;
 
+/** Registers the snapshot-gated Lance subset without treating generic manifest files as standalone datasets. */
 public class LanceDataSourcePlugin extends Plugin implements DataSourcePlugin {
     private static final FeatureFlag LANCE = new FeatureFlag("esql_external_lance");
 

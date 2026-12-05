@@ -181,25 +181,32 @@ public class LanceScanTests extends ESTestCase {
         assertEquals(Arrays.asList(true, false, null, true), active);
     }
 
-    public void testMultiChunkProjectionAndUnsupportedCompressedColumns() throws Exception {
+    /** Batch boundaries must not change the values or nulls in the default writer's compressed pages. */
+    public void testMultiChunkBitPackingAndDictionaryProjection() throws Exception {
         String root = "large22.lance/";
         var manifest = LanceManifest.open(resource(root + "_versions/18446744073709551614.manifest"));
         LanceScan.OpenFile open = file -> resource(root + "data/" + file);
-        long seen = 0;
-        try (var scan = new LanceScan(manifest, open, List.of("tag", "wide"), 319, -1)) {
-            while (scan.hasNext()) {
-                var batch = scan.next();
-                for (int row = 0; row < batch.rows(); row++) {
-                    assertEquals(17, batch.columns()[0][row]);
-                    assertEquals((++seen) * 0x9e3779b97f4a7c15L, batch.columns()[1][row]);
+        for (int batchSize : List.of(1, 319, 1024, 1031, 4096)) {
+            long seen = 0;
+            int nulls = 0;
+            try (var scan = new LanceScan(manifest, open, List.of("model", "id", "tag", "wide"), batchSize, -1)) {
+                while (scan.hasNext()) {
+                    var batch = scan.next();
+                    for (int row = 0; row < batch.rows(); row++, seen++) {
+                        assertEquals(seen, batch.columns()[1][row]);
+                        assertEquals(17, batch.columns()[2][row]);
+                        assertEquals((seen + 1) * 0x9e3779b97f4a7c15L, batch.columns()[3][row]);
+                        if (seen % 9 == 0) {
+                            assertNull(batch.columns()[0][row]);
+                            nulls++;
+                        } else {
+                            assertArrayEquals(("m" + seen % 3).getBytes(StandardCharsets.UTF_8), (byte[]) batch.columns()[0][row]);
+                        }
+                    }
                 }
             }
-        }
-        assertEquals(8192, seen);
-        for (String name : List.of("id", "model")) {
-            try (var scan = new LanceScan(manifest, open, List.of(name), 319, -1)) {
-                assertTrue(assertThrows(IOException.class, scan::next).getMessage().contains("Unsupported"));
-            }
+            assertEquals(8192, seen);
+            assertEquals(911, nulls);
         }
     }
 
@@ -208,5 +215,50 @@ public class LanceScanTests extends ESTestCase {
         assertThrows(IOException.class, () -> new LanceScan(version(1), LanceScanTests::fragment, List.of("embedding"), 16, -1));
         assertThrows(IOException.class, () -> LanceManifest.open(memory(new byte[40])));
         assertThrows(IOException.class, () -> LanceManifest.open(memory(new byte[1])));
+    }
+
+    /** Exercise the official writer's signed boundaries and partial blocks alongside nullable UTF-8 dictionaries. */
+    public void testPackedSignedValuesAndDictionaryTails() throws Exception {
+        for (String dataset : List.of("packed22.lance", "tail22.lance")) {
+            var manifest = LanceManifest.open(resource(dataset + "/_versions/18446744073709551614.manifest"));
+            int seen = 0;
+            try (
+                var scan = new LanceScan(
+                    manifest,
+                    file -> resource(dataset + "/data/" + file),
+                    List.of("model", "i64", "i32", "id"),
+                    randomFrom(17, 319, 1023, 2049),
+                    -1
+                )
+            ) {
+                while (scan.hasNext()) {
+                    var batch = scan.next();
+                    for (int row = 0; row < batch.rows(); row++, seen++) {
+                        assertEquals((long) seen, batch.columns()[3][row]);
+                        assertEquals(seen % 17 == 0 ? null : (Integer) (int) packedValue(seen, 32), batch.columns()[2][row]);
+                        assertEquals(seen % 19 == 0 ? null : (Long) packedValue(seen, 64), batch.columns()[1][row]);
+                        if (seen % 9 == 0) {
+                            assertNull(batch.columns()[0][row]);
+                        } else {
+                            assertArrayEquals(
+                                List.of("", "中文", "m2").get(seen % 3).getBytes(StandardCharsets.UTF_8),
+                                (byte[]) batch.columns()[0][row]
+                            );
+                        }
+                    }
+                }
+            }
+            assertEquals(dataset.equals("packed22.lance") ? 4293 : 4103, seen);
+        }
+    }
+
+    private static long packedValue(int row, int bits) {
+        return switch (row / 1024) {
+            case 0 -> 0;
+            case 1, 4 -> row;
+            case 2 -> row % 1024 == 0 ? -(1L << (bits - 1)) : -row;
+            case 3 -> (1L << (bits - 2)) + row;
+            default -> throw new AssertionError(row);
+        };
     }
 }

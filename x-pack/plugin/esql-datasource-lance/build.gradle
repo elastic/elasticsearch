@@ -20,9 +20,12 @@ dependencies {
   compileOnly project(xpackModule('esql-core'))
   compileOnly project(xpackModule('core'))
   compileOnly project(':server')
+  // Reuse the server's pure Java LZ4 decoder for Lance dictionary blocks.
+  compileOnly project(':libs:lz4')
   compileOnly project(xpackModule('esql:compute'))
   implementation 'com.google.protobuf:protobuf-java:4.33.6'
   testImplementation project(':test:framework')
+  testImplementation project(':libs:lz4')
   testImplementation project(xpackModule('esql'))
   testImplementation project(xpackModule('esql:compute'))
   testImplementation project(xpackModule('esql-datasource-http'))

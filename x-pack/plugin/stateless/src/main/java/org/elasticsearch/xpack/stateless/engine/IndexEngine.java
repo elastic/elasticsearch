@@ -219,39 +219,49 @@ public class IndexEngine extends InternalEngine {
     ) {
         super(engineConfig);
         assert engineConfig.isPromotableToPrimary();
-        this.translogReplicator = translogReplicator;
-        this.translogBlobContainer = translogBlobContainer;
-        this.statelessCommitService = statelessCommitService;
-        this.hollowShardsService = hollowShardsService;
-        this.cacheWarmingService = cacheWarmingService;
-        this.refreshManager = refreshManagerService.createRefreshManager(engineConfig.getIndexSettings(), this::doExternalRefresh);
-        this.reshardIndexService = reshardIndexService;
-        this.indexEngineDynamicSettings = indexEngineDynamicSettings;
-        this.commitBCCResolver = commitBCCResolver;
-        this.documentParsingProvider = documentParsingProvider;
-        this.documentSizeAccumulator = documentParsingProvider.createDocumentSizeAccumulator();
-        this.documentParsingReporter = documentParsingProvider.newDocumentSizeReporter(
-            shardId.getIndex(),
-            engineConfig.getMapperService(),
-            documentSizeAccumulator
-        );
-        this.shouldSkipMerges = shouldSkipMerges;
-        this.localReadersTracker = shardLocalReadersTracker;
-        // We have to track the initial BCC references held by local readers at this point instead of doing it in
-        // #createInternalReaderManager because that method is called from the super constructor and at that point,
-        // commitBCCResolver field is not set yet.
-        var referenceManager = getReferenceManager(SearcherScope.INTERNAL);
+        boolean success = false;
         try {
-            ElasticsearchDirectoryReader directoryReader = referenceManager.acquire();
+            this.translogReplicator = translogReplicator;
+            this.translogBlobContainer = translogBlobContainer;
+            this.statelessCommitService = statelessCommitService;
+            this.hollowShardsService = hollowShardsService;
+            this.cacheWarmingService = cacheWarmingService;
+            this.refreshManager = refreshManagerService.createRefreshManager(engineConfig.getIndexSettings(), this::doExternalRefresh);
+            this.reshardIndexService = reshardIndexService;
+            this.indexEngineDynamicSettings = indexEngineDynamicSettings;
+            this.commitBCCResolver = commitBCCResolver;
+            this.documentParsingProvider = documentParsingProvider;
+            this.documentSizeAccumulator = documentParsingProvider.createDocumentSizeAccumulator();
+            this.documentParsingReporter = documentParsingProvider.newDocumentSizeReporter(
+                shardId.getIndex(),
+                engineConfig.getMapperService(),
+                documentSizeAccumulator
+            );
+            this.shouldSkipMerges = shouldSkipMerges;
+            this.localReadersTracker = shardLocalReadersTracker;
+            // We have to track the initial BCC references held by local readers at this point instead of doing it in
+            // #createInternalReaderManager because that method is called from the super constructor and at that point,
+            // commitBCCResolver field is not set yet.
+            var referenceManager = getReferenceManager(SearcherScope.INTERNAL);
             try {
-                trackOpenLocalReader(directoryReader);
-            } finally {
-                referenceManager.release(directoryReader);
+                ElasticsearchDirectoryReader directoryReader = referenceManager.acquire();
+                try {
+                    trackOpenLocalReader(directoryReader);
+                } finally {
+                    referenceManager.release(directoryReader);
+                }
+            } catch (IOException e) {
+                throw new EngineCreationFailureException(engineConfig.getShardId(), "Failed to create an index engine", e);
             }
-        } catch (IOException e) {
-            throw new EngineCreationFailureException(engineConfig.getShardId(), "Failed to create an index engine", e);
+            this.translogRecoveryMetrics = metrics.translogRecoveryMetrics();
+            success = true;
+        } finally {
+            if (success == false) {
+                // The InternalEngine constructor completed, so this engine holds a store reference, the index writer (and its lock),
+                // the translog and the reader managers. The caller never gets hold of this engine to close it, so release them here.
+                IOUtils.closeWhileHandlingException(this);
+            }
         }
-        this.translogRecoveryMetrics = metrics.translogRecoveryMetrics();
     }
 
     /**

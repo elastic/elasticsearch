@@ -625,3 +625,8 @@ tests:
   - :modules:repository-s3:test
   method: testReadWithIndicesPurposeRetriesForever
   issue: https://github.com/elastic/elasticsearch/issues/168729
+- class: org.elasticsearch.xpack.stateless.reshard.StatelessReshardMixedOperationsIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testMixedOperationsDuringSplit
+  issue: https://github.com/elastic/elasticsearch/issues/157847

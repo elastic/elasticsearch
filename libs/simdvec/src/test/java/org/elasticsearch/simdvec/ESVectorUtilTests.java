@@ -11,6 +11,7 @@ package org.elasticsearch.simdvec;
 
 import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.UnicodeUtil;
 import org.elasticsearch.index.codec.vectors.BFloat16;
 import org.elasticsearch.index.codec.vectors.BQVectorUtils;
@@ -1321,6 +1322,53 @@ public class ESVectorUtilTests extends BaseVectorizationTests {
             assertEquals(expected, defaultedProvider.getVectorUtilSupport().contains(value, padding, valueLen, term, termPadding, termLen));
             assertEquals(expected, panamaProvider.getVectorUtilSupport().contains(value, padding, valueLen, term, termPadding, termLen));
         }
+    }
+
+    public void testContainsPerValueRandom() {
+        int iterations = atLeast(200);
+        for (int iter = 0; iter < iterations; iter++) {
+            int numValues = randomIntBetween(1, 100);
+            int[] starts = new int[numValues + 1];
+            for (int i = 0; i < numValues; i++) {
+                starts[i + 1] = starts[i] + randomIntBetween(0, 40);
+            }
+            // two-letter alphabet: many near misses and candidates that run past a value's end
+            byte[] block = randomByteArrayOfLength(starts[numValues]);
+            byte[] term = randomByteArrayOfLength(randomIntBetween(0, 12));
+            for (byte[] bytes : new byte[][] { block, term }) {
+                for (int i = 0; i < bytes.length; i++) {
+                    bytes[i] = (byte) ('a' + (bytes[i] & 1));
+                }
+            }
+            int fromIdx = randomIntBetween(0, numValues);
+            int toIdx = randomIntBetween(fromIdx, numValues);
+            int firstBit = randomIntBetween(0, numValues - (toIdx - fromIdx));
+            FixedBitSet expected = new FixedBitSet(numValues);
+            for (int i = fromIdx; i < toIdx; i++) {
+                if (scalarContains(block, starts[i], starts[i + 1] - starts[i], term, 0, term.length)) {
+                    expected.set(firstBit + i - fromIdx);
+                }
+            }
+            FixedBitSet actual = new FixedBitSet(numValues);
+            ESVectorUtil.containsPerValue(block, starts, fromIdx, toIdx, term, 0, term.length, actual, firstBit);
+            assertEquals(expected, actual);
+            if (term.length == 0) {
+                continue; // handled by ESVectorUtil before reaching the implementations
+            }
+            actual = new FixedBitSet(numValues);
+            defaultedProvider.getVectorUtilSupport()
+                .containsPerValue(block, starts, fromIdx, toIdx, term, 0, term.length, actual, firstBit);
+            assertEquals(expected, actual);
+            actual = new FixedBitSet(numValues);
+            panamaProvider.getVectorUtilSupport().containsPerValue(block, starts, fromIdx, toIdx, term, 0, term.length, actual, firstBit);
+            assertEquals(expected, actual);
+        }
+    }
+
+    public void testContainsPerValueEmptyRangeAtEnd() {
+        FixedBitSet matches = new FixedBitSet(4);
+        ESVectorUtil.containsPerValue(new byte[0], new int[] { 0 }, 0, 0, new byte[0], 0, 0, matches, 4);
+        assertEquals(0, matches.cardinality());
     }
 
     private void assertContains(String value, String term, boolean expected) {

@@ -13,6 +13,7 @@ import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.simdvec.BFloat16Support;
 import org.elasticsearch.simdvec.MathUtils;
@@ -686,6 +687,21 @@ public final class DefaultESVectorUtilSupport implements ESVectorUtilSupport {
     @Override
     public boolean contains(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
         return ByteArrayUtils.contains(value, valueOffset, valueLength, term, termOffset, termLength);
+    }
+
+    @Override
+    public void containsPerValue(
+        byte[] block,
+        int[] starts,
+        int fromIdx,
+        int toIdx,
+        byte[] term,
+        int termOffset,
+        int termLength,
+        FixedBitSet matches,
+        int firstBit
+    ) {
+        ByteArrayUtils.containsPerValue(block, starts, fromIdx, toIdx, term, termOffset, termLength, matches, firstBit);
     }
 
     @Override

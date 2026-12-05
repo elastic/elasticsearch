@@ -24,6 +24,7 @@ import org.apache.lucene.search.TaskExecutor;
 import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.simdvec.MathUtils;
 import org.elasticsearch.simdvec.MultiBFloat16VectorsSource;
@@ -2174,11 +2175,14 @@ public sealed class PanamaESVectorUtilSupport implements ESVectorUtilSupport per
 
     @Override
     public boolean contains(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
+        return indexOf(value, valueOffset, valueLength, term, termOffset, termLength) >= 0;
+    }
+
+    private static int indexOf(byte[] value, int valueOffset, int valueLength, byte[] term, int termOffset, int termLength) {
         // Scalar logic is faster for short values (below approximately 24 bytes)
         if (valueLength < 24) {
-            return ByteArrayUtils.contains(value, valueOffset, valueLength, term, termOffset, termLength);
+            return ByteArrayUtils.indexOf(value, valueOffset, valueLength, term, termOffset, termLength);
         }
-
         byte first = term[termOffset];
         byte last = term[termOffset + termLength - 1];
         int maxPos = valueOffset + valueLength - termLength;
@@ -2195,12 +2199,82 @@ public sealed class PanamaESVectorUtilSupport implements ESVectorUtilSupport per
             while (mask != 0) {
                 int absPos = i + Long.numberOfTrailingZeros(mask);
                 if (middleBytesMatch(value, absPos, term, termOffset, termLength)) {
-                    return true;
+                    return absPos;
                 }
                 mask &= mask - 1;
             }
         }
-        return ByteArrayUtils.contains(value, i, valueOffset + valueLength - i, term, termOffset, termLength);
+        return ByteArrayUtils.indexOf(value, i, valueOffset + valueLength - i, term, termOffset, termLength);
+    }
+
+    @Override
+    public void containsPerValue(
+        byte[] block,
+        int[] starts,
+        int fromIdx,
+        int toIdx,
+        byte[] term,
+        int termOffset,
+        int termLength,
+        FixedBitSet matches,
+        int firstBit
+    ) {
+        ByteVector firstVec = ByteVector.broadcast(BYTE_SPECIES, term[termOffset]);
+        ByteVector lastVec = ByteVector.broadcast(BYTE_SPECIES, term[termOffset + termLength - 1]);
+        int vectorSize = BYTE_SPECIES.length();
+        int idx = fromIdx;
+        int i = starts[fromIdx];
+        int loopBound = starts[toIdx] - termLength - vectorSize + 1;
+        while (true) {
+            // skip values whose rest is too short to hold the term
+            while (idx < toIdx && starts[idx + 1] - Math.max(i, starts[idx]) < termLength) {
+                idx++;
+            }
+            if (idx == toIdx) {
+                return;
+            }
+            i = Math.max(i, starts[idx]);
+            if (i > loopBound) {
+                break;
+            }
+            ByteVector blockFirst = ByteVector.fromArray(BYTE_SPECIES, block, i);
+            ByteVector blockLast = ByteVector.fromArray(BYTE_SPECIES, block, i + termLength - 1);
+            long mask = blockFirst.eq(firstVec).and(blockLast.eq(lastVec)).toLong();
+            int next = i + vectorSize;
+            while (mask != 0) {
+                int pos = i + Long.numberOfTrailingZeros(mask);
+                mask &= mask - 1;
+                while (starts[idx + 1] <= pos) {
+                    idx++;
+                }
+                int valueEnd = starts[idx + 1];
+                boolean fits = pos + termLength <= valueEnd;
+                if (fits && middleBytesMatch(block, pos, term, termOffset, termLength) == false) {
+                    continue;
+                }
+                if (fits) {
+                    matches.set(firstBit + idx - fromIdx);
+                }
+                // the value is decided: it matched, or every later start in it runs past its end
+                if (valueEnd >= next) {
+                    next = valueEnd;
+                    mask = 0;
+                } else {
+                    mask &= -1L << (valueEnd - i);
+                }
+            }
+            i = next;
+        }
+        while (idx < toIdx && starts[idx + 1] <= i) {
+            idx++;
+        }
+        for (; idx < toIdx; idx++) {
+            int from = Math.max(i, starts[idx]);
+            int length = starts[idx + 1] - from;
+            if (length >= termLength && ByteArrayUtils.indexOf(block, from, length, term, termOffset, termLength) >= 0) {
+                matches.set(firstBit + idx - fromIdx);
+            }
+        }
     }
 
     /** Checks bytes between first and last (exclusive) since those were already verified by the SIMD masks. */

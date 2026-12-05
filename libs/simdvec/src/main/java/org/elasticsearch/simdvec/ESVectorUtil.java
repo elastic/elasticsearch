@@ -14,6 +14,7 @@ import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.Constants;
+import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.UnicodeUtil;
 import org.apache.lucene.util.VectorUtil;
 import org.elasticsearch.simdvec.internal.vectorization.ESVectorUtilSupport;
@@ -908,6 +909,35 @@ public class ESVectorUtil {
             return false;
         }
         return IMPL.contains(value, valueOffset, valueLength, term, termOffset, termLength);
+    }
+
+    /**
+     * Sets bit {@code firstBit + (i - fromIdx)} of {@code matches} for every value {@code i} in {@code [fromIdx, toIdx)} that
+     * contains {@code term}, value {@code i} being {@code block[starts[i], starts[i + 1])} with non-decreasing {@code starts}.
+     */
+    public static void containsPerValue(
+        byte[] block,
+        int[] starts,
+        int fromIdx,
+        int toIdx,
+        byte[] term,
+        int termOffset,
+        int termLength,
+        FixedBitSet matches,
+        int firstBit
+    ) {
+        Objects.checkFromToIndex(fromIdx, toIdx, starts.length - 1);
+        Objects.checkFromToIndex(starts[fromIdx], starts[toIdx], block.length);
+        Objects.checkFromIndexSize(termOffset, termLength, term.length);
+        Objects.checkFromIndexSize(firstBit, toIdx - fromIdx, matches.length());
+        if (fromIdx == toIdx) {
+            return;
+        }
+        if (termLength == 0) {
+            matches.set(firstBit, firstBit + toIdx - fromIdx);
+            return;
+        }
+        IMPL.containsPerValue(block, starts, fromIdx, toIdx, term, termOffset, termLength, matches, firstBit);
     }
 
     /**

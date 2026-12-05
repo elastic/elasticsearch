@@ -6,6 +6,7 @@
  */
 package org.elasticsearch.xpack.ilm;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.action.ActionListener;
@@ -41,7 +42,9 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.client.NoOpClient;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
@@ -260,6 +263,7 @@ public class IndexLifecycleRunnerTests extends ESTestCase {
         Mockito.verifyNoMoreInteractions(clusterService);
     }
 
+    @TestLogging(value = "org.elasticsearch.xpack.ilm.IndexLifecycleRunner:DEBUG", reason = "asserts the skip message level")
     public void testSkip_afterStateChange() {
         final var policyName = randomAlphaOfLength(10);
         ClusterService clusterService = mock(ClusterService.class);
@@ -268,12 +272,13 @@ public class IndexLifecycleRunnerTests extends ESTestCase {
             .settings(randomIndexSettings().put(IndexMetadata.LIFECYCLE_SKIP, true))
             .build();
 
-        runner.runPolicyAfterStateChange(randomProjectIdOrDefault(), policyName, index);
+        assertSkipLoggedAtDebugOnly(policyName, () -> runner.runPolicyAfterStateChange(randomProjectIdOrDefault(), policyName, index));
 
         Mockito.verify(clusterService).createTaskQueue(anyString(), any(Priority.class), any());
         Mockito.verifyNoMoreInteractions(clusterService);
     }
 
+    @TestLogging(value = "org.elasticsearch.xpack.ilm.IndexLifecycleRunner:DEBUG", reason = "asserts the skip message level")
     public void testSkip_periodicRun() {
         final var policyName = randomAlphaOfLength(10);
         ClusterService clusterService = mock(ClusterService.class);
@@ -282,12 +287,13 @@ public class IndexLifecycleRunnerTests extends ESTestCase {
             .settings(randomIndexSettings().put(IndexMetadata.LIFECYCLE_SKIP, true))
             .build();
 
-        runner.runPeriodicStep(null, policyName, index);
+        assertSkipLoggedAtDebugOnly(policyName, () -> runner.runPeriodicStep(null, policyName, index));
 
         Mockito.verify(clusterService).createTaskQueue(anyString(), any(Priority.class), any());
         Mockito.verifyNoMoreInteractions(clusterService);
     }
 
+    @TestLogging(value = "org.elasticsearch.xpack.ilm.IndexLifecycleRunner:DEBUG", reason = "asserts the skip message level")
     public void testSkip_asyncAction() {
         final var policyName = randomAlphaOfLength(10);
         ClusterService clusterService = mock(ClusterService.class);
@@ -297,10 +303,25 @@ public class IndexLifecycleRunnerTests extends ESTestCase {
             .build();
 
         final var state = projectStateFromProject(ProjectMetadata.builder(randomProjectIdOrDefault()).put(index, true));
-        runner.maybeRunAsyncAction(state, index, policyName, null);
+        assertSkipLoggedAtDebugOnly(policyName, () -> runner.maybeRunAsyncAction(state, index, policyName, null));
 
         Mockito.verify(clusterService).createTaskQueue(anyString(), any(Priority.class), any());
         Mockito.verifyNoMoreInteractions(clusterService);
+    }
+
+    /**
+     * ILM checks every managed index on every cluster state update, so an index with {@code index.lifecycle.skip} set would log
+     * the skip message that often. It must stay at DEBUG.
+     */
+    private static void assertSkipLoggedAtDebugOnly(String policyName, Runnable runPolicy) {
+        String message = "skipping policy [" + policyName + "] because [" + IndexMetadata.LIFECYCLE_SKIP + "] is true";
+        String logger = IndexLifecycleRunner.class.getCanonicalName();
+        MockLog.assertThatLogger(
+            runPolicy,
+            IndexLifecycleRunner.class,
+            new MockLog.SeenEventExpectation("skip at debug", logger, Level.DEBUG, message),
+            new MockLog.UnseenEventExpectation("skip at info", logger, Level.INFO, message)
+        );
     }
 
     public void testSkipLookupIndex_afterStateChange() {

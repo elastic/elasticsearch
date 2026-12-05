@@ -845,6 +845,11 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
         final CountPartitionedState state = (CountPartitionedState) source;
         if (state.ints != null) {
             final int[] src = state.ints[partition];
+            // a generation that counted some group twice still has mostly partitions of ones
+            if (appendOnly && dstIds[0] == onesTo && allOnes(src, length)) {
+                onesTo += length;
+                return;
+            }
             if (appendOnly && intPages != null) {
                 appendInts(src, dstIds[0], length);
                 return;
@@ -858,6 +863,16 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
                 accumulateCount(dstIds[i], src[i]);
             }
         }
+    }
+
+    private static boolean allOnes(int[] values, int length) {
+        int or = 0;
+        int and = 1;
+        for (int i = 0; i < length; i++) {
+            or |= values[i];
+            and &= values[i];
+        }
+        return or == 1 && and == 1;
     }
 
     private void appendInts(int[] src, int firstId, int length) {

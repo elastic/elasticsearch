@@ -1,0 +1,1 @@
+FROM k8s,k8s-downsampled | STATS r = count(network.eth0.tx)

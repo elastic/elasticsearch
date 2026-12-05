@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
+import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -1531,6 +1532,27 @@ public class LocalLogicalPlanOptimizerTests extends AbstractLocalLogicalPlanOpti
         var limit = as(localPlan, Limit.class);
         var filter = as(limit.child(), Filter.class);
         as(filter.condition(), Equals.class);
+    }
+
+    /** Whether an empty string reads as null is a property of the field's mapping, which the chunk column does not share. */
+    public void testEmptyStringIsLeftAloneOnTheChunkColumn() {
+        var relation = SemanticChunksRelation.create();
+        Expression messageIsEmpty = new Equals(EMPTY, relation.message(), Literal.keyword(EMPTY, ""), null);
+        Expression chunksAreEmpty = new Equals(EMPTY, relation.chunks(), Literal.keyword(EMPTY, ""), null);
+        var plan = new Limit(
+            EMPTY,
+            new Literal(EMPTY, 10, DataType.INTEGER),
+            new Filter(EMPTY, relation.relation(), new And(EMPTY, messageIsEmpty, chunksAreEmpty))
+        );
+
+        var localPlan = localPlan(plan, emptyStringReadsAsNull("message"));
+
+        List<String> isNull = new ArrayList<>();
+        List<String> equals = new ArrayList<>();
+        localPlan.forEachExpressionDown(IsNull.class, e -> isNull.add(Expressions.name(e.field())));
+        localPlan.forEachExpressionDown(Equals.class, e -> equals.add(Expressions.name(e.left())));
+        assertThat(isNull, equalTo(List.of("message")));
+        assertThat(equals, equalTo(List.of("$$body$chunks")));
     }
 
     public void testANonEmptyStringIsLeftAlone() {

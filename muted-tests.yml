@@ -718,6 +718,7 @@ tests:
   issue: https://github.com/elastic/elasticsearch/issues/168892
 - class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecApproximationTsIT
   tasks:
+  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.2.8#csvSpecTests#oldToNew
   - :x-pack:plugin:esql:qa:server:multi-clusters:v9.3.8#csvSpecTests#oldToNew
   method: test {csv-spec:approximation-ts.Exact stats by group and time bucket}
   issue: https://github.com/elastic/elasticsearch/issues/168894

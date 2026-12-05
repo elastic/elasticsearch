@@ -125,7 +125,7 @@ public class Alias implements Writeable, ToXContentFragment {
             this.filter = Strings.toString(builder);
             return this;
         } catch (IOException e) {
-            throw new ElasticsearchGenerationException("Failed to generate [" + filter + "]", e);
+            throw new ElasticsearchGenerationException("Failed to generate the filter for alias [" + name + "]", e);
         }
     }
 

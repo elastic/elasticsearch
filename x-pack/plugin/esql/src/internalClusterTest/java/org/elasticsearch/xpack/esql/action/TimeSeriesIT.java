@@ -1671,7 +1671,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         indexPromqlSample(fields, "cluster", "prod", "host", "b", "tx", 3.0, "rx", 2.0);
         refresh(fields);
         String both = index + "*";
-        assertRowsAnyOrder(promqlQuery(both, "tx / on(__name__) rx") + " | KEEP result", List.of());
+        assertRowsAnyOrder(promqlQuery(both, "tx / on(__name__, host) rx") + " | KEEP result", List.of());
         assertRowsAnyOrder(promqlQuery(both, "tx / on(__name__, host) tx") + " | KEEP result", List.of(List.of(1.0), List.of(1.0)));
         // group_left (__name__) copies the name of the one side's series, also of one that stores none.
         assertRowsAnyOrder(

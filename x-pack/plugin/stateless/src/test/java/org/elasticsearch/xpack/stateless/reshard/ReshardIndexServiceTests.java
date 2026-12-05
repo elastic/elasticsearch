@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.stateless.reshard;
 
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateTaskListener;
@@ -164,14 +163,7 @@ public class ReshardIndexServiceTests extends ESTestCase {
     public void testMaybeAwaitSplitDoesNotThrow() {
         final var indicesService = mock(IndicesService.class);
 
-        final var svc = new ReshardIndexService(
-            indicesService,
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            mock(ClusterService.class),
-            null,
-            null
-        );
+        final var svc = new ReshardIndexService(indicesService, ReshardMetrics.NOOP, mock(ClusterService.class), null, null);
 
         final var badIndex = new Index("badindex", INDEX_UUID_NA_VALUE);
         final var badIndexShard = new ShardId(badIndex, 0);
@@ -192,14 +184,7 @@ public class ReshardIndexServiceTests extends ESTestCase {
     }
 
     public void testMaybeAwaitSplit() throws InterruptedException {
-        final var svc = new ReshardIndexService(
-            mock(IndicesService.class),
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            mock(ClusterService.class),
-            null,
-            null
-        );
+        final var svc = new ReshardIndexService(mock(IndicesService.class), ReshardMetrics.NOOP, mock(ClusterService.class), null, null);
         final var index = new Index("index", INDEX_UUID_NA_VALUE);
         final var sourceShard = new ShardId(index, 0);
         final var targetShard = new ShardId(index, 1);
@@ -273,14 +258,7 @@ public class ReshardIndexServiceTests extends ESTestCase {
             .reshardingMetadata(reshardingMetadata)
             .build();
         final var shardIndexSettings = new IndexSettings(indexMetadata, Settings.EMPTY);
-        final var svc = new ReshardIndexService(
-            indicesService,
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            mock(ClusterService.class),
-            null,
-            null
-        );
+        final var svc = new ReshardIndexService(indicesService, ReshardMetrics.NOOP, mock(ClusterService.class), null, null);
 
         when(indicesService.indexServiceSafe(index)).thenReturn(indexService);
         when(indexService.getShard(targetShard.id())).thenReturn(indexShard);
@@ -312,14 +290,7 @@ public class ReshardIndexServiceTests extends ESTestCase {
     }
 
     public void testMaybeAwaitSplitTracksShardInstancesIndependently() {
-        final var svc = new ReshardIndexService(
-            mock(IndicesService.class),
-            mock(NodeClient.class),
-            ReshardMetrics.NOOP,
-            mock(ClusterService.class),
-            null,
-            null
-        );
+        final var svc = new ReshardIndexService(mock(IndicesService.class), ReshardMetrics.NOOP, mock(ClusterService.class), null, null);
         final var index = new Index("index", INDEX_UUID_NA_VALUE);
         final var targetShard = new ShardId(index, 1);
         final var reshardingMetadata = splitWithTargetAwaitingSplit(targetShard);
@@ -459,7 +430,6 @@ public class ReshardIndexServiceTests extends ESTestCase {
 
         var svc = new ReshardIndexService(
             mock(IndicesService.class),
-            mock(NodeClient.class),
             ReshardMetrics.NOOP,
             clusterService,
             TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY,

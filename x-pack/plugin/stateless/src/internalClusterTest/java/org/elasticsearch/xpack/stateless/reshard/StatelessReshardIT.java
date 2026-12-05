@@ -145,6 +145,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryPlugin;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryStrategy;
+import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cache.DefaultWarmingRatioProviderFactory;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher;
@@ -1103,12 +1104,12 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
 
         // once we've started blocking commit notifications, wait a bit before releasing them so that if resharding were going
         // to move to DONE without waiting for the notifications, we'd (probably) catch it here. Maybe there's a better way?
-        // This works reliably on my laptop to catch the failure if the refresh is disabled.
+        // This works reliably on my laptop to catch the failure if waiting for the search shard to see the delete is disabled.
         safeAwait(notificationBlocked);
         // do it in the background so we can start waiting for DONE concurrently and run search immediately afterwards.
         final var unblockThread = new Thread(() -> {
             try {
-                Thread.sleep(100); // allow reshard to reach the refresh-wait in deleteUnownedDocuments
+                Thread.sleep(100); // allow reshard to reach the notification-wait in deleteUnownedDocuments
             } catch (InterruptedException e) {
                 throw new AssertionError(e);
             }
@@ -1119,6 +1120,88 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         waitForReshardCompletion(indexName);
         assertHitCount(prepareSearchAll(indexName), numDocs);
         safeJoin(unblockThread);
+    }
+
+    public void testPrimaryRelocationDoesNotWaitForSearchShardsToSeeDeleteUnowned() throws Exception {
+        // separate from the master node to create interposable TransportUpdateSplitTargetShardStateAction
+        startMasterOnlyNode();
+        var indexNodeA = startIndexNode();
+        var indexNodeB = startIndexNode();
+        var searchNode = startSearchNode();
+        ensureStableCluster(4);
+
+        final var indexName = randomIndexName();
+        createIndex(indexName, indexSettings(randomIntBetween(1, 3), 1).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, randomIntBetween(20, 50));
+
+        // Block all commit notifications on one shard once the shard moves to SPLIT
+        final var splitStarted = new AtomicBoolean(false);
+        final var deferredShard = new AtomicReference<ShardId>();
+        final var notificationDeferred = new CountDownLatch(1);
+        final var notificationReleased = new SubscribableListener<Void>();
+        MockTransportService.getInstance(searchNode)
+            .addRequestHandlingBehavior(TransportNewCommitNotificationAction.NAME + "[u]", (handler, request, channel, task) -> {
+                final var shardId = ((NewCommitNotificationRequest) request).shardId();
+                if (splitStarted.get()
+                    && shardId.getIndexName().equals(indexName)
+                    && (deferredShard.compareAndSet(null, shardId) || shardId.equals(deferredShard.get()))) {
+                    logger.info("deferring new commit notification {}", request);
+                    notificationDeferred.countDown();
+                    notificationReleased.addListener(ActionListener.wrap(ignored -> {
+                        logger.info("processing deferred notification {}", request);
+                        handler.messageReceived(request, channel, task);
+                    }, e -> { throw new AssertionError("deferred commit notification failed", e); }));
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            });
+        for (var indexNode : List.of(indexNodeA, indexNodeB)) {
+            MockTransportService.getInstance(indexNode).addSendBehavior((connection, requestId, action, request, options) -> {
+                if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action)
+                    && MasterNodeRequestHelper.unwrapTermOverride(request) instanceof SplitStateRequest splitStateRequest
+                    && splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
+                    splitStarted.set(true);
+                }
+                connection.sendRequest(requestId, action, request, options);
+            });
+        }
+
+        client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+        safeAwait(notificationDeferred);
+
+        // The reshard should still be in progress since the commit with deleted unowned docs is blocked
+        final var shardId = deferredShard.get();
+        final var clusterState = clusterService().state();
+        assertNotNull(clusterState.projectState().metadata().index(indexName).getReshardingMetadata());
+
+        final var primary = clusterState.routingTable().index(indexName).shard(shardId.id()).primaryShard();
+        final var fromNode = clusterState.nodes().get(primary.currentNodeId()).getName();
+        final var toNode = fromNode.equals(indexNodeA) ? indexNodeB : indexNodeA;
+        final var toNodeId = clusterState.nodes().resolveNode(toNode).getId();
+        logger.info("Relocating shard {} from {} to {}", shardId, fromNode, toNode);
+        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, shardId.id(), fromNode, toNode));
+
+        // Relocation acquires all primary operation permits and must not wait for the search shard
+        awaitClusterState(state -> {
+            final var relocated = state.routingTable().index(indexName).shard(shardId.id()).primaryShard();
+            return relocated.started() && relocated.currentNodeId().equals(toNodeId);
+        });
+        assertFalse(notificationReleased.isDone());
+
+        final var reshardingMetadata = clusterService().state().projectState().metadata().index(indexName).getReshardingMetadata();
+        assertNotNull(reshardingMetadata);
+        final var split = reshardingMetadata.getSplit();
+        assertFalse(
+            "shard reached DONE while its cleanup was blocked",
+            split.isTargetShard(shardId.id())
+                ? split.targetStateAtLeast(shardId.id(), IndexReshardingState.Split.TargetShardState.DONE)
+                : split.sourceStateAtLeast(shardId.id(), IndexReshardingState.Split.SourceShardState.DONE)
+        );
+
+        notificationReleased.onResponse(null);
+        waitForReshardCompletion(indexName);
+        ensureGreen(indexName);
     }
 
     /*

@@ -278,6 +278,53 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
         closeJob(jobId);
     }
 
+    /**
+     * Two groups of records 6 hours apart sit in one manual chunk, so the extractor returns them in one response. With a 1s bucket
+     * span the gap holds about 21,600 buckets. Without the split and the skip between the two parts, the lookback writes a bucket
+     * result for each of them.
+     */
+    public void testLookbackWithLongGapInsideOneChunkShouldSkipEmptyBuckets() throws Exception {
+        String index = "esql-gap-inside-chunk";
+        String jobId = "esql-gap-inside-chunk-job";
+        String datafeedId = jobId + "-datafeed";
+        TimeValue bucketSpan = TimeValue.timeValueSeconds(1);
+        long firstBucket = Intervals.alignToFloor(System.currentTimeMillis() - TimeValue.timeValueHours(12).millis(), bucketSpan.millis());
+        // Autodetect never writes the bucket that holds the first record of a job, so the checked records go in later buckets.
+        long beforeGapBucket = firstBucket + bucketSpan.millis();
+        long afterGapBucket = beforeGapBucket + TimeValue.timeValueHours(6).millis();
+        int afterGapRecords = 5;
+        createSourceIndex(index);
+        indexDocuments(index, 1, firstBucket + 500L);
+        indexDocuments(index, 3, beforeGapBucket + 500L);
+        indexDocuments(index, afterGapRecords, afterGapBucket + 500L);
+
+        putJob(createJob(jobId, bucketSpan));
+        putDatafeed(
+            new DatafeedConfig.Builder(datafeedId, jobId).setEsqlQuery("FROM " + index + " | KEEP event_time, value")
+                .setChunkingConfig(ChunkingConfig.newManual(TimeValue.timeValueDays(1)))
+                .setFrequency(bucketSpan)
+                .setQueryDelay(bucketSpan)
+                .setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig())
+                .build()
+        );
+        openJob(jobId);
+        runLookback(
+            datafeedId,
+            jobId,
+            firstBucket - TimeValue.timeValueDays(1).millis(),
+            afterGapBucket + TimeValue.timeValueHours(1).millis(),
+            9L
+        );
+
+        assertThat(bucketCount(jobId, 0, Long.MAX_VALUE), lessThan(1_000L));
+        // The skip must not drop the bucket that holds the records after the gap.
+        GetBucketsAction.Request afterGapRequest = new GetBucketsAction.Request(jobId);
+        afterGapRequest.setTimestamp(Long.toString(afterGapBucket));
+        List<Bucket> buckets = getBuckets(afterGapRequest);
+        assertThat(buckets.size(), equalTo(1));
+        assertThat(buckets.get(0).getEventCount(), equalTo((long) afterGapRecords));
+    }
+
     private long bucketCount(String jobId, long start, long end) {
         GetBucketsAction.Request request = new GetBucketsAction.Request(jobId);
         request.setStart(Long.toString(start));

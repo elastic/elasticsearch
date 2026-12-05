@@ -14,6 +14,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
+import org.elasticsearch.xpack.ml.datafeed.EmptyGapPolicy;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 
@@ -95,7 +96,9 @@ public record EsqlDataExtractorFactory(
             datafeed.getHeaders(),
             EsqlDatafeedQueryValidator.requiredSummaryCountField(job),
             datafeed.getProjectRouting(),
-            extraFilters
+            extraFilters,
+            job.getAnalysisConfig().getBucketSpan().millis(),
+            EmptyGapPolicy.latencyMs(job.getAnalysisConfig())
         );
         return new EsqlDataExtractor(client, ctx, timingStatsReporter);
     }

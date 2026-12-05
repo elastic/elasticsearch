@@ -32,12 +32,12 @@ import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.esql.action.EsqlResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.SearchInterval;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
+import org.elasticsearch.xpack.ml.datafeed.EmptyGapPolicy;
 import org.elasticsearch.xpack.ml.datafeed.LinkedClusterState;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorUtils;
 
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -193,8 +193,6 @@ public class EsqlDataExtractor implements DataExtractor {
         try (EsqlQueryResponse response = runQueryWithSingleRetry(orderedQuery, requestFilter, timeFieldParam())) {
             long durationMs = client.threadPool().relativeTimeInMillis() - startMs;
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(durationMs));
-            Optional<InputStream> data = Optional.empty();
-            long rowCount = 0L;
             EsqlResponse esqlResponse = response.response();
             recordAndCheckClusters(esqlResponse);
             List<? extends ColumnInfo> columns = esqlResponse.columns();
@@ -202,25 +200,55 @@ public class EsqlDataExtractor implements DataExtractor {
             Map<String, String> columnTypes = columns.stream()
                 .collect(Collectors.toMap(ColumnInfo::name, ColumnInfo::outputType, (first, second) -> second, LinkedHashMap::new));
             EsqlDatafeedQueryValidator.checkRequiredColumns(columnTypes, context.timeField(), context.requiredSummaryCountField(), null);
-            BytesStreamOutput out = new BytesStreamOutput();
-            EsqlToJsonProcessor.TimeWindow timeWindow = new EsqlToJsonProcessor.TimeWindow(
-                context.jobId(),
-                context.timeField(),
-                context.start(),
-                context.end()
+            Written written = writePayload(esqlResponse, columns);
+            if (written.rows() == 0) {
+                return new EsqlResult(searchInterval, Optional.empty(), lastLinkedClusterStates, 0L);
+            }
+            EsqlPayload payload = written.payload();
+            return new EsqlResult(
+                searchInterval,
+                Optional.of(payload.ndjson().streamInput()),
+                lastLinkedClusterStates,
+                written.rows(),
+                payload
             );
-            try (EsqlToJsonProcessor processor = new EsqlToJsonProcessor(columns, timeWindow, out)) {
-                Iterator<Object> times = esqlResponse.column(processor.timeColumnIndex()).iterator();
-                for (Iterable<Object> row : esqlResponse.rows()) {
-                    processor.process(row, times.hasNext() ? times.next() : null);
-                }
-                rowCount = processor.getWrittenDocumentCount();
-            }
-            if (rowCount > 0) {
-                data = Optional.of(out.bytes().streamInput());
-            }
-            return new EsqlResult(searchInterval, data, lastLinkedClusterStates, rowCount);
         }
+    }
+
+    private record Written(@Nullable EsqlPayload payload, long rows) {}
+
+    /**
+     * Writes all rows as one buffer, and records where {@link EmptyGapPolicy} says a gap that the datafeed skips precedes a row,
+     * so the job can post the rows in batches. Rows arrive in time order.
+     */
+    private Written writePayload(EsqlResponse esqlResponse, List<? extends ColumnInfo> columns) throws IOException {
+        EsqlToJsonProcessor.TimeWindow timeWindow = new EsqlToJsonProcessor.TimeWindow(
+            context.jobId(),
+            context.timeField(),
+            context.start(),
+            context.end()
+        );
+        List<EsqlPayload.PostStart> starts = new ArrayList<>();
+        BytesStreamOutput out = new BytesStreamOutput();
+        long rows;
+        try (EsqlToJsonProcessor processor = new EsqlToJsonProcessor(columns, timeWindow, out)) {
+            Iterator<Object> times = esqlResponse.column(processor.timeColumnIndex()).iterator();
+            long previousTimeMs = -1L;
+            for (Iterable<Object> row : esqlResponse.rows()) {
+                long timeMs = processor.validatedTime(times.hasNext() ? times.next() : null);
+                boolean first = starts.isEmpty();
+                if (first
+                    || (context.bucketSpanMs() > 0
+                        && EmptyGapPolicy.isLongGapBetweenRecords(previousTimeMs, timeMs, context.bucketSpanMs(), context.latencyMs()))) {
+                    // The processor flushes after each row, so the buffer ends exactly where this row will start.
+                    starts.add(new EsqlPayload.PostStart((int) out.position(), timeMs));
+                }
+                processor.process(row, timeMs);
+                previousTimeMs = timeMs;
+            }
+            rows = processor.getWrittenDocumentCount();
+        }
+        return rows == 0 ? new Written(null, 0L) : new Written(new EsqlPayload(out.bytes(), starts), rows);
     }
 
     private EsqlQueryResponse runQueryWithSingleRetry(String query, QueryBuilder requestFilter, List<EsqlQueryParam> params) {

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.prometheus.rest;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -19,6 +20,9 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
+import org.elasticsearch.xpack.esql.parser.ParsingException;
+import org.elasticsearch.xpack.esql.plan.EsqlStatement;
+import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.junit.After;
 import org.junit.Before;
@@ -68,9 +72,23 @@ public class PrometheusQueryRestActionTests extends ESTestCase {
         assertThat(capturedIndexPattern(), equalTo(DEFAULT_PROMQL_INDEX_PATTERN));
     }
 
+    public void testInstantQueryIsParsedByTheQueryAction() throws Exception {
+        var request = new FakeRestRequest.Builder(NamedXContentRegistry.EMPTY).withParams(Map.of("query", "up{")).build();
+
+        new PrometheusInstantQueryRestAction().handleRequest(request, new FakeRestChannel(request, false), client);
+
+        assertNotNull(client.capturedRequest);
+        expectThrows(IllegalStateException.class, client.capturedRequest::statement);
+        expectThrows(ParsingException.class, () -> parse(client.capturedRequest));
+    }
+
+    private static EsqlStatement parse(PreparedEsqlQueryRequest request) {
+        return request.parse(null, new SettingsValidationContext(false, Build.current().isSnapshot()), null);
+    }
+
     private String capturedIndexPattern() {
         assertNotNull(client.capturedRequest);
-        return client.capturedRequest.statement().plan().collect(UnresolvedRelation.class).getFirst().indexPattern().indexPattern();
+        return parse(client.capturedRequest).plan().collect(UnresolvedRelation.class).getFirst().indexPattern().indexPattern();
     }
 
     private static class CapturingNodeClient extends NoOpNodeClient {

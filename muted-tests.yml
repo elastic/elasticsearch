@@ -732,3 +732,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testDeleteRemovesMetadataAndPages
   issue: https://github.com/elastic/elasticsearch/issues/168915
+- class: org.elasticsearch.index.codec.vectors.cluster.ByteHierarchicalKMeansTests
+  tasks:
+  - :server:test
+  method: testHKmeans
+  issue: https://github.com/elastic/elasticsearch/issues/168917

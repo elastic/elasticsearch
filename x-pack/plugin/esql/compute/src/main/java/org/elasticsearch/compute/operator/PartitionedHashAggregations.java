@@ -21,6 +21,7 @@ import org.elasticsearch.core.Releasable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 
 /**
  * Helper class for {@link ParallelHashAggregationOperator} to hold partitioned aggregation states.
@@ -106,7 +107,11 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
 
     private static PartitionedKeyAndAggs splitKeysAndAggs(CircuitBreaker breaker, HashAggregationOperator op) {
         PartitionedHashTable.PartitionedHashKeys partitionedKeys = null;
-        MultiAggsPartitionSplitter aggSplitter = new MultiAggsPartitionSplitter(breaker, op.aggregators);
+        var aggSplitter = new MultiAggsPartitionSplitter(
+            breaker,
+            op.aggregators.size(),
+            i -> op.aggregators.get(i).aggregatorFunction().createPartitioningSplitter(breaker)
+        );
         try {
             partitionedKeys = ((PartitionedHashTable) op.blockHash).splitPartition(breaker, aggSplitter);
             PartitionedKeyAndAggs result = new PartitionedKeyAndAggs(partitionedKeys, aggSplitter.finishAll(breaker));
@@ -221,7 +226,7 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
     }
 
-    private record MultiAggsPartitionedState(GroupingAggregatorFunction.PartitionedState[] states) {
+    record MultiAggsPartitionedState(GroupingAggregatorFunction.PartitionedState[] states) {
         void releaseAll(CircuitBreaker breaker) {
             for (var state : states) {
                 state.releaseAll(breaker);
@@ -229,15 +234,15 @@ final class PartitionedHashAggregations extends AbstractRefCounted implements Re
         }
     }
 
-    private static class MultiAggsPartitionSplitter implements PartitionedHashTable.PartitionSplitter {
+    static class MultiAggsPartitionSplitter implements PartitionedHashTable.PartitionSplitter {
         final GroupingAggregatorFunction.PartitionSplitter[] splitters;
 
-        MultiAggsPartitionSplitter(CircuitBreaker breaker, List<GroupingAggregator> aggregators) {
-            this.splitters = new GroupingAggregatorFunction.PartitionSplitter[aggregators.size()];
+        MultiAggsPartitionSplitter(CircuitBreaker breaker, int count, IntFunction<GroupingAggregatorFunction.PartitionSplitter> factory) {
+            this.splitters = new GroupingAggregatorFunction.PartitionSplitter[count];
             boolean success = false;
             try {
                 for (int i = 0; i < splitters.length; i++) {
-                    splitters[i] = aggregators.get(i).aggregatorFunction().createPartitioningSplitter(breaker);
+                    splitters[i] = factory.apply(i);
                 }
                 success = true;
             } finally {

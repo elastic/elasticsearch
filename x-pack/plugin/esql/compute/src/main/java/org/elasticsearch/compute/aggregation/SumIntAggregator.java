@@ -14,10 +14,12 @@ import org.elasticsearch.compute.data.IntArrayBlock;
 import org.elasticsearch.compute.data.IntArrayVector;
 import org.elasticsearch.compute.data.IntBigArrayBlock;
 import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
 
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.List;
 
 @Aggregator({ @IntermediateState(name = "sum", type = "LONG"), @IntermediateState(name = "seen", type = "BOOLEAN") })
 @GroupingAggregator(supportsPartitioning = true)
@@ -108,5 +110,53 @@ class SumIntAggregator {
                 Releasables.close(delegate);
             }
         };
+    }
+
+    public static GroupingAggregatorFunction.AppendOnlyState appendOnlyState(List<Integer> channels, DriverContext driverContext) {
+        return new IntArrayState.IntAppendOnlyState(channels.get(0), driverContext.breaker());
+    }
+
+    /**
+     * Combines a partition of long sums, or of the ints that {@link #appendOnlyState} splits into.
+     */
+    public static void combinePartition(
+        LongArrayState state,
+        GroupingAggregatorFunction.PartitionedState source,
+        int partition,
+        boolean appendOnly,
+        int[] dstIds,
+        int length
+    ) {
+        if (length == 0) {
+            return;
+        }
+        final int[] ints = state.intPartitionValues(source, partition);
+        if (ints != null) {
+            if (appendOnly) {
+                state.appendPartition(ints, dstIds[0], length);
+            } else {
+                for (int i = 0; i < length; i++) {
+                    combine(state, dstIds[i], ints[i]);
+                }
+            }
+            return;
+        }
+        final long[] values = state.partitionValues(source, partition);
+        final boolean[] seen = state.partitionSeen(source, partition);
+        if (seen == null) {
+            if (appendOnly) {
+                state.appendPartition(values, dstIds[0], length);
+            } else {
+                for (int i = 0; i < length; i++) {
+                    combine(state, dstIds[i], values[i]);
+                }
+            }
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            if (seen[i]) {
+                combine(state, dstIds[i], values[i]);
+            }
+        }
     }
 }

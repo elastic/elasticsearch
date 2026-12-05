@@ -15,6 +15,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.core.Releasables;
 
@@ -229,13 +230,13 @@ final class IntArrayState extends AbstractArrayState implements GroupingAggregat
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
-    private static final class IntPartitionedState implements GroupingAggregatorFunction.PartitionedState {
+    static final class IntPartitionedState implements GroupingAggregatorFunction.PartitionedState {
         private static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf(IntPartitionedState.class);
         private static final String LABEL = "IntArrayState#partition";
 
         private final long baseBytes;
-        private final int[][] values;
-        private final boolean[][] seen;
+        final int[][] values;
+        final boolean[][] seen;
 
         private IntPartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);
@@ -364,6 +365,100 @@ final class IntArrayState extends AbstractArrayState implements GroupingAggregat
                 partitionedState.releaseAll(breaker);
                 partitionedState = null;
             }
+        }
+    }
+
+    /**
+     * The values of one int column, one per group in the order they were appended. Splits into the same partitioned
+     * state as an {@link IntArrayState} whose groups all have a value, which a {@link LongArrayState} also reads.
+     */
+    static final class IntAppendOnlyState implements GroupingAggregatorFunction.AppendOnlyState {
+        private final int channel;
+        private final CircuitBreaker breaker;
+        private int[] values = new int[0];
+        private int count;
+
+        IntAppendOnlyState(int channel, CircuitBreaker breaker) {
+            this.channel = channel;
+            this.breaker = breaker;
+        }
+
+        @Override
+        public boolean canAppend(Page page) {
+            return page.<IntBlock>getBlock(channel).asVector() != null;
+        }
+
+        @Override
+        public void append(Page page) {
+            final IntVector vector = page.<IntBlock>getBlock(channel).asVector();
+            final int positions = vector.getPositionCount();
+            if (values.length < count + positions) {
+                final int newLength = ArrayUtil.oversize(count + positions, Integer.BYTES);
+                breaker.addEstimateBytesAndMaybeBreak((long) newLength * Integer.BYTES, "IntAppendOnlyState");
+                final int[] old = values;
+                values = Arrays.copyOf(old, newLength);
+                breaker.addWithoutBreaking(-(long) old.length * Integer.BYTES);
+            }
+            vector.copyTo(0, values, count, positions);
+            count += positions;
+        }
+
+        @Override
+        public GroupingAggregatorFunction.PartitionSplitter createPartitioningSplitter(CircuitBreaker partitionBreaker) {
+            final int partitionSize = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(count, NUM_PARTITIONS)), Integer.BYTES);
+            return new GroupingAggregatorFunction.PartitionSplitter() {
+                private IntPartitionedState state = new IntPartitionedState(partitionBreaker, partitionSize, false);
+
+                @Override
+                public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+                    for (int p = 0; p < NUM_PARTITIONS; p++) {
+                        final int c = batchPartitionCounts[p];
+                        if (c == 0) {
+                            continue;
+                        }
+                        final int offset = partitionOffsets[p];
+                        int[] dst = state.values[p];
+                        if (dst.length < offset + c) {
+                            final int newSize = ArrayUtil.oversize(offset + c, Integer.BYTES);
+                            partitionBreaker.addEstimateBytesAndMaybeBreak(bytesUsedByPartitionPage(newSize), IntPartitionedState.LABEL);
+                            state.values[p] = Arrays.copyOf(dst, newSize);
+                            partitionBreaker.addWithoutBreaking(-bytesUsedByPartitionPage(dst.length));
+                            dst = state.values[p];
+                        }
+                        final int base = p * PARTITION_WRITE_BATCH;
+                        for (int i = 0; i < c; i++) {
+                            dst[offset + i] = values[firstId + (shiftedIds[base + i] & 0xFFFF)];
+                        }
+                    }
+                }
+
+                @Override
+                public GroupingAggregatorFunction.PartitionedState finish() {
+                    final IntPartitionedState result = state;
+                    state = null;
+                    return result;
+                }
+
+                @Override
+                public void release(CircuitBreaker breaker) {
+                    if (state != null) {
+                        state.releaseAll(breaker);
+                        state = null;
+                    }
+                }
+            };
+        }
+
+        @Override
+        public void clear() {
+            count = 0;
+        }
+
+        @Override
+        public void close() {
+            breaker.addWithoutBreaking(-(long) values.length * Integer.BYTES);
+            values = new int[0];
+            count = 0;
         }
     }
 

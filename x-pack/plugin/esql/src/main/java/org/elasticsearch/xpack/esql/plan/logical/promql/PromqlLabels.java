@@ -59,8 +59,8 @@ public final class PromqlLabels {
     }
 
     /**
-     * The metric name the series of {@code plan} carry in Prometheus where the source stores none, as it does where the metric
-     * is a field: the metric a selector reads, passed on by every node whose result keeps the name of its input series. Null
+     * The metric name the series of {@code plan} carry in Prometheus: the metric a selector reads, whether the source stores
+     * it, as remote write does, or the metric is a field, passed on by every node whose result keeps the name of its input series. Null
      * where Prometheus' series carry no name, and where their own labels hold one, as a relabel or a {@code count_values}
      * writing {@code __name__} does. {@code and} and {@code unless} keep the series of their left operand, and an
      * {@code or} its operands' series, which carry one name only where both operands do.
@@ -68,7 +68,7 @@ public final class PromqlLabels {
     public static String metricName(LogicalPlan plan) {
         return switch (plan) {
             case LiteralSelector literal -> null;
-            case Selector selector -> selector.series() instanceof Attribute series ? series.name() : null;
+            case Selector selector -> selectorName(selector);
             case CountValuesAggregate countValues -> LabelMatcher.NAME.equals(labelName(countValues.valueLabel()))
                 ? null
                 : groupedName(countValues);
@@ -94,6 +94,18 @@ public final class PromqlLabels {
     private static String unionName(VectorBinarySet union) {
         String left = metricName(union.left());
         return Objects.equals(left, metricName(union.right())) ? left : null;
+    }
+
+    /**
+     * The metric a selector reads, as its {@code __name__} matcher names it: the name a source storing it holds for every series
+     * of the selector, and the one Prometheus gives them where the metric is a field.
+     */
+    private static String selectorName(Selector selector) {
+        LabelMatcher name = selector.labelMatchers().nameLabel();
+        if (name != null && name.matcher() == LabelMatcher.Matcher.EQ) {
+            return name.getFirstValue();
+        }
+        return selector.series() instanceof Attribute series ? series.name() : null;
     }
 
     /** The name an aggregate's groups keep: the one of its input series, where it groups {@code by (__name__)}. */

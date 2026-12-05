@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks.HighlightTags;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.MatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.test.TransportVersionUtils;
@@ -82,7 +83,10 @@ public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<Semanti
     @Override
     protected NamedWriteableRegistry getNamedWriteableRegistry() {
         return new NamedWriteableRegistry(
-            List.of(new NamedWriteableRegistry.Entry(QueryBuilder.class, MatchQueryBuilder.NAME, MatchQueryBuilder::new))
+            List.of(
+                new NamedWriteableRegistry.Entry(QueryBuilder.class, MatchQueryBuilder.NAME, MatchQueryBuilder::new),
+                new NamedWriteableRegistry.Entry(QueryBuilder.class, MatchNoneQueryBuilder.NAME, MatchNoneQueryBuilder::new)
+            )
         );
     }
 
@@ -99,6 +103,15 @@ public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<Semanti
         assertThat(copy.queryBuilder(), equalTo(builder));
         assertThat(copy.queryBuilder(), not(sameInstance(builder)));
         assertThat(copy.getDataType(), equalTo(DataType.KEYWORD));
+    }
+
+    /** The marker of a chunk column that nothing evaluates is an ordinary query on the wire, so any reader of the column gets it. */
+    public void testUnevaluatedColumnMarkerSurvivesTheWire() throws IOException {
+        QueryBuilder marker = new MatchNoneQueryBuilder("nothing evaluates the semantic chunks of [body]");
+
+        SemanticChunksEsField copy = copyInstance(createTestInstance().withQueryBuilder(marker), TransportVersion.current());
+
+        assertThat(copy.queryBuilder(), instanceOf(MatchNoneQueryBuilder.class));
     }
 
     public void testRoundTripCarriesTheCallSource() throws IOException {

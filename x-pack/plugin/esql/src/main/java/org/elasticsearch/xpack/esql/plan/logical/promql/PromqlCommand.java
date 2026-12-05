@@ -48,7 +48,9 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -944,7 +946,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * {@code UnionAll} during translation, so the verifier treats them all as top-level.
      */
     private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p) {
-        Set<VectorBinarySet> chain = new HashSet<>();
+        // By identity: an `or` equal to one of the chain but below a function, as in `(a or b) or abs(a or b)`, is not part
+        // of it, and each of two equal `or`s in the chain counts toward the operand limit.
+        Set<VectorBinarySet> chain = Collections.newSetFromMap(new IdentityHashMap<>());
         collectTopLevelUnionChain(p, chain);
         return chain;
     }

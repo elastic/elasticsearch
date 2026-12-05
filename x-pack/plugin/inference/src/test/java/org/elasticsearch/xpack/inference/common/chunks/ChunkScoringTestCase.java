@@ -28,6 +28,7 @@ import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.MapperService;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
@@ -190,6 +191,20 @@ abstract class ChunkScoringTestCase extends MapperServiceTestCase {
         Set<Integer> deletedParents,
         CheckedConsumer<IndexedDocs, IOException> test
     ) throws IOException {
+        withSegments(mapperService, segments, deletedParents, reader -> reader, test);
+    }
+
+    /**
+     * Same as {@link #withSegments(MapperService, List, Set, CheckedConsumer)}, with the index's reader wrapped as security wraps it
+     * (for example by {@code FieldPermissions#filter}) before it gets the shard id that the bit set cache needs.
+     */
+    final void withSegments(
+        MapperService mapperService,
+        List<List<BytesReference>> segments,
+        Set<Integer> deletedParents,
+        CheckedFunction<DirectoryReader, DirectoryReader, IOException> wrapReader,
+        CheckedConsumer<IndexedDocs, IOException> test
+    ) throws IOException {
         // Not withLuceneIndex: its codec enforces licenses, which the bbq_disk field of the fixtures does not have in a unit test
         // Segments are only ever created by the explicit flush after each group of documents
         IndexWriterConfig config = new IndexWriterConfig(new StandardAnalyzer()).setMergePolicy(NoMergePolicy.INSTANCE)
@@ -219,7 +234,7 @@ abstract class ChunkScoringTestCase extends MapperServiceTestCase {
                 }
             }
             numDocs -= deletedParents.size();
-            try (DirectoryReader reader = wrapInMockESDirectoryReader(DirectoryReader.open(iw))) {
+            try (DirectoryReader reader = wrapInMockESDirectoryReader(wrapReader.apply(DirectoryReader.open(iw)))) {
                 // Random reader wrapping would hide the shard id the bit set cache needs, failing a few runs in a thousand
                 IndexSearcher searcher = newSearcher(reader, false);
                 List<LeafReaderContext> leaves = searcher.getIndexReader().leaves();

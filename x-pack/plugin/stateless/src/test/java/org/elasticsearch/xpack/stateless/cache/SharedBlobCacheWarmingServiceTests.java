@@ -176,6 +176,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -321,6 +322,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -384,6 +386,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(between(60, 80));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -449,6 +452,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(between(60, 80));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -587,6 +591,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 );
                 vbcc = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "fake-node-id",
                     primaryTerm,
                     indexCommits.get(0).getGeneration(),
@@ -835,6 +840,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 var indexCommits = fakeNode.generateIndexCommits(randomIntBetween(1, 10), false);
                 VirtualBatchedCompoundCommit vbcc = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "fake-node-id",
                     primaryTerm,
                     indexCommits.get(0).getGeneration(),
@@ -1030,6 +1036,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(randomIntBetween(8, 16), false);
             VirtualBatchedCompoundCommit vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -1978,6 +1985,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -2586,6 +2594,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(12, false);
             VirtualBatchedCompoundCommit vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -2714,6 +2723,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(randomIntBetween(1, 10), false);
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -3185,6 +3195,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommitsWithoutCompoundFiles(randomIntBetween(1, 5));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -3708,6 +3719,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommitsWithoutCompoundFiles(randomIntBetween(1, 5));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -3825,6 +3837,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommitsWithoutCompoundFiles(randomIntBetween(1, 5));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -4124,6 +4137,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             try (
                 var vbcc = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "fake-node-id",
                     primaryTerm,
                     indexCommits.getFirst().getGeneration(),

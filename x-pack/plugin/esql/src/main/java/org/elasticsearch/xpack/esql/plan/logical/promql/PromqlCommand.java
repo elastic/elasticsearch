@@ -499,6 +499,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     if (s.series() == null) {
                         failures.add(fail(s, "__name__ label selector is required at this time [{}]", s.sourceText()));
                     }
+                    for (LabelMatcher matcher : s.labelMatchers().matchers()) {
+                        checkReservedLabel(s, PromqlLabels.labelName(matcher.name()), failures);
+                    }
                     if (s.evaluation() != null) {
                         // Only constant per-selector time shift is supported at the moment.
                         // TODO(sidosera): Support heterogeneous offset on binary operators.
@@ -516,6 +519,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                 case AcrossSeriesReduction reduction -> {
                     for (Attribute grouping : reduction.groupings()) {
                         checkBuiltInColumnCollision(reduction, PromqlLabels.labelName(grouping), failures);
+                        if (reduction.grouping() == AcrossSeriesAggregate.Grouping.BY) {
+                            checkReservedLabel(reduction, PromqlLabels.labelName(grouping), failures);
+                        }
                     }
                 }
                 case HistogramFunctionCall histogram -> {
@@ -642,6 +648,14 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     if (binaryOperator instanceof VectorBinarySet setOp) {
                         verifySetOperator(failures, setOp, topLevelUnions.contains(setOp));
                     }
+                    if (binaryOperator.match().filter() == VectorMatch.Filter.ON) {
+                        binaryOperator.match()
+                            .filterLabels()
+                            .forEach(label -> checkReservedLabel(lp, PromqlLabels.labelName(label), failures));
+                    }
+                    binaryOperator.match()
+                        .groupingLabels()
+                        .forEach(label -> checkReservedLabel(lp, PromqlLabels.labelName(label), failures));
                     boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
                     if (labelMatched == false
                         && (usesWithoutGrouping(binaryOperator.left()) || usesWithoutGrouping(binaryOperator.right()))) {
@@ -707,6 +721,19 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      */
     private void verifyMetadataManipulationPlacement(LogicalPlan node, LogicalPlan consumer, Failures failures) {
         if (node instanceof MetadataManipulationFunction relabel) {
+            String destination = PromqlLabels.labelName(relabel.destination());
+            if (MetadataAttribute.isTimeSeriesAttributeName(destination)) {
+                failures.add(
+                    fail(
+                        relabel,
+                        "label [{}] in call to function [{}] collides with a reserved column [{}] [{}]",
+                        destination,
+                        relabel.definition().name(),
+                        destination,
+                        relabel.sourceText()
+                    )
+                );
+            }
             checkRelabelConsumer(relabel, consumer, failures);
             // A relabel passes identity through unchanged, so a nested relabel is consumed by the same enclosing consumer.
             verifyMetadataManipulationPlacement(relabel.child(), consumer, failures);
@@ -807,6 +834,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         // If this proves too restrictive, we could add an option to rename the built-in step column.
         for (Attribute grouping : agg.groupings()) {
             checkBuiltInColumnCollision(agg, PromqlLabels.labelName(grouping), failures);
+            if (agg.grouping() == AcrossSeriesAggregate.Grouping.BY) {
+                checkReservedLabel(agg, PromqlLabels.labelName(grouping), failures);
+            }
         }
     }
 
@@ -847,6 +877,18 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * in the optimizer rather than with a client error. {@code labelName} is the PromQL label name (see
      * {@link PromqlLabels#labelName}), so a passthrough-prefixed {@code labels.step} is caught as well.
      */
+    /**
+     * Rejects a label a query groups by, matches on or selects on under the name of the label container {@code _timeseries}.
+     * The translation keeps that column to itself and the Prometheus response reads it as a series' label set, so such a
+     * label cannot be represented. A {@code without(...)} or {@code ignoring(...)} naming it leaves out a label no series
+     * has, which changes nothing, and is not checked.
+     */
+    private static void checkReservedLabel(LogicalPlan node, String labelName, Failures failures) {
+        if (MetadataAttribute.isTimeSeriesAttributeName(labelName)) {
+            failures.add(fail(node, "label [{}] collides with a reserved column [{}] [{}]", labelName, labelName, node.sourceText()));
+        }
+    }
+
     private void checkBuiltInColumnCollision(LogicalPlan node, String labelName, Failures failures) {
         for (String builtIn : List.of(stepColumnName(), valueColumnName())) {
             if (builtIn.equals(labelName)) {

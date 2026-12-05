@@ -296,6 +296,34 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /**
+     * A label written, grouped by, matched on or selected on under the name of the label container {@code _timeseries} cannot be
+     * represented: the response read a relabel onto it as a label set and failed with a 500. A {@code without} or
+     * {@code ignoring} naming it leaves out a label no series has and still answers.
+     */
+    public void testReservedLabelNameIsRejected() {
+        String byCluster = "sum by (host) (network.bytes_in)";
+        for (String query : List.of(
+            "label_replace(" + byCluster + ", \"_timeseries\", \"$1\", \"host\", \"(.*)\")",
+            "label_join(" + byCluster + ", \"_timeseries\", \"-\", \"host\")",
+            "sum by (_timeseries) (label_replace(" + byCluster + ", \"_timeseries\", \"$1\", \"host\", \"(.*)\"))",
+            "sum by (_timeseries) (network.bytes_in)",
+            "topk by (_timeseries) (1, network.bytes_in)",
+            byCluster + " * on (_timeseries) group_left " + byCluster,
+            "sum by (host, name) (network.bytes_in) * on (host) group_left (_timeseries) " + byCluster,
+            "network.bytes_in{_timeseries=\"\"}"
+        )) {
+            tsdb.error("PROMQL index=test step=5m " + query, containsString("collides with a reserved column [_timeseries]"));
+        }
+        for (String query : List.of(
+            "sum without (_timeseries) (network.bytes_in)",
+            byCluster + " * ignoring (_timeseries) " + byCluster,
+            "label_replace(" + byCluster + ", \"dst\", \"$1\", \"_timeseries\", \"(.*)\")"
+        )) {
+            assertTrue(query, tsdb.query("PROMQL index=test step=5m " + query).resolved());
+        }
+    }
+
     public void testPromqlInstantQuery() {
         assertNotNull(tsdb.query("PROMQL index=test time=\"2025-10-31T00:00:00Z\" (avg(foo))"));
     }

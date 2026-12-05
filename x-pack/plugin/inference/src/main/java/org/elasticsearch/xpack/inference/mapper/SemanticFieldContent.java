@@ -7,13 +7,21 @@
 
 package org.elasticsearch.xpack.inference.mapper;
 
+import org.apache.lucene.index.FilterLeafReader;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
+import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
+import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
+import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.inference.InferenceString;
 import org.elasticsearch.search.lookup.Source;
+import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.xpack.core.security.authz.accesscontrol.FieldSubsetReader;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -45,8 +53,107 @@ public class SemanticFieldContent {
     }
 
     /**
-     * Loads the values that chunk offsets for {@code fieldType} are relative to: only those assigned directly to the field,
-     * excluding values copied in through {@code copy_to}.
+     * Selects the representation whose values the chunk offsets reference. A semantic multi-field's input column preserves its parent's
+     * original order and duplicates, which native synthetic source may lose. However, that column also receives values copied to
+     * the parent. Synthetic source preserves a copy destination's direct values in {@code _ignored_source}, so a preserved parent
+     * or ancestor takes precedence, including after {@code copy_to} is removed from the mapping and for copies that produce no
+     * chunks. A void entry is also authoritative: the parent had no direct value.
+     * <p>
+     * The caller's filtered reader governs both the provenance and the content. No decoded provenance is retained between rows.
+     * While the emergency settings disable writing or reading ignored source, the parent-source path remains in use. Values
+     * indexed while writing was disabled permanently lack this provenance, even after the setting is reset.
+     */
+    public static ChunkContentSource chunkContentSource(
+        SemanticFieldMapper.SemanticFieldType chunkField,
+        MappedFieldType sourceField,
+        MappingLookup mappingLookup,
+        IndexSettings indexSettings,
+        LeafReaderContext readerContext,
+        int docId
+    ) throws IOException {
+        if (chunkField instanceof SemanticTextFieldMapper.SemanticTextFieldType == false) {
+            return new ChunkContentSource(sourceField, false);
+        }
+        // An independently named input column must not bypass the logical source path's field-level security.
+        LeafReader reader = readerContext.reader();
+        while (reader instanceof FilterLeafReader filter) {
+            if (filter instanceof FieldSubsetReader subset && subset.grantsAccessTo(sourceField.name()) == false) {
+                throw new IllegalStateException("Field [" + sourceField.name() + "] is not accessible");
+            }
+            reader = filter.getDelegate();
+        }
+        if (sourceField.name().equals(mappingLookup.parentField(chunkField.name())) == false) {
+            return new ChunkContentSource(sourceField, false);
+        }
+        if (chunkField.readsOriginalValuesFromDocValues(mappingLookup) == false
+            || mappingLookup.isSourceColumnarStored()
+            || indexSettings.getSkipIgnoredSourceRead()
+            || indexSettings.getSkipIgnoredSourceWrite()) {
+            return new ChunkContentSource(sourceField, true);
+        }
+        // Strict columnar modes prohibit copy_to and preserve arrays natively; they have no per-field ignored source.
+        if (indexSettings.getMode().isStrictColumnar()
+            || hasPreservedSource(sourceField.name(), indexSettings, readerContext, docId) == false) {
+            return new ChunkContentSource(chunkField, false);
+        }
+        return new ChunkContentSource(sourceField, true);
+    }
+
+    /** A selected representation: preserved source must not be redirected to a semantic parent's separate input column. */
+    public record ChunkContentSource(MappedFieldType fieldType, boolean fromSource) {
+        /** Loads the selected representation for the DSL highlighter. */
+        public SemanticFieldContent load(SearchExecutionContext context, LeafReaderContext reader, Source source, int docId)
+            throws IOException {
+            return fromSource
+                ? fetch(directFetcher(fieldType, context.getIndexSettings()), reader, source, docId)
+                : SemanticFieldContent.load(fieldType, context, reader, source, docId);
+        }
+
+        /** Loads the selected representation for a block loader. */
+        SemanticFieldContent load(MappedFieldType.BlockLoaderContext context, LeafReaderContext reader, Source source, int docId)
+            throws IOException {
+            return fromSource
+                ? loadFromSource(fieldType, context, reader, source, docId)
+                : SemanticFieldContent.load(fieldType, context, reader, source, docId);
+        }
+    }
+
+    private static boolean hasPreservedSource(String sourceField, IndexSettings indexSettings, LeafReaderContext readerContext, int docId)
+        throws IOException {
+        var format = indexSettings.getIgnoredSourceFormat();
+        Map<String, List<Object>> storedFields = Map.of();
+        MultiValuedSortableBinaryDocValues docValues = null;
+        switch (format) {
+            case NO_IGNORED_SOURCE -> {
+                return false;
+            }
+            case DOC_VALUES_IGNORED_SOURCE -> {
+                docValues = MultiValuedSortableBinaryDocValues.fromMultiValued(readerContext.reader(), IgnoredSourceFieldMapper.NAME);
+                if (docValues == null) {
+                    return false;
+                }
+            }
+            case LEGACY_SINGLE_IGNORED_SOURCE, COALESCED_SINGLE_IGNORED_SOURCE -> {
+                var loader = StoredFieldLoader.create(false, Set.of(IgnoredSourceFieldMapper.NAME)).getLoader(readerContext, null);
+                loader.advanceTo(docId);
+                storedFields = loader.storedFields();
+            }
+        }
+        var values = format.loadIgnoredFields(new SourceFilter(new String[] { sourceField }, null), storedFields, docId, docValues);
+        for (var entries : values.values()) {
+            for (var entry : entries) {
+                // The field-scoped filter retains a strict ancestor only for an encoded object or array, not a scalar.
+                if (entry.name().equals(sourceField) || sourceField.startsWith(entry.name() + ".")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Loads a field's original-value representation. For a semantic multi-field, chunk readers must first use
+     * {@link #chunkContentSource} to exclude values copied to its parent without losing original order and duplicates.
      */
     public static SemanticFieldContent load(
         MappedFieldType fieldType,
@@ -85,6 +192,20 @@ public class SemanticFieldContent {
             fetcher = directFetcher(fieldType, blContext.indexSettings());
         }
         return fetch(fetcher, readerContext, source, docId);
+    }
+
+    /**
+     * Same as {@link #load(MappedFieldType, MappedFieldType.BlockLoaderContext, LeafReaderContext, Source, int)}, except that the values
+     * are always read from {@code _source}, also for a semantic field that keeps them in doc values.
+     */
+    static SemanticFieldContent loadFromSource(
+        MappedFieldType fieldType,
+        MappedFieldType.BlockLoaderContext blContext,
+        LeafReaderContext readerContext,
+        Source source,
+        int docId
+    ) throws IOException {
+        return fetch(directFetcher(fieldType, blContext.indexSettings()), readerContext, source, docId);
     }
 
     private static ValueFetcher directFetcher(MappedFieldType fieldType, IndexSettings indexSettings) {

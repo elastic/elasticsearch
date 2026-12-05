@@ -30,6 +30,8 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.codec.CodecService;
@@ -195,6 +197,20 @@ abstract class ChunkScoringTestCase extends MapperServiceTestCase {
         Set<Integer> deletedParents,
         CheckedConsumer<IndexedDocs, IOException> test
     ) throws IOException {
+        withSegments(mapperService, segments, deletedParents, reader -> reader, test);
+    }
+
+    /**
+     * Same as {@link #withSegments(MapperService, List, Set, CheckedConsumer)}, with the index's reader wrapped as security wraps it
+     * (for example by {@code FieldPermissions#filter}) before it gets the shard id that the bit set cache needs.
+     */
+    final void withSegments(
+        MapperService mapperService,
+        List<List<BytesReference>> segments,
+        Set<Integer> deletedParents,
+        CheckedFunction<DirectoryReader, DirectoryReader, IOException> wrapReader,
+        CheckedConsumer<IndexedDocs, IOException> test
+    ) throws IOException {
         // The codec of the mappings, as on a shard, so that chunks are scored on the vectors a shard stores: quantized or bfloat16 as
         // the mapping says. The test default stores raw float32 vectors, so quantized scores would go untested.
         // Segments are only ever created by the explicit flush after each group of documents
@@ -226,7 +242,15 @@ abstract class ChunkScoringTestCase extends MapperServiceTestCase {
                 }
             }
             numDocs -= deletedParents.size();
-            try (DirectoryReader reader = wrapInMockESDirectoryReader(DirectoryReader.open(iw))) {
+            DirectoryReader wrappedReader = DirectoryReader.open(iw);
+            try {
+                wrappedReader = wrapReader.apply(wrappedReader);
+                wrappedReader = wrapInMockESDirectoryReader(wrappedReader);
+            } catch (IOException | RuntimeException | Error e) {
+                IOUtils.closeWhileHandlingException(wrappedReader);
+                throw e;
+            }
+            try (DirectoryReader reader = wrappedReader) {
                 // Random reader wrapping would hide the shard id the bit set cache needs, failing a few runs in a thousand
                 IndexSearcher searcher = newSearcher(reader, false);
                 List<LeafReaderContext> leaves = searcher.getIndexReader().leaves();

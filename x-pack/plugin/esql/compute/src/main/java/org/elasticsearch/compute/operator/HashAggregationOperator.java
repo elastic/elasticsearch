@@ -812,6 +812,11 @@ public class HashAggregationOperator implements Operator {
         return new GroupingAggregatorEvaluationContext(driverContext);
     }
 
+    /** The top aggregation, if this operator only emits the groups it selects; null otherwise. */
+    TopAggregation emittedTopAggregation() {
+        return aggregatorMode.isOutputPartial() ? null : topAggregation;
+    }
+
     boolean partitioningThresholdReached() {
         return blockHash.numKeys() >= partitioningRowThreshold || estimatedBytesForPartitioning() >= partitioningMemoryThreshold;
     }

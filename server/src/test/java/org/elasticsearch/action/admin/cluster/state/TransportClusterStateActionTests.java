@@ -11,9 +11,11 @@ package org.elasticsearch.action.admin.cluster.state;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.ActionFilters;
+import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -46,6 +48,7 @@ import org.junit.Before;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
@@ -103,10 +106,50 @@ public class TransportClusterStateActionTests extends ESTestCase {
         final ProjectMetadata.Builder project = projectBuilder(projectId, indexNames);
         final ClusterState state = buildClusterState(false, project);
 
-        final ClusterStateResponse response = executeAction(projectResolver, request, state);
+        final ClusterStateResponse response = executeAction(createAction(projectResolver), request, state);
 
         assertThat(response.getClusterName(), equalTo(state.getClusterName()));
         assertSingleProjectResponse(request, response, projectId, expectedIndices, false);
+    }
+
+    public void testFilteredClusterStateIncludesSelectedFailureStoreMetadata() throws Exception {
+        final String stream = "test-stream";
+        final IndexMetadata backing = DataStreamTestHelper.createBackingIndex(stream, 1).build();
+        final IndexMetadata firstFailure = DataStreamTestHelper.createFailureStore(stream, 2).build();
+        final IndexMetadata secondFailure = DataStreamTestHelper.createFailureStore(stream, 3).build();
+        final var dataStream = DataStreamTestHelper.newInstance(
+            stream,
+            List.of(backing.getIndex()),
+            List.of(firstFailure.getIndex(), secondFailure.getIndex())
+        );
+        final ProjectId projectId = Metadata.DEFAULT_PROJECT_ID;
+        final ClusterState state = buildClusterState(
+            false,
+            projectBuilder(projectId, List.of("unrelated-index")).put(backing, false)
+                .put(firstFailure, false)
+                .put(secondFailure, false)
+                .put(dataStream)
+        );
+        final ClusterStateRequest request = new ClusterStateRequest(TEST_REQUEST_TIMEOUT).clear()
+            .metadata(true)
+            .indicesOptions(IndicesOptions.lenientExpandHidden());
+        final TransportClusterStateAction action = createAction(DefaultProjectResolver.INSTANCE);
+
+        request.indices(firstFailure.getIndex().getName(), "missing-index");
+        final var selectedFailure = executeAction(action, request, state).getState().metadata().getProject(projectId);
+        assertThat(selectedFailure.indices().keySet(), containsInAnyOrder(backing.getIndex().getName(), firstFailure.getIndex().getName()));
+        assertThat(selectedFailure.dataStreams().get(stream), equalTo(dataStream));
+
+        request.indices(stream + "::failures");
+        final var allFailures = executeAction(action, request, state).getState().metadata().getProject(projectId);
+        assertThat(
+            allFailures.indices().keySet(),
+            containsInAnyOrder(backing.getIndex().getName(), firstFailure.getIndex().getName(), secondFailure.getIndex().getName())
+        );
+
+        request.indices(stream + "::data");
+        final var regularBacking = executeAction(action, request, state).getState().metadata().getProject(projectId);
+        assertThat(regularBacking.indices().keySet(), contains(backing.getIndex().getName()));
     }
 
     public void testGetClusterStateForOneProjectOfMany() throws Exception {
@@ -125,7 +168,7 @@ public class TransportClusterStateActionTests extends ESTestCase {
         }
         final ClusterState state = buildClusterState(projects);
 
-        final ClusterStateResponse response = executeAction(projectResolver, request, state);
+        final ClusterStateResponse response = executeAction(createAction(projectResolver), request, state);
 
         assertThat(response.getClusterName(), equalTo(state.getClusterName()));
         assertSingleProjectResponse(request, response, projectId, expectedIndices, true);
@@ -146,7 +189,7 @@ public class TransportClusterStateActionTests extends ESTestCase {
         final ClusterStateRequest request = buildRandomRequest(indexNames, true);
         final Set<String> requestedIndices = Set.of(getExpectedIndices(request, indexNames));
 
-        final ClusterStateResponse response = executeAction(projectResolver, request, state);
+        final ClusterStateResponse response = executeAction(createAction(projectResolver), request, state);
         assertThat(response.getClusterName(), equalTo(state.getClusterName()));
 
         assertThat(response.getState().metadata().projects(), aMapWithSize(numberOfProjects));
@@ -238,9 +281,8 @@ public class TransportClusterStateActionTests extends ESTestCase {
         }
     }
 
-    private ClusterStateResponse executeAction(ProjectResolver projectResolver, ClusterStateRequest request, ClusterState state)
-        throws IOException, InterruptedException, ExecutionException {
-        final TransportClusterStateAction action = new TransportClusterStateAction(
+    private TransportClusterStateAction createAction(ProjectResolver projectResolver) {
+        return new TransportClusterStateAction(
             transportService,
             null,
             threadPool,
@@ -249,6 +291,10 @@ public class TransportClusterStateActionTests extends ESTestCase {
             projectResolver,
             new NoOpClient(threadPool)
         );
+    }
+
+    private ClusterStateResponse executeAction(TransportClusterStateAction action, ClusterStateRequest request, ClusterState state)
+        throws IOException, InterruptedException, ExecutionException {
         final PlainActionFuture<ClusterStateResponse> future = new PlainActionFuture<>();
         action.localClusterStateOperation(task, request, state, future);
         return future.get();

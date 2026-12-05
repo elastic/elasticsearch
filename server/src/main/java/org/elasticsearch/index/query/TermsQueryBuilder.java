@@ -35,6 +35,9 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
+import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.common.xcontent.XContentParserUtils;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
@@ -42,6 +45,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.ConstantFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.indices.TermsLookup;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 
@@ -439,20 +443,153 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
     }
 
     /**
+     * Reads the values at {@code path} from the source of a document into {@code values}, and returns how many values the path holds.
+     * At most {@code limit} values are read into {@code values}, however many the path holds.
+     * <p>
+     * The values are those that {@link XContentMapValues#extractRawValues(String, Map)} returns for the parsed source. The source is not
+     * parsed into a map though, which takes several times the size of the whole source on the heap whatever the path selects. Only
+     * the values at the path are read, and the rest of the document is skipped.
+     */
+    // Package-private for testing.
+    static int readLookupValues(BytesReference source, String path, int limit, List<Object> values) throws IOException {
+        final String[] pathElements = path.split("\\.");
+        if (pathElements.length == 0) {
+            return 0;
+        }
+        // It is safe to use EMPTY here because this never uses namedObject
+        try (XContentParser parser = XContentHelper.createParser(NamedXContentRegistry.EMPTY, LoggingDeprecationHandler.INSTANCE, source)) {
+            XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, parser.nextToken(), parser);
+            return readLookupValues(parser, pathElements, 0, limit, values);
+        }
+    }
+
+    /**
+     * Reads the values of the object that the parser is positioned at the start of, which the first {@code index} elements of the path
+     * lead to.
+     */
+    private static int readLookupValues(XContentParser parser, String[] path, int index, int limit, List<Object> values)
+        throws IOException {
+        int count = 0;
+        for (XContentParser.Token token = parser.nextToken(); token != XContentParser.Token.END_OBJECT; token = parser.nextToken()) {
+            XContentParserUtils.ensureExpectedToken(XContentParser.Token.FIELD_NAME, token, parser);
+            final int nextIndex = nextPathIndex(parser.currentName(), path, index);
+            token = parser.nextToken();
+            if (nextIndex == -1) {
+                parser.skipChildren();
+            } else {
+                count += readLookupValues(parser, token, path, nextIndex, limit, values);
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Reads the values of the field value or array element that the parser is positioned at, which the first {@code index} elements of
+     * the path lead to. Only a path that is fully consumed leads to values: an object at the end of the path holds none, and neither
+     * does anything but an object or an array short of it.
+     */
+    private static int readLookupValues(
+        XContentParser parser,
+        XContentParser.Token token,
+        String[] path,
+        int index,
+        int limit,
+        List<Object> values
+    ) throws IOException {
+        return switch (token) {
+            case START_OBJECT -> {
+                if (index == path.length) {
+                    parser.skipChildren();
+                    yield 0;
+                }
+                yield readLookupValues(parser, path, index, limit, values);
+            }
+            case START_ARRAY -> {
+                int count = 0;
+                for (var element = parser.nextToken(); element != XContentParser.Token.END_ARRAY; element = parser.nextToken()) {
+                    count += readLookupValues(parser, element, path, index, limit, values);
+                }
+                yield count;
+            }
+            case VALUE_NULL -> 0;
+            case VALUE_STRING, VALUE_NUMBER, VALUE_BOOLEAN, VALUE_EMBEDDED_OBJECT -> {
+                if (index < path.length) {
+                    yield 0;
+                }
+                if (values.size() < limit) {
+                    values.add(lookupValue(parser, token));
+                }
+                yield 1;
+            }
+            case FIELD_NAME, END_OBJECT, END_ARRAY -> throw new ParsingException(
+                parser.getTokenLocation(),
+                "Unexpected token [" + token + "]"
+            );
+        };
+    }
+
+    /**
+     * Reads the value that the parser is positioned at into the object that {@link XContentParser#map()} reads it into.
+     */
+    private static Object lookupValue(XContentParser parser, XContentParser.Token token) throws IOException {
+        return switch (token) {
+            case VALUE_STRING -> parser.text();
+            case VALUE_NUMBER -> parser.numberValue();
+            case VALUE_BOOLEAN -> parser.booleanValue();
+            case VALUE_EMBEDDED_OBJECT -> parser.binaryValue();
+            case START_OBJECT, END_OBJECT, START_ARRAY, END_ARRAY, FIELD_NAME, VALUE_NULL -> throw new AssertionError(token);
+        };
+    }
+
+    /**
+     * Returns the number of path elements that a field named {@code field} leads to, in an object that the first {@code index}
+     * elements lead to, or {@code -1} if the field is not on the path. A field whose name contains dots leads past several elements at
+     * once, as {@code a.b} does for the path {@code a.b.c}.
+     */
+    private static int nextPathIndex(String field, String[] path, int index) {
+        int offset = 0;
+        for (int i = index; i < path.length; i++) {
+            if (field.startsWith(path[i], offset) == false) {
+                return -1;
+            }
+            offset += path[i].length();
+            if (offset == field.length()) {
+                return i + 1;
+            }
+            if (field.charAt(offset) != '.') {
+                return -1;
+            }
+            offset++;
+        }
+        return -1;
+    }
+
+    /**
      * Resolves a {@code terms} lookup: fetches the referenced document and extracts the values at the lookup path.
      * <p>
      * Registered as a unique async action ({@link QueryRewriteContext#registerUniqueAsyncAction}) so that clauses pointing at
      * the same document (same index, id, path and routing) share one fetch instead of fetching per clause. The
      * {@code index.max_terms_count} limit is applied here, so an oversized lookup is rejected before the query is built.
+     * <p>
+     * The values it resolves are part of the rewritten query until the request completes, and a request can resolve any number of
+     * lookups, so they are charged to the {@link LookupReservation} of the rewrite.
      */
     private static final class TermsLookupFetch extends QueryRewriteAsyncAction<BinaryValues, TermsLookupFetch> {
         private final TermsLookup termsLookup;
-        // The limit is the same for every clause of a request, so it is not part of the dedup identity below.
+        // The limit and the reservation are the same for every clause of a request, so they are not part of the dedup identity below.
         private final int maxTermsCount;
+        @Nullable
+        private final LookupReservation reservation;
 
-        TermsLookupFetch(TermsLookup termsLookup, int maxTermsCount) {
+        TermsLookupFetch(TermsLookup termsLookup, int maxTermsCount, @Nullable LookupReservation reservation) {
             this.termsLookup = termsLookup;
             this.maxTermsCount = maxTermsCount;
+            this.reservation = reservation;
+        }
+
+        @Override
+        protected boolean fetchesDocument() {
+            return true;
         }
 
         @Override
@@ -465,10 +602,14 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
                 }
                 // extracted values come straight from the document source, so they still need converting (unlike inline values,
                 // which are already converted while parsing the query)
-                List<Object> extractedValues = XContentMapValues.extractRawValues(termsLookup.path(), getResponse.getSourceAsMap());
-                if (extractedValues.size() > maxTermsCount) {
+                List<Object> extractedValues = new ArrayList<>();
+                int termsCount = readLookupValues(getResponse.getSourceAsBytesRef(), termsLookup.path(), maxTermsCount, extractedValues);
+                if (termsCount > maxTermsCount) {
                     // reject here, during rewrite, before the values are copied into every clause and serialized to the data nodes
-                    throw tooManyTermsException(extractedValues.size(), maxTermsCount);
+                    throw tooManyTermsException(termsCount, maxTermsCount);
+                }
+                if (reservation != null) {
+                    reservation.reserve(BinaryValues.ramBytesUsed(extractedValues));
                 }
                 return new BinaryValues(extractedValues, true);
             }));
@@ -505,7 +646,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         } else if (this.termsLookup != null) {
             SetOnce<BinaryValues> supplier = new SetOnce<>();
             queryRewriteContext.registerUniqueAsyncAction(
-                new TermsLookupFetch(termsLookup, resolveMaxTermsCount(queryRewriteContext)),
+                new TermsLookupFetch(termsLookup, resolveMaxTermsCount(queryRewriteContext), queryRewriteContext.lookupReservation()),
                 supplier::set
             );
             return new TermsQueryBuilder(this.fieldName, supplier::get);

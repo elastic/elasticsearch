@@ -35,6 +35,8 @@ import org.elasticsearch.index.mapper.ObjectMapper;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.mapper.ValueFetcher;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.mapper.blockloader.ConstantNull;
 import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromBinaryMultiSeparateCountBlockLoader;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.mapper.vectors.SparseVectorFieldMapper;
@@ -685,7 +687,27 @@ public class SemanticTextFieldMapper extends SemanticFieldMapper {
         }
 
         @Override
+        public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
+            return config instanceof BlockLoaderFunctionConfig.SemanticChunks;
+        }
+
+        @Override
         public BlockLoader blockLoader(BlockLoaderContext blContext) {
+            if (blContext.blockLoaderFunctionConfig() instanceof BlockLoaderFunctionConfig.SemanticChunks chunks) {
+                // The legacy format keeps chunk text in nested _source and has no offsets, so there is nothing to score or cut out
+                if (useLegacyFormat) {
+                    if (blContext.warnings() != null) {
+                        blContext.warnings()
+                            .registerWarning(
+                                "TOP_SEMANTIC_CHUNKS returns null for index ["
+                                    + blContext.indexName()
+                                    + "]: it uses the legacy semantic_text format. Reindex it to get stored chunks."
+                            );
+                    }
+                    return ConstantNull.INSTANCE;
+                }
+                return new SemanticChunksBlockLoader(this, chunks, blContext);
+            }
             // When the index reconstructs _source from doc values, load the original value from its binary doc values store directly
             // instead of reading it through _source (which would rebuild _source from doc values).
             if (storesOriginalValuesInDocValues

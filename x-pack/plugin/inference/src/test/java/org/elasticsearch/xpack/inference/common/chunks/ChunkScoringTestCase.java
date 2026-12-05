@@ -56,6 +56,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.zip.GZIPInputStream;
 
@@ -176,11 +177,26 @@ abstract class ChunkScoringTestCase extends MapperServiceTestCase {
         List<List<BytesReference>> segments,
         CheckedConsumer<IndexedDocs, IOException> test
     ) throws IOException {
+        withSegments(mapperService, segments, Set.of(), test);
+    }
+
+    /**
+     * Same as {@link #withSegments(MapperService, List, CheckedConsumer)}, and deletes the parents at the given positions (counted
+     * over all segments) together with their chunks. They stay in their segments but are not in the returned parents.
+     */
+    final void withSegments(
+        MapperService mapperService,
+        List<List<BytesReference>> segments,
+        Set<Integer> deletedParents,
+        CheckedConsumer<IndexedDocs, IOException> test
+    ) throws IOException {
         // Not withLuceneIndex: its codec enforces licenses, which the bbq_disk field of the fixtures does not have in a unit test
         // Segments are only ever created by the explicit flush after each group of documents
         IndexWriterConfig config = new IndexWriterConfig(new StandardAnalyzer()).setMergePolicy(NoMergePolicy.INSTANCE)
             .setRAMBufferSizeMB(1024);
         int numDocs = 0;
+        int numLuceneDocs = 0;
+        List<int[]> blocks = new ArrayList<>();
         try (Directory dir = newDirectory(); IndexWriter iw = new IndexWriter(dir, config)) {
             for (List<BytesReference> segment : segments) {
                 for (BytesReference source : segment) {
@@ -188,9 +204,21 @@ abstract class ChunkScoringTestCase extends MapperServiceTestCase {
                         .parse(new SourceToParse(Integer.toString(numDocs++), source, XContentType.JSON));
                     assertNull(doc.dynamicMappingsUpdate());
                     iw.addDocuments(doc.docs());
+                    blocks.add(new int[] { numLuceneDocs, numLuceneDocs + doc.docs().size() });
+                    numLuceneDocs += doc.docs().size();
                 }
                 iw.flush();
             }
+            if (deletedParents.isEmpty() == false) {
+                try (DirectoryReader flushed = DirectoryReader.open(iw)) {
+                    for (int parent : deletedParents) {
+                        for (int docId = blocks.get(parent)[0]; docId < blocks.get(parent)[1]; docId++) {
+                            assertNotEquals("segments are not merged", -1L, iw.tryDeleteDocument(flushed, docId));
+                        }
+                    }
+                }
+            }
+            numDocs -= deletedParents.size();
             try (DirectoryReader reader = wrapInMockESDirectoryReader(DirectoryReader.open(iw))) {
                 // Random reader wrapping would hide the shard id the bit set cache needs, failing a few runs in a thousand
                 IndexSearcher searcher = newSearcher(reader, false);

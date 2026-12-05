@@ -12,11 +12,8 @@ import org.apache.lucene.search.MatchNoDocsQuery;
 import org.apache.lucene.search.Query;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.DenseVectorFieldType;
-import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.ElementType;
-import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.VectorIndexType;
 import org.elasticsearch.index.mapper.vectors.SparseVectorFieldMapper.SparseVectorFieldType;
 import org.elasticsearch.inference.InferenceResults;
-import org.elasticsearch.search.vectors.DenseVectorQuery;
 import org.elasticsearch.search.vectors.VectorData;
 import org.elasticsearch.xpack.inference.mapper.SemanticFieldMapper.SemanticFieldType;
 
@@ -41,11 +38,7 @@ public final class ChunkScoringQueries {
      * so returns no snippets:
      * <ul>
      *   <li>the field has no model settings, or no embeddings were ever indexed for it;</li>
-     *   <li>a sparse field has chunk offsets but no sparse tokens in the shard, so pruning has nothing to keep;</li>
-     *   <li>the field is a flat {@code byte} or {@code bit} {@code dense_vector}: the DSL scores those with a
-     *       {@link DenseVectorQuery.Bytes}, which the highlighter cannot extract;</li>
-     *   <li>the field is a {@code byte} {@code dense_vector} with a {@code bbq_disk} index (snapshot builds only): the DSL runs an
-     *       IVF byte query, which the highlighter cannot extract either.</li>
+     *   <li>a sparse field has chunk offsets but no sparse tokens in the shard, so pruning has nothing to keep.</li>
      * </ul>
      *
      * @param fieldType the {@code semantic_text} field whose chunks are scored
@@ -74,9 +67,7 @@ public final class ChunkScoringQueries {
             case TEXT_EMBEDDING, EMBEDDING -> {
                 var embeddingsType = (DenseVectorFieldType) fieldType.getEmbeddingsField().fieldType();
                 float[] queryVector = fieldType.denseQueryVector(results);
-                yield hasNoExtractableDslQuery(embeddingsType)
-                    ? null
-                    : embeddingsType.createIndexedExactKnnQuery(VectorData.fromFloats(queryVector), null, null);
+                yield embeddingsType.createIndexedExactKnnQuery(VectorData.fromFloats(queryVector), null, null);
             }
             default -> throw new IllegalStateException(
                 "Field ["
@@ -87,21 +78,5 @@ public final class ChunkScoringQueries {
             );
         };
         return query instanceof MatchNoDocsQuery ? null : query;
-    }
-
-    /**
-     * The dense fields whose DSL query the highlighter's {@code DenseVectorQueryExtractor} does not recognize: flat {@code byte} and
-     * {@code bit} fields ({@link DenseVectorQuery.Bytes}) and {@code byte} fields with a {@code bbq_disk} index
-     * ({@code IVFKnnByteVectorQuery}).
-     */
-    private static boolean hasNoExtractableDslQuery(DenseVectorFieldType fieldType) {
-        var elementType = fieldType.getElementType();
-        var indexOptions = fieldType.getIndexOptions();
-        if (indexOptions == null) {
-            return false;
-        }
-        boolean isFlatBytesOrBits = (elementType == ElementType.BYTE || elementType == ElementType.BIT) && indexOptions.isFlat();
-        boolean isByteDiskBBQ = elementType == ElementType.BYTE && indexOptions.getType() == VectorIndexType.BBQ_DISK;
-        return isFlatBytesOrBits || isByteDiskBBQ;
     }
 }

@@ -113,23 +113,27 @@ public final class LongLongRecentKeys implements LongLongHashTable, PartitionedH
     }
 
     /**
-     * Whether at most 5% of the keys repeat an earlier one, counted on the one in 16 keys that their hash picks.
+     * Whether at most 5% of the keys repeat an earlier one, counted on the one in 64 keys that a hash picks.
      */
     public boolean mostlyDistinct() {
-        final int[] sample = new int[Integer.highestOneBit(Math.max(size, 64)) / 4];
+        final int[] sample = new int[Integer.highestOneBit(Math.max(size, 1024)) / 16];
         int sampled = 0;
         int repeats = 0;
         for (int id = 0; id < size; id++) {
             final long key1 = keys[id * 2];
             final long key2 = keys[id * 2 + 1];
-            final long hash = LongLongSwissHash.hash(key1, key2);
-            if ((hash & 15) != 0) {
+            final long hash = (key1 ^ key2) * 0x9E3779B97F4A7C15L;
+            if (hash >>> (Long.SIZE - 6) != 0) {
                 continue;
             }
             sampled++;
-            for (int slot = (int) (hash >>> 4) & (sample.length - 1);; slot = (slot + 1) & (sample.length - 1)) {
+            for (int slot = (int) (hash >>> 32) & (sample.length - 1);; slot = (slot + 1) & (sample.length - 1)) {
                 final int other = sample[slot] - 1;
                 if (other < 0) {
+                    if (sampled > sample.length / 2) {
+                        // the hash picked far more keys than one in 64: not a sample to judge by
+                        return true;
+                    }
                     sample[slot] = id + 1;
                     break;
                 }
@@ -144,13 +148,19 @@ public final class LongLongRecentKeys implements LongLongHashTable, PartitionedH
 
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
+        return split(breaker, partitionSplitter, false);
+    }
+
+    /** See {@link LongLongSwissHash#split}. */
+    public PartitionedHashKeys split(CircuitBreaker breaker, PartitionSplitter partitionSplitter, boolean intKey2) {
         final int[] batchPartitionCounts = new int[NUM_PARTITIONS];
         final short[] shiftedIds = new short[PARTITION_WRITE_BATCH * NUM_PARTITIONS];
         int batchStart = 0;
-        var partitionedKeys = new LongLongSwissHash.LongLongPartitionedHashKeys(
+        var partitionedKeys = LongLongSwissHash.PartitionedKeys.create(
             breaker,
             Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1),
-            false
+            false,
+            intKey2
         );
         final int[] partitionOffsets = partitionedKeys.partitionCounts;
         boolean success = false;

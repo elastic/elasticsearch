@@ -630,10 +630,10 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
         split = true;
         if (hash instanceof LongLongSwissHash swiss) {
-            return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter), seenBlocks);
+            return new PartitionedHashKeysWithSeenBlocks(swiss.split(breaker, partitionSplitter, seenBlocks == false), seenBlocks);
         }
         if (hash instanceof LongLongRecentKeys recent) {
-            return new PartitionedHashKeysWithSeenBlocks(recent.splitPartition(breaker, partitionSplitter), seenBlocks);
+            return new PartitionedHashKeysWithSeenBlocks(recent.split(breaker, partitionSplitter, seenBlocks == false), seenBlocks);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
     }

@@ -373,7 +373,7 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
             blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, failIfAlreadyExists);
         }
         assertThat(countDown.isCountedDown(), is(true));
-        // blob contents are usually already compressed, so small blobs must be uploaded without gzip
+        // small blobs must be uploaded without gzip
         assertEquals(0, gzippedUploads.get());
     }
 

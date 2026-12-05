@@ -400,19 +400,27 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
         );
     }
 
-    public void testMultipartUploadWithPlainAndGzipBodies() {
+    public void testMultipartUploadWithPlainBody() {
         final var bucket = randomIdentifier();
         final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var blobName = randomIdentifier("blob_name_");
+        final var bytes = randomBytesReference(randomIntBetween(100, 5_000));
 
-        for (boolean gzip : new boolean[] { false, true }) {
-            final var blobName = randomIdentifier("blob_name_");
-            final var bytes = randomBytesReference(randomIntBetween(100, 5_000));
-            assertEquals(RestStatus.OK, executeMultipartUpload(handler, bucket, blobName, bytes, null, gzip).restStatus());
+        assertEquals(RestStatus.OK, executeMultipartUpload(handler, bucket, blobName, bytes, null).restStatus());
 
-            final var response = getBlobContents(handler, bucket, blobName, null, null);
-            assertEquals(RestStatus.OK, response.restStatus());
-            assertEquals(bytes, response.body());
-        }
+        final var response = getBlobContents(handler, bucket, blobName, null, null);
+        assertEquals(RestStatus.OK, response.restStatus());
+        assertEquals(bytes, response.body());
+    }
+
+    public void testMultipartUploadWithCompressedBodyFails() {
+        final var bucket = randomIdentifier();
+        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+        final var blobName = randomIdentifier("blob_name_");
+        final var bytes = randomBytesReference(randomIntBetween(100, 5_000));
+
+        final var error = expectThrows(AssertionError.class, () -> executeMultipartUpload(handler, bucket, blobName, bytes, null, true));
+        assertTrue(error.getMessage(), error.getMessage().contains("must not be compressed"));
     }
 
     public void testIfGenerationMatch_MultipartUpload() {
@@ -753,8 +761,7 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
         BytesReference bytes,
         Long ifGenerationMatch
     ) {
-        // The client gzips the body unless it is told not to, so the handler has to accept both
-        return executeMultipartUpload(handler, bucket, blobName, bytes, ifGenerationMatch, randomBoolean());
+        return executeMultipartUpload(handler, bucket, blobName, bytes, ifGenerationMatch, false);
     }
 
     private static TestHttpResponse executeMultipartUpload(

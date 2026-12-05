@@ -49,6 +49,12 @@ public class RankFeaturePhase extends SearchPhase {
     private final AggregatedDfs aggregatedDfs;
     private final SearchProgressListener progressListener;
     private final RankFeaturePhaseRankCoordinatorContext rankFeaturePhaseRankCoordinatorContext;
+    /**
+     * Inputs of the fetch phase that follows, written by {@link #moveToNextPhase} just before it passes the transition gate, which
+     * calls {@link #getNextPhase()} on the same thread.
+     */
+    private SearchPhaseResults<SearchPhaseResult> fetchInputResults;
+    private SearchPhaseController.ReducedQueryPhase fetchInputReducedQueryPhase;
 
     RankFeaturePhase(
         SearchPhaseResults<SearchPhaseResult> queryPhaseResults,
@@ -278,6 +284,13 @@ public class RankFeaturePhase extends SearchPhase {
     }
 
     void moveToNextPhase(SearchPhaseResults<SearchPhaseResult> phaseResults, SearchPhaseController.ReducedQueryPhase reducedQueryPhase) {
-        context.executeNextPhase(NAME, () -> new FetchSearchPhase(phaseResults, aggregatedDfs, context, reducedQueryPhase));
+        this.fetchInputResults = phaseResults;
+        this.fetchInputReducedQueryPhase = reducedQueryPhase;
+        context.executeNextPhase(this);
+    }
+
+    @Override
+    protected SearchPhase getNextPhase() {
+        return new FetchSearchPhase(fetchInputResults, aggregatedDfs, context, fetchInputReducedQueryPhase);
     }
 }

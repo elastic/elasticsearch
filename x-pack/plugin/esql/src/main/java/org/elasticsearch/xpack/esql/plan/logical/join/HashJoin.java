@@ -122,7 +122,8 @@ public class HashJoin extends Join implements SortPreserving {
         ESQL_INNER_JOIN(JoinTypes.INNER),
         /**
          * As {@link #PROMQL_MANY_TO_ONE}, but a probe row that no build row matches is kept, with null for the build side's
-         * columns: a PromQL {@code scalar()} has no row at a step where its vector has no element, and is NaN there.
+         * columns: a PromQL {@code scalar()} has no row at a step where its vector has no element, and is NaN there, and a
+         * PromQL {@code unless} tells an unmatched row from a matched one by that null.
          */
         PROMQL_MANY_TO_ONE_OUTER(JoinTypes.LEFT);
 

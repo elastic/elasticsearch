@@ -2716,21 +2716,23 @@ set_union:double | step:datetime            | cluster:keyword | pod:keyword
 10277.0          | 2024-05-10T01:00:00.000Z | null            | two
 ;
 
-// A raw operand holds its labels in _timeseries alone, so the cluster column the grouped operand adds is null in its rows
-// and _timeseries keeps the cluster label.
+// The union reads the label the grouped operand declares out of the labels of every series: cluster is a column of the raw
+// operand's series too, and _timeseries holds the labels left, none of them for the grouped operand's series. A series has
+// the same columns whichever operand it comes from.
 set_operator_union_raw_and_grouped
 required_capability: promql_command_v0
 required_capability: promql_set_operator_union
 required_capability: fix_promql_time_bucket_v2
 required_capability: promql_timeseries_metadata_functions
+required_capability: promql_set_operator_matching
 PROMQL index=k8s step=1h set_union=(network.total_bytes_in{cluster="prod"} or max by (cluster) (network.total_bytes_in{cluster="qa"}))
 | SORT cluster, _timeseries;
 
-set_union:double | step:datetime            | _timeseries:keyword                                   | cluster:keyword
-10797.0          | 2024-05-10T01:00:00.000Z | null                                                  | qa
-947.0            | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}"   | null
-9969.0           | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}" | null
-10277.0          | 2024-05-10T01:00:00.000Z | "{""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}"   | null
+set_union:double | step:datetime            | _timeseries:keyword                                                      | cluster:keyword
+947.0            | 2024-05-10T01:00:00.000Z | "{""__name__"":""network.total_bytes_in"",""pod"":""one"",""region"":[""eu"",""us""]}"   | prod
+9969.0           | 2024-05-10T01:00:00.000Z | "{""__name__"":""network.total_bytes_in"",""pod"":""three"",""region"":[""eu"",""us""]}" | prod
+10277.0          | 2024-05-10T01:00:00.000Z | "{""__name__"":""network.total_bytes_in"",""pod"":""two"",""region"":[""eu"",""us""]}"   | prod
+10797.0          | 2024-05-10T01:00:00.000Z | {}                                                                       | qa
 ;
 
 // Three-branch left-associative chain `a or b or c`. Each branch contributes its own cluster with left
@@ -3826,15 +3828,15 @@ PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z
 | SORT _timeseries;
 
 result:double | _timeseries:keyword
-409.0         | "{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}"
-361.0         | "{""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}"
-298.0         | "{""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}"
-506.0         | "{""cluster"":""qa"",""pod"":""one""}"
-500.0         | "{""cluster"":""qa"",""pod"":""three""}"
-908.0         | "{""cluster"":""qa"",""pod"":""two""}"
-346.0         | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
-448.0         | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
-472.0         | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+409.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}"
+361.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}"
+298.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}"
+506.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}"
+500.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}"
+908.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}"
+346.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+448.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+472.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
 ;
 
 // limit_ratio over a without samples the groups by their label set.
@@ -4005,4 +4007,825 @@ PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z
 
 result:double | cluster:keyword
 1.0           | null
+;
+
+// An or under a binary operator unions its operands inside the operator's operands, which then join.
+or_under_binary_operator
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((last_over_time(network.eth0.tx[5m]) or last_over_time(network.eth0.rx[5m])) / ((last_over_time(network.eth0.tx[5m]) or last_over_time(network.eth0.rx[5m])) + (last_over_time(network.eth0.rx[5m]) or last_over_time(network.eth0.tx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+0.481743      | "{""cluster"":""prod"",""pod"":""one"",""region"":[""eu"",""us""]}"
+0.494521      | "{""cluster"":""prod"",""pod"":""three"",""region"":[""eu"",""us""]}"
+0.652079      | "{""cluster"":""prod"",""pod"":""two"",""region"":[""eu"",""us""]}"
+0.382175      | "{""cluster"":""qa"",""pod"":""one""}"
+0.485909      | "{""cluster"":""qa"",""pod"":""three""}"
+0.594241      | "{""cluster"":""qa"",""pod"":""two""}"
+0.487324      | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+0.535885      | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+0.43907       | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+// or on() adds its right operand only at steps where the left one has no series; as a divisor it joins on the step.
+or_on_nothing_under_division
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum(rate(network.total_bytes_in[10m])) / (sum(rate(network.total_bytes_in[10m])) or on () vector(1)))
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:10:00.000Z
+1.0           | 2024-05-10T00:20:00.000Z
+;
+
+// An or below the top level keeps the columns it lines its branches up under to itself, so a chain over a function of it
+// still keeps one series per label set: the right operand adds nothing here.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_over_function_of_or
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(abs(network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"}) or network.eth0.tx{cluster!="prod"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+506.0         | "{""cluster"":""qa"",""pod"":""one""}"
+500.0         | "{""cluster"":""qa"",""pod"":""three""}"
+908.0         | "{""cluster"":""qa"",""pod"":""two""}"
+364.0         | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+388.0         | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+603.0         | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+// An or with matching is a branch of its own in an or chain, whose series the later branches match like any other.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_over_matched_or
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{cluster="qa"} or on (cluster) network.eth0.tx{cluster="staging"}) or network.eth0.tx{cluster!="prod"} * 2)
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+506.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}"
+500.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}"
+908.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}"
+346.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+448.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+472.0         | "{""__name__"":""network.eth0.tx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+// The branches of an or chain match on their labels however each carries them: the aggregate outputs cluster and pod
+// as columns, the arithmetic keeps them in its label container, and they are the same series.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_matches_grouped_with_raw
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster, pod) (network.eth0.tx{cluster="qa"}) or network.eth0.rx{cluster="qa"} * 2)
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod
+| SORT pod;
+
+result:double | cluster:keyword | pod:keyword
+506.0         | qa              | one
+500.0         | qa              | three
+908.0         | qa              | two
+;
+
+// The same series the other way around: the arithmetic comes first, so its series stay and the aggregate adds none.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_matches_raw_with_grouped
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.rx{cluster="qa"} * 2 or sum by (cluster, pod) (network.eth0.tx{cluster="qa"}))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod
+| SORT pod;
+
+result:double | cluster:keyword | pod:keyword
+1636.0        | qa              | one
+1058.0        | qa              | three
+1240.0        | qa              | two
+;
+
+// An aggregate by cluster and one without every other label output the same label sets, one as a column, one in a container.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_chain_matches_by_with_without
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (network.eth0.tx{cluster!="prod"}) or sum without (pod, region) (network.eth0.rx{cluster!="prod"}) * 2)
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+1914.0        | qa
+1266.0        | staging
+;
+
+// A set operator joins or unions pipelines of its own, so arithmetic over one joins its operands on their labels,
+// also where both select the same metric.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+arithmetic_over_or_of_same_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster!="prod"} * (network.eth0.tx{cluster="qa"} or network.eth0.tx{cluster="staging", pod="one"}))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+256036.0      | "{""cluster"":""qa"",""pod"":""one""}"
+250000.0      | "{""cluster"":""qa"",""pod"":""three""}"
+824464.0      | "{""cluster"":""qa"",""pod"":""two""}"
+119716.0      | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+;
+
+// At 00:10 pods one and two are above 500.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+arithmetic_over_and_of_same_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{cluster="qa"} and network.eth0.tx{cluster="qa"} > 500) + network.eth0.tx{cluster="qa"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+1012.0        | "{""cluster"":""qa"",""pod"":""one""}"
+1816.0        | "{""cluster"":""qa"",""pod"":""two""}"
+;
+
+// absent over a metric no index maps has an element at every step, which and on () matches every left series against.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+and_on_nothing_absent_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_absent
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster="qa"} and on () absent(no_such_metric))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+506.0         | "{""cluster"":""qa"",""pod"":""one""}"
+500.0         | "{""cluster"":""qa"",""pod"":""three""}"
+908.0         | "{""cluster"":""qa"",""pod"":""two""}"
+;
+
+// And unless on () removes every left series at every step.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+unless_on_nothing_absent_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_absent
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (network.eth0.tx{cluster!="prod"}) unless on () absent(no_such_metric))
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+;
+
+// unless removes the left series a right one matches: timestamp, which does not read the value, sees only the others.
+// At 00:10 qa one and two are above 500, and at 00:20 every series is.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+timestamp_over_unless
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_timestamp
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(timestamp(network.eth0.tx{cluster!="prod"} unless network.eth0.tx{cluster!="prod"} > 500) > bool 0)
+| KEEP result, step, _timeseries
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+1.0           | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa"",""pod"":""three""}"
+1.0           | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+1.0           | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+1.0           | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+// absent takes its labels from the equality matchers of its selector, and unless on (cluster) matches them: qa is removed.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+unless_on_label_absent_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_absent
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (network.eth0.tx{cluster!="prod"}) unless on (cluster) absent(no_such_metric{cluster="qa"}))
+| KEEP result, step, cluster
+| SORT step;
+
+result:double | step:datetime            | cluster:keyword
+1266.0        | 2024-05-10T00:10:00.000Z | staging
+2516.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// Aggregates that group by other labels carry no metric name, so a set operator matching on __name__ too matches on
+// cluster alone: and keeps the left series a right one matches, and the right operand has no qa.
+// Expected from Prometheus; every aggregate is a max, which the two values of region in prod do not change.
+and_on_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx[5m])) and on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx{cluster!="qa"}[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+1014.0        | 2024-05-10T00:20:00.000Z | prod
+472.0         | 2024-05-10T00:10:00.000Z | staging
+1141.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// unless removes the left series a right one matches: qa. Expected from Prometheus, as above.
+unless_on_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx[5m])) unless on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx{cluster="qa"}[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+1014.0        | 2024-05-10T00:20:00.000Z | prod
+472.0         | 2024-05-10T00:10:00.000Z | staging
+1141.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
+// or adds the right series no left one matches: prod and staging of rx beside qa of tx. Expected from Prometheus, as above.
+or_on_metric_name_between_aggregates
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx{cluster="qa"}[5m])) or on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+440.0         | 2024-05-10T00:10:00.000Z | prod
+962.0         | 2024-05-10T00:20:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+1709.0        | 2024-05-10T00:20:00.000Z | qa
+603.0         | 2024-05-10T00:10:00.000Z | staging
+926.0         | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A set operator between such aggregates carries no name either, so as an operand of a match on __name__ it matches on
+// cluster alone. Expected from Prometheus, as above.
+match_on_metric_name_over_unless
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((max by (cluster) (last_over_time(network.eth0.tx[5m])) unless max by (cluster) (last_over_time(network.eth0.tx{cluster="qa"}[5m]))) / on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+0.929545      | 2024-05-10T00:10:00.000Z | prod
+1.054054      | 2024-05-10T00:20:00.000Z | prod
+0.782753      | 2024-05-10T00:10:00.000Z | staging
+1.232181      | 2024-05-10T00:20:00.000Z | staging
+;
+
+// An aggregate over an or of two metrics carries no name: as an operand of a match on __name__ it matches on cluster
+// alone, as the series of one metric do. The or adds rx where tx has no qa. Expected from Prometheus, as above.
+match_on_metric_name_over_aggregate_of_or
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx{cluster="qa"}[5m]) or last_over_time(network.eth0.rx[5m])) / on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| EVAL result = ROUND(result, 6)
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+1.0           | 2024-05-10T00:10:00.000Z | prod
+1.0           | 2024-05-10T00:20:00.000Z | prod
+1.110024      | 2024-05-10T00:10:00.000Z | qa
+1.3542        | 2024-05-10T00:20:00.000Z | qa
+1.0           | 2024-05-10T00:10:00.000Z | staging
+1.0           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A set operator matching on __name__ over such an aggregate matches on cluster alone too: and keeps prod and qa.
+// Expected from Prometheus, as above.
+and_on_metric_name_over_aggregate_of_or
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx{cluster="qa"}[5m]) or last_over_time(network.eth0.rx[5m])) and on (__name__, cluster) max by (cluster) (last_over_time(network.eth0.tx{cluster!="staging"}[5m])))
+| KEEP result, step, cluster
+| SORT cluster, step;
+
+result:double | step:datetime            | cluster:keyword
+440.0         | 2024-05-10T00:10:00.000Z | prod
+962.0         | 2024-05-10T00:20:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+1709.0        | 2024-05-10T00:20:00.000Z | qa
+;
+
+// abs drops the name of the or's series, which then match no series of rx on __name__. Expected from Prometheus: nothing.
+match_on_metric_name_over_function_of_or
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(abs(last_over_time(network.eth0.tx{cluster="qa"}[5m]) or last_over_time(network.eth0.rx[5m])) / on (__name__, cluster, pod, region) last_over_time(network.eth0.rx[5m]))
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+;
+
+// Each branch of an or of different metrics gives its series the name of its metric, which a match on __name__ compares:
+// the rx of staging matches rx, the tx of qa nothing. Expected from Prometheus, as above.
+match_on_metric_name_over_or_of_metrics
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"}) / on (__name__, cluster, pod) network.eth0.rx{cluster!="prod"})
+| KEEP result, step, cluster, pod
+| SORT cluster, pod, step;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+1.0           | 2024-05-10T00:10:00.000Z | staging         | one
+1.0           | 2024-05-10T00:20:00.000Z | staging         | one
+1.0           | 2024-05-10T00:10:00.000Z | staging         | three
+1.0           | 2024-05-10T00:20:00.000Z | staging         | three
+1.0           | 2024-05-10T00:10:00.000Z | staging         | two
+1.0           | 2024-05-10T00:20:00.000Z | staging         | two
+;
+
+// group_left (__name__) copies the name of the one side's series, each branch's own where the one side is an or of
+// different metrics. Expected from Prometheus, as above.
+group_left_metric_name_from_or_of_metrics
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster!="prod"} > on (cluster, pod) group_left (__name__) (network.eth0.rx{cluster="qa"} or network.cost{cluster="staging"}))
+| KEEP result, step, cluster, pod, __name__
+| SORT cluster, pod, step;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword | __name__:keyword
+1200.0        | 2024-05-10T00:20:00.000Z | qa              | three       | network.eth0.rx
+908.0         | 2024-05-10T00:10:00.000Z | qa              | two         | network.eth0.rx
+1709.0        | 2024-05-10T00:20:00.000Z | qa              | two         | network.eth0.rx
+346.0         | 2024-05-10T00:10:00.000Z | staging         | one         | network.cost
+536.0         | 2024-05-10T00:20:00.000Z | staging         | one         | network.cost
+448.0         | 2024-05-10T00:10:00.000Z | staging         | three       | network.cost
+1141.0        | 2024-05-10T00:20:00.000Z | staging         | three       | network.cost
+472.0         | 2024-05-10T00:10:00.000Z | staging         | two         | network.cost
+839.0         | 2024-05-10T00:20:00.000Z | staging         | two         | network.cost
+;
+
+// abs drops the names the branches carry: by (__name__) groups every series into one, and on (__name__) matches nothing.
+// Expected from Prometheus, as above.
+sum_by_metric_name_over_function_of_or
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (__name__) (abs(network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"})))
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+3269.0        | 2024-05-10T00:10:00.000Z
+6570.0        | 2024-05-10T00:20:00.000Z
+;
+
+match_on_metric_name_over_function_of_or_of_metrics
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(abs(network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"}) / on (__name__, cluster, pod) network.eth0.rx{cluster!="prod"})
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+;
+
+// A match on __name__ between two ors of different metrics: each branch on both sides gives its series its metric's name,
+// so tx matches tx and rx matches rx in each cluster. Expected from Prometheus, without cluster="prod": its two-valued
+// region is one series here and two there, which Prometheus fails as a many-to-many match.
+match_on_metric_name_between_ors_of_metrics
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{pod="one",cluster!="prod"} or network.eth0.rx{pod="two",cluster!="prod"}) >= on (__name__, cluster) (network.eth0.tx{pod="one",cluster!="prod"} or network.eth0.rx{pod="two",cluster!="prod"}))
+| KEEP result, step, cluster
+| SORT cluster, step, result;
+
+result:double | step:datetime            | cluster:keyword
+506.0         | 2024-05-10T00:10:00.000Z | qa
+620.0         | 2024-05-10T00:10:00.000Z | qa
+1068.0        | 2024-05-10T00:20:00.000Z | qa
+1248.0        | 2024-05-10T00:20:00.000Z | qa
+346.0         | 2024-05-10T00:10:00.000Z | staging
+603.0         | 2024-05-10T00:10:00.000Z | staging
+536.0         | 2024-05-10T00:20:00.000Z | staging
+886.0         | 2024-05-10T00:20:00.000Z | staging
+;
+
+// without drops the metric name from its grouping, as every aggregation does unless by lists it: the series of tx and rx
+// of qa fall into one group, whatever names the branches of the or give them. Expected from Prometheus, as above.
+sum_without_over_or_of_metrics
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum without (pod) (network.eth0.tx{cluster="qa",pod="one"} or network.eth0.rx{cluster="qa",pod="two"}))
+| KEEP result, step, _timeseries
+| SORT step;
+
+result:double | step:datetime            | _timeseries:keyword
+1126.0        | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa""}"
+2316.0        | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa""}"
+;
+
+count_without_over_or_of_metrics
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(count without (pod) (network.eth0.tx{cluster="qa",pod="one"} or network.eth0.rx{cluster="qa",pod="two"}))
+| KEEP result, step, _timeseries
+| SORT step;
+
+result:double | step:datetime            | _timeseries:keyword
+2.0           | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa""}"
+2.0           | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa""}"
+;
+
+// without () keeps every label but the metric name. Expected from Prometheus, as above.
+sum_without_nothing_over_or_of_metrics
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum without () (network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"}))
+| KEEP result, step, _timeseries
+| SORT _timeseries, step;
+
+result:double | step:datetime            | _timeseries:keyword
+506.0         | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa"",""pod"":""one""}"
+1248.0        | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa"",""pod"":""one""}"
+500.0         | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa"",""pod"":""three""}"
+1200.0        | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa"",""pod"":""three""}"
+908.0         | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa"",""pod"":""two""}"
+1709.0        | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa"",""pod"":""two""}"
+364.0         | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+601.0         | 2024-05-10T00:20:00.000Z | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+388.0         | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+926.0         | 2024-05-10T00:20:00.000Z | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+603.0         | 2024-05-10T00:10:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+886.0         | 2024-05-10T00:20:00.000Z | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+// absent of a constant has no series: as the first branch of an or chain it leaves the union, which lines up the
+// branches it holds. Expected from Prometheus, as above.
+or_absent_of_constant_first
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(absent(vector(1)) or network.eth0.tx{cluster="qa"})
+| KEEP result, step, _timeseries
+| SORT step, result;
+
+result:double | step:datetime            | _timeseries:keyword
+500.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}"
+506.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}"
+908.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}"
+1200.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}"
+1248.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}"
+1709.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}"
+;
+
+// The same as the first of three branches. Expected from Prometheus, as above.
+or_absent_of_constant_first_of_three
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(absent(vector(1)) or network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"})
+| KEEP result, step, _timeseries
+| SORT step, result;
+
+result:double | step:datetime            | _timeseries:keyword
+364.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+388.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+500.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}"
+506.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}"
+603.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+908.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}"
+601.0         | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+886.0         | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+926.0         | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+1200.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}"
+1248.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}"
+1709.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}"
+;
+
+// The same between two branches. Expected from Prometheus, as above.
+or_absent_of_constant_in_the_middle
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster="qa"} or absent(vector(1)) or network.eth0.rx{cluster="staging"})
+| KEEP result, step, _timeseries
+| SORT step, result;
+
+result:double | step:datetime            | _timeseries:keyword
+364.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+388.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+500.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}"
+506.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}"
+603.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+908.0         | 2024-05-10T00:10:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}"
+601.0         | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+886.0         | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+926.0         | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.rx"",""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+1200.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""three""}"
+1248.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""one""}"
+1709.0        | 2024-05-10T00:20:00.000Z | "{""__name__"":""network.eth0.tx"",""cluster"":""qa"",""pod"":""two""}"
+;
+
+// An or below the top level matches its right operand against the absent: the sum has its label set, so it adds nothing.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_absent_of_unmapped_metric_under_comparison
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_absent
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((absent(no_such_metric) or sum(network.eth0.tx{cluster="qa"})) == 1)
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:00:00.000Z
+1.0           | 2024-05-10T00:10:00.000Z
+1.0           | 2024-05-10T00:20:00.000Z
+;
+
+// An or below the top level exposes its step as a join does, so a scalar on its left and the aggregate over that read it.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_with_scalar_on_the_left_under_aggregate
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum(2 * (network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"})))
+| KEEP result, step
+| SORT step;
+
+result:double | step:datetime
+6538.0        | 2024-05-10T00:10:00.000Z
+13140.0       | 2024-05-10T00:20:00.000Z
+;
+
+// time() reads the step of the table it stands beside: here an or.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_beside_time
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"}) * (time() > bool 0))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+506.0         | "{""cluster"":""qa"",""pod"":""one""}"
+500.0         | "{""cluster"":""qa"",""pod"":""three""}"
+908.0         | "{""cluster"":""qa"",""pod"":""two""}"
+364.0         | "{""cluster"":""staging"",""pod"":""one"",""region"":""us""}"
+388.0         | "{""cluster"":""staging"",""pod"":""three"",""region"":""us""}"
+603.0         | "{""cluster"":""staging"",""pod"":""two"",""region"":""us""}"
+;
+
+// A reduction over a scalar times an or ranks within the step of the or.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_with_scalar_on_the_left_under_topk
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_topk
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(topk(1, 2 * (network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"})))
+| KEEP result, step, _timeseries
+| SORT step;
+
+result:double | step:datetime            | _timeseries:keyword
+1816.0        | 2024-05-10T00:10:00.000Z | "{""cluster"":""qa"",""pod"":""two""}"
+3418.0        | 2024-05-10T00:20:00.000Z | "{""cluster"":""qa"",""pod"":""two""}"
+;
+
+// A scalar times an or as the left operand of a match.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_with_scalar_on_the_left_beside_match
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((2 * (network.eth0.tx{cluster="qa"} or network.eth0.rx{cluster="staging"})) and on (cluster) network.eth0.tx{cluster="qa", pod="one"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+1012.0        | "{""cluster"":""qa"",""pod"":""one""}"
+1000.0        | "{""cluster"":""qa"",""pod"":""three""}"
+1816.0        | "{""cluster"":""qa"",""pod"":""two""}"
+;
+
+// The aggregate carries cluster and pod as columns and has pods one and three at 00:20 only; the arithmetic carries them in
+// its label container and feeds those series at 00:10. The union reads both labels out of one container, so each series has
+// the same columns at both steps and is one series: TS_COLLAPSE, which the Prometheus API runs, returns one row for it.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_series_fed_by_both_branches
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_comparisons_anywhere
+required_capability: ts_collapse
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster, pod) (network.eth0.tx{cluster="qa"} > 600) or network.eth0.rx{cluster="qa"} * 0)
+| TS_COLLAPSE
+| KEEP result, step, cluster, pod
+| SORT pod;
+
+result:double   | step:datetime                                        | cluster:keyword | pod:keyword
+[0.0, 1248.0]   | [2024-05-10T00:10:00.000Z, 2024-05-10T00:20:00.000Z] | qa              | one
+[0.0, 1200.0]   | [2024-05-10T00:10:00.000Z, 2024-05-10T00:20:00.000Z] | qa              | three
+[908.0, 1709.0] | [2024-05-10T00:10:00.000Z, 2024-05-10T00:20:00.000Z] | qa              | two
+;
+
+// The same rows before the collapse: cluster and pod are columns of every row, whichever branch it comes from.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_series_fed_by_both_branches_rows
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_comparisons_anywhere
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster, pod) (network.eth0.tx{cluster="qa"} > 600) or network.eth0.rx{cluster="qa"} * 0)
+| KEEP result, step, cluster, pod
+| SORT pod, step;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+0.0           | 2024-05-10T00:10:00.000Z | qa              | one
+1248.0        | 2024-05-10T00:20:00.000Z | qa              | one
+0.0           | 2024-05-10T00:10:00.000Z | qa              | three
+1200.0        | 2024-05-10T00:20:00.000Z | qa              | three
+908.0         | 2024-05-10T00:10:00.000Z | qa              | two
+1709.0        | 2024-05-10T00:20:00.000Z | qa              | two
+;
+
+// The sum without every label is a series without labels in a label container, which has a sample at 00:20 only;
+// vector(7) has no labels and no container and feeds the other steps. One series, as one collapsed row shows.
+// Expected from Prometheus, without cluster="prod": its two-valued region is one series here and two there.
+or_vector_beside_series_without_labels
+required_capability: promql_command_v0
+required_capability: promql_set_operator_matching
+required_capability: promql_binary_independent_join
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_comparisons_anywhere
+required_capability: ts_collapse
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(abs(sum without (cluster, pod, region) (network.eth0.tx{cluster="qa"} > 1300)) or vector(7))
+| TS_COLLAPSE
+| KEEP result, step;
+
+result:double      | step:datetime
+[7.0, 7.0, 1709.0] | [2024-05-10T00:00:00.000Z, 2024-05-10T00:10:00.000Z, 2024-05-10T00:20:00.000Z]
+;
+
+// The label of an absent is a constant of its branch, under the id the command gives that label in its output. The commands
+// after an or below the top level or with matching read the label of every operand, not that constant.
+matched_or_constant_label_filtered
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_absent
+required_capability: promql_set_operator_matching
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(absent(no_such_metric{cluster="x"}) or on(cluster) max by (cluster) (last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z" AND cluster == "prod"
+| KEEP result, cluster;
+
+result:double | cluster:keyword
+409.0         | prod
+;
+
+matched_or_constant_label_evaluated
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_absent
+required_capability: promql_set_operator_matching
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(absent(no_such_metric{cluster="x"}) or on(cluster) max by (cluster) (last_over_time(network.eth0.tx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL tag = CONCAT(cluster, "!")
+| KEEP result, tag
+| SORT tag;
+
+result:double | tag:keyword
+409.0         | prod!
+908.0         | qa!
+472.0         | staging!
+1.0           | x!
+;
+
+nested_or_constant_label_filtered
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_absent
+required_capability: promql_set_operator_matching
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((absent(no_such_metric{cluster="x"}) or max by (cluster) (last_over_time(network.eth0.tx[5m]))) * 2)
+| WHERE step == "2024-05-10T00:10:00.000Z" AND cluster != "x"
+| KEEP result, cluster
+| SORT cluster;
+
+result:double | cluster:keyword
+818.0         | prod
+1816.0        | qa
+944.0         | staging
+;
+
+// The label comes from the second operand alone, so the first operand's rows have none.
+matched_or_constant_label_of_second_operand
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_absent
+required_capability: promql_set_operator_matching
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(vector(1) or on(cluster) absent(no_such_metric{cluster="x"}))
+| WHERE step == "2024-05-10T00:10:00.000Z" AND cluster IS NULL
+| KEEP result, cluster;
+
+result:double | cluster:keyword
+1.0           | null
+;
+
+aggregate_over_or_constant_label_filtered
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_tstep_bucket_rounding
+required_capability: promql_absent
+required_capability: promql_set_operator_matching
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum by (cluster) (absent(no_such_metric{cluster="x"}) or max by (cluster) (last_over_time(network.eth0.tx[5m]))))
+| WHERE step == "2024-05-10T00:10:00.000Z" AND cluster == "qa"
+| KEEP result, cluster;
+
+result:double | cluster:keyword
+908.0         | qa
 ;

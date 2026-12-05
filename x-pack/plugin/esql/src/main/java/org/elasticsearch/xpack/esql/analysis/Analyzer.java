@@ -2486,7 +2486,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         : resolveUsingColumns(config.rightFields(), join.right().output(), "right");
                 }
                 config = new JoinConfig(type, leftKeys, rightKeys, joinOnConditions);
-                boolean hasRemoteIndices = join.left().anyMatch(node -> node instanceof EsRelation relation && hasRemoteIndices(relation));
+                // The subquery of an IndependentSubqueryJoin on the left runs on its own, so a remote index it reads doesn't make this
+                // join remote.
+                boolean hasRemoteIndices = IndependentSubqueryJoin.anyMatchInMainScope(
+                    join.left(),
+                    node -> node instanceof EsRelation relation && hasRemoteIndices(relation)
+                );
                 var newLookupJoinMode = newLookupJoinMode(join.executesOn(), hasRemoteIndices);
                 return new LookupJoin(join.source(), join.left(), join.right(), config, newLookupJoinMode);
             } else {

@@ -883,7 +883,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         IntermediateResult left = context.withRequired(open()).translateIntermediate(left(), new NameId(), new NameId());
         Attribute leftLabels = null;
         LogicalPlan leftPlan = left.plan();
-        Alias labels = new Alias(source, RESULT_LABELS, context.labels(left));
+        Alias labels = new Alias(source, RESULT_LABELS, context.withMetricName(context.labels(left), left()));
         leftPlan = new Eval(source, leftPlan, List.of(labels));
         leftLabels = labels.toAttribute();
         VectorBinaryOperator unmatched = new VectorBinarySet(source(), right(), left(), match(), VectorBinarySet.SetOp.SUBTRACT);
@@ -900,7 +900,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                 List.of(
                     new Alias(source, UNION_VALUE, new ToDouble(source, branch.value())),
                     new Alias(source, UNION_STEP, branch.step()),
-                    new Alias(source, RESULT_LABELS, branch.labels())
+                    // The right branch keeps the series of the right operand, which carry its metric name, as the left ones do.
+                    new Alias(source, RESULT_LABELS, branch == right ? context.withMetricName(branch.labels(), right()) : branch.labels())
                 )
             );
             branches.add(

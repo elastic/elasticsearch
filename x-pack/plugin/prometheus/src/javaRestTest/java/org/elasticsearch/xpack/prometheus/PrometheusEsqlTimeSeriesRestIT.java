@@ -145,6 +145,31 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
     }
 
     /**
+     * {@code absent} of a constant has no series: as the first operand of an {@code or} it adds none, and the response holds
+     * the other operand's series with their labels, as Prometheus answers. Its translation lines up under the command's own
+     * value and step, which a union it led took for its columns, so the step conversion of the response lost its column.
+     */
+    public void testOrLedByAbsentOfAConstant() throws Exception {
+        assumeTrue("requires PromQL matching on label containers", matchesOnLabelContainers());
+        long timestamp = System.currentTimeMillis();
+        for (String instance : List.of("a:9100", "b:9100")) {
+            sendRemoteWrite("absent_or_first_load", Map.of("instance", instance, "job", "node"), 1.5, timestamp);
+        }
+        for (String query : List.of("absent(vector(1)) or absent_or_first_load", "absent_or_first_load or absent(vector(1))")) {
+            ObjectPath response = rangeQuery(query, timestamp);
+            List<Map<String, Object>> result = response.evaluate("data.result");
+            assertThat(
+                query,
+                result.stream().map(seriesResult -> seriesResult.get("metric")).toList(),
+                containsInAnyOrder(
+                    Map.of("__name__", "absent_or_first_load", "instance", "a:9100", "job", "node"),
+                    Map.of("__name__", "absent_or_first_load", "instance", "b:9100", "job", "node")
+                )
+            );
+        }
+    }
+
+    /**
      * Without the label container functions, as in a release build, an unmatched binary operator between bare selectors of
      * different metrics must fail rather than return no rows. Remote write maps {@code labels.__name__} dynamically, so only
      * the real template shows the verifier detects it as a dimension. The aggregated workaround is covered by

@@ -1676,33 +1676,37 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         String a = "{\"cluster\":\"prod\",\"host\":\"a\",\"region\":\"east\"}";
         String b = "{\"cluster\":\"prod\",\"host\":\"b\",\"region\":\"east\"}";
         String c = "{\"cluster\":\"prod\",\"host\":\"c\",\"region\":\"west\"}";
+        // Each branch of an or gives its series the name of its metric, which the source here stores in none.
+        String namedA = "{\"__name__\":\"tx\",\"cluster\":\"prod\",\"host\":\"a\",\"region\":\"east\"}";
+        String namedB = "{\"__name__\":\"tx\",\"cluster\":\"prod\",\"host\":\"b\",\"region\":\"east\"}";
+        String namedC = "{\"__name__\":\"tx\",\"cluster\":\"prod\",\"host\":\"c\",\"region\":\"west\"}";
 
         assertRowsAnyOrder(
             promqlQuery(index, "tx{region=\"east\"} or on(region) tx{region=\"west\"}") + " | KEEP result, _timeseries | SORT result",
-            List.of(List.of(1.0, a), List.of(3.0, b), List.of(5.0, c))
+            List.of(List.of(1.0, namedA), List.of(3.0, namedB), List.of(5.0, namedC))
         );
         // a and b share region east: both stay, and the right operand adds only c.
         assertRowsAnyOrder(
             promqlQuery(index, "tx{region=\"east\"} or on(region) tx") + " | KEEP result, _timeseries | SORT result",
-            List.of(List.of(1.0, a), List.of(3.0, b), List.of(5.0, c))
+            List.of(List.of(1.0, namedA), List.of(3.0, namedB), List.of(5.0, namedC))
         );
         // b shares cluster and region with a, so only c is added.
         assertRowsAnyOrder(
             promqlQuery(index, "tx{host=\"a\"} or ignoring(host) tx{host=~\"b|c\"}") + " | KEEP result, _timeseries | SORT result",
-            List.of(List.of(1.0, a), List.of(5.0, c))
+            List.of(List.of(1.0, namedA), List.of(5.0, namedC))
         );
         assertRowsAnyOrder(
             promqlQuery(index, "tx{host=\"a\"} or ignoring(host, region) tx") + " | KEEP result, _timeseries",
-            List.of(List.of(1.0, a))
+            List.of(List.of(1.0, namedA))
         );
         // on () adds the right operand only at steps where the left one has no series.
         assertRowsAnyOrder(
             promqlQuery(index, "tx{host=\"nope\"} or on() tx{host=\"c\"}") + " | KEEP result, _timeseries",
-            List.of(List.of(5.0, c))
+            List.of(List.of(5.0, namedC))
         );
         assertRowsAnyOrder(
             promqlQuery(index, "tx{host=\"a\"} or on() tx{host=\"c\"}") + " | KEEP result, _timeseries",
-            List.of(List.of(1.0, a))
+            List.of(List.of(1.0, namedA))
         );
         // vector(7) has no region: its signature never matches a series that has one. Its constant holds on its own rows only.
         assertRowsAnyOrder(
@@ -1711,7 +1715,7 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         );
         assertRowsAnyOrder(
             promqlQuery(index, "vector(7) or on(region) tx{host=\"c\"}") + " | KEEP result, _timeseries | SORT result",
-            List.of(List.of(5.0, c), List.of(7.0, "{}"))
+            List.of(List.of(5.0, namedC), List.of(7.0, "{}"))
         );
     }
 
@@ -1812,16 +1816,27 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
             promqlQuery(both, "tx > on(host) group_left(__name__) rx") + " | KEEP result, host, __name__",
             List.of(List.of(3.0, "a", "rx"), List.of(3.0, "b", "rx"))
         );
-        // So does a set operator, also over the series that store no name, and a match on the name over an or of different
-        // metrics stays rejected: one name per operand cannot stand for the names of its branches.
+        // So does a set operator, also over the series that store no name, and each branch of an or of different metrics gives
+        // its series the name of its metric, which a match on it compares and a group_left (__name__) copies.
         assertRowsAnyOrder(
             promqlQuery(both, "tx or on(__name__, host) rx") + " | KEEP result",
             List.of(List.of(3.0), List.of(3.0), List.of(2.0), List.of(2.0))
         );
         assertRowsAnyOrder(promqlQuery(both, "tx and on(__name__, host) rx") + " | KEEP result", List.of());
         assertRowsAnyOrder(promqlQuery(both, "tx unless on(__name__, host) rx") + " | KEEP result", List.of(List.of(3.0), List.of(3.0)));
-        var rejected = expectThrows(Exception.class, () -> run(promqlQuery(both, "(tx or rx) / on(__name__, host) tx")));
-        assertThat(rejected.getMessage(), containsString("matching on __name__ over an or of different metrics is not supported"));
+        assertRowsAnyOrder(
+            promqlQuery(both, "(tx or on(__name__, host) rx) / on(__name__, host) rx") + " | KEEP result",
+            List.of(List.of(1.0), List.of(1.0))
+        );
+        assertRowsAnyOrder(
+            promqlQuery(both, "tx >= on(host) group_left(__name__) (rx{host=\"a\"} or tx{host=\"b\"})") + " | KEEP result, host, __name__",
+            List.of(List.of(3.0, "a", "rx"), List.of(3.0, "b", "tx"))
+        );
+        // A by (__name__) groups by the name the series store, and by the name a branch writes where they store none.
+        assertRowsAnyOrder(
+            promqlQuery(both, "sum by (__name__) (tx or on(__name__, host) rx)") + " | KEEP result, __name__",
+            List.of(List.of(6.0, "tx"), List.of(4.0, "rx"))
+        );
     }
 
     /**

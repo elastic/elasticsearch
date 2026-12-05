@@ -661,18 +661,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     if (binaryOperator instanceof VectorBinarySet setOp) {
                         verifySetOperator(failures, setOp, topLevelUnions.contains(setOp), containerFunctions);
                     }
-                    if (containerFunctions
-                        && binaryOperator.match().filter() == VectorMatch.Filter.ON
-                        && binaryOperator.match().filterLabels().contains(LabelMatcher.NAME)
-                        && (holdsUnionOfMetrics(binaryOperator.left()) || holdsUnionOfMetrics(binaryOperator.right()))) {
-                        failures.add(
-                            fail(
-                                lp,
-                                "matching on __name__ over an or of different metrics is not supported at this time [{}]",
-                                lp.sourceText()
-                            )
-                        );
-                    }
                     boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
                     if (labelMatched == false
                         && containerFunctions == false
@@ -845,6 +833,45 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         for (Attribute grouping : agg.groupings()) {
             checkBuiltInColumnCollision(agg, PromqlLabels.labelName(grouping), failures);
         }
+        if (containerFunctions
+            && storesMetricName() == false
+            && agg.grouping() == AcrossSeriesAggregate.Grouping.BY
+            && agg.groupings().stream().anyMatch(grouping -> LabelMatcher.NAME.equals(PromqlLabels.labelName(grouping)))
+            && holdsUnionOfMetrics(agg.child())) {
+            // The branches give their series the names of their metrics, but where no index maps __name__ the grouping is
+            // nullified before translation: the groups would split under one label set, {}, which no Prometheus vector holds.
+            failures.add(
+                fail(
+                    agg,
+                    "grouping by __name__ over an or of different metrics is not supported where no index maps __name__ "
+                        + "at this time [{}]",
+                    agg.sourceText()
+                )
+            );
+        }
+    }
+
+    /**
+     * Whether the series of {@code operand} carry the names of an {@code or} of operands with different metric names, where
+     * they carry none that {@link PromqlLabels#metricName} can tell. Each such {@code or} stands in as one of its named
+     * operands: where that name reaches {@code operand}, the branches' names do too; a node that drops the name, as an
+     * aggregate or {@code abs} does, keeps them from it.
+     */
+    private static boolean holdsUnionOfMetrics(LogicalPlan operand) {
+        return PromqlLabels.metricName(operand) == null
+            && PromqlLabels.metricName(operand.transformUp(VectorBinarySet.class, PromqlCommand::namedOperand)) != null;
+    }
+
+    /** An {@code or} of operands with different metric names as one of its operands with a name, any other set operator as is. */
+    private static LogicalPlan namedOperand(VectorBinarySet set) {
+        if (set.op() != VectorBinarySet.SetOp.UNION) {
+            return set;
+        }
+        String left = PromqlLabels.metricName(set.left());
+        if (Objects.equals(left, PromqlLabels.metricName(set.right()))) {
+            return set;
+        }
+        return left != null ? set.left() : set.right();
     }
 
     /**
@@ -1002,31 +1029,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      */
     private static boolean returnsScalar(LogicalPlan operand, boolean containerFunctions) {
         return containerFunctions ? PromqlPlan.getType(operand) == PromqlDataType.SCALAR : PromqlPlan.returnsScalar(operand);
-    }
-
-    /**
-     * Whether the series of {@code operand} carry the names of an {@code or} of operands with different metric names, where
-     * they carry none that {@link PromqlLabels#metricName} can tell. Where a series stores no name, as where the metric is a
-     * field, also beside remote-write indices in one pattern, a match on {@code __name__} reads the name an operand's series
-     * carry from that one name, while the series of such an {@code or} carry one per branch.
-     * Each such {@code or} stands in as one of its named operands: where that name reaches {@code operand}, the branches' names
-     * do too; a node that drops the name, as an aggregate or {@code abs} does, keeps them from it.
-     */
-    private static boolean holdsUnionOfMetrics(LogicalPlan operand) {
-        return PromqlLabels.metricName(operand) == null
-            && PromqlLabels.metricName(operand.transformUp(VectorBinarySet.class, PromqlCommand::namedOperand)) != null;
-    }
-
-    /** An {@code or} of operands with different metric names as one of its operands with a name, any other set operator as is. */
-    private static LogicalPlan namedOperand(VectorBinarySet set) {
-        if (set.op() != VectorBinarySet.SetOp.UNION) {
-            return set;
-        }
-        String left = PromqlLabels.metricName(set.left());
-        if (Objects.equals(left, PromqlLabels.metricName(set.right()))) {
-            return set;
-        }
-        return left != null ? set.left() : set.right();
     }
 
     /**
@@ -1201,14 +1203,13 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     /**
      * Whether the {@code or} chain at the top of the query flattens into one union that keeps one series per label set. With
-     * the label container functions the union matches without the metric name where results drop it, so a chain with an operand
-     * outputting {@code __name__}, as {@code by (__name__)} or {@code count_values("__name__", ...)} does, is not flattened:
-     * such an operand may hold several series of one label set, all of which Prometheus keeps. Each {@code or} of the chain
-     * then matches on its own, like one below the top level.
+     * the label container functions the union matches without the metric name, as Prometheus' or does, so a chain with an
+     * operand outputting {@code __name__}, as {@code by (__name__)} or {@code count_values("__name__", ...)} does, is not
+     * flattened: such an operand may hold several series of one label set, all of which Prometheus keeps. Each {@code or} of
+     * the chain then matches on its own, like one below the top level.
      */
     public boolean flattensUnion(boolean containerFunctions) {
         return containerFunctions == false
-            || storesMetricName() == false
             || promqlPlan().output().stream().noneMatch(label -> LabelMatcher.NAME.equals(PromqlLabels.labelName(label)));
     }
 

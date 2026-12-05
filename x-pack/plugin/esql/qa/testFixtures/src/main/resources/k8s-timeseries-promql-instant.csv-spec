@@ -1146,3 +1146,22 @@ result:double | step:datetime            | cluster:keyword
 1709.0        | 2024-05-10T00:20:00.000Z | qa
 1141.0        | 2024-05-10T00:20:00.000Z | staging
 ;
+
+// A match on __name__ between two ors of different metrics, as an instant: each branch on both sides gives its series its
+// metric's name. Expected from Prometheus, without cluster="prod", as in the range test.
+instant_match_on_metric_name_between_ors_of_metrics
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_set_operator_matching
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=((network.eth0.tx{pod="one",cluster!="prod"} or network.eth0.rx{pod="two",cluster!="prod"}) >= on (__name__, cluster) (network.eth0.tx{pod="one",cluster!="prod"} or network.eth0.rx{pod="two",cluster!="prod"}))
+| KEEP result, cluster
+| SORT cluster, result;
+
+result:double | cluster:keyword
+506.0         | qa
+620.0         | qa
+346.0         | staging
+603.0         | staging
+;

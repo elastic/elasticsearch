@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
@@ -28,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
@@ -139,10 +141,11 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
 
     /**
      * A set operator that matches on {@code __name__}, or stands under a match on it, compares the name each operand's series
-     * carry, as level 5 writes it where the source stores none. A match on {@code __name__} over an {@code or} of different
-     * metrics stays rejected, also where the source stores names, which another index of a pattern may not: its series carry
-     * one name per branch, and one name per operand cannot stand for them. An aggregate or a function that drops the name
-     * above the {@code or} leaves its series without one, which matches.
+     * carry, as level 5 writes it where the source stores none. The series of an {@code or} of different metrics carry one
+     * per branch, which each branch writes into its labels where a node above reads the name, as a match on it, a
+     * {@code group_left (__name__)} copying it or a {@code by (__name__)} does: once per series and step, above the branch's
+     * aggregate, never for each document below it. A {@code by (__name__)} where no index maps the name stays rejected: the
+     * grouping is nullified before translation.
      */
     public void testSetOperatorsAndMatchingOnMetricName() {
         assumeTrue("and, unless and a nested or require the label container functions", containerFunctions());
@@ -162,30 +165,48 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
                 + "/ on (__name__, cluster) sum by (cluster) (network.cost)",
             "(network.eth0.tx or network.eth0.tx{cluster=\"qa\"}) / on (__name__, cluster, pod, region) network.eth0.tx",
             "sum by (cluster) (network.eth0.tx or network.eth0.rx) and on (__name__, cluster) sum by (cluster) (network.eth0.tx)",
-            "abs(network.eth0.tx or network.eth0.rx) / on (__name__, cluster, pod, region) network.eth0.tx"
-        )) {
-            assertNotNull(query, planPromql("PROMQL index=k8s step=5m result=(" + query + ")"));
-        }
-        for (String query : List.of(
+            "abs(network.eth0.tx or network.eth0.rx) / on (__name__, cluster, pod, region) network.eth0.tx",
             "(network.eth0.tx or network.eth0.rx) / on (__name__, cluster, pod, region) sum by (cluster, pod, region) (network.cost)",
             "(sum by (__name__, cluster) (network.eth0.tx) or sum by (cluster) (network.eth0.rx)) / on (__name__, cluster) "
                 + "sum by (cluster) (network.cost)",
             "network.eth0.tx and on (__name__, cluster, pod, region) (network.eth0.tx or network.eth0.rx)",
-            "sum by (__name__, cluster) (network.eth0.tx or network.eth0.rx) / on (__name__, cluster) sum by (cluster) (network.cost)",
-            "((network.eth0.tx or network.eth0.rx) and network.cost) / on (__name__, cluster, pod, region) network.eth0.tx"
+            "((network.eth0.tx or network.eth0.rx) and network.cost) / on (__name__, cluster, pod, region) network.eth0.tx",
+            "network.eth0.tx > on (cluster, pod, region) group_left (__name__) (network.eth0.rx or network.cost)"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query + ")");
+            plan.forEachDown(
+                TimeSeriesAggregate.class,
+                aggregate -> assertFalse(
+                    query,
+                    aggregate.child()
+                        .anyMatch(
+                            p -> p instanceof Eval eval
+                                && eval.fields().stream().anyMatch(f -> f.anyMatch(TimeSeriesMetadataSet.class::isInstance))
+                        )
+                )
+            );
+        }
+        assertNotNull(
+            planPrometheusLayout(
+                "(node_memory_MemTotal_bytes or node_memory_MemAvailable_bytes) / on (__name__, job, instance) node_memory_MemTotal_bytes"
+            )
+        );
+        // Where an index maps __name__ a by (__name__) groups by it; where none does the grouping is nullified, and the groups
+        // of the branches' metrics would split under one label set.
+        assertNotNull(planPrometheusLayout("sum by (__name__, job) (node_memory_MemTotal_bytes or node_memory_MemAvailable_bytes)"));
+        assertNotNull(planPromql("PROMQL index=k8s step=5m result=(sum by (__name__) (abs(network.eth0.tx or network.eth0.rx)))"));
+        for (String query : List.of(
+            "sum by (__name__) (network.eth0.tx or network.eth0.rx)",
+            "count by (__name__, cluster) (network.eth0.tx or network.eth0.rx)",
+            "sum by (__name__, cluster) (network.eth0.tx or network.eth0.rx) / on (__name__, cluster) sum by (cluster) (network.cost)"
         )) {
             VerificationException e = assertThrows(
                 query,
                 VerificationException.class,
                 () -> planPromql("PROMQL index=k8s step=5m result=(" + query + ")")
             );
-            assertThat(query, e.getMessage(), containsString("matching on __name__ over an or of different metrics is not supported"));
+            assertThat(query, e.getMessage(), containsString("grouping by __name__ over an or of different metrics is not supported"));
         }
-        // An index storing the name may share a pattern with one where the metric is a field, whose series store none.
-        String stored = "(node_memory_MemTotal_bytes or node_memory_MemAvailable_bytes) / on (__name__, job, instance) "
-            + "node_memory_MemTotal_bytes";
-        VerificationException e = assertThrows(stored, VerificationException.class, () -> planPrometheusLayout(stored));
-        assertThat(stored, e.getMessage(), containsString("matching on __name__ over an or of different metrics is not supported"));
     }
 
     /**

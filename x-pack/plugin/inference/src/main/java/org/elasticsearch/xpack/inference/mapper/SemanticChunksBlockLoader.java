@@ -7,7 +7,10 @@
 
 package org.elasticsearch.xpack.inference.mapper;
 
+import org.apache.lucene.index.FieldInfos;
+import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.IndexReader;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.ReaderUtil;
 import org.apache.lucene.index.SortedSetDocValues;
@@ -18,13 +21,20 @@ import org.apache.lucene.util.IOFunction;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.BlockLoader;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MappedFieldType.BlockLoaderContext;
+import org.elasticsearch.index.mapper.SourceFieldMetrics;
+import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
 import org.elasticsearch.inference.InferenceResults;
 import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.lookup.Source;
+import org.elasticsearch.search.lookup.SourceFilter;
+import org.elasticsearch.xpack.core.inference.chunking.ChunkerUtils;
+import org.elasticsearch.xpack.core.security.authz.accesscontrol.FieldSubsetReader;
 import org.elasticsearch.xpack.inference.common.chunks.ChunkScoringQueries;
 import org.elasticsearch.xpack.inference.common.chunks.SemanticTextChunkUtils;
 import org.elasticsearch.xpack.inference.common.chunks.SemanticTextChunkUtils.OffsetAndScore;
@@ -34,13 +44,19 @@ import org.elasticsearch.xpack.inference.queries.SemanticMatchResults;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
  * Loads the best-scoring chunks of a {@code semantic_text} field for chunk ranking. Chunks are scored and picked with
  * the helpers the DSL {@code semantic} highlighter uses, so a row holds the same chunks, in the same order, as a highlighted hit.
- * Only chunks of the field's own values are loaded; chunks of text copied in through {@code copy_to} are skipped.
+ * Each chunk's text is read from the field its offset names, which is how chunks of text copied in through {@code copy_to} are found.
+ * <p>
+ * Field-level security filters the chunk fields in the segment and authorizes source paths separately. A row is {@code null} when
+ * the chunks themselves are hidden; chunks of a hidden source are skipped so the next visible chunks can fill their place.
  */
 class SemanticChunksBlockLoader implements BlockLoader {
     private final SemanticTextFieldType fieldType;
@@ -50,6 +66,10 @@ class SemanticChunksBlockLoader implements BlockLoader {
     private ScoringQuery builtScoringQuery;
     /** The path in {@code _source} of the values assigned directly to the field, which is what its chunks' offsets refer to. */
     private final String ownSourcePath;
+    /** The fields without which no chunk can be read: the vectors, offsets and, when used, the binary original-value store. */
+    private final Set<String> chunkFields;
+    /** Sources in the current mapping; indexed offsets may still name a source whose {@code copy_to} was removed. */
+    private final Set<String> sourceFields;
 
     SemanticChunksBlockLoader(SemanticTextFieldType fieldType, SemanticChunks config, BlockLoaderContext blContext) {
         this.fieldType = fieldType;
@@ -58,6 +78,13 @@ class SemanticChunksBlockLoader implements BlockLoader {
         // Ingest keys a multi-field's chunks by its parent's path, which is also where its direct value fetcher reads
         String parentField = blContext.parentField(fieldType.name());
         this.ownSourcePath = parentField != null ? parentField : fieldType.name();
+        this.chunkFields = new HashSet<>(
+            Set.of(SemanticTextField.getEmbeddingsFieldName(fieldType.name()), SemanticTextField.getOffsetsFieldName(fieldType.name()))
+        );
+        if (readsOwnValuesFromDocValues()) {
+            chunkFields.add(SemanticTextField.getOriginalValuesFieldName(fieldType.name()));
+        }
+        this.sourceFields = blContext.sourcePaths(fieldType.name());
     }
 
     @Override
@@ -80,6 +107,10 @@ class SemanticChunksBlockLoader implements BlockLoader {
             config.clusterAlias(),
             fieldType.getSearchInferenceId()
         );
+        Set<String> hidden = hiddenFields(leaf.reader());
+        if (hidden.stream().anyMatch(chunkFields::contains)) {
+            return new HiddenChunksReader();
+        }
         // Sparse token pruning reads term statistics across the whole shard, so it needs the top-level reader
         Query scoringQuery = scoringQuery(results, ReaderUtil.getTopLevelContext(leaf).reader());
         if (scoringQuery == null) {
@@ -93,7 +124,44 @@ class SemanticChunksBlockLoader implements BlockLoader {
         if (parentBitSet == null) {
             return ConstantNull.ROW_READER;
         }
-        return new ChunkReader(leaf, parentBitSet, List.of(scoringQuery));
+        return new ChunkReader(leaf, parentBitSet, List.of(scoringQuery), hidden, fieldSubsetReader(leaf.reader()));
+    }
+
+    /** The reader that authorizes source paths, even when they have no field info of their own. */
+    @Nullable
+    private static FieldSubsetReader fieldSubsetReader(LeafReader reader) {
+        LeafReader current = reader;
+        while (current instanceof FilterLeafReader filter) {
+            if (filter instanceof FieldSubsetReader subset) {
+                return subset;
+            }
+            current = filter.getDelegate();
+        }
+        return null;
+    }
+
+    /** The chunk and source fields the segment has but that field-level security hides from this reader. */
+    private Set<String> hiddenFields(LeafReader reader) {
+        FieldInfos visible = reader.getFieldInfos();
+        FieldInfos all = FilterLeafReader.unwrap(reader).getFieldInfos();
+        Set<String> hidden = new HashSet<>();
+        Set<String> fields = new HashSet<>(chunkFields);
+        fields.addAll(sourceFields);
+        if (fieldType.readsOriginalValuesFromDocValues(blContext)) {
+            fields.add(SemanticTextField.getOriginalValuesFieldName(fieldType.name()));
+        }
+        for (String field : fields) {
+            if (all.fieldInfo(field) != null && visible.fieldInfo(field) == null) {
+                hidden.add(field);
+            }
+        }
+        return hidden;
+    }
+
+    private void warn(String message) {
+        if (blContext.warnings() != null) {
+            blContext.warnings().registerWarning(message);
+        }
     }
 
     /**
@@ -121,13 +189,18 @@ class SemanticChunksBlockLoader implements BlockLoader {
     @Override
     public StoredFieldsSpec rowStrideStoredFieldSpec() {
         return needsSource()
-            ? StoredFieldsSpec.withSourcePaths(blContext.indexSettings().getIgnoredSourceFormat(), Set.of(ownSourcePath))
+            ? StoredFieldsSpec.withSourcePaths(blContext.indexSettings().getIgnoredSourceFormat(), sourceFields)
             : StoredFieldsSpec.NO_REQUIREMENTS;
     }
 
-    /** Only the field's own chunks are read, so binary original values need no stored fields. */
+    /** Original values read from binary doc values need no stored fields unless {@code copy_to} sources are involved. */
     private boolean needsSource() {
-        return fieldType.readsOriginalValuesFromDocValues(blContext) == false;
+        return readsOwnValuesFromDocValues() == false || sourceFields.equals(Set.of(ownSourcePath)) == false;
+    }
+
+    /** Multi-fields choose between their original input column and preserved parent source for each document. */
+    private boolean readsOwnValuesFromDocValues() {
+        return ownSourcePath.equals(fieldType.name()) && fieldType.readsOriginalValuesFromDocValues(blContext);
     }
 
     @Override
@@ -151,18 +224,67 @@ class SemanticChunksBlockLoader implements BlockLoader {
             + "]";
     }
 
+    /**
+     * The warning for a row that is {@code null} because field-level security hides the chunks themselves, rather than the text of
+     * one source. A role that grants the field but not its subfields does that, so the warning names the access that returns them.
+     */
+    private String nullChunksWarning() {
+        return "Chunk loading returns null for ["
+            + fieldType.name()
+            + "]: the user is not allowed to read its chunks; reading them needs access to ["
+            + fieldType.name()
+            + ".*]";
+    }
+
+    /** Reads rows of a segment whose chunks are hidden by field-level security. */
+    private class HiddenChunksReader implements RowStrideReader {
+        @Override
+        public void read(int docId, StoredFields storedFields, Builder builder) {
+            warn(nullChunksWarning());
+            builder.appendNull();
+        }
+
+        @Override
+        public boolean canReuse(int startingDocID) {
+            return true;
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public String toString() {
+            return SemanticChunksBlockLoader.this + "[hidden]";
+        }
+    }
+
+    private String hiddenChunksWarning() {
+        return "Chunk loading skipped chunks of [" + fieldType.name() + "] that the user is not allowed to read";
+    }
+
     private class ChunkReader implements RowStrideReader {
         private final LeafReaderContext leaf;
         private final BitSet parentBitSet;
         private final List<Query> scoringQueries;
+        private final Set<String> hiddenSources;
+        @Nullable
+        private final FieldSubsetReader fieldSubsetReader;
         private final IndexVersion indexVersionCreated = blContext.indexSettings().getIndexVersionCreated();
         private final boolean needsSource = needsSource();
         private final Thread creationThread = Thread.currentThread();
 
-        ChunkReader(LeafReaderContext leaf, BitSet parentBitSet, List<Query> scoringQueries) {
+        ChunkReader(
+            LeafReaderContext leaf,
+            BitSet parentBitSet,
+            List<Query> scoringQueries,
+            Set<String> hidden,
+            @Nullable FieldSubsetReader fieldSubsetReader
+        ) {
             this.leaf = leaf;
             this.parentBitSet = parentBitSet;
             this.scoringQueries = scoringQueries;
+            this.hiddenSources = hidden;
+            this.fieldSubsetReader = fieldSubsetReader;
         }
 
         @Override
@@ -172,29 +294,27 @@ class SemanticChunksBlockLoader implements BlockLoader {
                 builder.appendNull();
                 return;
             }
-            Source source = needsSource ? storedFields.source() : Source.empty(null);
-            SemanticFieldContent content = SemanticFieldContent.load(fieldType, blContext, leaf, source, docId);
-            if (content.isEmpty()) {
-                if (blContext.warnings() != null) {
-                    blContext.warnings()
-                        .registerWarning("Chunk loading returns null for [" + fieldType.name() + "]: its original text is missing");
-                }
+            List<String> texts = chunkTexts(topChunks, docId, storedFields);
+            if (texts == null) {
                 builder.appendNull();
                 return;
             }
             BytesRefBuilder bytes = (BytesRefBuilder) builder;
-            if (topChunks.size() > 1) {
+            if (texts.size() > 1) {
                 bytes.beginPositionEntry();
             }
-            for (OffsetAndScore chunk : topChunks) {
-                bytes.appendBytesRef(new BytesRef(chunkText(content, chunk, docId)));
+            for (String text : texts) {
+                bytes.appendBytesRef(new BytesRef(config.numWords() > 0 ? ChunkerUtils.truncateToWords(text, config.numWords()) : text));
             }
-            if (topChunks.size() > 1) {
+            if (texts.size() > 1) {
                 bytes.endPositionEntry();
             }
         }
 
-        /** Best score first or, for {@code order: none}, in text order. */
+        /**
+         * Best score first or, for {@code order: none}, in text order. The chunks of a source the user can't read are skipped, and the
+         * next best take their place.
+         */
         private List<OffsetAndScore> topChunks(int docId) throws IOException {
             List<OffsetAndScore> scored = SemanticTextChunkUtils.extractOffsetAndScores(
                 parentBitSet,
@@ -211,13 +331,19 @@ class SemanticChunksBlockLoader implements BlockLoader {
             // The same comparator the highlighter uses; the sort is stable, so equal scores keep chunk order
             scored.sort(Comparator.comparingDouble(OffsetAndScore::score).reversed());
             List<OffsetAndScore> top = new ArrayList<>(Math.min(scored.size(), config.numChunks()));
+            boolean skippedHidden = false;
             for (OffsetAndScore chunk : scored) {
                 if (top.size() == config.numChunks()) {
                     break;
                 }
-                if (chunk.offset().field().equals(ownSourcePath)) {
+                if (isHidden(chunk.offset().field())) {
+                    skippedHidden = true;
+                } else {
                     top.add(chunk);
                 }
+            }
+            if (skippedHidden) {
+                warn(hiddenChunksWarning());
             }
             if (config.scoreOrder() == false) {
                 top.sort(Comparator.comparingInt(OffsetAndScore::index));
@@ -225,17 +351,121 @@ class SemanticChunksBlockLoader implements BlockLoader {
             return top;
         }
 
-        private String chunkText(SemanticFieldContent content, OffsetAndScore chunk, int docId) {
-            Object resolved;
-            try {
-                resolved = content.resolve(chunk.offset());
-            } catch (RuntimeException e) {
-                throw new IllegalStateException(failure("cannot resolve the text of", chunk, docId), e);
+        /**
+         * Source paths and internal input fields are authorized independently: a source may have no field info, or its input
+         * store may remain visible when the path is denied. An authorized path with no value is missing text, not a hidden field.
+         */
+        private boolean isHidden(String field) {
+            return hiddenSources.contains(field) || fieldSubsetReader != null && fieldSubsetReader.grantsAccessTo(field) == false;
+        }
+
+        /** The chunks' texts, or {@code null} with a warning if original text is missing or one input is not text. */
+        private List<String> chunkTexts(List<OffsetAndScore> chunks, int docId, StoredFields storedFields) throws IOException {
+            // Each source field is loaded at most once per row, see content
+            Map<String, SemanticFieldContent> contents = new HashMap<>();
+            List<String> texts = new ArrayList<>(chunks.size());
+            for (OffsetAndScore chunk : chunks) {
+                SemanticFieldContent content = content(chunk.offset().field(), docId, storedFields, contents);
+                if (content == null) {
+                    return null;
+                }
+                if (content.isEmpty()) {
+                    warn("Chunk loading returns null for [" + fieldType.name() + "]: its original text is missing");
+                    return null;
+                }
+                Object resolved;
+                try {
+                    resolved = content.resolve(chunk.offset());
+                } catch (RuntimeException e) {
+                    throw new IllegalStateException(failure("cannot resolve the text of", chunk, docId), e);
+                }
+                if (resolved instanceof Map<?, ?>) {
+                    warn("Chunk loading returns null for [" + fieldType.name() + "]: it has chunks of a non-text input");
+                    return null;
+                }
+                texts.add((String) resolved);
             }
-            if (resolved instanceof String text) {
-                return text;
+            return texts;
+        }
+
+        /** The values of a source field in the row, loaded the first time one of its chunks needs them and kept in {@code contents}. */
+        private SemanticFieldContent content(
+            String sourceField,
+            int docId,
+            StoredFields storedFields,
+            Map<String, SemanticFieldContent> contents
+        ) throws IOException {
+            SemanticFieldContent content = contents.get(sourceField);
+            if (content == null) {
+                // Removing copy_to from a mapping leaves existing offsets naming the old source. That path was not requested
+                // from the stored-fields loader, so load that path through the same filtered reader on demand.
+                Source source = sourceFields.contains(sourceField)
+                    ? needsSource ? storedFields.source() : Source.empty(null)
+                    : historicalSource(sourceField, docId);
+                content = loadContent(sourceField, source, docId);
+                if (content == null) {
+                    return null;
+                }
+                contents.put(sourceField, content);
             }
-            throw new IllegalStateException(failure("found a non-text value for", chunk, docId));
+            return content;
+        }
+
+        /**
+         * A historical copy source can be absent from today's mapping paths. Its loader lives only for this row so no shared
+         * source-provider cache retains a decoded document for every segment visited.
+         */
+        private Source historicalSource(String sourceField, int docId) throws IOException {
+            SourceLoader sourceLoader = blContext.mappingLookup()
+                .newSourceLoader(new SourceFilter(new String[] { sourceField }, null), SourceFieldMetrics.NOOP, null);
+            var storedLoader = StoredFieldLoader.create(
+                blContext.mappingLookup().isSourceSynthetic() == false,
+                sourceLoader.requiredStoredFields()
+            ).getLoader(leaf, null);
+            storedLoader.advanceTo(docId);
+            return sourceLoader.leaf(leaf, null).source(storedLoader, docId);
+        }
+
+        /**
+         * Loads a source field as the highlighter does, choosing between a multi-field's original input and preserved parent source.
+         * <p>
+         * Under field-level security a {@code copy_to} source is always read from {@code _source}, even a semantic field that keeps
+         * its values in doc values. Security filters those doc values by their own name, {@code <source>.input}, which a role that
+         * excludes only the source leaves visible, while it filters {@code _source} by the source's path. A field with
+         * {@code copy_to} keeps its exact value for synthetic {@code _source} in {@code _ignored_source}, which security filters by
+         * path too, so this is the value the user sees in {@code _source}.
+         */
+        private SemanticFieldContent loadContent(String sourceField, Source source, int docId) throws IOException {
+            boolean own = sourceField.equals(ownSourcePath);
+            MappedFieldType sourceType = own && ownSourcePath.equals(fieldType.name())
+                ? fieldType
+                : blContext.mappingLookup().getFieldType(sourceField);
+            if (sourceType == null) {
+                throw new IllegalStateException(
+                    "[" + SemanticChunksBlockLoader.this + "] source field [" + sourceField + "] is not mapped"
+                );
+            }
+            var contentSource = SemanticFieldContent.chunkContentSource(
+                fieldType,
+                sourceType,
+                blContext.mappingLookup(),
+                blContext.indexSettings(),
+                leaf,
+                docId
+            );
+            if (contentSource.fromSource() == false
+                && contentSource.fieldType() == fieldType
+                && fieldType.readsOriginalValuesFromDocValues(blContext)) {
+                String inputField = SemanticTextField.getOriginalValuesFieldName(fieldType.name());
+                if (isHidden(inputField)) {
+                    warn(nullChunksWarning());
+                    return null;
+                }
+            }
+            if (fieldSubsetReader != null && own == false) {
+                return SemanticFieldContent.loadFromSource(sourceType, blContext, leaf, source, docId);
+            }
+            return contentSource.load(blContext, leaf, source, docId);
         }
 
         private String failure(String what, OffsetAndScore chunk, int docId) {
@@ -248,7 +478,7 @@ class SemanticChunksBlockLoader implements BlockLoader {
                 + ", "
                 + chunk.offset().end()
                 + "] of field ["
-                + fieldType.name()
+                + chunk.offset().field()
                 + "] in document ["
                 + docId
                 + "]";

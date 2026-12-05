@@ -318,6 +318,14 @@ public final class FieldSubsetReader extends SequentialStoredFieldsLeafReader {
         return fieldInfos.fieldInfo(field) != null;
     }
 
+    /**
+     * Whether field-level security grants a path, including one with no Lucene field of its own. A value stored in a separately
+     * named internal field still needs authorization for its source path before it can be returned.
+     */
+    public boolean grantsAccessTo(String field) {
+        return filter.run(field);
+    }
+
     @Override
     public FieldInfos getFieldInfos() {
         return fieldInfos;

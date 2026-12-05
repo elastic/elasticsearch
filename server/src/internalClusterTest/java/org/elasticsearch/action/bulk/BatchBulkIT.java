@@ -3846,7 +3846,7 @@ public class BatchBulkIT extends ESIntegTestCase {
      * of the other batch fails with a 400 while the owner's items are indexed. The rejected batch's rows, held by no routed
      * item, are dropped without leaking pages.
      */
-    public void testPreBuiltBatchesForAliasAndItsIndexInOneBulk() throws IOException {
+    public void testPreBuiltBatchesForAliasAndItsIndexInOneBulk() throws Exception {
         String index = "test-prebuilt-alias-and-index";
         String alias = "test-prebuilt-alias-and-index-alias";
         createBatchIndex(index, 3, 0);
@@ -3855,12 +3855,16 @@ public class BatchBulkIT extends ESIntegTestCase {
                 .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(index).alias(alias).writeIndex(true))
         );
         String coordinatingNode = findCoordinatingNode();
+        // Build the batches from the coordinating node's recycler, whose pages count against its request breaker, so that a
+        // page of the rejected batch that is never released keeps the breaker above zero and fails the test.
+        CircuitBreaker requestBreaker = awaitRequestBreakerIdle(coordinatingNode);
+        Recycler<BytesRef> recycler = internalCluster().getInstance(BigArrays.class, coordinatingNode).bytesRefRecycler();
 
         List<String> keys = List.of(alias, index);
         Map<String, Integer> numDocsByKey = Map.of(alias, randomIntBetween(5, 20), index, randomIntBetween(5, 20));
         Map<String, SourceBatch> batches = new LinkedHashMap<>();
         for (String key : keys) {
-            try (EscfEncoder encoder = new EscfEncoder()) {
+            try (EscfEncoder encoder = new EscfEncoder(recycler)) {
                 for (int i = 0; i < numDocsByKey.get(key); i++) {
                     XContentBuilder doc = JsonXContent.contentBuilder();
                     doc.startObject();
@@ -3895,8 +3899,10 @@ public class BatchBulkIT extends ESIntegTestCase {
             bulkRequest.add(ir);
         }
         bulkRequest.setPreBuiltBatches(batches);
+        assertThat(requestBreaker.getUsed(), greaterThan(0L));
 
         BulkResponse bulkResponse = client(coordinatingNode).bulk(bulkRequest).actionGet();
+        assertBusy(() -> assertThat(requestBreaker.getUsed(), equalTo(0L)));
 
         assertTrue(bulkResponse.hasFailures());
         for (int i = 0; i < itemKeys.size(); i++) {

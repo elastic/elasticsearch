@@ -385,6 +385,20 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
             PromqlResponseSeries.ofInstant(executeInstantQuery("vector(1) * scalar(sum(vector(500)))", "2026-01-01T00:05:00Z", null)),
             contains(constant(500))
         );
+        // The data starts at 00:00: the steps before it have a constant too.
+        for (String promql : List.of("sum(vector(1))", "sum by (dst) (label_replace(vector(1), \"dst\", \"x\", \"\", \"\"))")) {
+            Request range = prometheusReadRequest(
+                "/_prometheus/api/v1/query_range",
+                new BasicNameValuePair("query", promql),
+                new BasicNameValuePair("start", "2025-12-31T23:50:00Z"),
+                new BasicNameValuePair("end", "2026-01-01T00:00:00Z"),
+                new BasicNameValuePair("step", "300")
+            );
+            ObjectPath response = ObjectPath.createFromResponse(client().performRequest(range));
+            assertThat(promql, response.evaluate("data.result"), hasSize(1));
+            List<List<Object>> values = response.evaluate("data.result.0.values");
+            assertThat(promql, values, hasSize(3));
+        }
     }
 
     /**

@@ -40,14 +40,17 @@ import java.util.TreeSet;
  * @param projects project path to the part that runs its {@code check}
  * @param splits   test tasks that run as several shards, keyed by task path
  * @param shards   {@code <task path>#<shard>} of a split test task to the part that runs that shard
+ * @param roots    for a suite whose projects do not all share one root task, the projects in the suite, each with the
+ *                 names of the tasks its home part runs; copied from the planner config
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
-@JsonPropertyOrder({ "comment", "parts", "projects", "splits", "shards" })
+@JsonPropertyOrder({ "comment", "parts", "projects", "splits", "shards", "roots" })
 public record CiPartAssignment(
     @JsonProperty("parts") int parts,
     @JsonProperty("projects") Map<String, Integer> projects,
     @JsonProperty("splits") Map<String, Split> splits,
-    @JsonProperty("shards") Map<String, Integer> shards
+    @JsonProperty("shards") Map<String, Integer> shards,
+    @JsonProperty("roots") @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, List<String>> roots
 ) {
 
     static final String COMMENT =
@@ -91,6 +94,7 @@ public record CiPartAssignment(
         projects = new TreeMap<>(projects == null ? Map.of() : projects);
         splits = new TreeMap<>(splits == null ? Map.of() : splits);
         shards = new TreeMap<>(shards == null ? Map.of() : shards);
+        roots = new TreeMap<>(roots == null ? Map.of() : roots);
         for (Map<String, Integer> m : List.of(projects, shards)) {
             for (Map.Entry<String, Integer> e : m.entrySet()) {
                 if (e.getValue() == null || e.getValue() < 1 || e.getValue() > parts) {
@@ -102,6 +106,21 @@ public record CiPartAssignment(
 
     public CiPartAssignment(int parts, Map<String, Integer> projects) {
         this(parts, projects, Map.of(), Map.of());
+    }
+
+    public CiPartAssignment(int parts, Map<String, Integer> projects, Map<String, Split> splits, Map<String, Integer> shards) {
+        this(parts, projects, splits, shards, Map.of());
+    }
+
+    /**
+     * The tasks the home part of {@code projectPath} runs: those listed in {@link #roots()} when the suite lists its
+     * projects there (none for a project it does not list), else {@code defaultRoot}.
+     */
+    public List<String> rootTasks(String projectPath, String defaultRoot) {
+        if (roots.isEmpty()) {
+            return defaultRoot == null ? List.of() : List.of(defaultRoot);
+        }
+        return roots.getOrDefault(projectPath, List.of());
     }
 
     @JsonProperty("comment")

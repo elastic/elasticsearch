@@ -55,18 +55,28 @@ Unlike `check`, which every project has, the suite only holds the projects its a
 are limited to their home part. A project with `bcUpgradeTest` that the assignment does not list (a new one) still runs
 it, in the part its path hashes to, and that job logs a warning.
 
+## ES|QL release test parts
+
+`esql-release/` holds the same three files for `releaseTestCheckEsqlPart1..N`, the ES|QL release test jobs
+(`.buildkite/pipelines/pull-request/esql-release-tests.yml`, release builds run on ES|QL-labelled PRs). Its `config.json`
+also lists the projects those jobs cover (`roots`), each with the tasks its home part runs: `releaseTestCheck` for most,
+only the test suites for `single-node`, whose precommit runs in `checkPartN`. Add a project there to cover it; only
+listed projects are in the suite, so test tasks of other projects that the listed ones depend on run wherever needed. Durations
+come from those jobs, because release builds turn feature flags off and test times differ from snapshot builds.
+Regenerate with `./gradlew generateEsqlReleaseTestPartAssignment`.
+
 ## Refreshing
 
 1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` and `gradle-tests` indices:
    ```bash
    CI_STATS_URL=... CI_STATS_API_KEY=... node .buildkite/scripts/ci-parts/export.ts --suite check
    ```
-   `--suite` is `check` or `bc-upgrade`. By default it reads the last 14 days of the suite's pull request jobs
+   `--suite` is `check`, `bc-upgrade` or `esql-release`. By default it reads the last 14 days of the suite's pull request jobs
    (`--days`); `--builds` reads only the given builds instead, for when main doesn't run the part layout being planned.
 2. Regenerate the assignment and review the per-part estimates it prints:
    ```bash
    ./gradlew generateCiPartAssignment --rerun
    ```
-   (or `generateBcUpgradeTestPartAssignment`).
+   (or `generateBcUpgradeTestPartAssignment`, `generateEsqlReleaseTestPartAssignment`).
 3. Review the diffs of `durations.json` and `assignment.json`, and commit them together. With splitting on, a test task
    that a mute makes short looks cheap and stops being split; it could be pinned in `pinnedSplits` until it's unmuted.

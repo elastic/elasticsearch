@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168879
+summary: "Add snapshot-only TOP_SEMANTIC_CHUNKS function"
+type: feature

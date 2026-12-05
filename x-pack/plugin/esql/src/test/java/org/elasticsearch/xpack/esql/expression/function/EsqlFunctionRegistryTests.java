@@ -352,6 +352,8 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAnyTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.nulls.CoalesceErrorTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.scalar.string.ContainsErrorTests is missing")
+                // TOP_SEMANTIC_CHUNKS is replaced during analysis and is never serialized as itself
+                .item("org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSemanticChunksSerializationTests is missing")
                 .item("org.elasticsearch.xpack.esql.expression.function.vector.MagnitudeErrorTests is missing")
         );
     }

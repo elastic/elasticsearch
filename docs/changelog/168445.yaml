@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168445
+summary: Build the scorer factories of a scored `AND`/`OR` once per query instead of once per driver
+type: enhancement

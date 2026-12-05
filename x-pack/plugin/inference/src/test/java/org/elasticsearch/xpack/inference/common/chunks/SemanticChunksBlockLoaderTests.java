@@ -24,7 +24,9 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.CheckedFunction;
+import org.elasticsearch.core.CheckedSupplier;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
@@ -84,7 +86,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
+import static java.util.stream.Collectors.joining;
 import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.xpack.core.ml.inference.trainedmodel.InferenceConfig.DEFAULT_RESULTS_FIELD;
 import static org.hamcrest.Matchers.containsString;
@@ -1635,6 +1640,210 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         assertFalse(fieldType.supportsBlockLoaderConfig(otherConfig, preference));
     }
 
+    /**
+     * Opt-in ({@code -Dtests.bench=true}): times the loader against the DSL highlighter's per-hit path over the same documents and
+     * logs the mean and median time per row, alternating which path runs first. The loader includes reader setup and writes a
+     * single page-sized TestBlock without decoding it. The DSL query is built before timing; query extraction, scoring, sorting,
+     * and content loading run per hit, with source cursors reused per leaf. Output equality and positive scores are checked before
+     * timing. TestBlock uses test lists and byte copies rather than the production compute block, so this is a wrapper-level
+     * comparison, not an end-to-end ES|QL throughput measurement.
+     */
+    public void testSemanticChunksLoaderBenchmark() throws IOException {
+        assumeTrue("loader benchmark", Booleans.parseBoolean(System.getProperty("tests.bench"), false));
+        List<String> table = new ArrayList<>();
+        table.add(
+            Strings.format(
+                "%-9s %10s %10s %12s %12s %6s %12s %12s %6s",
+                "embedding",
+                "chunks/doc",
+                "num_chunks",
+                "loader mean",
+                "dsl mean",
+                "ratio",
+                "loader med",
+                "dsl med",
+                "ratio"
+            )
+        );
+        for (boolean dense : new boolean[] { true, false }) {
+            for (int chunksPerDoc : new int[] { 1, 10, 100 }) {
+                var mapperService = createMapperService(false, mapping(dense ? denseField("float", null) : sparseField()));
+                InferenceResults results = dense ? denseResults(1, 0.5, 0.25, 0.125) : sparseQuery();
+                withIndexedDocs(mapperService, benchmarkDoc(dense, chunksPerDoc), BENCHMARK_DOCS, indexed -> {
+                    assertThat(indexed.searcher().getIndexReader().leaves(), hasSize(1));
+                    var fieldType = semanticFieldType(mapperService, FIELD);
+                    Query query = indexed.context().toQuery(fieldType.semanticQuery(results, null, 1f, null)).query();
+                    ParentDoc parent = indexed.parents().getFirst();
+                    var scored = SemanticTextChunkUtils.extractOffsetAndScores(
+                        indexed.context(),
+                        parent.leaf().reader(),
+                        fieldType,
+                        parent.localDocId(),
+                        SemanticTextChunkUtils.extractQueries(
+                            fieldType.getEmbeddingsField(),
+                            fieldType.getModelSettings().taskType(),
+                            query
+                        )
+                    );
+                    assertThat(scored, hasSize(chunksPerDoc));
+                    assertTrue(
+                        "every benchmark chunk must match query tokens or the dense query",
+                        scored.stream().allMatch(chunk -> chunk.score() > 0)
+                    );
+                    for (int numChunks : new int[] { 1, 5 }) {
+                        CheckedSupplier<TestBlock, IOException> loader = () -> loadBenchmarkPage(
+                            mapperService,
+                            indexed,
+                            results,
+                            numChunks
+                        );
+                        CheckedSupplier<List<List<String>>, IOException> dsl = () -> dslRows(
+                            mapperService,
+                            indexed,
+                            FIELD,
+                            query,
+                            numChunks,
+                            true
+                        );
+                        List<List<String>> expected = dsl.get();
+                        assertThat(expected, hasSize(BENCHMARK_DOCS));
+                        try (TestBlock actual = loader.get()) {
+                            assertThat(actual.size(), equalTo(BENCHMARK_DOCS));
+                            for (int row = 0; row < BENCHMARK_DOCS; row++) {
+                                assertThat(expected.get(row), hasSize(Math.min(numChunks, chunksPerDoc)));
+                                assertThat(texts(actual.get(row)), equalTo(expected.get(row)));
+                            }
+                        }
+                        double[][] nanos = nanosPerRow(loader, dsl);
+                        table.add(
+                            Strings.format(
+                                "%-9s %10d %10d %12.0f %12.0f %6.2f %12.0f %12.0f %6.2f",
+                                dense ? "dense" : "sparse",
+                                chunksPerDoc,
+                                numChunks,
+                                nanos[0][0],
+                                nanos[1][0],
+                                nanos[0][0] / nanos[1][0],
+                                nanos[0][1],
+                                nanos[1][1],
+                                nanos[0][1] / nanos[1][1]
+                            )
+                        );
+                    }
+                });
+            }
+        }
+        logger.info("Semantic chunks loader benchmark, {} documents per cell:\n{}", BENCHMARK_DOCS, String.join("\n", table));
+    }
+
+    private static final int BENCHMARK_DOCS = 1_000;
+
+    /** One page in the benchmark's single segment; bytes remain bytes until the untimed correctness check. */
+    private TestBlock loadBenchmarkPage(MapperService mapperService, IndexedDocs indexed, InferenceResults results, int numChunks)
+        throws IOException {
+        BlockLoader loader = chunksLoader(mapperService, FIELD, results, numChunks, true);
+        LeafReaderContext leaf = indexed.parents().getFirst().leaf();
+        try (
+            var reader = loader.rowStrideReader(newLimitedBreaker(ByteSizeValue.ofMb(100)), leaf);
+            var builder = loader.builder(TestBlock.factory(), indexed.parents().size())
+        ) {
+            var fields = storedFields(mapperService, leaf, true);
+            for (ParentDoc parent : indexed.parents()) {
+                fields.advanceTo(parent.localDocId());
+                reader.read(parent.localDocId(), fields, builder);
+            }
+            return (TestBlock) builder.build();
+        }
+    }
+
+    /** Keeps returned contents observable without visiting or decoding them inside the measured interval. */
+    private static volatile Object benchmarkResult;
+
+    /**
+     * Mean and median nanoseconds per row for each path, each reading all {@link #BENCHMARK_DOCS} rows per call. Both warm-up and
+     * timed iterations alternate which path runs first. Returned results escape after timing; block release is also untimed.
+     */
+    private static double[][] nanosPerRow(CheckedSupplier<?, IOException> first, CheckedSupplier<?, IOException> second)
+        throws IOException {
+        List<CheckedSupplier<?, IOException>> paths = List.of(first, second);
+        int iterations = 20;
+        long[][] nanos = new long[2][iterations];
+        try {
+            for (int i = 0; i < 5; i++) {
+                for (int turn = 0; turn < 2; turn++) {
+                    consumeBenchmarkResult(paths.get((i + turn) % 2).get());
+                }
+            }
+            for (int i = 0; i < iterations; i++) {
+                for (int turn = 0; turn < 2; turn++) {
+                    int path = (i + turn) % 2;
+                    long start = System.nanoTime();
+                    Object result = paths.get(path).get();
+                    nanos[path][i] = System.nanoTime() - start;
+                    consumeBenchmarkResult(result);
+                }
+            }
+        } finally {
+            benchmarkResult = null;
+        }
+        double[][] perRow = new double[2][2];
+        for (int path = 0; path < 2; path++) {
+            Arrays.sort(nanos[path]);
+            perRow[path][0] = (double) LongStream.of(nanos[path]).sum() / iterations / BENCHMARK_DOCS;
+            perRow[path][1] = (nanos[path][iterations / 2 - 1] + nanos[path][iterations / 2]) / 2.0 / BENCHMARK_DOCS;
+        }
+        return perRow;
+    }
+
+    private static void consumeBenchmarkResult(Object result) {
+        benchmarkResult = result;
+        if (result instanceof BlockLoader.Block block) {
+            block.close();
+        }
+    }
+
+    private static Map<String, Object> sparseField() {
+        return Map.of(
+            "type",
+            "semantic_text",
+            "inference_id",
+            ".elser-2-elasticsearch",
+            "model_settings",
+            Map.of("task_type", "sparse_embedding")
+        );
+    }
+
+    private static TextExpansionResults sparseQuery() {
+        List<WeightedToken> tokens = IntStream.range(0, 10).mapToObj(i -> new WeightedToken("t" + i, 1f - i / 10f)).toList();
+        return new TextExpansionResults(DEFAULT_RESULTS_FIELD, tokens, false);
+    }
+
+    /** A document of {@code chunks} one-word chunks with random embeddings: 4 dense dimensions, or 5 of 50 sparse tokens. */
+    private BytesReference benchmarkDoc(boolean dense, int chunks) {
+        StringBuilder text = new StringBuilder();
+        List<String> chunkJson = new ArrayList<>();
+        for (int i = 0; i < chunks; i++) {
+            int start = text.length();
+            text.append("word").append(i);
+            String embeddings;
+            if (dense) {
+                embeddings = Strings.format("[%f, %f, %f, 1]", random().nextFloat(), random().nextFloat(), random().nextFloat());
+            } else {
+                Map<String, Float> tokens = new LinkedHashMap<>();
+                tokens.put("t0", 1f);
+                while (tokens.size() < 5) {
+                    tokens.put("t" + randomIntBetween(1, 49), 0.1f + random().nextFloat());
+                }
+                embeddings = tokens.entrySet().stream().map(e -> "\"" + e.getKey() + "\":" + e.getValue()).collect(joining(",", "{", "}"));
+            }
+            chunkJson.add(chunk(start, text.length(), embeddings));
+            text.append(' ');
+        }
+        String settings = dense ? denseModelSettings("float") : "{ \"task_type\": \"sparse_embedding\" }";
+        String inferenceId = dense ? "float-endpoint" : ".elser-2-elasticsearch";
+        return doc(FIELD, FIELD, inferenceId, settings, String.join(",", chunkJson), text.toString().strip());
+    }
+
     /** Compares the loader with the DSL for several {@code num_chunks} and both orders; {@code chunksPerDoc} guards against empty rows. */
     private void assertMatchesDsl(
         MapperService mapperService,
@@ -1729,10 +1938,30 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         int numChunks,
         boolean scoreOrder
     ) throws IOException {
+        var fieldType = semanticFieldType(mapperService, fieldName);
+        Query query = indexed.context().toQuery(fieldType.semanticQuery(results, null, 1f, null)).query();
+        return dslRows(mapperService, indexed, fieldName, query, numChunks, scoreOrder);
+    }
+
+    /** The DSL query is already built; the highlighter extracts the chunk-scoring clauses anew for every hit. */
+    private List<List<String>> dslRows(
+        MapperService mapperService,
+        IndexedDocs indexed,
+        String fieldName,
+        Query query,
+        int numChunks,
+        boolean scoreOrder
+    ) throws IOException {
         SemanticFieldType fieldType = semanticFieldType(mapperService, fieldName);
-        List<Query> queries = dslLeafQueries(indexed.context(), fieldType, results);
+        // The fetch phase creates its leaf loaders once per leaf and advances them for each hit
+        Map<LeafReaderContext, BlockLoaderStoredFieldsFromLeafLoader> storedFieldsByLeaf = new IdentityHashMap<>();
         List<List<String>> rows = new ArrayList<>();
         for (ParentDoc parent : indexed.parents()) {
+            List<Query> queries = SemanticTextChunkUtils.extractQueries(
+                fieldType.getEmbeddingsField(),
+                fieldType.getModelSettings().taskType(),
+                query
+            );
             List<OffsetAndScore> chunks = queries.isEmpty()
                 ? List.of()
                 : SemanticTextChunkUtils.extractOffsetAndScores(
@@ -1752,7 +1981,11 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
                 chunks = chunks.subList(0, size);
                 chunks.sort(Comparator.comparingInt(OffsetAndScore::index));
             }
-            BlockLoaderStoredFieldsFromLeafLoader fields = storedFields(mapperService, parent.leaf(), true);
+            BlockLoaderStoredFieldsFromLeafLoader fields = storedFieldsByLeaf.get(parent.leaf());
+            if (fields == null) {
+                fields = storedFields(mapperService, parent.leaf(), true);
+                storedFieldsByLeaf.put(parent.leaf(), fields);
+            }
             fields.advanceTo(parent.localDocId());
             Map<String, SemanticFieldContent> contents = new HashMap<>();
             List<String> texts = new ArrayList<>();
@@ -1762,7 +1995,14 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
                     var sourceType = mapperService.mappingLookup().getFieldType(offset.field());
                     contents.put(
                         offset.field(),
-                        SemanticFieldContent.load(sourceType, indexed.context(), parent.leaf(), fields.source(), parent.localDocId())
+                        SemanticFieldContent.chunkContentSource(
+                            fieldType,
+                            sourceType,
+                            mapperService.mappingLookup(),
+                            mapperService.getIndexSettings(),
+                            parent.leaf(),
+                            parent.localDocId()
+                        ).load(indexed.context(), parent.leaf(), fields.source(), parent.localDocId())
                     );
                 }
                 texts.add((String) contents.get(offset.field()).resolve(offset));
@@ -1911,6 +2151,17 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
      * {@code fieldName} keyed by {@code sourceField}, as ingest keys them.
      */
     private static BytesReference doc(String sourceField, String fieldName, String inferenceId, String modelSettings, String chunks) {
+        return doc(sourceField, fieldName, inferenceId, modelSettings, chunks, TEXT);
+    }
+
+    private static BytesReference doc(
+        String sourceField,
+        String fieldName,
+        String inferenceId,
+        String modelSettings,
+        String chunks,
+        String text
+    ) {
         return new BytesArray(Strings.format("""
             {
               "%s": "%s",
@@ -1923,7 +2174,7 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
                   }
                 }
               }
-            }""", sourceField, TEXT, fieldName, inferenceId, modelSettings, sourceField, chunks));
+            }""", sourceField, text, fieldName, inferenceId, modelSettings, sourceField, chunks));
     }
 
     /**

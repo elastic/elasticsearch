@@ -706,10 +706,39 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         }
     }
 
+    /**
+     * A destination written with the prefix of the stored labels, such as {@code labels.job}, names the label without it,
+     * where Prometheus writes a label of that name beside {@code job}. A {@code by(...)} grouping on the label would then
+     * group on the relabeled values instead of the ones the series hold, so the query has to name the label it means.
+     */
+    private static void checkPrefixedDestinationGrouped(
+        MetadataManipulationFunction relabel,
+        AcrossSeriesAggregate aggregate,
+        Failures failures
+    ) {
+        String written = relabel.destination().name();
+        String destination = PromqlLabels.labelName(relabel.destination());
+        if (written.equals(destination) == false
+            && aggregate.groupings().stream().anyMatch(grouping -> PromqlLabels.labelName(grouping).equals(destination))) {
+            failures.add(
+                fail(
+                    relabel,
+                    "destination [{}] in call to function [{}] names the label [{}] of its operand, write it as [{}] [{}]",
+                    written,
+                    relabel.definition().name(),
+                    destination,
+                    destination,
+                    relabel.sourceText()
+                )
+            );
+        }
+    }
+
     private void checkRelabelConsumer(MetadataManipulationFunction relabel, LogicalPlan consumer, Failures failures) {
         String name = relabel.definition().name();
         if (consumer instanceof AcrossSeriesAggregate agg) {
             if (agg.grouping() == AcrossSeriesAggregate.Grouping.BY) {
+                checkPrefixedDestinationGrouped(relabel, agg, failures);
                 return;
             }
             String reason = agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT

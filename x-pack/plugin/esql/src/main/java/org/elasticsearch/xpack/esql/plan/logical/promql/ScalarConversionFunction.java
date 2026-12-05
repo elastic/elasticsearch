@@ -9,14 +9,17 @@ package org.elasticsearch.xpack.esql.plan.logical.promql;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Scalar;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 
 import java.util.List;
 
@@ -61,6 +64,13 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
         // A vector that reads nothing but the step, such as vector(time()), is one series at every step: its element is the
         // scalar, an expression of the step like time(). Collapsing it would read a row per document of the index instead.
         IntermediateResult child = context.inline(context.withRequired(TranslationSchema.EMPTY).translate(child()));
+        if (child.kind() == Kind.EMPTY) {
+            // A vector without elements, as a selector over no index has, is NaN at every step.
+            IntermediateResult nan = context.everyStep(new Literal(source(), Double.NaN, DataType.DOUBLE));
+            if (nan != null) {
+                return nan;
+            }
+        }
         if (TranslationContext.readsOnlyStep(child.value(), child.step())) {
             Expression value = new ToDouble(source(), child.value());
             // A constant child keeps its kind: its relation has a row per step, which an aggregate must not sum.

@@ -555,10 +555,23 @@ public record TranslationContext(
             || result.value().references().stream().allMatch(ref -> ref.semanticEquals(stepAttr)) == false) {
             return result;
         }
+        IntermediateResult steps = everyStep(result.value());
+        return new IntermediateResult(steps.plan(), result.schema(), steps.value(), steps.step(), result.pendingFilter(), Kind.CONSTANT);
+    }
+
+    /**
+     * {@code value}, an expression of the step at most, at every step of the query's range: a constant vector on a relation of
+     * its own, or {@code null} for a query without a range, whose steps come from the data.
+     */
+    IntermediateResult everyStep(Expression value) {
+        if (cmd.start().value() == null) {
+            return null;
+        }
+        Attribute stepAttr = cmd.stepAttribute();
         var plan = PromqlLogicalPlanBuilder.buildLocalRelation(cmd);
         var step = plan.output().getFirst();
-        var value = result.value().transformUp(Attribute.class, attr -> attr.semanticEquals(stepAttr) ? step : attr);
-        return new IntermediateResult(plan, result.schema(), value, step, result.pendingFilter(), Kind.CONSTANT);
+        var atStep = value.transformUp(Attribute.class, attr -> attr.semanticEquals(stepAttr) ? step : attr);
+        return new IntermediateResult(plan, TranslationSchema.EMPTY, atStep, step, null, Kind.CONSTANT);
     }
 
     /**

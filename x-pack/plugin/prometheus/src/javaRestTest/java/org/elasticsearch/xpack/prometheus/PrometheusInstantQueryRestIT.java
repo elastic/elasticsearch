@@ -368,6 +368,9 @@ public class PrometheusInstantQueryRestIT extends AbstractPrometheusRestIT {
         assertNoIndexSeries("nonexistent or vector(0)", constant(0));
         assertNoIndexSeries("nonexistent + vector(1)");
         assertNoIndexSeries("sum(nonexistent) + scalar(max(vector(2)))");
+        // scalar() of a vector without elements is NaN, as Prometheus answers.
+        assertNoIndexSeries("vector(scalar(nonexistent))", constant(Double.NaN));
+        assertNoIndexSeries("vector(1) + scalar(nonexistent)", constant(Double.NaN));
     }
 
     /**

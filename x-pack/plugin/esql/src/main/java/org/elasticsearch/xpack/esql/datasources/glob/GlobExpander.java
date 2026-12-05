@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.glob;
 
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.util.Maps;
@@ -58,6 +59,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -875,7 +877,8 @@ public final class GlobExpander {
      * pattern, {@link PartitionValueMatcher} keeps those spellings and drops folders the typed comparison excludes;
      * where {@code PartitionValueFilter#forGlob} declines the pattern, the only partition hints re-applied are the
      * ones {@link #folderPostFilterHints} keeps: a closed integral range and an equality whose printed form is not
-     * the unique on-disk spelling (non-integral, integer, boolean). The equality an exact-string splice carried is
+     * the unique on-disk spelling (non-integral, integer, boolean, or a declared keyword). The equality an exact-string
+     * splice carried is
      * not one of them, and neither is a {@code NOT_EQUALS} or a range that is not a closed integral span, so the
      * retry lists a superset rather than a subset. The {@code _file.*} filters stay too — they are exact and can
      * hide nothing.
@@ -1266,7 +1269,7 @@ public final class GlobExpander {
     public static PartitionDetector resolveDetector(PartitionConfig config) {
         return switch (config.strategy()) {
             case NONE -> null;
-            case HIVE -> HivePartitionDetector.INSTANCE;
+            case HIVE -> HivePartitionDetector.of(config.declaredTypes());
             case TEMPLATE -> {
                 String template = config.pathTemplate();
                 // A template that names no columns cannot build a detector: parseTemplateColumns matches a segment
@@ -1274,9 +1277,9 @@ public final class GlobExpander {
                 // that. Falling back to Hive is what such a dataset resolved to before the setting reached the read
                 // path, so a stored one keeps its columns instead of failing every query.
                 if (template == null || TemplatePartitionDetector.parseTemplateColumns(template).isEmpty()) {
-                    yield HivePartitionDetector.INSTANCE;
+                    yield HivePartitionDetector.of(config.declaredTypes());
                 }
-                yield new TemplatePartitionDetector(template);
+                yield new TemplatePartitionDetector(template, config.declaredTypes());
             }
             case AUTO -> AutoPartitionDetector.fromConfig(config);
         };
@@ -1833,6 +1836,7 @@ public final class GlobExpander {
                     maxDirectoryListings,
                     cancelled,
                     walkPathTemplate(partitionConfig),
+                    partitionConfig.declaredTypes(),
                     extents.maxFiles(),
                     diagnosticsOut
                 );
@@ -2668,6 +2672,7 @@ public final class GlobExpander {
                         }
                     },
                     walkPathTemplate(partitionConfig),
+                    partitionConfig.declaredTypes(),
                     extents.maxFiles(),
                     diagnosticsOut
                 );
@@ -4475,6 +4480,14 @@ public final class GlobExpander {
             appendLengthPrefixed(sb, partitionConfig.strategy().name());
             sb.append(partitionConfig.pathTemplate() == null ? '0' : '1');
             appendLengthPrefixed(sb, partitionConfig.pathTemplate() == null ? "" : partitionConfig.pathTemplate());
+            // Declared types decide the cached PartitionMetadata's types and which folders a hint prunes. Sorted, as
+            // the map is unordered.
+            Map<String, DataType> declaredTypes = new TreeMap<>(partitionConfig.declaredTypes());
+            sb.append(declaredTypes.size()).append(':');
+            for (Map.Entry<String, DataType> declared : declaredTypes.entrySet()) {
+                appendLengthPrefixed(sb, declared.getKey());
+                appendLengthPrefixed(sb, declared.getValue().typeName());
+            }
             appendLengthPrefixed(sb, effectivePattern);
             sb.append(encodedFileHints.size()).append(':');
             for (String encodedHint : encodedFileHints) {
@@ -4816,6 +4829,8 @@ public final class GlobExpander {
                 appendLengthPrefixed(sb, value == null ? "\0null" : value.getClass().getName());
                 appendLengthPrefixed(sb, value == null ? "\0null" : value.toString());
             }
+            // An identity bind and a filter on the virtual column prune differently once a declared double rounds.
+            sb.append(hint.identityBind() ? '1' : '0');
             encoded.add(sb.toString());
         }
         Collections.sort(encoded);
@@ -4842,6 +4857,13 @@ public final class GlobExpander {
 
     public static String rewriteGlobWithHints(String pattern, List<PartitionFilterHint> hints, @Nullable PartitionConfig partitionConfig) {
         Map<String, PartitionFilterHint> rewritableHints = indexRewritableHints(hints);
+        if (partitionConfig != null) {
+            // A declared column is not one on-disk spelling. Non-keyword compares typed ("6" and "06", "true" and
+            // "TRUE"). Keyword is the decoded folder value, and detection percent-decodes, so "0123" is also the
+            // folder code=%30123. Splicing either lists one spelling and, because that listing is non-empty, never
+            // falls back to the other. PartitionValueMatcher keeps every decoded match.
+            rewritableHints.keySet().removeIf(partitionConfig.declaredTypes()::containsKey);
+        }
         if (rewritableHints.isEmpty()) {
             return pattern;
         }
@@ -5087,6 +5109,46 @@ public final class GlobExpander {
         return equality;
     }
 
+    /**
+     * {@code EQUALS} and {@code IN} on a column declared {@code keyword}. The rewrite will not splice one spelling:
+     * detection percent-decodes, so {@code code=a} is also {@code code=%61}. On a keyed glob the walk does not visit
+     * ({@code region=*-x/code=*}), this decoded comparison is what drops the other codes before
+     * {@code max_discovered_files} counts them. Only a column the glob names as {@code key=} is kept, so a data-column
+     * equality does not fragment the listing cache.
+     */
+    private static List<PartitionFilterHint> declaredKeywordEqualityHints(
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable String glob
+    ) {
+        if (hints == null || hints.isEmpty() || partitionConfig == null || glob == null || glob.isEmpty()) {
+            return List.of();
+        }
+        Map<String, DataType> declared = partitionConfig.declaredTypes();
+        if (declared.isEmpty()) {
+            return List.of();
+        }
+        boolean hive = walkableStrategy(partitionConfig);
+        boolean template = PartitionConfig.Strategy.TEMPLATE == partitionConfig.strategy()
+            && partitionConfig.pathTemplate() != null
+            && TemplatePartitionDetector.parseTemplateColumns(partitionConfig.pathTemplate()).isEmpty() == false;
+        if (hive == false && template == false) {
+            return List.of();
+        }
+        List<PartitionFilterHint> equality = new ArrayList<>();
+        for (PartitionFilterHint hint : hints) {
+            if (declared.get(hint.columnName()) != DataType.KEYWORD) {
+                continue;
+            }
+            if ((hint.operator() == Operator.EQUALS || hint.operator() == Operator.IN)
+                && textValues(hint.values())
+                && globNamesHiveColumn(glob, hint.columnName())) {
+                equality.add(hint);
+            }
+        }
+        return equality;
+    }
+
     /** A {@link Float} or {@link Double} hint value, whose printed form is not the only on-disk spelling. */
     private static boolean containsNonIntegralNumber(List<Object> values) {
         for (Object value : values) {
@@ -5104,6 +5166,19 @@ public final class GlobExpander {
             }
         }
         return false;
+    }
+
+    /** Every value is text, so a declared keyword comparison can decide it. */
+    private static boolean textValues(List<Object> values) {
+        if (values.isEmpty()) {
+            return false;
+        }
+        for (Object value : values) {
+            if ((value instanceof String || value instanceof BytesRef) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean rangeOperator(Operator operator) {
@@ -5169,7 +5244,8 @@ public final class GlobExpander {
      * Hints the flat listing applies after listObjects, without rewriting the glob. The listing-cache identity
      * keys the same set on a pattern that does not already key every partition hint: a filtered query must not
      * share an unfiltered entry. Integer and boolean equalities join the closed-range and non-integral-equality
-     * set: they no longer splice {@code key=*}, and a non-walkable keyed glob has no walk to apply them.
+     * set: they no longer splice {@code key=*}, and a non-walkable keyed glob has no walk to apply them. A declared
+     * keyword equality joins for the same reason: one spliced spelling would drop a percent-decoded twin.
      */
     private static List<PartitionFilterHint> folderPostFilterHints(
         @Nullable List<PartitionFilterHint> hints,
@@ -5180,6 +5256,7 @@ public final class GlobExpander {
         filterHints.addAll(closedRangeFilterHints(hints, partitionConfig));
         filterHints.addAll(nonIntegralEqualityHints(hints, partitionConfig));
         filterHints.addAll(integralOrBooleanEqualityHints(hints, partitionConfig, glob));
+        filterHints.addAll(declaredKeywordEqualityHints(hints, partitionConfig, glob));
         return filterHints;
     }
 
@@ -5224,7 +5301,7 @@ public final class GlobExpander {
             if (present == 0) {
                 continue;
             }
-            boolean[] keep = PartitionValueMatcher.matchesFolders(values, entry.getValue());
+            boolean[] keep = PartitionValueMatcher.matchesFolders(values, entry.getValue(), partitionConfig.declaredTypes().get(column));
             for (int i = 0; i < present; i++) {
                 if (keep[i] == false) {
                     drop[indexes[i]] = true;
@@ -5256,9 +5333,10 @@ public final class GlobExpander {
         boolean hive,
         @Nullable String template,
         Map<String, List<PartitionFilterHint>> byColumn,
-        @Nullable FolderRangePredicate folderRange
+        @Nullable FolderRangePredicate folderRange,
+        Map<String, DataType> declaredTypes
     ) {
-        static final PartitionValueFilter NONE = new PartitionValueFilter(false, null, Map.of(), null);
+        static final PartitionValueFilter NONE = new PartitionValueFilter(false, null, Map.of(), null, Map.of());
 
         static PartitionValueFilter forGlob(
             String glob,
@@ -5291,7 +5369,13 @@ public final class GlobExpander {
             for (PartitionFilterHint hint : pruning) {
                 grouped.computeIfAbsent(hint.columnName(), k -> new ArrayList<>()).add(hint);
             }
-            return new PartitionValueFilter(matchHiveFolders, matchHiveFolders ? null : config.pathTemplate(), grouped, folderRange);
+            return new PartitionValueFilter(
+                matchHiveFolders,
+                matchHiveFolders ? null : config.pathTemplate(),
+                grouped,
+                folderRange,
+                config.declaredTypes()
+            );
         }
 
         boolean excludes(StorageEntry entry) {
@@ -5311,7 +5395,7 @@ public final class GlobExpander {
                 if (hive == false && raw != null && HivePartitionDetector.HIVE_DEFAULT_PARTITION.equals(raw)) {
                     continue;
                 }
-                if (PartitionValueMatcher.keepsIsolated(raw, column.getValue()) == false) {
+                if (PartitionValueMatcher.keepsIsolated(raw, column.getValue(), declaredTypes.get(column.getKey())) == false) {
                     return true;
                 }
             }
@@ -5351,8 +5435,13 @@ public final class GlobExpander {
      * under that type and under the value's own, so a file this keeps is one the pass keeps whatever else is
      * listed. A drain uses it to count, before the pass can run, files the listing is certain to keep.
      */
-    private record FolderPostFilter(boolean hive, @Nullable String template, Map<String, List<PartitionFilterHint>> byColumn) {
-        static final FolderPostFilter NONE = new FolderPostFilter(true, null, Map.of());
+    private record FolderPostFilter(
+        boolean hive,
+        @Nullable String template,
+        Map<String, List<PartitionFilterHint>> byColumn,
+        Map<String, DataType> declaredTypes
+    ) {
+        static final FolderPostFilter NONE = new FolderPostFilter(true, null, Map.of(), Map.of());
 
         static FolderPostFilter forGlob(@Nullable String glob, @Nullable List<PartitionFilterHint> hints, PartitionConfig config) {
             List<PartitionFilterHint> filterHints = folderPostFilterHints(hints, config, glob);
@@ -5364,7 +5453,7 @@ public final class GlobExpander {
                 grouped.computeIfAbsent(hint.columnName(), k -> new ArrayList<>()).add(hint);
             }
             boolean hive = walkableStrategy(config);
-            return new FolderPostFilter(hive, hive ? null : config.pathTemplate(), grouped);
+            return new FolderPostFilter(hive, hive ? null : config.pathTemplate(), grouped, config.declaredTypes());
         }
 
         /** Whether the file is excluded when its folder values are typed on their own; only such a file can be dropped. */
@@ -5373,7 +5462,8 @@ public final class GlobExpander {
                 FoundValue found = hive
                     ? hivePartitionValue(entry.path(), column.getKey())
                     : templatePartitionValue(entry.path(), column.getKey(), template);
-                if (found != null && PartitionValueMatcher.keepsIsolated(found.value(), column.getValue()) == false) {
+                if (found != null
+                    && PartitionValueMatcher.keepsIsolated(found.value(), column.getValue(), declaredTypes.get(column.getKey())) == false) {
                     return true;
                 }
             }

@@ -16,11 +16,14 @@ import org.apache.lucene.index.Terms;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.BlockLoader;
@@ -47,9 +50,13 @@ import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.core.ml.inference.results.MlDenseEmbeddingResults;
 import org.elasticsearch.xpack.core.ml.inference.results.TextExpansionResults;
+import org.elasticsearch.xpack.core.security.authz.accesscontrol.FieldSubsetReader;
+import org.elasticsearch.xpack.core.security.authz.permission.FieldPermissions;
+import org.elasticsearch.xpack.core.security.authz.permission.FieldPermissionsDefinition;
 import org.elasticsearch.xpack.inference.common.chunks.SemanticTextChunkUtils.OffsetAndScore;
 import org.elasticsearch.xpack.inference.mapper.SemanticFieldContent;
 import org.elasticsearch.xpack.inference.mapper.SemanticFieldMapper.SemanticFieldType;
+import org.elasticsearch.xpack.inference.mapper.SemanticTextField;
 import org.elasticsearch.xpack.inference.mapper.SemanticTextFieldMapper.SemanticTextFieldType;
 import org.elasticsearch.xpack.inference.queries.FullyQualifiedInferenceId;
 import org.elasticsearch.xpack.inference.queries.InterceptedInferenceMatchQueryBuilder;
@@ -58,6 +65,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -406,6 +414,458 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         });
     }
 
+    /** The chunks of a {@code copy_to} source are read from that source, and rank against the chunks of the field's own value. */
+    public void testCopyToSourceChunks() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+        var results = denseResults(1, 0, 0, 0);
+        List<String> warnings = new ArrayList<>();
+
+        withIndexedDocs(mapperService, copyToDoc(), NUM_DOCS, indexed -> {
+            for (int numChunks : new int[] { 1, 3, 100 }) {
+                for (boolean scoreOrder : new boolean[] { true, false }) {
+                    BlockLoader loader = chunksLoader(mapperService, FIELD, results, numChunks, scoreOrder, 0, (t, m) -> warnings.add(m));
+                    List<List<String>> actual = readRows(loader, mapperService, indexed.parents(), true);
+                    assertThat(actual, equalTo(dslRows(mapperService, indexed, FIELD, results, numChunks, scoreOrder)));
+                }
+            }
+            assertThat(load(mapperService, indexed, results, 3, true), equalTo(rows(NUM_DOCS, "alpha beta", "gamma", "two three")));
+            assertThat(
+                load(mapperService, indexed, results, 100, false),
+                equalTo(rows(NUM_DOCS, "one", "two three", "four", "alpha beta", "gamma", "delta"))
+            );
+        });
+        assertThat(warnings, empty());
+    }
+
+    /**
+     * The binary store of the original values never holds {@code copy_to} values, so with one the loader must still ask for
+     * {@code _source}, read the copied chunks from it and the field's own chunks from the store.
+     */
+    public void testCopyToSourceWithOriginalValuesFromDocValues() throws IOException {
+        var mapperService = createMapperService(syntheticSource(), copyToMapping("keyword"));
+        var results = denseResults(1, 0, 0, 0);
+
+        withIndexedDocs(mapperService, copyToDoc(), NUM_DOCS, indexed -> {
+            var fieldInfos = indexed.parents().getFirst().leaf().reader().getFieldInfos();
+            assertNotNull("the original values are in doc values", fieldInfos.fieldInfo(FIELD + ".input"));
+            assertThat(
+                chunksLoader(mapperService, FIELD, results, 3, true).rowStrideStoredFieldSpec(),
+                equalTo(StoredFieldsSpec.NEEDS_SOURCE)
+            );
+            assertThat(load(mapperService, indexed, results, 3, true), equalTo(rows(NUM_DOCS, "alpha beta", "gamma", "two three")));
+        });
+    }
+
+    /** Offsets count across all the values of a field, with one character between them, for the field and for its sources alike. */
+    public void testMultivaluedFieldAndCopyToSource() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+        var results = denseResults(1, 0, 0, 0);
+        BytesReference doc = docWithSources(
+            Map.of("title", List.of("alpha beta", "gamma delta"), FIELD, List.of("one two", "three four")),
+            // No chunk spans two values, as ingest never makes one
+            List.of(
+                Map.entry(
+                    FIELD,
+                    String.join(
+                        ",",
+                        chunk(0, 3, "[0, 1, 0, 0]"),
+                        chunk(4, 7, "[0.5, 0.5, 0, 0]"),
+                        chunk(8, 13, "[0, 0, 1, 0]"),
+                        chunk(14, 18, "[0, 0, 0, 1]")
+                    )
+                ),
+                Map.entry(
+                    "title",
+                    String.join(
+                        ",",
+                        chunk(0, 5, "[1, 0, 0, 0]"),
+                        chunk(6, 10, "[0.8, 0.2, 0, 0]"),
+                        chunk(11, 16, "[0, 0, 1, 0]"),
+                        chunk(17, 22, "[0, 0, 0, 1]")
+                    )
+                )
+            )
+        );
+
+        withIndexedDocs(mapperService, doc, NUM_DOCS, indexed -> {
+            assertThat(
+                load(mapperService, indexed, results, 100, false),
+                equalTo(rows(NUM_DOCS, "one", "two", "three", "four", "alpha", "beta", "gamma", "delta"))
+            );
+            assertThat(load(mapperService, indexed, results, 3, true), equalTo(rows(NUM_DOCS, "alpha", "beta", "two")));
+            assertThat(load(mapperService, indexed, results, 3, true), equalTo(dslRows(mapperService, indexed, FIELD, results, 3, true)));
+        });
+    }
+
+    /** Documents indexed before and after chunking settings changed have different chunks; each row has its own. */
+    public void testDocumentsChunkedDifferently() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("float", null)));
+        BytesReference coarse = smallDoc("float", """
+            { "start_offset": 0, "end_offset": 7, "embeddings": [1, 0, 0, 0] },
+            { "start_offset": 8, "end_offset": 18, "embeddings": [0, 1, 0, 0] }""");
+        BytesReference fine = smallDoc("float", chunksWithBest(2));
+        var results = denseResults(1, 0, 0, 0);
+
+        withSegments(mapperService, List.of(List.of(coarse), List.of(fine, coarse)), indexed -> {
+            List<List<String>> expected = List.of(
+                List.of("one two", "three four"),
+                List.of("one", "two", "three", "four"),
+                List.of("one two", "three four")
+            );
+            assertThat(load(mapperService, indexed, results, 100, false), equalTo(expected));
+            assertThat(dslRows(mapperService, indexed, FIELD, results, 100, false), equalTo(expected));
+            assertThat(
+                load(mapperService, indexed, results, 1, true),
+                equalTo(List.of(List.of("one two"), List.of("three"), List.of("one two")))
+            );
+        });
+    }
+
+    /** {@code num_words} cuts every chunk of a row, and only those that are longer. */
+    public void testNumWords() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("float", null)));
+        BytesReference doc = smallDoc("float", """
+            { "start_offset": 0, "end_offset": 7, "embeddings": [1, 0, 0, 0] },
+            { "start_offset": 8, "end_offset": 18, "embeddings": [0, 1, 0, 0] }""");
+        var results = denseResults(1, 0, 0, 0);
+
+        withIndexedDocs(mapperService, doc, NUM_DOCS, indexed -> {
+            for (var expected : Map.of(0, List.of("one two", "three four"), 1, List.of("one", "three"), 2, List.of("one two", "three four"))
+                .entrySet()) {
+                BlockLoader loader = chunksLoader(mapperService, FIELD, results, 2, true, expected.getKey(), null);
+                assertThat(
+                    "num_words=" + expected.getKey(),
+                    readRows(loader, mapperService, indexed.parents(), true).getFirst(),
+                    equalTo(expected.getValue())
+                );
+            }
+            BlockLoader longer = chunksLoader(mapperService, FIELD, results, 2, true, 100, null);
+            assertThat(readRows(longer, mapperService, indexed.parents(), true), equalTo(rows(NUM_DOCS, "one two", "three four")));
+        });
+    }
+
+    /** A chunk of several megabytes is charged to the breaker when it is appended, and the failure is not turned into another one. */
+    public void testBreakerTripsOnAHugeChunkAndEverythingIsReleased() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("float", null)));
+        String huge = "word ".repeat(1_000_000);
+        BytesReference doc = docWithSources(Map.of(FIELD, huge), List.of(Map.entry(FIELD, chunk(0, huge.length(), "[1, 0, 0, 0]"))));
+        var results = denseResults(1, 0, 0, 0);
+
+        withIndexedDocs(mapperService, doc, 1, indexed -> {
+            BlockLoader loader = chunksLoader(mapperService, FIELD, results, 1, true);
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+            LeafReaderContext leaf = indexed.parents().getFirst().leaf();
+            try (
+                var reader = loader.rowStrideReader(breaker, leaf);
+                var builder = new ChargingBuilder(loader.builder(TestBlock.factory(), 1), breaker)
+            ) {
+                var fields = storedFields(mapperService, leaf, true);
+                fields.advanceTo(indexed.parents().getFirst().localDocId());
+                expectThrows(CircuitBreakingException.class, () -> reader.read(indexed.parents().getFirst().localDocId(), fields, builder));
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    /** Only the vectors' field is granted besides the field itself, so the chunks are hidden and so are the rows. */
+    public void testHiddenChunksGiveNullAndOneWarning() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+        List<String> warnings = new ArrayList<>();
+
+        var rows = loadGranted(mapperService, copyToDoc(), 3, true, warnings, FIELD, "title");
+
+        assertThat(rows, equalTo(Collections.nCopies(NUM_DOCS, null)));
+        assertThat(Set.copyOf(warnings), equalTo(Set.of(HIDDEN_WARNING)));
+        assertThat(warnings, hasSize(NUM_DOCS));
+    }
+
+    /** The chunks of a source that is not granted are skipped, the next best fill the row, and the loss is reported once. */
+    public void testChunksOfAHiddenCopyToSourceAreSkipped() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+        assertHiddenTitleIsSkipped(mapperService, copyToDoc(), grantOnly(FIELD, FIELD + ".*"));
+    }
+
+    /** A {@code text} source that is not indexed writes no field, so only its missing value shows that it is hidden. */
+    public void testChunksOfAHiddenTextSourceThatIsNotIndexedAreSkipped() throws IOException {
+        assertChunksOfAHiddenSourceWithoutAFieldAreSkipped(Settings.EMPTY, Map.of("type", "text", "index", false), copyToDoc());
+    }
+
+    public void testChunksOfAHiddenKeywordSourceWithoutIndexOrDocValuesAreSkipped() throws IOException {
+        assertChunksOfAHiddenSourceWithoutAFieldAreSkipped(
+            Settings.EMPTY,
+            Map.of("type", "keyword", "index", false, "doc_values", false),
+            copyToDoc()
+        );
+    }
+
+    /** A {@code keyword} source writes no field for a value over {@code ignore_above}, so a segment of only such values has none. */
+    public void testChunksOfAHiddenKeywordSourceAboveIgnoreAboveAreSkipped() throws IOException {
+        assertChunksOfAHiddenSourceWithoutAFieldAreSkipped(Settings.EMPTY, Map.of("type", "keyword", "ignore_above", 5), copyToDoc());
+    }
+
+    /** A {@code semantic_text} source only writes its own chunks, so its value is read from the filtered {@code _source}. */
+    public void testChunksOfAHiddenSemanticTextSourceAreSkipped() throws IOException {
+        assertChunksOfAHiddenSourceWithoutAFieldAreSkipped(Settings.EMPTY, denseField("float", null), copyToDocWithSemanticTitle());
+    }
+
+    /** With synthetic source too, as the value of a hidden {@code semantic_text} source is read from the filtered {@code _source}. */
+    public void testChunksOfAHiddenSemanticTextSourceWithSyntheticSourceAreSkipped() throws IOException {
+        assertChunksOfAHiddenSourceWithoutAFieldAreSkipped(syntheticSource(), denseField("float", null), copyToDocWithSemanticTitle());
+    }
+
+    /** A role that excludes only a {@code semantic_text} source hides its value in {@code _source}, and with it its chunks. */
+    public void testChunksOfASemanticTextSourceExcludedByARoleAreSkipped() throws IOException {
+        var mapperService = createMapperService(Settings.EMPTY, copyToMapping(denseField("float", null)));
+        assertHiddenTitleIsSkipped(mapperService, copyToDocWithSemanticTitle(), grantAllBut("title"));
+    }
+
+    /**
+     * With synthetic source the role leaves visible {@code title.input}, the doc values that keep the value of the {@code semantic_text}
+     * source, since security filters them by their own name. The value is read from the filtered {@code _source} instead, so the
+     * chunks are skipped all the same.
+     */
+    public void testChunksOfASemanticTextSourceExcludedByARoleWithSyntheticSourceAreSkipped() throws IOException {
+        var mapperService = createMapperService(syntheticSource(), copyToMapping(denseField("float", null)));
+        BytesReference doc = copyToDocWithSemanticTitle();
+        withSegments(mapperService, List.of(List.of(doc)), Set.of(), secure(mapperService, grantAllBut("title")), indexed -> {
+            LeafReader reader = indexed.parents().getFirst().leaf().reader();
+            assertNotNull(reader.getBinaryDocValues(SemanticTextField.getOriginalValuesFieldName("title")));
+        });
+
+        assertHiddenTitleIsSkipped(mapperService, doc, grantAllBut("title"));
+    }
+
+    /**
+     * A role that excludes another field still filters the reader, so the {@code semantic_text} source is read from {@code _source},
+     * which keeps its value: its chunks are loaded and nothing is reported.
+     */
+    public void testChunksOfASemanticTextSourceGrantedByARoleAreLoaded() throws IOException {
+        for (Settings settings : List.of(Settings.EMPTY, syntheticSource())) {
+            var mapperService = createMapperService(settings, copyToMapping(denseField("float", null)));
+            BytesReference doc = copyToDocWithSemanticTitle();
+            withSegments(mapperService, List.of(List.of(doc)), Set.of(), secure(mapperService, grantAllBut("unrelated")), indexed -> {
+                assertTrue(isFilteredBySecurity(indexed.parents().getFirst().leaf().reader()));
+            });
+            List<String> warnings = new ArrayList<>();
+
+            var rows = loadGrantedAllBut(mapperService, doc, 3, warnings, "unrelated");
+
+            assertThat(rows, equalTo(rows(NUM_DOCS, "alpha beta", "gamma", "two three")));
+            assertThat(warnings, empty());
+        }
+    }
+
+    /**
+     * A role can hide the field's own value but not its chunks, as {@code except: [chunked]} leaves {@code chunked.inference.*}
+     * visible. The field's own chunks are then skipped as those of a hidden source are: a visible source fills the row, and without
+     * one the row is null.
+     */
+    public void testChunksOfAHiddenOwnValueAreSkipped() throws IOException {
+        var withSource = createMapperService(false, copyToMapping("text"));
+        List<String> warnings = new ArrayList<>();
+
+        var rows = loadGrantedAllBut(withSource, copyToDoc(), 3, warnings, FIELD);
+
+        assertThat(rows, equalTo(rows(NUM_DOCS, "alpha beta", "gamma", "delta")));
+        assertThat(Set.copyOf(warnings), equalTo(Set.of(HIDDEN_WARNING)));
+        assertThat(warnings, hasSize(NUM_DOCS));
+
+        var withoutSource = createMapperService(false, mapping(denseField("float", null)));
+        warnings.clear();
+
+        rows = loadGrantedAllBut(withoutSource, smallDoc("float", chunksWithBest(0)), 3, warnings, FIELD);
+
+        assertThat(rows, equalTo(Collections.nCopies(NUM_DOCS, null)));
+        assertThat(Set.copyOf(warnings), equalTo(Set.of(HIDDEN_WARNING)));
+        assertThat(warnings, hasSize(NUM_DOCS));
+    }
+
+    /** Asking for every chunk of a field whose own value is hidden gives all those of its visible source and no hidden text. */
+    public void testNoTextOfAHiddenOwnValueIsReturned() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+        List<String> warnings = new ArrayList<>();
+
+        var rows = loadGrantedAllBut(mapperService, copyToDoc(), 100, warnings, FIELD);
+
+        assertThat(rows, equalTo(rows(NUM_DOCS, "alpha beta", "gamma", "delta")));
+        assertNoWordOf(TEXT, rows);
+        assertThat(Set.copyOf(warnings), equalTo(Set.of(HIDDEN_WARNING)));
+        assertThat(warnings, hasSize(NUM_DOCS));
+    }
+
+    /**
+     * Without field-level security, a source with chunks but no value was not hidden by security, so it is not reported as hidden: here
+     * {@code _source} excludes it, and reading the row fails as the DSL highlighter does.
+     */
+    public void testSourceWithoutAValueIsNotReportedAsHiddenWithoutFieldLevelSecurity() throws IOException {
+        Map<String, Object> title = Map.of("type", "text", "copy_to", FIELD);
+        Map<String, Object> properties = Map.of("title", title, FIELD, denseField("float", null));
+        // Built from the mapping rather than merged into an empty one, which can't take source excludes
+        var mapperService = createMapperService(
+            Settings.EMPTY,
+            XContentFactory.jsonBuilder()
+                .map(Map.of("_doc", Map.of("_source", Map.of("excludes", List.of("title")), "properties", properties)))
+        );
+        List<String> warnings = new ArrayList<>();
+
+        withIndexedDocs(mapperService, copyToDoc(), NUM_DOCS, indexed -> {
+            BlockLoader loader = chunksLoader(mapperService, FIELD, denseResults(1, 0, 0, 0), 3, true, 0, (t, m) -> warnings.add(m));
+            var e = expectThrows(IllegalStateException.class, () -> readRows(loader, mapperService, indexed.parents(), true));
+            assertThat(e.getMessage(), containsString("cannot resolve the text of chunk [0, 10] of field [title]"));
+        });
+        assertThat(warnings, empty());
+    }
+
+    /**
+     * {@code title}, mapped as given, is a source of the semantic field without a field of its own name in the segment. Checks that
+     * its chunks win when it is granted, then hides it and expects D1 (see {@link #assertHiddenTitleIsSkipped}).
+     */
+    private void assertChunksOfAHiddenSourceWithoutAFieldAreSkipped(Settings settings, Map<String, Object> title, BytesReference doc)
+        throws IOException {
+        var mapperService = createMapperService(settings, copyToMapping(title));
+        assertThat(mapperService.mappingLookup().sourcePaths(FIELD), equalTo(Set.of(FIELD, "title")));
+        withIndexedDocs(mapperService, doc, NUM_DOCS, indexed -> {
+            assertNull(indexed.parents().getFirst().leaf().reader().getFieldInfos().fieldInfo("title"));
+            var rows = load(mapperService, indexed, denseResults(1, 0, 0, 0), 3, true);
+            assertThat(rows, equalTo(rows(NUM_DOCS, "alpha beta", "gamma", "two three")));
+        });
+
+        assertHiddenTitleIsSkipped(mapperService, doc, grantOnly(FIELD, FIELD + ".*"));
+    }
+
+    /**
+     * Reads {@code doc} through a role that hides {@code title} and expects D1: its chunks are skipped, the field's own chunks fill
+     * the row of the three best and are all there is when every chunk is asked for, no word of {@code title} is returned, and the loss
+     * is reported once per row.
+     */
+    private void assertHiddenTitleIsSkipped(MapperService mapperService, BytesReference doc, FieldPermissionsDefinition role)
+        throws IOException {
+        for (int numChunks : new int[] { 3, 100 }) {
+            List<String> warnings = new ArrayList<>();
+
+            var rows = loadSecured(mapperService, doc, numChunks, true, warnings, role);
+
+            assertThat(rows, equalTo(rows(NUM_DOCS, "two three", "one", "four")));
+            assertNoWordOf(TITLE, rows);
+            assertThat(Set.copyOf(warnings), equalTo(Set.of(HIDDEN_WARNING)));
+            assertThat(warnings, hasSize(NUM_DOCS));
+        }
+    }
+
+    private static void assertNoWordOf(String hidden, List<List<String>> rows) {
+        for (List<String> row : rows) {
+            for (String text : row) {
+                for (String word : hidden.split(" ")) {
+                    assertThat(text, not(containsString(word)));
+                }
+            }
+        }
+    }
+
+    /** With every source granted nothing is skipped and nothing is reported. */
+    public void testGrantedFieldsAreLoadedWithoutAWarning() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+        List<String> warnings = new ArrayList<>();
+
+        var rows = loadGranted(mapperService, copyToDoc(), 3, true, warnings, FIELD, FIELD + ".*", "title");
+
+        assertThat(rows, equalTo(rows(NUM_DOCS, "alpha beta", "gamma", "two three")));
+        assertThat(warnings, empty());
+    }
+
+    /** The binary store of the original values is a field of its own that security can hide while the chunks stay visible. */
+    public void testHiddenOriginalValuesGiveNullAndOneWarning() throws IOException {
+        var mapperService = createMapperService(
+            syntheticSource(),
+            toJson(Map.of("_doc", Map.of("properties", Map.of(FIELD, denseField("float", null)))))
+        );
+        BytesReference doc = smallDoc("float", chunksWithBest(0));
+        List<String> warnings = new ArrayList<>();
+
+        var hidden = loadGranted(mapperService, doc, 2, false, warnings, FIELD, FIELD + ".inference.*");
+
+        assertThat(hidden, equalTo(Collections.nCopies(NUM_DOCS, null)));
+        assertThat(Set.copyOf(warnings), equalTo(Set.of(HIDDEN_WARNING)));
+
+        warnings.clear();
+        var granted = loadGranted(mapperService, doc, 2, false, warnings, FIELD, FIELD + ".*");
+
+        assertThat(granted, equalTo(rows(NUM_DOCS, "one", "two")));
+        assertThat(warnings, empty());
+    }
+
+    /**
+     * Reads {@code NUM_DOCS} copies of {@code doc} through a reader that security wraps to grant only the given fields, against
+     * {@code [1, 0, 0, 0]}, collecting the loader's warnings.
+     */
+    private List<List<String>> loadGranted(
+        MapperService mapperService,
+        BytesReference doc,
+        int numChunks,
+        boolean sourceAllowed,
+        List<String> warnings,
+        String... granted
+    ) throws IOException {
+        return loadSecured(mapperService, doc, numChunks, sourceAllowed, warnings, grantOnly(granted));
+    }
+
+    /** Same as {@link #loadGranted}, for a role that grants every field but the given ones. */
+    private List<List<String>> loadGrantedAllBut(
+        MapperService mapperService,
+        BytesReference doc,
+        int numChunks,
+        List<String> warnings,
+        String... denied
+    ) throws IOException {
+        return loadSecured(mapperService, doc, numChunks, true, warnings, grantAllBut(denied));
+    }
+
+    /** A role that grants only the given fields. */
+    private static FieldPermissionsDefinition grantOnly(String... granted) {
+        return new FieldPermissionsDefinition(granted, null);
+    }
+
+    /** A role that grants every field but the given ones. */
+    private static FieldPermissionsDefinition grantAllBut(String... denied) {
+        return new FieldPermissionsDefinition(new String[] { "*" }, denied);
+    }
+
+    /** Whether security filters the fields of the segment, as {@link #secure} does for a role that doesn't grant every field. */
+    private static boolean isFilteredBySecurity(LeafReader reader) {
+        LeafReader current = reader;
+        while (current instanceof FilterLeafReader filter) {
+            if (filter instanceof FieldSubsetReader) {
+                return true;
+            }
+            current = filter.getDelegate();
+        }
+        return false;
+    }
+
+    private List<List<String>> loadSecured(
+        MapperService mapperService,
+        BytesReference doc,
+        int numChunks,
+        boolean sourceAllowed,
+        List<String> warnings,
+        FieldPermissionsDefinition permissions
+    ) throws IOException {
+        List<List<String>> rows = new ArrayList<>();
+        withSegments(mapperService, List.of(Collections.nCopies(NUM_DOCS, doc)), Set.of(), secure(mapperService, permissions), indexed -> {
+            BlockLoader loader = chunksLoader(
+                mapperService,
+                FIELD,
+                denseResults(1, 0, 0, 0),
+                numChunks,
+                true,
+                0,
+                (t, m) -> warnings.add(m)
+            );
+            rows.addAll(readRows(loader, mapperService, indexed.parents(), sourceAllowed));
+        });
+        return rows;
+    }
+
     public void testLegacyFormatIsNullWithAWarning() throws IOException {
         var mapperService = createMapperService(true, mapping(denseField("float", null)));
         var fieldType = (SemanticTextFieldType) mapperService.mappingLookup().getFieldType(FIELD);
@@ -593,7 +1053,11 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         List<ParentDoc> parents,
         boolean sourceAllowed
     ) throws IOException {
-        BlockLoader loader = chunksLoader(mapperService, fieldName, results, numChunks, scoreOrder);
+        return readRows(chunksLoader(mapperService, fieldName, results, numChunks, scoreOrder), mapperService, parents, sourceAllowed);
+    }
+
+    private List<List<String>> readRows(BlockLoader loader, MapperService mapperService, List<ParentDoc> parents, boolean sourceAllowed)
+        throws IOException {
         Map<LeafReaderContext, BlockLoader.RowStrideReader> readers = new IdentityHashMap<>();
         Map<LeafReaderContext, BlockLoaderStoredFieldsFromLeafLoader> storedFields = new IdentityHashMap<>();
         List<List<String>> rows = new ArrayList<>();
@@ -650,10 +1114,18 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
             }
             BlockLoaderStoredFieldsFromLeafLoader fields = storedFields(mapperService, parent.leaf(), true);
             fields.advanceTo(parent.localDocId());
-            var content = SemanticFieldContent.load(fieldType, indexed.context(), parent.leaf(), fields.source(), parent.localDocId());
+            Map<String, SemanticFieldContent> contents = new HashMap<>();
             List<String> texts = new ArrayList<>();
             for (int i = 0; i < size; i++) {
-                texts.add((String) content.resolve(chunks.get(i).offset()));
+                var offset = chunks.get(i).offset();
+                if (contents.containsKey(offset.field()) == false) {
+                    var sourceType = mapperService.mappingLookup().getFieldType(offset.field());
+                    contents.put(
+                        offset.field(),
+                        SemanticFieldContent.load(sourceType, indexed.context(), parent.leaf(), fields.source(), parent.localDocId())
+                    );
+                }
+                texts.add((String) contents.get(offset.field()).resolve(offset));
             }
             rows.add(texts);
         }
@@ -697,16 +1169,32 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         int numChunks,
         boolean score
     ) {
+        return chunksLoader(mapperService, fieldName, results, numChunks, score, 0, null);
+    }
+
+    private BlockLoader chunksLoader(
+        MapperService mapperService,
+        String fieldName,
+        InferenceResults results,
+        int numChunks,
+        boolean score,
+        int numWords,
+        Warnings warnings
+    ) {
         var fieldType = (SemanticTextFieldType) mapperService.mappingLookup().getFieldType(fieldName);
         QueryBuilder rewritten = new InterceptedInferenceMatchQueryBuilder(
             new MatchQueryBuilder(fieldName, "query"),
             Map.of(new FullyQualifiedInferenceId(LOCAL_CLUSTER_GROUP_KEY, fieldType.getSearchInferenceId()), results)
         );
-        return fieldType.blockLoader(blockLoaderContext(mapperService, chunksConfig(numChunks, score, rewritten), null));
+        return fieldType.blockLoader(blockLoaderContext(mapperService, chunksConfig(numChunks, score, numWords, rewritten), warnings));
     }
 
     private static SemanticChunks chunksConfig(int numChunks, boolean scoreOrder, QueryBuilder rewritten) {
-        return new SemanticChunks(FIELD, numChunks, scoreOrder, 0, "query", rewritten, null);
+        return chunksConfig(numChunks, scoreOrder, 0, rewritten);
+    }
+
+    private static SemanticChunks chunksConfig(int numChunks, boolean scoreOrder, int numWords, QueryBuilder rewritten) {
+        return new SemanticChunks(FIELD, numChunks, scoreOrder, numWords, "query", rewritten, null);
     }
 
     private static BlockLoaderContext blockLoaderContext(MapperService mapperService, SemanticChunks config, Warnings warnings) {
@@ -812,6 +1300,172 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         return new BytesArray(
             toJson(Map.of(fieldName, sample.get("body"), "_inference_fields", Map.of(fieldName, Map.of("inference", inference))))
         );
+    }
+
+    /** The value of {@code title} in {@link #copyToDoc()}. */
+    private static final String TITLE = "alpha beta gamma delta";
+
+    private static final String HIDDEN_WARNING = "Chunk loading skipped chunks of [" + FIELD + "] that the user is not allowed to read";
+
+    /** {@code title} is a {@code copy_to} source of the semantic field. */
+    private static String copyToMapping(String titleType) throws IOException {
+        return copyToMapping(Map.of("type", titleType));
+    }
+
+    /** {@code title}, mapped as given but for its {@code copy_to}, is a {@code copy_to} source of the semantic field. */
+    private static String copyToMapping(Map<String, Object> title) throws IOException {
+        Map<String, Object> withCopyTo = new LinkedHashMap<>(title);
+        withCopyTo.put("copy_to", FIELD);
+        return toJson(Map.of("_doc", Map.of("properties", Map.of("title", withCopyTo, FIELD, denseField("float", null)))));
+    }
+
+    private static Settings syntheticSource() {
+        return Settings.builder().put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), SourceFieldMapper.Mode.SYNTHETIC).build();
+    }
+
+    /**
+     * Wraps the index's reader as security does for a role with the given field permissions. Metadata fields are always granted. A
+     * field counts as mapped when the mapping has it.
+     */
+    private static CheckedFunction<DirectoryReader, DirectoryReader, IOException> secure(
+        MapperService mapperService,
+        FieldPermissionsDefinition definition
+    ) {
+        var permissions = new FieldPermissions(definition);
+        return reader -> permissions.filter(
+            reader,
+            mapperService.getIndexSettings(),
+            name -> mapperService.mappingLookup().getFieldType(name) != null
+        );
+    }
+
+    /**
+     * The semantic field holds {@code "one two three four"} in three chunks and its {@code copy_to} source {@code title} holds
+     * {@code "alpha beta gamma delta"} in three more. Against {@code [1, 0, 0, 0]} they rank: "alpha beta", "gamma", "two three", then
+     * "one", "four" and "delta" tied.
+     */
+    private static BytesReference copyToDoc() {
+        return docWithSources(
+            Map.of("title", TITLE, FIELD, TEXT),
+            List.of(Map.entry(FIELD, copyToChunks()), Map.entry("title", titleChunks()))
+        );
+    }
+
+    /** {@link #copyToDoc()}, with the chunks that ingest also stores for {@code title} when it is a {@code semantic_text} field. */
+    private static BytesReference copyToDocWithSemanticTitle() throws IOException {
+        Map<String, Object> titleInference = Map.of(
+            "inference_id",
+            "float-endpoint",
+            "model_settings",
+            parseJson(denseModelSettings("float")),
+            "chunks",
+            Map.of("title", parseJson("{ \"chunks\": [" + titleChunks() + "] }").get("chunks"))
+        );
+        Map<String, Object> doc = new LinkedHashMap<>(XContentHelper.convertToMap(copyToDoc(), false, XContentType.JSON).v2());
+        @SuppressWarnings("unchecked") // _inference_fields is an object
+        Map<String, Object> copied = (Map<String, Object>) doc.get("_inference_fields");
+        Map<String, Object> inferenceFields = new LinkedHashMap<>(copied);
+        inferenceFields.put("title", Map.of("inference", titleInference));
+        doc.put("_inference_fields", inferenceFields);
+        return new BytesArray(toJson(doc));
+    }
+
+    private static String copyToChunks() {
+        return String.join(",", chunk(0, 3, "[0, 1, 0, 0]"), chunk(4, 13, "[0.5, 0.5, 0, 0]"), chunk(14, 18, "[0, 0, 1, 0]"));
+    }
+
+    private static String titleChunks() {
+        return String.join(",", chunk(0, 10, "[1, 0, 0, 0]"), chunk(11, 16, "[0.8, 0.2, 0, 0]"), chunk(17, 22, "[0, 0, 0, 1]"));
+    }
+
+    private static String chunk(int start, int end, String embeddings) {
+        return Strings.format("""
+            { "start_offset": %d, "end_offset": %d, "embeddings": %s }""", start, end, embeddings);
+    }
+
+    /**
+     * A document with the given values for its source fields and, for each, the JSON objects of the chunks of {@link #FIELD} that
+     * ingest keyed by it.
+     */
+    private static BytesReference docWithSources(Map<String, Object> values, List<Map.Entry<String, String>> chunksBySource) {
+        Map<String, Object> chunks = new LinkedHashMap<>();
+        for (var entry : chunksBySource) {
+            chunks.put(entry.getKey(), parseJson("{ \"chunks\": [" + entry.getValue() + "] }").get("chunks"));
+        }
+        Map<String, Object> inference = Map.of(
+            "inference_id",
+            "float-endpoint",
+            "model_settings",
+            parseJson(denseModelSettings("float")),
+            "chunks",
+            chunks
+        );
+        Map<String, Object> doc = new LinkedHashMap<>(values);
+        doc.put("_inference_fields", Map.of(FIELD, Map.of("inference", inference)));
+        try {
+            return new BytesArray(toJson(doc));
+        } catch (IOException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static Map<String, Object> parseJson(String json) {
+        return XContentHelper.convertToMap(XContentType.JSON.xContent(), json, false);
+    }
+
+    /** Charges what is appended to a breaker, as the block builders of ES|QL do, and gives it back when closed. */
+    private static class ChargingBuilder implements BlockLoader.BytesRefBuilder {
+        private final BlockLoader.BytesRefBuilder delegate;
+        private final CircuitBreaker breaker;
+        private long reserved;
+
+        ChargingBuilder(BlockLoader.Builder delegate, CircuitBreaker breaker) {
+            this.delegate = (BlockLoader.BytesRefBuilder) delegate;
+            this.breaker = breaker;
+        }
+
+        @Override
+        public BlockLoader.BytesRefBuilder appendBytesRef(BytesRef value) {
+            breaker.addEstimateBytesAndMaybeBreak(value.length, "test");
+            reserved += value.length;
+            delegate.appendBytesRef(value);
+            return this;
+        }
+
+        @Override
+        public BlockLoader.BytesRefBuilder appendBytesReference(BytesReference value) {
+            return appendBytesRef(value.toBytesRef());
+        }
+
+        @Override
+        public BlockLoader.Block build() {
+            return delegate.build();
+        }
+
+        @Override
+        public BlockLoader.Builder appendNull() {
+            delegate.appendNull();
+            return this;
+        }
+
+        @Override
+        public BlockLoader.Builder beginPositionEntry() {
+            delegate.beginPositionEntry();
+            return this;
+        }
+
+        @Override
+        public BlockLoader.Builder endPositionEntry() {
+            delegate.endPositionEntry();
+            return this;
+        }
+
+        @Override
+        public void close() {
+            breaker.addWithoutBreaking(-reserved);
+            reserved = 0;
+            delegate.close();
+        }
     }
 
     private static String toJson(Map<String, ?> map) throws IOException {

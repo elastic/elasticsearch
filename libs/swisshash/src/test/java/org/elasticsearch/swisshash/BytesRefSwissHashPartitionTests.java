@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class BytesRefSwissHashPartitionTests extends PartitionedHashTestCase {
@@ -95,6 +96,7 @@ public class BytesRefSwissHashPartitionTests extends PartitionedHashTestCase {
         SumAgg agg2 = new SumAgg(breaker);
         List<PartitionedKeyAndAggs> gens = new ArrayList<>();
         try {
+            hash2.useRecentKeys(randomBoolean());
             int numBlocks = between(1, 1000);
             for (int i = 0; i < numBlocks; i++) {
                 final int positions = between(1, 2048);
@@ -133,12 +135,30 @@ public class BytesRefSwissHashPartitionTests extends PartitionedHashTestCase {
             hash1 = null;
             agg1.close();
             agg1 = null;
+            hash2.useRecentKeys(false);
             var results2 = combinePartitions(breaker, hash2, agg2, gens);
             assertThat(result1, equalTo(results2));
         } finally {
             Releasables.close(hash1, hash2, agg1, agg2);
             gens.forEach(g -> g.release(breaker));
         }
+    }
+
+    public void testRecentKeysMostlyDistinct() {
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(200)).withCircuitBreaking();
+        CircuitBreaker breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        try (var hash = new BytesRefSwissHash(new BytesRefSwissHashTests.TestRecycler(), breaker, bigArrays)) {
+            hash.useRecentKeys(true);
+            final int count = between(20_000, 100_000);
+            // every tenth key repeats one from 4,999 keys back, which is too far for all but a few of them to be found
+            final boolean repeating = randomBoolean();
+            for (int i = 0; i < count; i++) {
+                hash.add(new BytesRef("key-" + (repeating && i % 10 == 0 && i >= 5_000 ? i - 4_999 : i)));
+            }
+            assertThat(hash.size(), greaterThan(count - count / 100L));
+            assertEquals(repeating == false, hash.mostlyDistinct());
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     Map<BytesRef, Long> combinePartitions(CircuitBreaker breaker, BytesRefSwissHash hash, SumAgg agg, List<PartitionedKeyAndAggs> gens) {

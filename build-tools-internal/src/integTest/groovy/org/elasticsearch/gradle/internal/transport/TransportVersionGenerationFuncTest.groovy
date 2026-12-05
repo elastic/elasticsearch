@@ -645,4 +645,51 @@ class TransportVersionGenerationFuncTest extends AbstractTransportVersionFuncTes
         assertReferableDefinition("new_tv", "8124000")
         assertUpperBound("9.2", "new_tv,8124000")
     }
+
+    def "generation after a merge of main numbers after the definitions from main"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+        referencedTransportVersion("branch_own")
+
+        when:
+        def result = gradleRunnerWithEnv(Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "lucene_snapshot"),
+            ":myserver:generateTransportVersion").build()
+
+        then:
+        assertGenerateSuccess(result)
+        assertReferableDefinition("branch_own", "8126000")
+        assertUpperBound("9.2", "branch_own,8126000")
+    }
+
+    def "validation after generation sees the generated files as changed in two base mode"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+        referencedTransportVersion("branch_own")
+
+        when:
+        // the upper bound is rewritten by generation, so it must no longer be seen as identical to the one from main
+        def result = gradleRunnerWithEnv(Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "lucene_snapshot"),
+            ":myserver:generateTransportVersion", ":myserver:validateTransportVersionResources").build()
+
+        then:
+        assertGenerateAndValidateSuccess(result)
+        assertReferableDefinition("branch_own", "8126000")
+        assertUpperBound("9.2", "branch_own,8126000")
+    }
+
+    def "generation is idempotent in two base mode"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+        referencedTransportVersion("branch_own")
+        def env = Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "lucene_snapshot")
+        gradleRunnerWithEnv(env, ":myserver:generateTransportVersion").build()
+
+        when:
+        def result = gradleRunnerWithEnv(env, ":myserver:generateTransportVersion", ":myserver:validateTransportVersionResources").build()
+
+        then:
+        assertGenerateAndValidateSuccess(result)
+        assertReferableDefinition("branch_own", "8126000")
+        assertUpperBound("9.2", "branch_own,8126000")
+    }
 }

@@ -140,4 +140,21 @@ class UpdateTransportVersionsCSVFuncTest extends AbstractTransportVersionFuncTes
         assertUpdateFailure(result, "Version 9.2.0 already exists in TransportVersions.csv with transport version ID 9999999, " +
             "which is ahead of the 9.2 upper bound 8123000")
     }
+
+    def "reads the upper bound brought in from main in two base mode"() {
+        given:
+        setupDivergedSync("lucene_snapshot")
+
+        when:
+        def result = gradleRunnerWithEnv(Map.of("BUILDKITE_PULL_REQUEST_BASE_BRANCH", "lucene_snapshot"),
+            ":myserver:updateTransportVersionsCSV", "--stack-version", "9.2.0").build()
+
+        then:
+        assertUpdateSuccess(result)
+        assertTransportVersionsCsv("""
+            9.0.0,8000000
+            9.1.0,8012001
+            9.2.0,8125000
+        """)
+    }
 }

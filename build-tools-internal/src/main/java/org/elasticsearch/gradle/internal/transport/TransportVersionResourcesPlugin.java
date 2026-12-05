@@ -64,6 +64,11 @@ public class TransportVersionResourcesPlugin implements Plugin<Project> {
                 if (upstreamRef.isPresent()) {
                     spec.getParameters().getBaseRefOverride().set(upstreamRef.get());
                 }
+                // only meant for tests, to exercise splitting a large diff without creating a large number of files
+                Provider<String> diffChunkSize = project.getProviders().gradleProperty("org.elasticsearch.transport.diffChunkSize");
+                if (diffChunkSize.isPresent()) {
+                    spec.getParameters().getDiffChunkSize().set(Integer.valueOf(diffChunkSize.get()));
+                }
             });
 
         var depsHandler = project.getDependencies();

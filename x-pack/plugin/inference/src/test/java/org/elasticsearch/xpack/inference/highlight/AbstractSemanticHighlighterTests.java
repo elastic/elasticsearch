@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.inference.highlight;
 
 import org.apache.lucene.analysis.standard.StandardAnalyzer;
+import org.apache.lucene.codecs.Codec;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.search.IndexSearcher;
@@ -305,11 +306,29 @@ public abstract class AbstractSemanticHighlighterTests extends MapperServiceTest
         HighlightBuilder.Order order,
         String[] expectedPassages
     ) throws Exception {
+        assertHighlightOneDoc(mapperService, execContext, request, source, fieldName, numFragments, order, expectedPassages, null);
+    }
+
+    /** @param codec the codec to index with, or {@code null} for the randomized test codec */
+    static void assertHighlightOneDoc(
+        MapperService mapperService,
+        SearchExecutionContext execContext,
+        ShardSearchRequest request,
+        SourceToParse source,
+        String fieldName,
+        int numFragments,
+        HighlightBuilder.Order order,
+        String[] expectedPassages,
+        @Nullable Codec codec
+    ) throws Exception {
         SemanticFieldMapper fieldMapper = (SemanticFieldMapper) mapperService.mappingLookup().getMapper(fieldName);
         var doc = mapperService.documentMapper().parse(source);
         assertNull(doc.dynamicMappingsUpdate());
         try (Directory dir = newDirectory()) {
             IndexWriterConfig iwc = newIndexWriterConfig(new StandardAnalyzer());
+            if (codec != null) {
+                iwc.setCodec(codec);
+            }
             RandomIndexWriter iw = new RandomIndexWriter(random(), dir, iwc);
             iw.addDocuments(doc.docs());
             try (DirectoryReader reader = wrapInMockESDirectoryReader(iw.getReader())) {

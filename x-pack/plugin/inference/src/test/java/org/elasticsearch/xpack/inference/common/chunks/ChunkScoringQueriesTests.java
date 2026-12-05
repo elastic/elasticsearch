@@ -165,43 +165,42 @@ public class ChunkScoringQueriesTests extends ChunkScoringTestCase {
         assertScoresMatchDsl(mapperService, doc, FLAT_FLOAT, results);
     }
 
-    /**
-     * The DSL scores flat {@code byte} vectors with a {@code DenseVectorQuery.Bytes}, which the highlighter cannot extract, so it
-     * returns no snippets. The helper keeps that, rather than scoring chunks the DSL does not.
-     */
-    public void testFlatDenseByteHasNoScoringQuery() throws IOException {
+    public void testFlatDenseByte() throws IOException {
         var mapperService = createMapperService(false, smallMapping(FLAT_BYTES, denseField("byte", 4, "flat")));
         BytesReference doc = smallDoc(FLAT_BYTES, "byte-endpoint", denseSettings("byte", 4), "one two", """
             { "start_offset": 0, "end_offset": 3, "embeddings": [1, 2, 3, 4] },
             { "start_offset": 4, "end_offset": 7, "embeddings": [4, 3, 2, 1] }""");
         var results = new MlDenseEmbeddingResults(DEFAULT_RESULTS_FIELD, new double[] { 1, 1, 2, 3 }, false);
 
-        assertNoScoringQuery(mapperService, doc, FLAT_BYTES, results);
+        List<OffsetAndScore> scores = assertScoresMatchDsl(mapperService, doc, FLAT_BYTES, results);
+        assertThat("the chunks score differently", new HashSet<>(scores.stream().map(OffsetAndScore::score).toList()).size(), equalTo(2));
     }
 
     /**
-     * {@code bbq_disk} accepts {@code byte} vectors on indices created on or after {@code DISK_BBQ_ES970_FORMAT}. The DSL then runs an
-     * IVF byte query, which the highlighter cannot extract, so it returns no snippets. The helper keeps that, rather than scoring chunks
-     * the DSL does not.
+     * {@code bbq_disk} accepts {@code byte} vectors on indices created on or after {@code DISK_BBQ_ES970_FORMAT}; the DSL then runs an
+     * IVF byte query.
      */
-    public void testDiskBBQByteHasNoScoringQuery() throws IOException {
+    public void testDiskBBQByte() throws IOException {
         var mapperService = createMapperService(false, smallMapping(DISK_BBQ_BYTES, denseField("byte", 4, "bbq_disk")));
         BytesReference doc = smallDoc(DISK_BBQ_BYTES, "byte-endpoint", denseSettings("byte", 4, "bbq_disk"), "one two", """
             { "start_offset": 0, "end_offset": 3, "embeddings": [1, 2, 3, 4] },
             { "start_offset": 4, "end_offset": 7, "embeddings": [4, 3, 2, 1] }""");
         var results = new MlDenseEmbeddingResults(DEFAULT_RESULTS_FIELD, new double[] { 1, 1, 2, 3 }, false);
 
-        assertNoScoringQuery(mapperService, doc, DISK_BBQ_BYTES, results);
+        List<OffsetAndScore> scores = assertScoresMatchDsl(mapperService, doc, DISK_BBQ_BYTES, results);
+        assertThat("the chunks score differently", new HashSet<>(scores.stream().map(OffsetAndScore::score).toList()).size(), equalTo(2));
     }
 
-    public void testFlatDenseBitHasNoScoringQuery() throws IOException {
+    /** The first {@code bit} chunk is 1 bit away from the query and the second 4, so the first scores higher. */
+    public void testFlatDenseBit() throws IOException {
         var mapperService = createMapperService(false, smallMapping(FLAT_BITS, denseField("bit", 16, "flat")));
         BytesReference doc = smallDoc(FLAT_BITS, "bit-endpoint", denseSettings("bit", 16), "one two", """
             { "start_offset": 0, "end_offset": 3, "embeddings": [1, 2] },
             { "start_offset": 4, "end_offset": 7, "embeddings": [3, 4] }""");
         var results = new MlDenseEmbeddingResults(DEFAULT_RESULTS_FIELD, new double[] { 1, 3 }, false);
 
-        assertNoScoringQuery(mapperService, doc, FLAT_BITS, results);
+        List<OffsetAndScore> scores = assertScoresMatchDsl(mapperService, doc, FLAT_BITS, results);
+        assertThat(scores.get(0).score(), greaterThan(scores.get(1).score()));
     }
 
     /** A missing highlighter extractor must not hide byte bounds, integer-value, or cosine-magnitude validation. */

@@ -176,6 +176,11 @@ public class SemanticFieldContent {
         }
     }
 
+    /** Whether no value was loaded, so that no offset can be resolved. */
+    boolean isEmpty() {
+        return textValues.isEmpty() && mapValues.isEmpty();
+    }
+
     private static void parseFieldValues(List<?> fieldValues, List<String> textValues, Map<Integer, Map<?, ?>> mapValues) {
         int valueIndex = 0;
         for (Object value : fieldValues) {

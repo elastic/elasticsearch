@@ -49,7 +49,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     /**
      * A table that was split had mostly new keys, so after the first split the keys are no longer looked up among all
      * keys, see {@link LongLongRecentKeys}. The table that looked every key up tells how many keys a row adds, and the
-     * hash goes back to looking keys up for good, marked by a negative value here, once it stores an eighth more.
+     * hash goes back to looking keys up for good, marked by a negative value here, once more than 5% of the keys it stores are repeats.
      */
     private double keysPerRow;
     private long rows;
@@ -599,7 +599,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             if (hash instanceof LongLongSwissHash) {
                 keysPerRow = (double) keys / rows;
                 replaceHash(new LongLongRecentKeys(blockFactory.breaker()));
-            } else if (keys - rows * keysPerRow > keys / 8) {
+            } else if (keys - rows * keysPerRow > keys / 20) {
                 keysPerRow = -1;
                 replaceHash(HashImplFactory.newLongLongHash(blockFactory));
             }

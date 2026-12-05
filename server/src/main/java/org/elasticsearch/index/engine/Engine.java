@@ -76,7 +76,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.VersionType;
 import org.elasticsearch.index.codec.FieldInfosWithUsages;
-import org.elasticsearch.index.codec.TrackingPostingsInMemoryBytesCodec;
+import org.elasticsearch.index.codec.estimator.PostingsReaderHeapEstimator;
 import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.DocumentParser;
 import org.elasticsearch.index.mapper.DocumentSource;
@@ -322,12 +322,7 @@ public abstract class Engine implements Closeable {
             if (isStateless) {
                 SegmentReader segmentReader = Lucene.tryUnwrapSegmentReader(leaf.reader());
                 if (segmentReader != null) {
-                    String postingBytes = segmentReader.getSegmentInfo().info.getAttribute(
-                        TrackingPostingsInMemoryBytesCodec.IN_MEMORY_POSTINGS_BYTES_KEY
-                    );
-                    if (postingBytes != null) {
-                        totalPostingBytes += Long.parseLong(postingBytes);
-                    }
+                    totalPostingBytes += estimatePostingsBytes(segmentReader);
                     var liveDocs = segmentReader.getLiveDocs();
                     if (liveDocs != null) {
                         assert validateLiveDocsClass(liveDocs);
@@ -339,6 +334,16 @@ public abstract class Engine implements Closeable {
             }
         }
         return new ShardFieldStats(numSegments, totalFields, usages, totalPostingBytes, totalLiveDocsBytes, totalPointsBytes);
+    }
+
+    private static long estimatePostingsBytes(SegmentReader segmentReader) {
+        try {
+            return PostingsReaderHeapEstimator.estimateBytes(segmentReader);
+        } catch (IOException e) {
+            // NOTE: the estimate only touches what the readers keep on heap, so an IOException means a reader broke that
+            // contract. Failing the refresh is preferred to reporting zero for the segment.
+            throw new UncheckedIOException("failed to estimate postings heap of segment [" + segmentReader.getSegmentName() + "]", e);
+        }
     }
 
     private static long getPointsBytes(FieldInfos fieldInfos) {

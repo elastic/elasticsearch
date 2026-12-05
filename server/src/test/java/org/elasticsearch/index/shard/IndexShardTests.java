@@ -17,7 +17,9 @@ import org.apache.lucene.index.IndexFormatTooOldException;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexableField;
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SegmentInfos;
+import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.search.TermQuery;
@@ -61,6 +63,7 @@ import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.IndexScopedSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -86,6 +89,8 @@ import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.codec.CodecService;
+import org.elasticsearch.index.codec.TrackingPostingsInMemoryBytesCodec;
+import org.elasticsearch.index.codec.estimator.PostingsReaderHeapEstimator;
 import org.elasticsearch.index.engine.CommitStats;
 import org.elasticsearch.index.engine.DocIdSeqNoAndSource;
 import org.elasticsearch.index.engine.Engine;
@@ -2127,6 +2132,28 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(shard);
     }
 
+    private static void assertPostingsInMemoryBytes(IndexShard shard, ShardFieldStats stats, boolean tracking, long expectedTermBytes)
+        throws IOException {
+        if (tracking == false) {
+            assertThat(stats.postingsInMemoryBytes(), equalTo(0L));
+            return;
+        }
+        long termBytes = 0;
+        long estimatedBytes = 0;
+        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+            for (LeafReaderContext leaf : searcher.getLeafContexts()) {
+                SegmentReader segmentReader = Lucene.segmentReader(leaf.reader());
+                termBytes += Long.parseLong(
+                    segmentReader.getSegmentInfo().info.getAttribute(TrackingPostingsInMemoryBytesCodec.IN_MEMORY_POSTINGS_BYTES_KEY)
+                );
+                estimatedBytes += PostingsReaderHeapEstimator.estimateBytes(segmentReader);
+            }
+        }
+        assertThat(termBytes, equalTo(expectedTermBytes));
+        assertThat(estimatedBytes, greaterThan(expectedTermBytes));
+        assertThat(stats.postingsInMemoryBytes(), equalTo(estimatedBytes));
+    }
+
     public void testShardFieldStats() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE).build();
         IndexShard shard = newShard(true, settings);
@@ -2162,7 +2189,7 @@ public class IndexShardTests extends IndexShardTestCase {
         assertThat(stats.fieldUsages(), equalTo(13L));
         // _id: (5,8), f1: 3, f1.keyword: 3, f2: 3, f2.keyword: 3
         // 5 + 8 + 3 + 3 + 3 + 3 = 25
-        assertThat(stats.postingsInMemoryBytes(), equalTo(postingsBytesTrackingEnabled ? 25L : 0L));
+        assertPostingsInMemoryBytes(shard, stats, postingsBytesTrackingEnabled, 25L);
         // don't re-compute on refresh without change
         if (randomBoolean()) {
             shard.refresh("test");
@@ -2221,7 +2248,7 @@ public class IndexShardTests extends IndexShardTestCase {
         // segment 2: _id: (5,6), f1: (3,5), f1.keyword: (3,5), f2: (3,5), f2.keyword: (3,5), f3: (4,3), f3.keyword: (6,8)
         // (5+6) + (3+5) + (3+5) + (3+5) + (3+5) + (4+3) + (6+8) = 64
         // 25 + 64 = 89
-        assertThat(stats.postingsInMemoryBytes(), equalTo(postingsBytesTrackingEnabled ? 89L : 0L));
+        assertPostingsInMemoryBytes(shard, stats, postingsBytesTrackingEnabled, 89L);
         shard.forceMerge(new ForceMergeRequest().maxNumSegments(1).flush(true));
         stats = shard.getShardFieldStats();
         assertThat(stats.numSegments(), equalTo(1));
@@ -2230,7 +2257,7 @@ public class IndexShardTests extends IndexShardTestCase {
         // f1.keyword(term,dv), f2(postings,norms), f2.keyword(term,dv), f3(postings,norms), f3.keyword(term,dv), __soft_deletes
         assertThat(stats.fieldUsages(), equalTo(18L));
         // _id: (5,8), f1: (3,5), f1.keyword: (3,5), f2: (3,5), f2.keyword: (3,5), f3: (4,3), f3.keyword: (6,8)
-        assertThat(stats.postingsInMemoryBytes(), equalTo(postingsBytesTrackingEnabled ? 66L : 0L));
+        assertPostingsInMemoryBytes(shard, stats, postingsBytesTrackingEnabled, 66L);
         closeShards(shard);
     }
 

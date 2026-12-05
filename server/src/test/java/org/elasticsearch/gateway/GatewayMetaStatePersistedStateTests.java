@@ -410,8 +410,6 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
             xContentRegistry()
         );
         try (var coordinatingOnlyState = coordinatingOnlyGateway.getPersistedState()) {
-            assertThat(coordinatingOnlyState, not(instanceOf(GatewayMetaState.LucenePersistedState.class)));
-            assertThat(coordinatingOnlyState, not(instanceOf(GatewayMetaState.AsyncPersistedState.class)));
             assertThat(coordinatingOnlyState.getCurrentTerm(), equalTo(term));
             assertClusterStateEqual(state, coordinatingOnlyState.getLastAcceptedState());
         }

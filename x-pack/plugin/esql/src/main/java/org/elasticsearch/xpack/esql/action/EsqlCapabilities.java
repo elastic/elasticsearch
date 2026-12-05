@@ -1741,6 +1741,14 @@ public class EsqlCapabilities {
         INLINE_STATS_WHERE_IN_SUBQUERY,
 
         /**
+         * Checks that reason about the rows of the main query don't look into the subquery of an {@code IN} or of a {@code JOIN}
+         * on a subquery. Without it, a remote index in the subquery makes a later {@code LOOKUP JOIN} remote, {@code MMR} and
+         * {@code FUSE} also need a {@code LIMIT} in the subquery, and a {@code LOOKUP JOIN _coordinator:} in the subquery rejects
+         * a full-text filter above it.
+         */
+        SUBQUERY_MAIN_QUERY_CHECKS_SCOPE_FIX,
+
+        /**
          * Support for views in cluster state (and REST API).
          */
         VIEWS_IN_CLUSTER_STATE,

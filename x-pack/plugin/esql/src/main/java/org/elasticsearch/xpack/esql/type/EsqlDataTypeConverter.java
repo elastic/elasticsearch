@@ -980,7 +980,8 @@ public class EsqlDataTypeConverter {
     public static int unsignedLongToInt(long number) {
         Number n = NumericUtils.unsignedLongAsNumber(number);
         int i = n.intValue();
-        if (i != n.longValue()) {
+        // Values of 2^63 and above come back as a BigInteger, whose intValue() and longValue() can agree on a negative number.
+        if (n instanceof Long == false || i != n.longValue()) {
             throw new InvalidArgumentException("[{}] out of [integer] range", n);
         }
         return i;

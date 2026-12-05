@@ -1,0 +1,62 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql;
+
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.CsvTestUtils.Range;
+import org.elasticsearch.xpack.esql.CsvTestUtils.TestResults;
+import org.elasticsearch.xpack.esql.CsvTestUtils.Type;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Tests for how {@link CsvAssert#assertData} orders the rows of a spec with {@code ignoreOrder:true} when an expected value is a
+ * {@link Range}, as {@code 0.166579..0.166583} is in a csv-spec.
+ */
+public class CsvAssertTests extends ESTestCase {
+
+    /**
+     * A range next to plain values in one column, which is what {@code CsvFillNullIT} makes of a spec that expects a range and nulls
+     * once it replaces the nulls with the default of the column (https://github.com/elastic/elasticsearch/issues/168201).
+     */
+    public void testIgnoreOrderWithARangeNextToPlainValues() {
+        TestResults expected = results(new Range(0.166579, 0.166583), 0.0, 0.0);
+        List<List<Object>> actual = rows(0.0, 0.166581, 0.0);
+
+        CsvAssert.assertData(expected, actual, true, false, null);
+    }
+
+    public void testIgnoreOrderWithSeveralRanges() {
+        TestResults expected = results(new Range(3.0, 4.0), new Range(1.0, 2.0), 0.0);
+        List<List<Object>> actual = rows(1.5, 0.0, 3.5);
+
+        CsvAssert.assertData(expected, actual, true, false, null);
+    }
+
+    public void testIgnoreOrderStillFindsAValueOutsideTheRange() {
+        TestResults expected = results(new Range(0.166579, 0.166583), 0.0);
+        List<List<Object>> actual = rows(0.0, 0.2);
+
+        expectThrows(AssertionError.class, () -> CsvAssert.assertData(expected, actual, true, false, null));
+    }
+
+    /** The rows of the single {@code double} column, one per value. */
+    private static TestResults results(Object... values) {
+        return new TestResults(List.of("avg"), List.of(Type.DOUBLE), rows(values));
+    }
+
+    /** The rows are in a mutable list because {@code ignoreOrder} sorts them in place. */
+    private static List<List<Object>> rows(Object... values) {
+        List<List<Object>> rows = new ArrayList<>();
+        for (Object value : values) {
+            rows.add(List.of(value));
+        }
+        return rows;
+    }
+}

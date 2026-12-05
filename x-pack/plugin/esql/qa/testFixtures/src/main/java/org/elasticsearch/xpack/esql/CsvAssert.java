@@ -573,7 +573,7 @@ public final class CsvAssert {
                     if (i >= rightList.size()) {
                         return -1;
                     }
-                    int result = types.get(field).comparator().compare(leftList.get(i), rightList.get(i));
+                    int result = types.get(field).comparator().compare(sortKey(leftList.get(i)), sortKey(rightList.get(i)));
                     if (result != 0) {
                         return result;
                     }
@@ -581,6 +581,15 @@ public final class CsvAssert {
             }
             return 0;
         };
+    }
+
+    /**
+     * An expected {@link CsvTestUtils.Range} stands for a value somewhere between its bounds and is not comparable with the values of
+     * its column, so it sorts by its lower bound. Without this a column that holds a range next to a plain value, as when a differential
+     * test fills the nulls of the spec, fails to sort.
+     */
+    private static Object sortKey(Object value) {
+        return value instanceof CsvTestUtils.Range range ? range.lowerBound() : value;
     }
 
     private static Object convertExpectedValue(Type expectedType, Object expectedValue) {

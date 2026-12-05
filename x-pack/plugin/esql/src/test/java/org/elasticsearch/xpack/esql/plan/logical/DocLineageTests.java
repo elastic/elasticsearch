@@ -15,8 +15,10 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
-import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.DocLineage.Kind;
 import org.elasticsearch.xpack.esql.plan.logical.DocLineage.Result;
 import org.elasticsearch.xpack.esql.plan.logical.highlight.HighlightSupport;
@@ -27,6 +29,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.relation;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
@@ -38,9 +41,8 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
- * {@link DocLineage#walk} and {@link DocLineage#replacedColumns} must do what {@code HighlightSupport} does today, and
- * {@link DocLineage#trace} must stop where the rules in the plan say. Plans come from the analyzer, so attribute ids and
- * node shapes are the ones the rule will see, except where a test builds a node by hand because no query produces it.
+ * Exercises the document walk used by HIGHLIGHT and traces field origins through analyzed plans, so the attribute ids
+ * and node shapes match those seen by the analyzer rules.
  */
 public class DocLineageTests extends ESTestCase {
 
@@ -141,40 +143,29 @@ public class DocLineageTests extends ESTestCase {
         assertTrue(replaced.build().isEmpty());
     }
 
-    /**
-     * The walk is the loop {@code HighlightSupport.collectImplicitQuery} runs today. Rebuilding that method's result from
-     * the core, over plans that rename and expand columns between WHEREs, must give the same query.
-     */
-    public void testCoreReproducesHighlightSupportImplicitQuery() {
-        for (String query : List.of(
-            "FROM test | WHERE MATCH(first_name, \"x\") | RENAME first_name AS a | WHERE MATCH(last_name, \"y\")",
-            "FROM test | WHERE MATCH(languages, \"2\") AND MATCH(first_name, \"z\") | MV_EXPAND languages | KEEP languages, first_name",
-            "FROM test | WHERE MATCH(first_name, \"x\") | RENAME first_name AS a | KEEP a, emp_no",
-            "FROM test | WHERE emp_no > 1 | SORT emp_no"
-        )) {
-            LogicalPlan plan = basic().query(query);
-            Expression expected = HighlightSupport.collectImplicitQuery(plan, EMPTY).query();
+    public void testHighlightImplicitQueryRebindsBorrowedPredicates() {
+        LogicalPlan plan = basic().query("""
+            FROM test
+            | WHERE MATCH(first_name, "fox") AND emp_no > 1
+            | RENAME first_name AS given_name
+            | WHERE MATCH(last_name, "hare")
+            | MV_EXPAND last_name
+            | KEEP given_name, last_name
+            """);
+        Or borrowed = as(HighlightSupport.collectImplicitQuery(plan, EMPTY).query(), Or.class);
+        assertBorrowedMatch(borrowed.left(), output(plan, "last_name"), "hare");
+        assertBorrowedMatch(borrowed.right(), output(plan, "given_name"), "fox");
+    }
 
-            List<Expression> predicates = new ArrayList<>();
-            AttributeMap.Builder<Attribute> lineage = AttributeMap.builder();
-            DocLineage.walk(plan, node -> {
-                if (node instanceof Filter filter) {
-                    AttributeMap<Attribute> renames = lineage.build();
-                    for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
-                        if (HighlightSupport.isSupportedImplicitPredicate(conjunct)) {
-                            predicates.add(
-                                renames.isEmpty() ? conjunct : conjunct.transformUp(Attribute.class, a -> renames.resolve(a, a))
-                            );
-                        }
-                    }
-                } else {
-                    DocLineage.replacedColumns(node, lineage);
-                }
-            });
+    public void testHighlightImplicitQueryWithoutFullTextPredicate() {
+        LogicalPlan plan = basic().query("FROM test | WHERE emp_no > 1 | SORT emp_no");
+        assertNull(HighlightSupport.collectImplicitQuery(plan, EMPTY).query());
+    }
 
-            Expression actual = predicates.isEmpty() ? null : Predicates.combineOrWithSource(predicates, EMPTY);
-            assertThat(query, actual, equalTo(expected));
-        }
+    private static void assertBorrowedMatch(Expression predicate, Attribute field, String text) {
+        Match match = as(predicate, Match.class);
+        assertEquals(field.id(), as(match.field(), Attribute.class).id());
+        assertEquals(Literal.keyword(EMPTY, text), match.query());
     }
 
     public void testTraceFollowsRenameThenEvalAliasThenWhere() {

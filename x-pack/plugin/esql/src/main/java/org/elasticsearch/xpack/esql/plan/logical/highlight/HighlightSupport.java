@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.plan.logical.highlight;
 
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
@@ -31,11 +30,10 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.SingleFieldFull
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
+import org.elasticsearch.xpack.esql.plan.logical.DocLineage;
 import org.elasticsearch.xpack.esql.plan.logical.DocPreserving;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
-import org.elasticsearch.xpack.esql.plan.logical.Project;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -44,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.index.query.MatchQueryBuilder.ANALYZER_FIELD;
@@ -120,14 +119,13 @@ public final class HighlightSupport {
      */
     public static ImplicitQuery collectImplicitQuery(LogicalPlan child, Source source) {
         List<Expression> predicates = new ArrayList<>();
-        boolean sawUnborrowableFullText = false;
+        AtomicBoolean sawUnborrowableFullText = new AtomicBoolean();
         Set<String> redefinedFields = new LinkedHashSet<>();
         AttributeSet available = AttributeSet.of(child.output());
         Set<String> availableNames = available.names();
         AttributeMap.Builder<Attribute> lineage = AttributeMap.builder();
-        LogicalPlan current = child;
-        while (current instanceof DocPreserving docPreserving) {
-            if (current instanceof Filter filter) {
+        LogicalPlan current = DocLineage.walk(child, node -> {
+            if (node instanceof Filter filter) {
                 AttributeMap<Attribute> renames = lineage.build();
                 for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
                     if (isSupportedImplicitPredicate(conjunct)) {
@@ -138,34 +136,19 @@ public final class HighlightSupport {
                             predicates.add(rebound);
                         }
                     } else if (conjunct.anyMatch(e -> e instanceof FullTextFunction)) {
-                        sawUnborrowableFullText = true;
+                        sawUnborrowableFullText.set(true);
                     }
                 }
             } else {
-                collectLineage(current, lineage);
+                DocLineage.replacedColumns(node, lineage);
             }
-            current = docPreserving.preservingInput();
-        }
+        });
         LogicalPlan blockedBy = current.children().isEmpty() ? null : current;
 
         if (predicates.isEmpty() == false) {
             return new ImplicitQuery(Predicates.combineOrWithSource(predicates, source), null);
         }
-        return new ImplicitQuery(null, missingQueryReason(sawUnborrowableFullText, redefinedFields, blockedBy));
-    }
-
-    /** Maps a {@code RENAME} or {@code MV_EXPAND} column to the attribute that now holds its data. */
-    private static void collectLineage(LogicalPlan node, AttributeMap.Builder<Attribute> lineage) {
-        if (node instanceof Project project) {
-            AttributeSet output = AttributeSet.of(project.output());
-            for (NamedExpression projection : project.projections()) {
-                if (projection instanceof Alias alias && alias.child() instanceof Attribute source && output.contains(source) == false) {
-                    lineage.put(source, alias.toAttribute());
-                }
-            }
-        } else if (node instanceof MvExpand mvExpand) {
-            lineage.put(mvExpand.target().toAttribute(), mvExpand.expanded());
-        }
+        return new ImplicitQuery(null, missingQueryReason(sawUnborrowableFullText.get(), redefinedFields, blockedBy));
     }
 
     /** True when {@code conjunct} names a column whose id was replaced by a different attribute of the same name. */

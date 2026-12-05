@@ -425,7 +425,6 @@ final class IntBlockHash extends PartitionedBlockHash {
         hash = newHash;
     }
 
-
     @Override
     public void close() {
         hash.close();

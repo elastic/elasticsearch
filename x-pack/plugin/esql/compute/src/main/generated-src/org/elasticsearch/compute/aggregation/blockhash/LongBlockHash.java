@@ -452,7 +452,6 @@ final class LongBlockHash extends PartitionedBlockHash {
         hash = newHash;
     }
 
-
     @Override
     public void close() {
         prefetchBarrier.flush();

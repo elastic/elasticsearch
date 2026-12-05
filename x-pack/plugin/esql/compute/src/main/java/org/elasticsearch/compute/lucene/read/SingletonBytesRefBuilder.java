@@ -8,14 +8,18 @@
 package org.elasticsearch.compute.lucene.read;
 
 import org.elasticsearch.compute.data.BlockFactory;
-import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.BytesRefVector;
+import org.elasticsearch.compute.data.DirectBytesRefVector;
 import org.elasticsearch.index.mapper.BlockLoader;
 
+/**
+ * Builds a dense block of {@code BytesRef}s from a byte array and int offsets array directly.
+ */
 public final class SingletonBytesRefBuilder implements BlockLoader.SingletonBytesRefBuilder {
     private final int count;
     private final BlockFactory blockFactory;
+    private int[] offsets;
     private byte[] bytes;
-    private int[] startOffsets;
 
     public SingletonBytesRefBuilder(int count, BlockFactory blockFactory) {
         this.count = count;
@@ -23,27 +27,31 @@ public final class SingletonBytesRefBuilder implements BlockLoader.SingletonByte
     }
 
     @Override
-    public SingletonBytesRefBuilder appendBytesRefs(byte[] bytes, int[] offsets) {
-        this.bytes = bytes;
-        this.startOffsets = offsets;
-        return this;
+    public int[] offsets() {
+        if (offsets != null) {
+            throw new IllegalStateException("offsets were already requested");
+        }
+        return offsets = blockFactory.acquireInts(count + 1);
     }
 
     @Override
-    public SingletonBytesRefBuilder appendBytesRefs(byte[] bytes, int fixedLength) {
-        final int[] offsets = new int[count + 1];
-        for (int i = 0; i <= count; i++) {
-            offsets[i] = i * fixedLength;
+    public byte[] bytes(int size) {
+        if (bytes != null) {
+            throw new IllegalStateException("bytes were already requested");
         }
-        return appendBytesRefs(bytes, offsets);
+        return bytes = blockFactory.acquireBytes(size);
     }
 
     @Override
     public BlockLoader.Block build() {
-        BytesRefBlock block = blockFactory.newDirectBytesRefVector(bytes, startOffsets, count).asBlock();
+        if (bytes == null || offsets == null) {
+            throw new IllegalStateException("bytes/offsets were never requested");
+        }
+        BytesRefVector vector = blockFactory.newDirectBytesRefVector(bytes, offsets, count, DirectBytesRefVector.usedBytes(bytes, offsets));
         bytes = null;
-        startOffsets = null;
-        return block;
+        offsets = null;
+        vector.enablePooling();
+        return vector.asBlock();
     }
 
     @Override
@@ -62,5 +70,14 @@ public final class SingletonBytesRefBuilder implements BlockLoader.SingletonByte
     }
 
     @Override
-    public void close() {}
+    public void close() {
+        if (offsets != null) {
+            blockFactory.recycleInts(offsets);
+            offsets = null;
+        }
+        if (bytes != null) {
+            blockFactory.recycleBytes(bytes);
+            bytes = null;
+        }
+    }
 }

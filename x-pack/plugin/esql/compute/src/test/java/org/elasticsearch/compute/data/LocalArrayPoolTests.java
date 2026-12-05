@@ -280,4 +280,23 @@ public class LocalArrayPoolTests extends ComputeTestCase {
         factory.recycleLongs(again);
         assertThat(factory.breaker().getUsed(), equalTo(0L));
     }
+
+    public void testBytes() {
+        CircuitBreaker breaker = blockFactory().breaker();
+        LocalCircuitBreaker local = new LocalCircuitBreaker(breaker, 0, 0);
+        LocalArrayPool pool = local.pool();
+        byte[] small = new byte[Math.toIntExact(LocalArrayPool.MIN_ARRAY_BYTES)];
+        byte[] large = new byte[small.length * 2];
+        local.addEstimateBytesAndMaybeBreak(small.length + large.length, "test");
+        pool.recycleBytes(large);
+        pool.recycleBytes(small);
+        assertThat(pool.pollBytes(small.length), sameInstance(small));
+        pool.recycleBytes(small);
+        assertThat(pool.pollBytes(large.length + 1), nullValue());
+        assertThat(breaker.getUsed(), equalTo((long) large.length));
+        assertThat(pool.pollBytes(small.length), sameInstance(large));
+        pool.recycleBytes(large);
+        local.close();
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
 }

@@ -453,7 +453,7 @@ public class BytesRefBlockTests extends BlockTestCase<BytesRefBlock, BytesRefBlo
                 offset += values.length;
                 offsets[p + 1] = offset;
             }
-            try (var vector1 = builder.build(); var vector2 = blockFactory().newDirectBytesRefVector(bytes, offsets, positionCount)) {
+            try (var vector1 = builder.build(); var vector2 = blockFactory().newDirectBytesRefVector(bytes, offsets, positionCount, 0L)) {
                 BytesRef scratch1 = new BytesRef();
                 BytesRef scratch2 = new BytesRef();
                 for (int p = 0; p < positionCount; p++) {

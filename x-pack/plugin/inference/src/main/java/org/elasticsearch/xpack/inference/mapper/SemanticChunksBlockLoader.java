@@ -62,6 +62,8 @@ import java.util.Set;
  * When the config has highlight tags, each picked chunk is wrapped whole in them, see {@link #highlight}.
  */
 class SemanticChunksBlockLoader implements BlockLoader {
+    private static final String ORIGINAL_VALUES_LABEL = "semantic chunks original values";
+
     private final SemanticTextFieldType fieldType;
     private final SemanticChunks config;
     private final BlockLoaderContext blContext;
@@ -127,7 +129,7 @@ class SemanticChunksBlockLoader implements BlockLoader {
         if (parentBitSet == null) {
             return ConstantNull.ROW_READER;
         }
-        return new ChunkReader(leaf, parentBitSet, List.of(scoringQuery), hidden, fieldSubsetReader(leaf.reader()));
+        return new ChunkReader(breaker, leaf, parentBitSet, List.of(scoringQuery), hidden, fieldSubsetReader(leaf.reader()));
     }
 
     /** The reader that authorizes source paths, even when they have no field info of their own. */
@@ -284,6 +286,7 @@ class SemanticChunksBlockLoader implements BlockLoader {
     }
 
     private class ChunkReader implements RowStrideReader {
+        private final CircuitBreaker breaker;
         private final LeafReaderContext leaf;
         private final BitSet parentBitSet;
         private final List<Query> scoringQueries;
@@ -295,12 +298,14 @@ class SemanticChunksBlockLoader implements BlockLoader {
         private final Thread creationThread = Thread.currentThread();
 
         ChunkReader(
+            CircuitBreaker breaker,
             LeafReaderContext leaf,
             BitSet parentBitSet,
             List<Query> scoringQueries,
             Set<String> hidden,
             @Nullable FieldSubsetReader fieldSubsetReader
         ) {
+            this.breaker = breaker;
             this.leaf = leaf;
             this.parentBitSet = parentBitSet;
             this.scoringQueries = scoringQueries;
@@ -384,6 +389,22 @@ class SemanticChunksBlockLoader implements BlockLoader {
         private List<String> chunkTexts(List<OffsetAndScore> chunks, int docId, StoredFields storedFields) throws IOException {
             // Each source field is loaded at most once per row, see content
             Map<String, SemanticFieldContent> contents = new HashMap<>();
+            try {
+                return chunkTexts(chunks, docId, storedFields, contents);
+            } finally {
+                // Only charged contents are in the map
+                for (SemanticFieldContent content : contents.values()) {
+                    breaker.addWithoutBreaking(-content.ramBytesUsed());
+                }
+            }
+        }
+
+        private List<String> chunkTexts(
+            List<OffsetAndScore> chunks,
+            int docId,
+            StoredFields storedFields,
+            Map<String, SemanticFieldContent> contents
+        ) throws IOException {
             List<String> texts = new ArrayList<>(chunks.size());
             for (OffsetAndScore chunk : chunks) {
                 SemanticFieldContent content = content(chunk.offset().field(), docId, storedFields, contents);
@@ -427,6 +448,9 @@ class SemanticChunksBlockLoader implements BlockLoader {
                 if (content == null) {
                     return null;
                 }
+                // The values are user-sized and held until the row is cut, but the block builder charges only the chunks. Charged
+                // after the load, as the size is only known then.
+                breaker.addEstimateBytesAndMaybeBreak(content.ramBytesUsed(), ORIGINAL_VALUES_LABEL);
                 contents.put(sourceField, content);
             }
             return content;

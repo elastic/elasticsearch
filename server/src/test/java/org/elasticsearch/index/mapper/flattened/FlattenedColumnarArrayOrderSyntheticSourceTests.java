@@ -13,12 +13,17 @@ import org.apache.lucene.index.DirectoryReader;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
 import org.elasticsearch.test.WildcardFieldMaskingReader;
+import org.elasticsearch.test.index.IndexVersionUtils;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Set;
 
 /**
@@ -33,8 +38,22 @@ import java.util.Set;
 public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServiceTestCase {
 
     private DocumentMapper columnarMapper() throws IOException {
+        return columnarMapper(IndexVersion.current());
+    }
+
+    private static void assumeNullsAreDropped() {
+        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
+    }
+
+    /** The newest index version that still keeps the null slots of a flattened field. */
+    private static IndexVersion legacyVersion() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
+    }
+
+    private DocumentMapper columnarMapper(IndexVersion version) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
         return createMapperService(
+            version,
             settings,
             mapping(b -> b.startObject("field").field("type", "flattened").field("preserve_leaf_arrays", "exact").endObject())
         ).documentMapper();
@@ -89,8 +108,50 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
         );
     }
 
-    public void testInterleavedNullsPreservedWithinKey() throws IOException {
+    public void testInterleavedNullsDroppedWithinKey() throws IOException {
+        assumeNullsAreDropped();
         var mapper = columnarMapper();
+        assertEquals(
+            """
+                {"field":{"key":["a","b"]}}""",
+            syntheticSource(mapper, b -> b.startObject("field").startArray("key").value("a").nullValue().value("b").endArray().endObject())
+        );
+    }
+
+    /**
+     * A {@code null_value} takes the place of every null, in its position, so the source is the same whichever version created the
+     * index and whether the feature flag is on.
+     */
+    public void testNullValueReplacesNulls() throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        for (IndexVersion version : List.of(IndexVersion.current(), legacyVersion())) {
+            DocumentMapper mapper = createMapperService(
+                version,
+                settings,
+                mapping(
+                    b -> b.startObject("field")
+                        .field("type", "flattened")
+                        .field("preserve_leaf_arrays", "exact")
+                        .field("null_value", "NA")
+                        .endObject()
+                )
+            ).documentMapper();
+            assertEquals(
+                version.toString(),
+                """
+                    {"field":{"k":["a","NA","b"]}}""",
+                syntheticSource(
+                    mapper,
+                    b -> b.startObject("field").startArray("k").value("a").nullValue().value("b").endArray().endObject()
+                )
+            );
+            assertEquals(version.toString(), """
+                {"field":{"k":"NA"}}""", syntheticSource(mapper, b -> b.startObject("field").nullField("k").endObject()));
+        }
+    }
+
+    public void testLegacyInterleavedNullsPreservedWithinKey() throws IOException {
+        var mapper = columnarMapper(legacyVersion());
         assertEquals(
             """
                 {"field":{"key":["a",null,"b"]}}""",
@@ -98,8 +159,17 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
         );
     }
 
-    public void testAllNullArray() throws IOException {
+    public void testAllNullArrayIsAbsent() throws IOException {
+        assumeNullsAreDropped();
         var mapper = columnarMapper();
+        assertEquals(
+            "{}",
+            syntheticSource(mapper, b -> b.startObject("field").startArray("key").nullValue().nullValue().endArray().endObject())
+        );
+    }
+
+    public void testLegacyAllNullArray() throws IOException {
+        var mapper = columnarMapper(legacyVersion());
         assertEquals(
             """
                 {"field":{"key":[null,null]}}""",
@@ -107,10 +177,17 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
         );
     }
 
-    public void testLoneNull() throws IOException {
+    public void testLoneNullIsAbsent() throws IOException {
+        assumeNullsAreDropped();
+        var mapper = columnarMapper();
+        assertEquals("{}", syntheticSource(mapper, b -> b.startObject("field").startArray("key").nullValue().endArray().endObject()));
+        assertEquals("{}", syntheticSource(mapper, b -> b.startObject("field").nullField("key").endObject()));
+    }
+
+    public void testLegacyLoneNull() throws IOException {
         // A single-element null array is indistinguishable from a scalar null in flattened fields
         // (no type mapping exists to distinguish them), so it round-trips as a scalar null.
-        var mapper = columnarMapper();
+        var mapper = columnarMapper(legacyVersion());
         assertEquals(
             """
                 {"field":{"key":null}}""",
@@ -153,7 +230,20 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testMultipleKeysWithArraysAndNulls() throws IOException {
+        assumeNullsAreDropped();
         var mapper = columnarMapper();
+        assertEquals(
+            """
+                {"field":{"a":["v2","v1"],"b":"w"}}""",
+            syntheticSource(
+                mapper,
+                b -> b.startObject("field").startArray("a").value("v2").nullValue().value("v1").endArray().field("b", "w").endObject()
+            )
+        );
+    }
+
+    public void testLegacyMultipleKeysWithArraysAndNulls() throws IOException {
+        var mapper = columnarMapper(legacyVersion());
         assertEquals(
             """
                 {"field":{"a":["v2",null,"v1"],"b":"w"}}""",

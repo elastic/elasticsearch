@@ -38,6 +38,7 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.FieldStorageVerifier;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
@@ -64,6 +65,7 @@ import java.io.IOException;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.containsString;
@@ -853,20 +855,31 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
 
     public void testColumnarArrayOrderRoundTrip() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(
-            settings,
-            mapping(b -> b.startObject("field").field("type", "match_only_text").field("doc_values", true).endObject())
-        ).documentMapper();
-
         String v1 = randomAlphanumericOfLength(4);
         String v2 = randomAlphanumericOfLength(4);
         String v3 = randomAlphanumericOfLength(4);
-        // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them and drop the null; the in-order
-        // binary doc values must restore arrival order, the duplicate, and the null position.
-        assertThat(
-            syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
-            containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\",null,\"" + v3 + "\",\"" + v2 + "\"]")
+        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it while the flag is on.
+        Map<IndexVersion, Boolean> nullKeptByVersion = Map.of(
+            IndexVersion.current(),
+            ColumnarNullPolicy.FEATURE_FLAG.isEnabled() == false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            true
         );
+        for (Map.Entry<IndexVersion, Boolean> nullKept : nullKeptByVersion.entrySet()) {
+            DocumentMapper mapper = createMapperService(
+                nullKept.getKey(),
+                settings,
+                mapping(b -> b.startObject("field").field("type", "match_only_text").field("doc_values", true).endObject())
+            ).documentMapper();
+
+            // Duplicate v2 and an interleaved null: sorted-deduped doc-values order would reorder/collapse them; the in-order binary doc
+            // values must restore arrival order and the duplicate.
+            String nullElement = nullKept.getValue() ? "null," : "";
+            assertThat(
+                syntheticSource(mapper, b -> b.array("field", v2, v1, null, v3, v2)),
+                containsString("\"field\":[\"" + v2 + "\",\"" + v1 + "\"," + nullElement + "\"" + v3 + "\",\"" + v2 + "\"]")
+            );
+        }
     }
 
     /**

@@ -29,6 +29,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
@@ -158,39 +159,45 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
     }
 
     /**
-     * The codec stores a document's values separately and puts them back together on the way out, so an array
-     * with an inline null has to come back through {@code _source} exactly as it went in — position and all.
+     * The codec stores a document's values separately and puts them back together on the way out, so an array has to come back
+     * through {@code _source} as it went in, with its values in place. An inline null is dropped, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, which keeps its position.
      */
     public void testMultiValuedKeywordWithNullsRoundTripsThroughSource() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
-        createIndex(INDEX, columnarSettings(mode), "@timestamp", "type=date", "kw", "type=keyword");
-        // Each array as it goes in, beside what _source has to render it as; a lone value is not wrapped in a list.
-        final List<Map.Entry<String, Object>> cases = List.of(
-            Map.entry("[\"red\", null, \"blue\"]", Arrays.asList("red", null, "blue")),
-            Map.entry("[null, \"green\"]", Arrays.asList(null, "green")),
-            Map.entry("[\"solo\"]", "solo"),
-            Map.entry("[\"\", null, \"\"]", Arrays.asList("", null, "")),
-            Map.entry("[\"dup\", \"dup\"]", List.of("dup", "dup"))
-        );
-        for (int i = 0; i < cases.size(); i++) {
-            prepareIndex(INDEX).setId(Integer.toString(i))
-                .setSource("{\"@timestamp\":\"2024-01-01T00:00:0" + i + "Z\",\"kw\":" + cases.get(i).getKey() + "}", XContentType.JSON)
-                .get();
-        }
-        indicesAdmin().prepareRefresh(INDEX).get();
+        for (IndexVersion version : List.of(IndexVersion.current(), legacyNullsVersion())) {
+            final String index = INDEX + "-" + version.id();
+            createIndex(index, codecSettings(mode, version), "@timestamp", "type=date", "kw", "type=keyword");
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(mode, version);
+            // Each array as it goes in, beside what _source has to render it as; a lone value is not wrapped in a list.
+            final List<Map.Entry<String, Object>> cases = List.of(
+                Map.entry("[\"red\", null, \"blue\"]", dropsNulls ? List.of("red", "blue") : Arrays.asList("red", null, "blue")),
+                Map.entry("[null, \"green\"]", dropsNulls ? "green" : Arrays.asList(null, "green")),
+                Map.entry("[\"solo\"]", "solo"),
+                Map.entry("[\"\", null, \"\"]", dropsNulls ? List.of("", "") : Arrays.asList("", null, "")),
+                Map.entry("[\"dup\", \"dup\"]", List.of("dup", "dup"))
+            );
+            for (int i = 0; i < cases.size(); i++) {
+                prepareIndex(index).setId(Integer.toString(i))
+                    .setSource("{\"@timestamp\":\"2024-01-01T00:00:0" + i + "Z\",\"kw\":" + cases.get(i).getKey() + "}", XContentType.JSON)
+                    .get();
+            }
+            indicesAdmin().prepareRefresh(index).get();
 
-        assertKeywordFieldUsesColumnarFormat(INDEX);
+            assertKeywordFieldUsesColumnarFormat(index);
 
-        for (int i = 0; i < cases.size(); i++) {
-            final Map<String, Object> source = client().prepareGet(INDEX, Integer.toString(i)).get().getSourceAsMap();
-            assertEquals(cases.get(i).getKey(), cases.get(i).getValue(), source.get("kw"));
+            for (int i = 0; i < cases.size(); i++) {
+                final Map<String, Object> source = client().prepareGet(index, Integer.toString(i)).get().getSourceAsMap();
+                assertEquals(version + " " + cases.get(i).getKey(), cases.get(i).getValue(), source.get("kw"));
+            }
         }
     }
 
     /**
      * The codec's payload has to reconstruct {@code _source} exactly as the encoding it replaces does, including for the shapes that
      * carry no value at all — an empty array, and an array holding nothing but nulls. Rather than hardcode what those render as, this
-     * indexes the same documents with the codec on and off and requires the two to agree.
+     * indexes the same documents with the codec on and off and requires the two to agree. Both keep null elements, see
+     * {@link #legacyNullsVersion()}.
      */
     public void testValuelessArraysRenderAsTheyDoWithoutTheCodec() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
@@ -198,7 +205,7 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
 
         final String withCodec = INDEX + "-codec";
         final String withoutCodec = INDEX + "-no-codec";
-        createIndex(withCodec, columnarSettings(mode, true), "@timestamp", "type=date", "kw", "type=keyword");
+        createIndex(withCodec, codecSettings(mode, legacyNullsVersion()), "@timestamp", "type=date", "kw", "type=keyword");
         createIndex(withoutCodec, columnarSettings(mode, false), "@timestamp", "type=date", "kw", "type=keyword");
 
         for (String index : List.of(withCodec, withoutCodec)) {
@@ -644,10 +651,15 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             assertFalse("deleted [" + id + "] is gone", merged.containsKey(id));
         }
 
-        // The merge rewrites every value it keeps, so each surviving document has to come back holding what was indexed for it.
+        // The merge rewrites every value it keeps, so each surviving document has to come back holding what was indexed for it, less
+        // the null elements where the index drops them.
+        final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(IndexMode.LOGSDB_COLUMNAR, IndexVersion.current());
         for (var doc : merged.entrySet()) {
             final List<String> indexed = docs.get(Integer.parseInt(doc.getKey()));
-            assertEquals("values of [" + doc.getKey() + "], " + description, indexed == null ? List.of() : indexed, doc.getValue());
+            final List<String> expected = indexed == null ? List.of()
+                : dropsNulls ? indexed.stream().filter(v -> v != null).toList()
+                : indexed;
+            assertEquals("values of [" + doc.getKey() + "], " + description, expected, doc.getValue());
         }
 
         // The sort keys the surviving documents were indexed with, in the order the merged segment holds them, against the order the
@@ -782,7 +794,8 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
      * Every query shape the mapper can build, answered by the column and by the format it replaces, over the same
      * documents. The columnar path bisects, matches over ordinals and tests a term once for every value naming it,
      * which is a different implementation of every one of these - so the only thing that says it is right is that it
-     * agrees with the path it is standing in for, on documents holding several values, nulls, and the empty string.
+     * agrees with the path it is standing in for, on documents holding several values, nulls, and the empty string. Both keep null
+     * elements, see {@link #legacyNullsVersion()}.
      */
     public void testEveryQueryShapeAgreesWithTheFormatItReplaces() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
@@ -807,7 +820,10 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         final String withoutCodec = INDEX + "-no-codec";
         for (boolean on : new boolean[] { true, false }) {
             final String index = on ? withCodec : withoutCodec;
-            indicesAdmin().prepareCreate(index).setSettings(columnarSettings(mode, on)).setMapping(mapping).get();
+            indicesAdmin().prepareCreate(index)
+                .setSettings(on ? codecSettings(mode, legacyNullsVersion()) : columnarSettings(mode, false))
+                .setMapping(mapping)
+                .get();
             for (int i = 0; i < docs.size(); i++) {
                 prepareIndex(index).setId(Integer.toString(i))
                     .setSource("{\"@timestamp\":\"2024-01-01T00:00:0" + (i % 10) + "Z\",\"kw\":" + docs.get(i) + "}", XContentType.JSON)
@@ -894,6 +910,19 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             );
         }
         return settings.build();
+    }
+
+    /** A strictly columnar index with the codec, created at {@code created}. */
+    private static Settings codecSettings(IndexMode mode, IndexVersion created) {
+        return Settings.builder().put(IndexSettings.MODE.getKey(), mode).put(IndexMetadata.SETTING_VERSION_CREATED, created).build();
+    }
+
+    /**
+     * The last version that keeps the null elements of an array, as the format the codec replaces does. A comparison of the codec
+     * against that format is only like for like in an index created at this version.
+     */
+    private static IndexVersion legacyNullsVersion() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
     }
 
     private void assertKeywordFieldUsesColumnarFormat(String index) throws IOException {

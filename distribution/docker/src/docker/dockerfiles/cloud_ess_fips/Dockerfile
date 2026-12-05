@@ -79,12 +79,12 @@ RUN set -eux ; \\
         echo "/tmp/\$beat-${version}.tar.gz is empty - cannot uncompress" 2>&1 ; \\
         exit 1 ; \\
       fi ; \\
-      if ! tar tf /tmp/\$beat-${version}.tar.gz >/dev/null; then \\
+      if ! tar tzf /tmp/\$beat-${version}.tar.gz >/dev/null; then \\
         echo "/tmp/\$beat-${version}.tar.gz is corrupt - cannot uncompress" 2>&1 ; \\
         exit 1 ; \\
       fi ; \\
       mkdir -p /opt/\$beat ; \\
-      tar xf /tmp/\$beat-${version}.tar.gz -C /opt/\$beat --strip-components=1 ; \\
+      tar xzf /tmp/\$beat-${version}.tar.gz -C /opt/\$beat --strip-components=1 ; \\
     done
 
 COPY plugins/*.zip /opt/plugins/archive/
@@ -103,7 +103,7 @@ WORKDIR /usr/share/elasticsearch/config
 # Add entrypoint
 ################################################################################
 
-FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:ce10d189e4622043bc4ed225cb795df3ad67cd0574b5d09aa6928f8f4d78ccee
+FROM docker.elastic.co/wolfi/chainguard-base-fips:latest@sha256:e024f07e86c9277112abd0bc86f688e96e4c36a6c7ddddf73deed8a850f86586
 
 RUN <%= retry.loop(package_manager,
           "export DEBIAN_FRONTEND=noninteractive && \n" +

@@ -90,6 +90,18 @@ public class AsyncExternalSourceOperator extends SourceOperator {
      */
     @Nullable
     private final Runnable onPagePolled;
+    /**
+     * Fired when a non-empty page is returned, before LimitOperator charges it. Paired with
+     * {@link #onPagePolled} so paged refill can wait until remaining is up to date.
+     */
+    @Nullable
+    private final Runnable onPageEmitted;
+    /**
+     * Fired when a poll leaves the buffer empty, including a 0-row page that never increments
+     * {@link #onPageEmitted}. Observed-LIMIT refill uses this as the buffer-empty half of caught-up.
+     */
+    @Nullable
+    private final Runnable onMaybeCaughtUp;
     private boolean pendingPagePolled;
     /**
      * Reference point for the time-to-first-row measurement, captured when this SCAN OPERATOR is constructed
@@ -150,6 +162,46 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         @Nullable String datasetLabel,
         @Nullable Runnable onPagePolled
     ) {
+        this(buffer, driverContext, externalSourceMetrics, scheme, format, onOperatorClose, datasetLabel, onPagePolled, null, null);
+    }
+
+    public AsyncExternalSourceOperator(
+        AsyncExternalSourceBuffer buffer,
+        DriverContext driverContext,
+        ExternalSourceMetrics externalSourceMetrics,
+        String scheme,
+        String format,
+        Releasable onOperatorClose,
+        @Nullable String datasetLabel,
+        @Nullable Runnable onPagePolled,
+        @Nullable Runnable onPageEmitted
+    ) {
+        this(
+            buffer,
+            driverContext,
+            externalSourceMetrics,
+            scheme,
+            format,
+            onOperatorClose,
+            datasetLabel,
+            onPagePolled,
+            onPageEmitted,
+            null
+        );
+    }
+
+    public AsyncExternalSourceOperator(
+        AsyncExternalSourceBuffer buffer,
+        DriverContext driverContext,
+        ExternalSourceMetrics externalSourceMetrics,
+        String scheme,
+        String format,
+        Releasable onOperatorClose,
+        @Nullable String datasetLabel,
+        @Nullable Runnable onPagePolled,
+        @Nullable Runnable onPageEmitted,
+        @Nullable Runnable onMaybeCaughtUp
+    ) {
         this.buffer = Objects.requireNonNull(buffer, "buffer");
         this.driverContext = Objects.requireNonNull(driverContext, "driverContext");
         this.externalSourceMetrics = externalSourceMetrics == null ? ExternalSourceMetrics.NOOP : externalSourceMetrics;
@@ -158,6 +210,8 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         this.onOperatorClose = onOperatorClose == null ? () -> {} : onOperatorClose;
         this.datasetLabel = datasetLabel;
         this.onPagePolled = onPagePolled;
+        this.onPageEmitted = onPageEmitted;
+        this.onMaybeCaughtUp = onMaybeCaughtUp;
     }
 
     private void notifyPendingPagePolled() {
@@ -189,6 +243,12 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 }
                 if (onPagePolled != null && page.getPositionCount() > 0) {
                     pendingPagePolled = true;
+                    if (onPageEmitted != null) {
+                        onPageEmitted.run();
+                    }
+                }
+                if (onMaybeCaughtUp != null && buffer.size() == 0) {
+                    onMaybeCaughtUp.run();
                 }
                 return page;
             }
@@ -276,6 +336,10 @@ public class AsyncExternalSourceOperator extends SourceOperator {
     public void close() {
         try {
             emitPendingWarnings();
+            // Driver.closeEarlyFinishedOperators can close after the last getOutput in the same
+            // pass, so the pending handshake never runs on isBlocked. Settle it here or
+            // outstandingEmitted stays positive and a sibling parked on caught-up waits forever.
+            notifyPendingPagePolled();
             driverContext.waitForAsyncActions(ActionListener.running(this::recordParseAndSplits));
             finish();
         } finally {

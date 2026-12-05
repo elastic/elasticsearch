@@ -1,5 +1,8 @@
 {
   "parts": 6,
   "workers": 13,
-  "parallelProjectTasks": false
+  "parallelProjectTasks": false,
+  "shardOverheadSeconds": 90,
+  "shardTargetSeconds": 720,
+  "maxShards": 1
 }

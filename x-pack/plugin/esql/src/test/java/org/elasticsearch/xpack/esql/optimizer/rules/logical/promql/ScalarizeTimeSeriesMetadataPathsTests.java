@@ -24,12 +24,14 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -239,6 +241,47 @@ public class ScalarizeTimeSeriesMetadataPathsTests extends ESTestCase {
         Coalesce value = as(valueOf(plan, "copy"), Coalesce.class);
         assertEquals(pod, definitionOrSelf(plan, as(value.children().getFirst(), Attribute.class)));
         assertEquals(Literal.keyword(SOURCE, "network.eth0.rx"), value.children().get(1));
+    }
+
+    /**
+     * A container picked by a {@link Case}, as a branch of {@code or} writes its metric's name where none is stored, reads a
+     * label as the same pick of the label in each container: the written label as the pick of the written value and the
+     * stored one, with the condition's read replaced too, and any other label as its one value, whatever the pick.
+     */
+    public void testReadOfALabelOfAPickedContainer() {
+        Alias labels = labels();
+        TimeSeriesAggregate aggregate = timeSeriesAggregate(labels);
+        Alias picked = new Alias(
+            SOURCE,
+            "picked",
+            new Case(
+                SOURCE,
+                new IsNull(SOURCE, path(labels.toAttribute(), "cluster")),
+                List.of(
+                    new TimeSeriesMetadataSet(
+                        SOURCE,
+                        labels.toAttribute(),
+                        Literal.keyword(SOURCE, "cluster"),
+                        Literal.keyword(SOURCE, "fallback"),
+                        List.of("cluster"),
+                        ROOTS
+                    ),
+                    labels.toAttribute()
+                )
+            )
+        );
+        Eval picks = new Eval(SOURCE, aggregate, List.of(picked));
+        LogicalPlan plan = scalarize(
+            new Eval(SOURCE, picks, List.of(read("cluster", picked.toAttribute(), "cluster"), read("pod", picked.toAttribute(), "pod")))
+        );
+
+        assertThat(reads(plan), empty());
+        assertEquals(pod, valueOf(plan, "pod"));
+        Case pick = as(valueOf(plan, "cluster"), Case.class);
+        IsNull condition = as(pick.children().get(0), IsNull.class);
+        assertEquals(cluster, definitionOrSelf(plan, as(condition.field(), Attribute.class)));
+        assertEquals(Literal.keyword(SOURCE, "fallback"), pick.children().get(1));
+        assertEquals(cluster, definitionOrSelf(plan, as(pick.children().get(2), Attribute.class)));
     }
 
     /**

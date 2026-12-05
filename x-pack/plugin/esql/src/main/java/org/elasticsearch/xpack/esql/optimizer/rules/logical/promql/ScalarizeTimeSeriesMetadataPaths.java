@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.optimizer.rules.logical.promql;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -19,6 +20,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.grouping.TimeSeriesWithout;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToString;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
@@ -86,7 +88,9 @@ import java.util.Map;
  * an empty one. A written attribute is its value: the translation writes a label column, which holds a label's values as the
  * translation reads them from a dimension field, or a computed label, whose empty value it turns into null. A written
  * {@link Coalesce} of such values, as {@code group_left} copies a label of the one side or else the metric's name, is that
- * {@link Coalesce} of their values.
+ * {@link Coalesce} of their values. A label of a container a {@link Case} picks, as a write of the metric's name where no
+ * name is stored picks the written container or the stored one, is the same pick of the label's value in each container,
+ * or that value when every container has the same.
  */
 public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, LogicalPlan> {
 
@@ -193,6 +197,9 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
                     }
                     return null;
                 }
+                case Case written -> {
+                    return cased(written, label, scope);
+                }
                 case TimeSeriesMetadataFilter filter -> {
                     if (filter.keys().stream().anyMatch(l -> name(l) == null)) {
                         return null;
@@ -266,22 +273,89 @@ public final class ScalarizeTimeSeriesMetadataPaths extends Rule<LogicalPlan, Lo
          */
         private Expression nested(TimeSeriesMetadataPath read, LogicalPlan scope) {
             String label = name(read.keys().getFirst());
-            if (label != null && values.containsKey(read) == false && scope.children().size() == 1) {
-                List<LogicalPlan> above = crossed;
-                TimeSeriesAggregate keyed = aggregate;
-                LogicalPlan from = origin;
-                crossed = new ArrayList<>();
-                aggregate = null;
-                origin = null;
-                Expression value = valueOf(read.children().getFirst(), label, scope);
+            if (label != null && values.containsKey(read) == false) {
+                Expression value = resolved(read.children().getFirst(), label, scope, read);
                 if (value != null) {
-                    commit(read, value);
+                    values.put(read, value);
                 }
-                crossed = above;
-                aggregate = keyed;
-                origin = from;
             }
             return values.get(read);
+        }
+
+        /**
+         * The value of label {@code label} of {@code container}, an expression of {@code scope}, followed apart from the read
+         * being followed: a literal, or a temporary name carried up to the input of {@code scope}. Null when it has none.
+         */
+        private Expression resolved(Expression container, String label, LogicalPlan scope, Node<?> at) {
+            if (scope.children().size() != 1) {
+                return null;
+            }
+            List<LogicalPlan> above = crossed;
+            TimeSeriesAggregate keyed = aggregate;
+            LogicalPlan from = origin;
+            crossed = new ArrayList<>();
+            aggregate = null;
+            origin = null;
+            Expression value = valueOf(container, label, scope);
+            Expression result = value == null || value instanceof Literal ? value : carry(value, at);
+            crossed = above;
+            aggregate = keyed;
+            origin = from;
+            return result;
+        }
+
+        /**
+         * The value of label {@code label} of a container that {@code written}, an expression of {@code scope}, picks: the
+         * same pick of the label's value in each container, as a write of the metric's name where no name is stored picks
+         * the written container or the stored one. When every container has the same value, that value, whatever the pick.
+         * The conditions keep their columns and have their reads of labels followed. Null when a value or a condition is
+         * something else.
+         */
+        private Expression cased(Case written, String label, LogicalPlan scope) {
+            List<Expression> children = written.children();
+            List<Expression> picked = new ArrayList<>();
+            for (int i = 1; i < children.size(); i += 2) {
+                picked.add(resolved(children.get(i), label, scope, written));
+            }
+            picked.add(children.size() % 2 == 1 ? resolved(children.getLast(), label, scope, written) : nothing(written));
+            if (picked.contains(null)) {
+                return null;
+            }
+            if (picked.stream().distinct().count() == 1) {
+                // the value of one container
+                origin = scope.children().getFirst();
+                return picked.getFirst();
+            }
+            List<Expression> rewritten = new ArrayList<>();
+            for (int i = 0; i + 1 < children.size(); i += 2) {
+                Expression condition = condition(children.get(i), scope);
+                if (condition == null) {
+                    return null;
+                }
+                rewritten.add(condition);
+                rewritten.add(picked.get(i / 2));
+            }
+            rewritten.add(picked.getLast());
+            origin = scope.children().getFirst();
+            return new Case(written.source(), rewritten.getFirst(), rewritten.subList(1, rewritten.size()));
+        }
+
+        /**
+         * {@code condition}, an expression of {@code scope}, with its reads of labels followed, when what it reads besides is
+         * a column of the input; null otherwise.
+         */
+        private Expression condition(Expression condition, LogicalPlan scope) {
+            AttributeSet input = scope.children().getFirst().outputSet();
+            boolean[] followed = { true };
+            Expression rewritten = condition.transformUp(TimeSeriesMetadataPath.class, read -> {
+                Expression value = nested(read, scope);
+                followed[0] &= value != null;
+                return value == null ? read : value;
+            });
+            if (followed[0] == false) {
+                return null;
+            }
+            return condition.references().stream().allMatch(input::contains) ? rewritten : null;
         }
 
         /** The value of label {@code label} of container {@code attribute}, which {@code node} outputs. */

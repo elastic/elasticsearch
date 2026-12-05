@@ -17,7 +17,7 @@ const EVENTS = [
   { type: "group_distribution", threshold_pct: 80, group_count: 2 },
 ];
 
-describe("validate-prometheus-compliance.sh nightly", () => {
+describe("validate-prometheus-compliance.sh --nightly", () => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "prometheus-nightly-"));
@@ -51,8 +51,8 @@ esac
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-  function run(overrides: Record<string, string> = {}, options = ["--groupby", "$.labels.dashboard[*]"]) {
-    return spawnSync("bash", [SCRIPT, "nightly", ...options], {
+  function run(overrides: Record<string, string> = {}, options = ["--group-by", "$.labels.dashboard[*]"]) {
+    return spawnSync("bash", [SCRIPT, "--nightly", ...options], {
       encoding: "utf8",
       env: {
         ...process.env,
@@ -112,7 +112,7 @@ esac
   test("forwards ungrouped output the same way", () => {
     const r = run({ TEST_LOG: JSON.stringify(SUMMARY) }, []);
     expect(r.status, r.stderr).toBe(0);
-    expect(readFileSync(join(dir, "args.log"), "utf8")).not.toContain("--groupby");
+    expect(readFileSync(join(dir, "args.log"), "utf8")).not.toContain("--group-by");
     expect(uploadedBatches()[0][1].promcheck.summary).toEqual(SUMMARY);
   });
 
@@ -120,7 +120,7 @@ esac
     const r = run();
     expect(r.status, r.stderr).toBe(0);
     const args = readFileSync(join(dir, "args.log"), "utf8");
-    expect(args).toContain("--output json --concurrency 8 --groupby $.labels.dashboard[*] -- --build-cache --scan --configuration-cache");
+    expect(args).toContain("--output json --concurrency 8 --group-by $.labels.dashboard[*] -- --build-cache --scan --configuration-cache");
     expect(args).toContain("-Dtests.es.node.processors=8 -Dtests.heap.size=2048m");
     expect(readFileSync(join(dir, "output", "promcheck.stderr.log"), "utf8")).toBe("nightly diagnostics\n");
     expect(readFileSync(join(dir, "output", "promcheck.log"), "utf8")).not.toContain("diagnostics");
@@ -131,8 +131,8 @@ esac
     expect(r.status, r.stderr).toBe(0);
   });
 
-  test("loads the destination from Vault", () => {
-    const r = run({ PROMCHECK_RESULTS_URL: "", PROMCHECK_RESULTS_API_KEY: "", PROMCHECK_RESULTS_SECRET: "secret/test" });
+  test.each(["PROMCHECK_RESULTS_SECRET_PATH", "PROMCHECK_RESULTS_SECRET"])("loads the destination from Vault using %s", (key) => {
+    const r = run({ PROMCHECK_RESULTS_URL: "", PROMCHECK_RESULTS_API_KEY: "", [key]: "secret/test" });
     expect(r.status, r.stderr).toBe(0);
     expect(readFileSync(join(dir, "upload.url"), "utf8")).toContain("https://vault-results.example/");
     expect(r.stdout + r.stderr).not.toContain("vault-key");

@@ -1,31 +1,19 @@
 #!/bin/bash
 
-# Modes: oneshot compares a PR with its merge base; nightly indexes a single run in Overview.
-# Detects mismatches between Prometheus and Elasticsearch with promcheck
-# (https://github.com/elastic/promcheck) on the PR and its merge base, then reports
-# regressions, improvements, and flaky cases on the build and the PR.
-# Regressions fail the step; comparisons that cannot run are reported as warnings.
-# A <corpus>.tar.gz release asset supplies the dataset and queries: PROMCHECK_WORKLOAD, or for oneshot the corpus the
-# PR comment names, as in "buildkite run promcheck with prometheus-go".
+# Validates Elasticsearch's PromQL dialect with https://github.com/elastic/promcheck.
+# To compare a PR with its merge base, comment "buildkite run promcheck" or
+# "buildkite run promcheck with <challenge>" (for example, prometheus-go).
+# --on-demand notify posts the running note. --nightly indexes results in Overview.
 #
-# Required environment for oneshot:
-#   GITHUB_PR_TARGET_BRANCH          PR target branch used to find the merge base.
-#   GH_TOKEN or GITHUB_TOKEN         GitHub token for release asset downloads.
-#   GRADLEW                          CI Gradle command from the pre-command hook; its options are reused.
-# Shared release, workload, and startup timeout are supplied by .buildkite/pipelines/pull-request-validate-prometheus-compliance.yml.
-# Nightly uses the Buildkite job ID, build number and the results namespace, URL, and Vault secret
-# configured by that YAML (or PROMCHECK_RESULTS_API_KEY in place of the Vault secret).
-# Optional environment:
-#   GITHUB_PR_COMMENT_VAR_WORKLOAD   Corpus named in the PR comment, set by the build bot from the workload group of
-#                                    trigger_comment_regex in .buildkite/pull-requests.json; replaces PROMCHECK_WORKLOAD.
-#   PROMCHECK_CONCURRENCY            Cases and seeding writes promcheck keeps in flight (default: the CPU count).
-#   PROMETHEUS_COMPLIANCE_TMPDIR     Scratch/artifact parent directory (default /tmp).
-#   BUILDKITE_BUILD_URL              Build link included in the report.
-#   BUILDKITE_JOB_ID                 Job anchor added to the build link.
-# When buildkite-agent is available, the report is annotated and saved as PR-comment
-# metadata for the build bot (the pipeline enables ELASTIC_PR_COMMENTS_ENABLED).
-# With oneshot notify, it only posts the running note as an early PR comment and exits;
-# that needs only PROMCHECK_VER and PROMCHECK_WORKLOAD from the shared YAML configuration.
+# Environment for PR comparisons:
+#   GITHUB_PR_TARGET_BRANCH          Target branch used to find the merge base.
+#   GH_TOKEN or GITHUB_TOKEN         Token for downloading PromCheck release assets.
+#   GRADLEW                          Optional CI Gradle command. Its options are passed to the checkout's ./gradlew.
+#   GITHUB_PR_COMMENT_VAR_WORKLOAD   Optional challenge named in the PR comment.
+#   PROMCHECK_CONCURRENCY            Maximum concurrent cases and seeding requests (default: CPU count).
+#   PROMETHEUS_COMPLIANCE_TMPDIR     Parent of temporary worktrees and report artifacts (default: /tmp).
+#   BUILDKITE_BUILD_URL              Optional build link in the report.
+#   BUILDKITE_JOB_ID                 Optional job link in the PR report. Required as the nightly run ID.
 
 # Requires Bash 4.4+ (the Buildkite agent runs Linux).
 set -euo pipefail
@@ -41,7 +29,7 @@ promcheck_error() {
 # Reuse the CI Gradle command and size both Elasticsearch and promcheck for the agent.
 promcheck_configure() {
   local var cmd cpus pages page_size
-  for var in PROMCHECK_VER PROMCHECK_TEST_INSTANCE_TIMEOUT PROMCHECK_WORKLOAD GRADLEW; do
+  for var in PROMCHECK_VER PROMCHECK_TEST_INSTANCE_TIMEOUT PROMCHECK_WORKLOAD; do
     [[ -n "${!var:-}" ]] || { promcheck_error "$var must be set"; return 1; }
   done
   for cmd in curl getconf jq tee mkfifo; do
@@ -67,7 +55,7 @@ promcheck_configure() {
     || { promcheck_error "PROMCHECK_CONCURRENCY must be a positive integer: $PROMCHECK_CONCURRENCY"; return 1; }
   # Reuse the pre-command hook options (remote build cache and scans), without ./gradlew itself.
   local -a gradlew_words
-  read -ra gradlew_words <<< "$GRADLEW"
+  read -ra gradlew_words <<< "${GRADLEW:-./gradlew}"
   GRADLEW_OPTIONS=("${gradlew_words[@]:1}")
 }
 
@@ -474,7 +462,7 @@ on_exit() {
 }
 
 # A subshell keeps the mode's locals available to the EXIT trap on errexit as well as explicit exit.
-run_oneshot() (
+run_on_demand() (
   local control_dir="" base revision control_summary test_summary regressions
   local style=success status=0 final_report=false
   # Populated and consumed through namerefs in the helpers.
@@ -544,8 +532,8 @@ run_nightly() (
   readonly PROMCHECK_RESULTS_INDEX="synthetics-promql.support-$PROMCHECK_RESULTS_NAMESPACE"
   # CI provides Vault access. Environment overrides also allow an explicitly configured destination.
   if [[ -z "${PROMCHECK_RESULTS_URL:-}" || -z "${PROMCHECK_RESULTS_API_KEY:-}" ]]; then
-    : "${PROMCHECK_RESULTS_SECRET:?Set the results URL and API key, or a Vault secret path}"
-    secret=$(vault read -format=json "$PROMCHECK_RESULTS_SECRET")
+    secret_path=${PROMCHECK_RESULTS_SECRET_PATH:-${PROMCHECK_RESULTS_SECRET:-}}
+    secret=$(vault read -format=json "${secret_path:?Set the results URL and API key, or a Vault secret path}")
     PROMCHECK_RESULTS_URL=${PROMCHECK_RESULTS_URL:-$(jq -er '.data.url' <<< "$secret")}
     PROMCHECK_RESULTS_API_KEY=${PROMCHECK_RESULTS_API_KEY:-$(jq -er '.data.api_key' <<< "$secret")}
     unset secret
@@ -590,12 +578,12 @@ run_nightly() (
 )
 
 case "${1:-}" in
-  oneshot)
+  --on-demand|oneshot)
     case "${2:-run}" in
       notify) notify ;;
-      run) run_oneshot ;;
-      *) die "Unknown oneshot action: $2 (expected run or notify)" ;;
+      run) run_on_demand ;;
+      *) die "Unknown on-demand action: $2 (expected run or notify)" ;;
     esac ;;
-  nightly) shift; run_nightly "$@" ;;
-  *) die "Unknown promcheck mode: ${1:-<unset>} (expected oneshot or nightly)" ;;
+  --nightly|nightly) shift; run_nightly "$@" ;;
+  *) die "Unknown promcheck mode: ${1:-<unset>} (expected --on-demand or --nightly)" ;;
 esac

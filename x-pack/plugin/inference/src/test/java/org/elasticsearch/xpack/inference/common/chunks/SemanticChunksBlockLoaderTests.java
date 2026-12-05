@@ -425,7 +425,57 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         });
     }
 
-    /** A chunk of several megabytes is charged to the breaker when it is appended, and the failure is not turned into another one. */
+    /** The original value, not just the chunk cut from it, is charged: a huge value trips the breaker although the chunk is tiny. */
+    public void testBreakerTripsOnAHugeOriginalValueWithASmallChunk() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("float", null)));
+        String huge = "word ".repeat(1_000_000);
+        BytesReference doc = docWithSources(Map.of(FIELD, huge), List.of(Map.entry(FIELD, chunk(0, 4, "[1, 0, 0, 0]"))));
+
+        withIndexedDocs(mapperService, doc, 1, indexed -> {
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+            expectThrows(
+                CircuitBreakingException.class,
+                () -> readFirstRow(chunksLoader(mapperService, FIELD, denseResults(1, 0, 0, 0), 1, true), mapperService, indexed, breaker)
+            );
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    /** Values loaded before the one that trips the breaker are released too. */
+    public void testBreakerTripsOnASecondSourceAndReleasesTheFirst() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+        String huge = "word ".repeat(1_000_000);
+        BytesReference doc = docWithSources(
+            Map.of("title", huge, FIELD, TEXT),
+            List.of(Map.entry(FIELD, chunk(0, 3, "[1, 0, 0, 0]")), Map.entry("title", chunk(0, 4, "[0, 1, 0, 0]")))
+        );
+
+        withIndexedDocs(mapperService, doc, 1, indexed -> {
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+            expectThrows(
+                CircuitBreakingException.class,
+                () -> readFirstRow(chunksLoader(mapperService, FIELD, denseResults(1, 0, 0, 0), 2, true), mapperService, indexed, breaker)
+            );
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    /** Rows that fit leave nothing reserved. */
+    public void testBreakerIsReleasedAfterRowsThatFit() throws IOException {
+        var mapperService = createMapperService(false, copyToMapping("text"));
+
+        withIndexedDocs(mapperService, copyToDoc(), NUM_DOCS, indexed -> {
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+            BlockLoader loader = chunksLoader(mapperService, FIELD, denseResults(1, 0, 0, 0), 3, true);
+            assertThat(readFirstRow(loader, mapperService, indexed, breaker), equalTo(List.of("alpha beta", "gamma", "two three")));
+            assertThat(breaker.getUsed(), equalTo(0L));
+        });
+    }
+
+    /**
+     * A value that is one chunk of several megabytes trips the breaker, already when the value is loaded (the value is charged before
+     * the chunk is appended), and the failure is not turned into another one.
+     */
     public void testBreakerTripsOnAHugeChunkAndEverythingIsReleased() throws IOException {
         var mapperService = createMapperService(false, mapping(denseField("float", null)));
         String huge = "word ".repeat(1_000_000);
@@ -775,6 +825,21 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
                 }
             }
         });
+    }
+
+    /** Reads the first parent's row, charging the chunks to {@code breaker} as ES|QL does. */
+    private static List<String> readFirstRow(BlockLoader loader, MapperService mapperService, IndexedDocs indexed, CircuitBreaker breaker)
+        throws IOException {
+        ParentDoc parent = indexed.parents().getFirst();
+        try (
+            var reader = loader.rowStrideReader(breaker, parent.leaf());
+            var builder = new ChargingBuilder(loader.builder(TestBlock.factory(), 1), breaker)
+        ) {
+            var fields = storedFields(mapperService, parent.leaf(), true);
+            fields.advanceTo(parent.localDocId());
+            reader.read(parent.localDocId(), fields, builder);
+            return texts(((TestBlock) builder.build()).get(0));
+        }
     }
 
     private List<List<String>> load(MapperService mapperService, IndexedDocs indexed, InferenceResults results, int k, boolean score)

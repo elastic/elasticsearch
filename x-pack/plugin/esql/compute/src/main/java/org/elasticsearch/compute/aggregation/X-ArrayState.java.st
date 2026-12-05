@@ -109,6 +109,17 @@ $else$
         }
     }
 
+    @Override
+    public boolean reset(int groups) {
+        if (trackingGroupIds()) {
+            return false;
+        }
+        for (int from = 0, end = Math.min(groups, capacity); from < end; from += PAGE_SIZE) {
+            Arrays.fill(pages[from >>> PAGE_SHIFT], 0, Math.min(end - from, PAGE_SIZE), init);
+        }
+        return true;
+    }
+
     $type$ get(int groupId) {
         return pages[groupId >>> PAGE_SHIFT][groupId & PAGE_MASK];
     }
@@ -145,6 +156,24 @@ $if(long)$
         final int index = groupId & PAGE_MASK;
         page[index] = Math.addExact(page[index], value);
         trackGroupId(groupId);
+    }
+
+    /** Adds {@code count} values, starting at {@code offset}, to as many consecutive groups starting at {@code firstGroupId}. */
+    void addExact(int firstGroupId, IntVector values, int offset, int count) {
+        final int end = firstGroupId + count;
+        if (end > capacity) {
+            grow(end);
+        }
+        for (int id = firstGroupId; id < end;) {
+            final $type$[] page = pages[id >>> PAGE_SHIFT];
+            final int start = id & PAGE_MASK;
+            final int stop = Math.min(page.length, start + end - id);
+            for (int i = start; i < stop; i++) {
+                page[i] = Math.addExact(page[i], values.getInt(offset++));
+            }
+            id += stop - start;
+        }
+        trackGroupIds(firstGroupId, end);
     }
 $endif$
 
@@ -339,15 +368,15 @@ $endif$
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
-    private static final class $Type$PartitionedState implements GroupingAggregatorFunction.PartitionedState {
+    static final class $Type$PartitionedState implements GroupingAggregatorFunction.PartitionedState {
         private static final long BASE_RAM_USAGE = RamUsageEstimator.shallowSizeOf($Type$PartitionedState.class);
         private static final String LABEL = "$Type$ArrayState#partition";
 
         private final long baseBytes;
-        private final $type$[][] values;
-        private final boolean[][] seen;
+        final $type$[][] values;
+        final boolean[][] seen;
 
-        private $Type$PartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
+        $Type$PartitionedState(CircuitBreaker breaker, int partitionSize, boolean trackSeen) {
             baseBytes = BASE_RAM_USAGE + bytesUsedByPagesArray(NUM_PARTITIONS) + (trackSeen ? bytesUsedByPagesArray(NUM_PARTITIONS) : 0);
             long pageBytes = bytesUsedByPartitionPage(partitionSize) + (trackSeen ? bytesUsedBySeenPage(partitionSize) : 0);
             breaker.addEstimateBytesAndMaybeBreak(baseBytes + NUM_PARTITIONS * pageBytes, LABEL);
@@ -358,6 +387,24 @@ $endif$
         @Override
         public boolean hasAllValues(int partition) {
             return seen == null;
+        }
+
+        void ensureCapacity(CircuitBreaker breaker, int partition, int minSize) {
+            final $type$[] oldValues = values[partition];
+            if (oldValues.length >= minSize) {
+                return;
+            }
+            final int newSize = ArrayUtil.oversize(minSize, $BYTES$);
+            breaker.addEstimateBytesAndMaybeBreak(bytesUsedByPartitionPage(newSize), LABEL);
+            values[partition] = Arrays.copyOf(oldValues, newSize);
+            breaker.addWithoutBreaking(-bytesUsedByPartitionPage(oldValues.length));
+
+            if (seen != null) {
+                final boolean[] oldSeen = seen[partition];
+                breaker.addEstimateBytesAndMaybeBreak(bytesUsedBySeenPage(newSize), LABEL);
+                seen[partition] = Arrays.copyOf(oldSeen, newSize);
+                breaker.addWithoutBreaking(-bytesUsedBySeenPage(oldSeen.length));
+            }
         }
 
         @Override
@@ -413,7 +460,7 @@ $endif$
                     continue;
                 }
                 final int offset = partitionOffsets[p];
-                ensurePartitionCapacity(p, offset + count);
+                partitionedState.ensureCapacity(partitionBreaker, p, offset + count);
                 final int base = p * PARTITION_WRITE_BATCH;
                 for (int i = 0; i < count; i++) {
                     final int id = firstId + shiftedIds[base + i];
@@ -433,31 +480,13 @@ $endif$
                     continue;
                 }
                 final int offset = partitionOffsets[p];
-                ensurePartitionCapacity(p, offset + count);
+                partitionedState.ensureCapacity(partitionBreaker, p, offset + count);
                 final int base = p * PARTITION_WRITE_BATCH;
                 for (int i = 0; i < count; i++) {
                     final int id = firstId + shiftedIds[base + i];
                     assert id < capacity : id + ">=" + capacity;
                     partitionedState.values[p][offset + i] = get(id);
                 }
-            }
-        }
-
-        private void ensurePartitionCapacity(int partition, int minSize) {
-            final $type$[] oldValues = partitionedState.values[partition];
-            if (oldValues.length >= minSize) {
-                return;
-            }
-            final int newSize = ArrayUtil.oversize(minSize, $BYTES$);
-            partitionBreaker.addEstimateBytesAndMaybeBreak(bytesUsedByPartitionPage(newSize), $Type$PartitionedState.LABEL);
-            partitionedState.values[partition] = Arrays.copyOf(oldValues, newSize);
-            partitionBreaker.addWithoutBreaking(-bytesUsedByPartitionPage(oldValues.length));
-
-            if (partitionedState.seen != null) {
-                final boolean[] oldSeen = partitionedState.seen[partition];
-                partitionBreaker.addEstimateBytesAndMaybeBreak(bytesUsedBySeenPage(newSize), $Type$PartitionedState.LABEL);
-                partitionedState.seen[partition] = Arrays.copyOf(oldSeen, newSize);
-                partitionBreaker.addWithoutBreaking(-bytesUsedBySeenPage(oldSeen.length));
             }
         }
 
@@ -481,6 +510,82 @@ $endif$
         return new $Type$PartitionSplitter(breaker);
     }
 
+$if(long)$
+    private final class IntPartitionSplitter implements GroupingAggregatorFunction.PartitionSplitter {
+        private final CircuitBreaker partitionBreaker;
+        private IntArrayState.IntPartitionedState partitionedState;
+
+        private IntPartitionSplitter(CircuitBreaker partitionBreaker) {
+            this.partitionBreaker = partitionBreaker;
+            int partitionSize = ArrayUtil.oversize(Math.max(1, Math.ceilDiv(capacity, NUM_PARTITIONS)), Integer.BYTES);
+            partitionedState = new IntArrayState.IntPartitionedState(partitionBreaker, partitionSize, trackingGroupIds());
+        }
+
+        @Override
+        public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                final int count = batchPartitionCounts[p];
+                if (count == 0) {
+                    continue;
+                }
+                final int offset = partitionOffsets[p];
+                partitionedState.ensureCapacity(partitionBreaker, p, offset + count);
+                final int[] values = partitionedState.values[p];
+                final boolean[] seen = partitionedState.seen == null ? null : partitionedState.seen[p];
+                final int base = p * PARTITION_WRITE_BATCH;
+                for (int i = 0; i < count; i++) {
+                    final int id = firstId + shiftedIds[base + i];
+                    assert id < capacity : id + ">=" + capacity;
+                    if (seen == null) {
+                        values[offset + i] = (int) get(id);
+                    } else if (hasValue(id)) {
+                        values[offset + i] = (int) get(id);
+                        seen[offset + i] = true;
+                    }
+                }
+            }
+        }
+
+        @Override
+        public IntArrayState.IntPartitionedState finish() {
+            final IntArrayState.IntPartitionedState result = partitionedState;
+            partitionedState = null;
+            return result;
+        }
+
+        @Override
+        public void release(CircuitBreaker breaker) {
+            if (partitionedState != null) {
+                partitionedState.releaseAll(breaker);
+                partitionedState = null;
+            }
+        }
+    }
+
+    /** Splits into int partitions when every value fits an int, which costs a scan of the values. */
+    GroupingAggregatorFunction.PartitionSplitter createIntPartitioningSplitter(CircuitBreaker breaker) {
+        long bits = 0;
+        for (long[] page : pages) {
+            if (page != null) {
+                for (long value : page) {
+                    // folds the sign, which takes one more bit
+                    bits |= value ^ (value >> (Long.SIZE - 1));
+                }
+            }
+        }
+        return bits >>> (Integer.SIZE - 1) == 0 ? new IntPartitionSplitter(breaker) : new LongPartitionSplitter(breaker);
+    }
+
+    void appendIntPartition(int[] src, int firstId, int length) {
+        final int end = firstId + length;
+        assert end <= capacity : end + " > " + capacity;
+        for (int id = firstId, i = 0; id < end; id++, i++) {
+            pages[id >>> PAGE_SHIFT][id & PAGE_MASK] = src[i];
+        }
+        trackGroupIds(firstId, end);
+    }
+
+$endif$
     $type$[] partitionValues(GroupingAggregatorFunction.PartitionedState source, int partition) {
         return (($Type$PartitionedState) source).values[partition];
     }

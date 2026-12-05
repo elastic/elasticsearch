@@ -390,6 +390,11 @@ public final class CountDistinctLongGroupingAggregatorFunction implements Groupi
   }
 
   @Override
+  public boolean reset(int groups) {
+    return state.reset(groups);
+  }
+
+  @Override
   public String toString() {
     StringBuilder sb = new StringBuilder();
     sb.append(getClass().getSimpleName()).append("[");

@@ -14,6 +14,7 @@ import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BitArray;
 import org.elasticsearch.common.util.BytesRefArray;
 import org.elasticsearch.common.util.BytesRefHashTable;
+import org.elasticsearch.common.util.LongLongHashTable;
 import org.elasticsearch.compute.aggregation.GroupingAggregatorFunction;
 import org.elasticsearch.compute.aggregation.SeenGroupIds;
 import org.elasticsearch.compute.data.Block;
@@ -30,6 +31,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.swisshash.BytesRefSwissHash;
+import org.elasticsearch.swisshash.LongLongRecentKeys;
 import org.elasticsearch.swisshash.LongLongSwissHash;
 
 import java.lang.invoke.MethodHandles;
@@ -534,10 +536,14 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
         if (longIntHash != null
-            && longIntHash.hash instanceof LongLongSwissHash longSwiss
+            && (longIntHash.hash instanceof LongLongSwissHash || longIntHash.hash instanceof LongLongRecentKeys)
             && bytesHash instanceof BytesRefSwissHash bytesSwiss) {
-            try (BytesRefArray packedKeys = longIntHash.seenBlocks ? packKeysWithNulls(longSwiss) : packKeysWithoutNulls(longSwiss)) {
-                PartitionedHashKeys partitioned = bytesSwiss.splitPartition(breaker, packedKeys, partitionSplitter);
+            final LongLongHashTable pairs = longIntHash.hash;
+            longIntHash.split = true;
+            try (BytesRefArray packedKeys = longIntHash.seenBlocks ? packKeysWithNulls(pairs) : packKeysWithoutNulls(pairs)) {
+                // pairs that were not all looked up can repeat, see LongLongRecentKeys
+                final boolean distinct = pairs instanceof LongLongSwissHash;
+                PartitionedHashKeys partitioned = bytesSwiss.splitPartition(breaker, packedKeys, distinct, partitionSplitter);
                 return new PartitionedHashKeysWithSeenNull(partitioned, longIntHash.seenBlocks);
             }
         }
@@ -570,7 +576,7 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
     private static final byte BYTES_NULL = 1;
     private static final byte LONG_NULL = 2;
 
-    BytesRefArray packKeysWithoutNulls(LongLongSwissHash longHash) {
+    BytesRefArray packKeysWithoutNulls(LongLongHashTable longHash) {
         final int numKeys = numKeys();
         BytesRefArray dict = bytesHash.getBytesRefs();
         final byte[] prefix = new byte[PACKED_PREFIX_LENGTH];
@@ -596,7 +602,7 @@ public final class LongBytesRefBlockHash extends PartitionedBlockHash {
         }
     }
 
-    BytesRefArray packKeysWithNulls(LongLongSwissHash longHash) {
+    BytesRefArray packKeysWithNulls(LongLongHashTable longHash) {
         final int numKeys = numKeys();
         BytesRefArray dict = bytesHash.getBytesRefs();
         final byte[] prefix = new byte[PACKED_PREFIX_LENGTH];

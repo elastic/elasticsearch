@@ -25,6 +25,7 @@ import org.elasticsearch.compute.operator.mvdedupe.MultivalueDedupeInt;
 import org.elasticsearch.compute.operator.mvdedupe.MultivalueDedupeLong;
 import org.elasticsearch.core.ReleasableIterator;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.swisshash.LongLongRecentKeys;
 import org.elasticsearch.swisshash.LongLongSwissHash;
 
 import java.util.List;
@@ -37,7 +38,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     private final int intChannel;
     private final int emitBatchSize;
     private final boolean reverseOutput;
-    final LongLongHashTable hash;
+    LongLongHashTable hash;
 
     private final long batchUsedBytes;
     private final long[] batchKeys1;
@@ -45,6 +46,12 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     final int[] batchIds;
     // defaults to false, switch to true if we ever see input blocks
     boolean seenBlocks = false;
+    /**
+     * A table that was split had mostly new keys, so after the first split the keys are no longer looked up among all
+     * keys, see {@link LongLongRecentKeys}, until too many of them repeat.
+     */
+    private boolean manyRepeats;
+    boolean split;
 
     public LongIntBlockHash(List<GroupSpec> specs, BlockFactory blockFactory, int emitBatchSize, boolean reverseOutput) {
         super(blockFactory);
@@ -112,9 +119,15 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             for (int i = 0; i < batchSize; i++) {
                 batchKeys2[i] = intVector.getInt(offset + i) & WIDEN;
             }
+            final int firstId = Math.toIntExact(hash.size());
             hash.bulkAdd(batchKeys1, batchKeys2, batchIds, batchSize);
             try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
-                addInput.add(offset, groupIds);
+                if (hash.size() - firstId == batchSize) {
+                    // every key was new, so the ids are consecutive
+                    addInput.addRange(offset, groupIds);
+                } else {
+                    addInput.add(offset, groupIds);
+                }
             }
             offset += batchSize;
         }
@@ -577,7 +590,23 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public void clear() {
+        if (split && manyRepeats == false) {
+            if (hash instanceof LongLongRecentKeys recent) {
+                if (recent.mostlyDistinct() == false) {
+                    manyRepeats = true;
+                    replaceHash(HashImplFactory.newLongLongHash(blockFactory));
+                }
+            } else {
+                replaceHash(new LongLongRecentKeys(blockFactory.breaker()));
+            }
+        }
+        split = false;
         hash.clear();
+    }
+
+    private void replaceHash(LongLongHashTable newHash) {
+        hash.close();
+        hash = newHash;
     }
 
     private record PartitionedHashKeysWithSeenBlocks(PartitionedHashKeys delegate, boolean seenBlocks) implements PartitionedHashKeys {
@@ -599,14 +628,23 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
+        split = true;
         if (hash instanceof LongLongSwissHash swiss) {
-            return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter), seenBlocks);
+            return new PartitionedHashKeysWithSeenBlocks(swiss.split(breaker, partitionSplitter, seenBlocks == false), seenBlocks);
+        }
+        if (hash instanceof LongLongRecentKeys recent) {
+            return new PartitionedHashKeysWithSeenBlocks(recent.split(breaker, partitionSplitter, seenBlocks == false), seenBlocks);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
     }
 
     @Override
     public boolean combinePartition(PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
+        if (hash instanceof LongLongRecentKeys) {
+            // combining looks every key up
+            assert hash.size() == 0 : hash.size();
+            replaceHash(HashImplFactory.newLongLongHash(blockFactory));
+        }
         if (hash instanceof LongLongSwissHash swiss) {
             PartitionedHashKeysWithSeenBlocks withSeenBlocks = (PartitionedHashKeysWithSeenBlocks) keys;
             seenBlocks |= withSeenBlocks.seenBlocks;

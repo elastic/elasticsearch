@@ -89,6 +89,7 @@ import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.BlockLoaderWarnings;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
@@ -344,6 +345,10 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             layout.append(attr);
         }
         return source.with(new ReadDimsOperator.Factory(valuesSourceReader, docChannel, tsidChannel), layout.build());
+    }
+
+    private static boolean isSemanticChunks(Attribute attr) {
+        return attr instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField;
     }
 
     private static String getFieldName(Attribute attr) {
@@ -723,7 +728,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 unmappedFieldsWalk
             );
             String fieldName = getFieldName(attr);
-            boolean nullsFiltered = nullsFilteredFields.contains(fieldName);
+            // The chunk column is named after its field but holds chunks, so a filter on the field says nothing about it
+            boolean nullsFiltered = isSemanticChunks(attr) == false && nullsFilteredFields.contains(fieldName);
             fieldInfos.add(new ValuesSourceReaderOperator.FieldInfo(fieldName, elementType, nullsFiltered, buildLoader));
         }
         return fieldInfos;
@@ -1137,6 +1143,19 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             if (fieldType == null) {
                 // the field does not exist in this context
                 return ConstantNull.INSTANCE;
+            }
+            if (blockLoaderFunctionConfig instanceof BlockLoaderFunctionConfig.SemanticChunks chunks) {
+                if (fieldType.supportsBlockLoaderConfig(chunks, fieldExtractPreference) == false) {
+                    // The analysis only builds the column for a field type that supports it, so the mapping must have changed
+                    throw new IllegalStateException(
+                        "field ["
+                            + name
+                            + "] in index ["
+                            + ctx.getFullyQualifiedIndex().getName()
+                            + "] cannot load stored chunks; its mapping changed while the query ran"
+                    );
+                }
+                blockLoaderFunctionConfig = chunks.withClusterAlias(ctx.getLocalClusterAlias());
             }
             if (readsFromSource(name)) {
                 // Neither LOAD nor LOAD_ALL fuses a function into loading a field read from _source, and its loader has nowhere to

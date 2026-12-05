@@ -24,6 +24,9 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
@@ -33,10 +36,14 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtra
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Length;
 import org.elasticsearch.xpack.esql.expression.function.vector.DotProduct;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLocalPhysicalPlanOptimizerTests;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.SemanticChunksRelation;
 import org.elasticsearch.xpack.esql.optimizer.TestPlannerOptimizer;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.physical.CompoundOutputEvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -104,6 +111,23 @@ public class PushExpressionsToFieldLoadTests extends AbstractLocalPhysicalPlanOp
     }
 
     // ---- LENGTH push tests ----
+
+    /** {@code LENGTH(chunks)} is not the length of anything the loader can compute; {@code LENGTH(message)} beside it is pushed. */
+    public void testLengthOfChunksIsNotPushed() {
+        var relation = SemanticChunksRelation.create();
+        Literal one = new Literal(Source.EMPTY, 1, DataType.INTEGER);
+        var lengthOfChunks = new GreaterThan(Source.EMPTY, new Length(Source.EMPTY, relation.chunks()), one);
+        var lengthOfMessage = new GreaterThan(Source.EMPTY, new Length(Source.EMPTY, relation.message()), one);
+        var filter = new Filter(Source.EMPTY, relation.relation(), new And(Source.EMPTY, lengthOfChunks, lengthOfMessage));
+
+        var limit = new Limit(Source.EMPTY, new Literal(Source.EMPTY, 10, DataType.INTEGER), filter);
+
+        PhysicalPlan plan = plannerOptimizer.plan(limit, EsqlTestUtils.TEST_SEARCH_STATS);
+
+        assertThat(findPushedFields(plan, "message", BlockLoaderFunctionConfig.Function.LENGTH), hasSize(1));
+        assertThat(findPushedFields(plan, "body", BlockLoaderFunctionConfig.Function.LENGTH), hasSize(0));
+        assertThat(plan.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(Length.class::isInstance))), is(true));
+    }
 
     public void testLengthInEval() {
         // The SORT ensures the EVAL is below the exchange boundary (inside the

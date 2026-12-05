@@ -75,10 +75,23 @@ def fillNullCurrentToCurrent = restTests.register("fillNullCurrentToCurrent") {
     includeTestsMatching fillNullTestPattern
   }
 }
+// The base javaRestTest task is disabled by the bwc-test plugin, so the current-to-current case has its own runner.
+def semanticTopChunksTestPattern = "org.elasticsearch.xpack.esql.ccq.RemoteSemanticTopChunks*IT"
+def semanticTopChunksCurrentToCurrent = restTests.register("semanticTopChunksCurrentToCurrent") {
+  systemProperty("tests.version.remote_cluster", currentVersion)
+  systemProperty("tests.version.local_cluster", currentVersion)
+  maxParallelForks = 1
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = sourceSets.javaRestTest.runtimeClasspath
+  filter {
+    includeTestsMatching semanticTopChunksTestPattern
+  }
+}
 tasks.named("check").configure {
   dependsOn remoteDatasetInvisibleTest
   dependsOn currentToCurrent
   dependsOn fillNullCurrentToCurrent
+  dependsOn semanticTopChunksCurrentToCurrent
 }
 
 def supportedVersion = bwcVersion -> {

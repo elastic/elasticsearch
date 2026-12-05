@@ -452,6 +452,7 @@ public class CsvTestsDataLoader {
             .withTypeMapping(removeFields("kw"))
             .withDynamic("false"),
         new TestDataset("semantic_text").withInferenceEndpoints("test_sparse_inference", "test_dense_inference"),
+        new TestDataset("semantic_chunks").withInferenceEndpoints("test_sparse_inference", "test_dense_inference"),
         new TestDataset("logs").withSetting("logs-settings.json"),
         new TestDataset("dense_vector_text"),
         new TestDataset("mv_text"),

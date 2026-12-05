@@ -153,7 +153,7 @@ public class QueryBuilderResolverTests extends ESTestCase {
 
     /** The chunk column as the analyzer creates it: synthetic, named apart from the field it reads. */
     private static FieldAttribute chunkColumn(String parentName, String fieldName, QueryBuilder builder) {
-        EsField field = new SemanticChunksEsField(keyword(fieldName), 3, true, 0, "dragons", builder);
+        EsField field = new SemanticChunksEsField(keyword(fieldName), 3, true, 0, "dragons", builder, Source.EMPTY);
         return new FieldAttribute(Source.EMPTY, parentName, null, "$$chunks$" + fieldName, field, true);
     }
 

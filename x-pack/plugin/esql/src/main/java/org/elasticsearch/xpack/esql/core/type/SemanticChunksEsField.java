@@ -13,6 +13,8 @@ import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks;
 import org.elasticsearch.index.query.QueryBuilder;
+import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
 import java.io.IOException;
@@ -26,9 +28,18 @@ import java.util.Map;
  * Equality comes from the {@link SemanticChunks} config, so the query builder is compared by identity. All
  * {@code with...} methods keep the same builder instance, because the plan serializer caches fields by identity and
  * so writes the builder once per plan.
+ * <p>
+ * It also carries the {@link Source} of the {@code TOP_SEMANTIC_CHUNKS} call, because {@code FieldAttribute} serializes
+ * {@link Source#EMPTY} and data nodes need the call's location for the loader's warnings. Like plan nodes, the source
+ * does not take part in equality.
  */
 public class SemanticChunksEsField extends FunctionEsField {
     public static final TransportVersion ESQL_TOP_SEMANTIC_CHUNKS = TransportVersion.fromName("esql_top_semantic_chunks");
+    public static final TransportVersion ESQL_TOP_SEMANTIC_CHUNKS_WARNING_SOURCE = TransportVersion.fromName(
+        "esql_top_semantic_chunks_warning_source"
+    );
+
+    private final Source source;
 
     public SemanticChunksEsField(
         EsField esField,
@@ -36,13 +47,15 @@ public class SemanticChunksEsField extends FunctionEsField {
         boolean scoreOrder,
         int numWords,
         String queryText,
-        @Nullable QueryBuilder queryBuilder
+        @Nullable QueryBuilder queryBuilder,
+        Source source
     ) {
         super(
             esField,
             DataType.KEYWORD,
             new SemanticChunks(esField.getName(), numChunks, scoreOrder, numWords, queryText, queryBuilder, null)
         );
+        this.source = source;
     }
 
     public static SemanticChunksEsField readField(StreamInput in) throws IOException {
@@ -53,7 +66,11 @@ public class SemanticChunksEsField extends FunctionEsField {
             in.readBoolean(),
             in.readVInt(),
             in.readString(),
-            in.readOptionalNamedWriteable(QueryBuilder.class)
+            in.readOptionalNamedWriteable(QueryBuilder.class),
+            // Peers older than the source stay without it, so their warnings have no location.
+            in.getTransportVersion().supports(ESQL_TOP_SEMANTIC_CHUNKS_WARNING_SOURCE)
+                ? Source.readFrom((PlanStreamInput) in)
+                : Source.EMPTY
         );
     }
 
@@ -80,6 +97,9 @@ public class SemanticChunksEsField extends FunctionEsField {
         out.writeVInt(numWords());
         out.writeString(queryText());
         out.writeOptionalNamedWriteable(queryBuilder());
+        if (out.getTransportVersion().supports(ESQL_TOP_SEMANTIC_CHUNKS_WARNING_SOURCE)) {
+            source.writeTo(out);
+        }
     }
 
     @Override
@@ -108,14 +128,19 @@ public class SemanticChunksEsField extends FunctionEsField {
         return semanticChunks().queryBuilder();
     }
 
+    /** The {@code TOP_SEMANTIC_CHUNKS} call, or {@link Source#EMPTY} when read from an older peer. */
+    public Source source() {
+        return source;
+    }
+
     public SemanticChunksEsField withQueryBuilder(@Nullable QueryBuilder newQueryBuilder) {
-        return new SemanticChunksEsField(this, numChunks(), scoreOrder(), numWords(), queryText(), newQueryBuilder);
+        return new SemanticChunksEsField(this, numChunks(), scoreOrder(), numWords(), queryText(), newQueryBuilder, source);
     }
 
     @Override
     public EsField withProperties(Map<String, EsField> newProperties) {
         EsField source = new EsField(getName(), getDataType(), newProperties, isAggregatable(), isAlias(), getTimeSeriesFieldType());
-        return new SemanticChunksEsField(source, numChunks(), scoreOrder(), numWords(), queryText(), queryBuilder());
+        return new SemanticChunksEsField(source, numChunks(), scoreOrder(), numWords(), queryText(), queryBuilder(), this.source);
     }
 
     /** The column is always {@link DataType#KEYWORD}. */

@@ -14,15 +14,18 @@ import org.elasticsearch.index.query.MatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
+import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomKeywordEsField;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
@@ -30,6 +33,15 @@ import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<SemanticChunksEsField> {
+    private static final String CALL = "TOP_SEMANTIC_CHUNKS(body, \"dragons\")";
+    private static final String QUERY = "FROM test\n| EVAL c = " + CALL;
+    private static final Source CALL_SOURCE = new Source(2, 11, CALL);
+
+    @Override
+    protected Configuration config() {
+        return configuration(QUERY);
+    }
+
     @Override
     protected SemanticChunksEsField createTestInstance() {
         return new SemanticChunksEsField(
@@ -38,7 +50,8 @@ public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<Semanti
             randomBoolean(),
             between(1, 100),
             randomAlphaOfLength(8),
-            null
+            null,
+            CALL_SOURCE
         );
     }
 
@@ -57,7 +70,7 @@ public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<Semanti
             case 4 -> queryText = randomValueOtherThan(queryText, () -> randomAlphaOfLength(8));
             default -> throw new IllegalArgumentException();
         }
-        return new SemanticChunksEsField(source, numChunks, scoreOrder, numWords, queryText, null);
+        return new SemanticChunksEsField(source, numChunks, scoreOrder, numWords, queryText, null, CALL_SOURCE);
     }
 
     @Override
@@ -82,6 +95,40 @@ public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<Semanti
         assertThat(copy.getDataType(), equalTo(DataType.KEYWORD));
     }
 
+    public void testRoundTripCarriesTheCallSource() throws IOException {
+        SemanticChunksEsField copy = copyInstance(createTestInstance(), TransportVersion.current());
+
+        assertThat(copy.source(), equalTo(CALL_SOURCE));
+        assertThat(copy.source().text(), equalTo(CALL));
+    }
+
+    public void testWriteToVersionBeforeTheSourceDropsIt() throws IOException {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(SemanticChunksEsField.ESQL_TOP_SEMANTIC_CHUNKS_WARNING_SOURCE);
+        assertTrue(old.supports(SemanticChunksEsField.ESQL_TOP_SEMANTIC_CHUNKS));
+        SemanticChunksEsField field = createTestInstance().withQueryBuilder(new MatchQueryBuilder("field", "query"));
+
+        SemanticChunksEsField copy = copyInstance(field, old);
+
+        assertThat(copy.source(), sameInstance(Source.EMPTY));
+        assertSameValues(field, copy);
+        assertThat(copy.queryBuilder(), equalTo(field.queryBuilder()));
+    }
+
+    public void testSourceIsNotPartOfEquality() {
+        SemanticChunksEsField field = createTestInstance();
+        SemanticChunksEsField withoutSource = new SemanticChunksEsField(
+            field.getExactField(),
+            field.numChunks(),
+            field.scoreOrder(),
+            field.numWords(),
+            field.queryText(),
+            null,
+            Source.EMPTY
+        );
+        assertThat(withoutSource, equalTo(field));
+        assertThat(withoutSource.hashCode(), equalTo(field.hashCode()));
+    }
+
     public void testWriteToOldTransportVersionThrows() throws IOException {
         TransportVersion old = TransportVersionUtils.getPreviousVersion(SemanticChunksEsField.ESQL_TOP_SEMANTIC_CHUNKS);
         try (BytesStreamOutput output = new BytesStreamOutput(); var pso = new PlanStreamOutput(output, EsqlTestUtils.TEST_CFG)) {
@@ -94,12 +141,14 @@ public class SemanticChunksEsFieldTests extends AbstractEsFieldTypeTests<Semanti
         QueryBuilder builder = new MatchQueryBuilder("field", "query");
         SemanticChunksEsField field = createTestInstance().withQueryBuilder(builder);
         assertThat(field.queryBuilder(), sameInstance(builder));
+        assertThat(field.source(), sameInstance(CALL_SOURCE));
 
         Map<String, EsField> newProperties = Map.of("raw", randomKeywordEsField(0));
         EsField withProperties = field.withProperties(newProperties);
         assertThat(withProperties, instanceOf(SemanticChunksEsField.class));
         assertThat(withProperties.getProperties(), equalTo(newProperties));
         assertSameValues(field, (SemanticChunksEsField) withProperties);
+        assertThat(((SemanticChunksEsField) withProperties).source(), sameInstance(CALL_SOURCE));
         assertThat(((SemanticChunksEsField) withProperties).queryBuilder(), sameInstance(builder));
 
         EsField withDataType = field.withDataType(DataType.TEXT);

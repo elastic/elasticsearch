@@ -1,0 +1,43 @@
+test-admin:
+  cluster:
+    - all
+  indices:
+    - names: '*'
+      privileges: [ all ]
+  run_as:
+    - '*'
+
+# Reads the chunk text but not the inference subfields (embeddings, offsets and the original values), so no chunk can be found.
+chunks_body_only:
+  cluster: []
+  indices:
+    - names: [ 'semantic_chunks' ]
+      privileges: [ 'read' ]
+      field_security:
+        grant: [ title, body ]
+
+# Reads every field TOP_SEMANTIC_CHUNKS needs, including the copy_to source summary, so it sees what an admin sees.
+chunks_body_all:
+  cluster: []
+  indices:
+    - names: [ 'semantic_chunks' ]
+      privileges: [ 'read' ]
+      field_security:
+        grant: [ title, body, 'body.*', summary ]
+
+# Same as chunks_body_all, except that the copy_to source summary is hidden.
+chunks_no_summary:
+  cluster: []
+  indices:
+    - names: [ 'semantic_chunks' ]
+      privileges: [ 'read' ]
+      field_security:
+        grant: [ title, body, 'body.*' ]
+
+# Reads every field, but only two documents.
+chunks_dls:
+  cluster: []
+  indices:
+    - names: [ 'semantic_chunks' ]
+      privileges: [ 'read' ]
+      query: '{"terms": {"title": ["Dragons of the northern ridge", "Sourdough for beginners"]}}'

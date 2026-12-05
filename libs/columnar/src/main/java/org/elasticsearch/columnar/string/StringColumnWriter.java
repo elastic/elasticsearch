@@ -206,8 +206,13 @@ public final class StringColumnWriter {
         final PlainValues.Metadata written;
         final SlotAddressing addressing;
         final StringColumnValues values = cursors.get();
+        final boolean chunkRanges = options.enableAdaptivePlainSkipIndex() && options.enablePlainSkipIndex() == false && skipIndex != null;
+        final boolean inheritsRejection = chunkRanges && values.boundsRejected();
+        // NOTE: bounds take every value whole, and a merge must not hold a value longer than a chunk.
+        final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
         final PlainWritePlan plan = PlainWritePlan.of(
             options.enablePlainSkipIndex(),
+            chunkRanges && valuesFitAChunk && inheritsRejection == false,
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()
@@ -232,7 +237,7 @@ public final class StringColumnWriter {
         long nulls = 0;
         long valueAddress = 0;
         final PlainSkipKind.Writer bounds = plan.capturesBounds()
-            ? PlainSkipKind.forWriting().newWriter(directory, context, outputs.data().getName(), numValues)
+            ? plan.skipKind().newWriter(directory, context, outputs.data().getName(), numValues)
             : null;
         final StringColumnMetadata.Plain.Skipper skipper;
         boolean finished = false;
@@ -264,7 +269,7 @@ public final class StringColumnWriter {
                         values.nextValue();
                         if (values.repeatsPrevious()) {
                             stream.addRepeat();
-                            bounds.addRepeat(valueAddress, doc, stream.ownerChunk());
+                            bounds.addRepeat(valueAddress, doc, stream.ownerChunk(), stream.previousValue());
                             valueAddress++;
                             continue;
                         }
@@ -327,7 +332,11 @@ public final class StringColumnWriter {
             written = stream.finish();
             valuesWorthNaming = dictionaryPolicy.enabled() == false || stream.runs() * StringColumnReader.MIN_PAGE_REPEAT <= numValues;
             addressing = slots.finish(valueAddress);
-            skipper = bounds == null ? null : bounds.finish(skipIndex);
+            if (inheritsRejection) {
+                skipper = StringColumnMetadata.Plain.Skipper.REJECTION;
+            } else {
+                skipper = bounds == null ? null : bounds.finish(skipIndex);
+            }
             finished = true;
         } finally {
             if (finished == false) {

@@ -90,7 +90,8 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
             StringColumnOptions.DEFAULT_SIZES,
             singleValued,
             StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
         );
 
         try (Directory dir = newDirectory()) {
@@ -125,7 +126,8 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
                 StringColumnOptions.DEFAULT_SIZES,
                 randomBoolean(),
                 StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+                StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
             )
         );
         expectThrows(
@@ -137,7 +139,8 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
                 StringColumnOptions.DEFAULT_SIZES,
                 randomBoolean(),
                 StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+                StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
             )
         );
         expectThrows(
@@ -149,9 +152,19 @@ public class StringColumnOptionsSelectorTests extends ESTestCase {
                 null,
                 randomBoolean(),
                 StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+                StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
             )
         );
+    }
+
+    public void testTheBoundsOfChunksAreOnByDefaultExceptForPayloads() {
+        assertTrue(StringColumnOptions.DEFAULT.enableAdaptivePlainSkipIndex());
+        assertFalse(StringColumnOptions.PAYLOADS.enableAdaptivePlainSkipIndex());
+        final StringColumnOptions off = StringColumnOptions.DEFAULT.withAdaptivePlainSkipIndex(false);
+        assertFalse(off.enableAdaptivePlainSkipIndex());
+        assertFalse(off.withPlainSkipIndex(true).withSingleValued(true).withoutSkipIndex().enableAdaptivePlainSkipIndex());
+        assertEquals(StringColumnOptions.DEFAULT, off.withAdaptivePlainSkipIndex(true));
     }
 
     private static StringColumnOptions.Sizes withValuesPerBlock(StringColumnOptions.Sizes sizes, int size) {

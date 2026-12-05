@@ -58,12 +58,12 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
         final int segments = between(3, 5);
         final BytesRef[] pool = PlainSkipTestValues.sortedPool(between(8, 40));
         final BytesRef[][] docSlots = descendingColumn(segments * (INTERVAL + between(1, INTERVAL / 2)), pool);
-        final List<StringColumnOptions> perSegment = List.of(plain(true), plain(false), dictionary(), plain(true), dictionary());
+        final List<StringColumnOptions> perSegment = List.of(plain(true), adaptive(), dictionary(), plain(false), adaptive());
         final boolean[] deleted = new boolean[docSlots.length];
         for (int doc = 0; doc < deleted.length; doc++) {
             deleted[doc] = randomInt(9) == 0;
         }
-        for (StringColumnOptions mergeOptions : List.of(plain(true), plain(false), dictionary())) {
+        for (StringColumnOptions mergeOptions : List.of(plain(true), plain(false), adaptive(), dictionary())) {
             try (Directory dir = newDirectory()) {
                 final int[] starts = writeSegments(dir, docSlots, segments, perSegment, FormatVersion.CURRENT);
                 try (DirectoryReader reader = DirectoryReader.open(dir)) {
@@ -191,6 +191,64 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
             try (DirectoryReader merged = DirectoryReader.open(baseline)) {
                 assertEquals(1, merged.leaves().size());
                 checkLeaves(merged, kept, new int[] { 0 }, pool);
+            }
+        }
+    }
+
+    public void testOnlyALayoutThatHoldsThemGetsTheBoundsOfChunks() throws IOException {
+        final int segments = 2;
+        final BytesRef[][] docSlots = new BytesRef[segments * 2 * INTERVAL][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            docSlots[doc] = new BytesRef[] { new BytesRef(String.format(java.util.Locale.ROOT, "%08d", docSlots.length - doc)) };
+        }
+        final BytesRef[] pool = new BytesRef[32];
+        for (int i = 0; i < pool.length; i++) {
+            pool[i] = docSlots[docSlots.length - 1 - i * (docSlots.length / pool.length)][0];
+        }
+        final FormatVersion older = randomFrom(FormatVersion.BASELINE, FormatVersion.VERSION_SKIP_INDEX_PLAIN);
+        try (Directory dir = newDirectory()) {
+            final int[] starts = writeSegments(dir, docSlots, segments, List.of(adaptive()), older);
+            final long empty = skipBytesPerSegment(dir).get(0);
+            assertEquals("no segment holds a region", segments * empty, skipFileBytes(dir));
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                checkLeaves(reader, docSlots, starts, pool);
+            }
+            final BytesRef[][] kept = merge(dir, adaptive(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
+            assertThat("the merge writes one", skipFileBytes(dir), greaterThan(empty));
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                checkLeaves(reader, kept, new int[] { 0 }, pool);
+            }
+        }
+    }
+
+    private static StringColumnOptions adaptive() {
+        return plain(false).withAdaptivePlainSkipIndex(true);
+    }
+
+    public void testAMergeOfRejectedSegmentsDoesNotWorkTheBoundsOutAgain() throws IOException {
+        final int segments = 3;
+        final int perSegment = 2 * INTERVAL;
+        final BytesRef[][] docSlots = new BytesRef[segments * perSegment][];
+        for (int doc = 0; doc < docSlots.length; doc++) {
+            docSlots[doc] = new BytesRef[] {
+                new BytesRef(doc / perSegment + "-" + String.format(java.util.Locale.ROOT, "%08d", between(0, 99_999_999))) };
+        }
+        final BytesRef[] pool = new BytesRef[32];
+        for (int i = 0; i < pool.length; i++) {
+            pool[i] = docSlots[i * (docSlots.length / pool.length)][0];
+        }
+        Arrays.sort(pool);
+        try (Directory dir = newDirectory()) {
+            final int[] starts = writeSegments(dir, docSlots, segments, List.of(adaptive()), FormatVersion.CURRENT);
+            final long empty = skipBytesPerSegment(dir).get(0);
+            assertEquals("random values within a segment get no region", segments * empty, skipFileBytes(dir));
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                checkLeaves(reader, docSlots, starts, pool);
+            }
+            final BytesRef[][] kept = merge(dir, adaptive(), docSlots, new boolean[docSlots.length], FormatVersion.CURRENT);
+            assertEquals("the merge takes the rejection over", empty, skipFileBytes(dir));
+            try (DirectoryReader reader = DirectoryReader.open(dir)) {
+                checkLeaves(reader, kept, new int[] { 0 }, pool);
             }
         }
     }
@@ -341,7 +399,8 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
     private static StringColumnOptions plain(boolean bounded) {
         return StringColumnOptions.DEFAULT.withPolicies(DictionaryPolicy.NONE, SummaryPolicy.NONE)
             .withSizes(smallChunks())
-            .withPlainSkipIndex(bounded);
+            .withPlainSkipIndex(bounded)
+            .withAdaptivePlainSkipIndex(false);
     }
 
     private static StringColumnOptions dictionary() {

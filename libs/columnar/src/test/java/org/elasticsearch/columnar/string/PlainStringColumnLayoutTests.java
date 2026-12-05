@@ -47,7 +47,8 @@ public class PlainStringColumnLayoutTests extends ColumnarStringTestCase {
             ),
             StringColumnOptions.DEFAULT_SINGLE_VALUED,
             StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-            bounded
+            bounded,
+            false
         );
     }
 

@@ -373,7 +373,72 @@ public enum StringData {
             }
             return clustered;
         }
+    },
+
+    /** Time-ordered identifiers: a millisecond timestamp prefix that rises with bounded disorder, then random bits. Every value is distinct. */
+    UUID_V7 {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = new BytesRef[count];
+            final StringBuilder builder = new StringBuilder(36);
+            for (int i = 0; i < count; i++) {
+                final long millis = 1_700_000_000_000L + i / 8 + random.nextInt(200);
+                builder.setLength(0);
+                hex(builder, millis >>> 16, 8).append('-');
+                hex(builder, millis & 0xFFFF, 4).append("-7");
+                hex(builder, random.nextInt(1 << 12), 3).append('-');
+                hex(builder, 0x8000 | random.nextInt(1 << 14), 4).append('-');
+                hex(builder, random.nextLong() & 0xFFFFFFFFFFFFL, 12);
+                values[i] = bytes(builder.toString());
+            }
+            return values;
+        }
+    },
+
+    /** {@link #CLUSTERED_POD_NAME} behind a long prefix that every value shares. */
+    LONG_PREFIX_CLUSTERED_POD_NAME {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final BytesRef[] values = CLUSTERED_POD_NAME.generate(count, random);
+            for (int i = 0; i < count; i++) {
+                values[i] = bytes("https://example.internal/services/checkout/pods/" + values[i].utf8ToString());
+            }
+            return values;
+        }
+    },
+
+    /** Runs of 64 equal values, each run a term chosen uniformly from the whole vocabulary: few value changes, no pruning. */
+    RUNS_UNRELATED_POD_NAME {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final String[] vocabulary = podVocabulary();
+            final BytesRef[] values = new BytesRef[count];
+            BytesRef run = null;
+            for (int i = 0; i < count; i++) {
+                if (i % 64 == 0) {
+                    run = bytes(vocabulary[random.nextInt(vocabulary.length)]);
+                }
+                values[i] = run;
+            }
+            return values;
+        }
     };
+
+    private static String[] podVocabulary() {
+        final String[] vocabulary = new String[50_000];
+        for (int i = 0; i < vocabulary.length; i++) {
+            vocabulary[i] = "checkout-7d9f8b6c4-" + Integer.toString(i, 36) + "xk";
+        }
+        java.util.Arrays.sort(vocabulary);
+        return vocabulary;
+    }
+
+    private static StringBuilder hex(StringBuilder builder, long value, int digits) {
+        for (int shift = (digits - 1) * 4; shift >= 0; shift -= 4) {
+            builder.append(Character.forDigit((int) ((value >>> shift) & 0xF), 16));
+        }
+        return builder;
+    }
 
     abstract BytesRef[] generate(int count, Random random);
 

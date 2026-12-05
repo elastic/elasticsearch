@@ -14,7 +14,6 @@ import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.util.BytesRef;
-import org.apache.lucene.util.BytesRefBuilder;
 import org.apache.lucene.util.IOUtils;
 
 import java.io.IOException;
@@ -31,13 +30,10 @@ final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
     private final IndexOutput directoryOutput;
     private final IndexOutput payloadOutput;
     private final long numValues;
-    private final BytesRefBuilder previous = new BytesRefBuilder();
+    private final ValueOrder order = new ValueOrder();
     private long[] waitingSlots = new long[8];
     private int[] waitingDocs = new int[8];
     private int waiting;
-    private boolean hasPrevious;
-    private int direction;
-    private boolean unordered;
     private int ownerChunk = -1;
     private long nextAddress;
     private int entriesWritten;
@@ -68,7 +64,7 @@ final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
             throw new IllegalStateException("slot [" + address + "] is owned by the chunk [" + chunk + "] after [" + ownerChunk + "]");
         }
         nextAddress++;
-        if (unordered) {
+        if (order.ordered() == false) {
             return;
         }
         if (chunk != ownerChunk) {
@@ -78,29 +74,24 @@ final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
         if (value == null) {
             return;
         }
-        if (repeat == false && inOrder(value) == false) {
-            unordered = true;
+        if (repeat == false && order.accept(value) == false) {
             waiting = 0;
             return;
         }
         if (waiting > 0) {
             flushWaiting(writeSeparator(value));
         }
-        if (repeat == false) {
-            previous.copyBytes(value);
-            hasPrevious = true;
-        }
     }
 
     @Override
-    public void addRepeat(long address, int doc, int chunk) throws IOException {
-        assert hasPrevious : "only a value can be repeated";
-        add(address, doc, chunk, previous.get(), true);
+    public void addRepeat(long address, int doc, int chunk, BytesRef previous) throws IOException {
+        assert order.ordered() == false || (order.hasValue() && order.last().bytesEquals(previous)) : "not the value before";
+        add(address, doc, chunk, previous, true);
     }
 
     @Override
     public boolean ascending() {
-        return unordered == false && direction >= 0;
+        return order.ascending();
     }
 
     @Override
@@ -108,18 +99,18 @@ final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
         if (nextAddress != numValues) {
             throw new IllegalStateException("took [" + nextAddress + "] slots for [" + numValues + "] expected");
         }
-        if (unordered || hasPrevious == false) {
+        if (order.ordered() == false || order.hasValue() == false) {
             close();
             return null;
         }
-        final long endOffset = writeSeparator(previous.get());
+        final long endOffset = writeSeparator(order.last());
         flushWaiting(endOffset);
         assert entriesWritten > 0 : "a column with a value has an entry";
         final long payloadLength = payloadOutput.getFilePointer();
         closeOutputs();
         final long offset = skipIndex.getFilePointer();
         try {
-            skipIndex.writeByte(direction < 0 ? SortedSeparatorsSkip.DESCENDING : SortedSeparatorsSkip.ASCENDING);
+            skipIndex.writeByte(order.descending() ? SortedSeparatorsSkip.DESCENDING : SortedSeparatorsSkip.ASCENDING);
             skipIndex.writeLong(endOffset);
             append(directoryOutput.getName(), skipIndex);
             append(payloadOutput.getName(), skipIndex);
@@ -136,22 +127,6 @@ final class SortedSeparatorsWriter implements PlainSkipKind.Writer {
         } finally {
             IOUtils.deleteFilesIgnoringExceptions(directory, directoryOutput.getName(), payloadOutput.getName());
         }
-    }
-
-    /** Whether {@code value} keeps the values seen so far in one order, which it fixes the first time they differ. */
-    private boolean inOrder(BytesRef value) {
-        if (hasPrevious == false) {
-            return true;
-        }
-        final int comparison = value.compareTo(previous.get());
-        if (comparison == 0) {
-            return true;
-        }
-        final int step = comparison > 0 ? 1 : -1;
-        if (direction == 0) {
-            direction = step;
-        }
-        return direction == step;
     }
 
     private void startEntry(long slot, int doc) {

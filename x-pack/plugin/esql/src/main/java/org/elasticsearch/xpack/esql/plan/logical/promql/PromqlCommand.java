@@ -617,12 +617,15 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                             }
                     }
                     if (binaryOperator instanceof VectorBinaryComparison comp) {
-                        if (comp.match() == VectorMatch.NONE && root.get() == false) {
+                        // With the label container functions a comparison filters in place or joins like any operator.
+                        if (comp.match() == VectorMatch.NONE && root.get() == false && containerFunctions == false) {
                             failures.add(
                                 fail(lp, "comparison operators are only supported at the top-level at this time [{}]", lp.sourceText())
                             );
                         }
-                        if (comp.match() == VectorMatch.NONE && comp.right() instanceof LiteralSelector == false) {
+                        if (comp.match() == VectorMatch.NONE
+                            && comp.right() instanceof LiteralSelector == false
+                            && containerFunctions == false) {
                             failures.add(
                                 fail(
                                     lp,

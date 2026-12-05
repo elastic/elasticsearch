@@ -433,17 +433,18 @@ emp_no:integer | first_name:keyword | language_name:keyword
 10001          | Georgi             | French
 ;
 
-leftOuterJoinSubqueryThenSearchOnSubqueryColumn
+leftOuterJoinSubqueryThenSearchOnConvertedSubqueryColumn
 required_capability: join_on_subquery
 required_capability: match_function
 required_capability: fn_match_runtime_filter
-// A search on a subquery column runs after the join, over the values in the page.
+// A subquery column can't be searched, as a LOOKUP JOIN field can't. A conversion that changes how its values match searches the
+// converted values instead, after the join, over the values in the page.
 
 FROM employees
 | WHERE emp_no <= 10010
 | EVAL language_code = languages
 | LEFT OUTER JOIN (FROM languages_lookup) ON language_code
-| WHERE MATCH(language_name, "French")
+| WHERE MATCH(TO_TEXT(language_name), "French")
 | KEEP emp_no, language_name
 | SORT emp_no
 ;

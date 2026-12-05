@@ -13,6 +13,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.Strings;
@@ -28,8 +29,8 @@ import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 import java.util.Map;
 import java.util.Objects;
 
+import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.createSystemIndexClient;
 
 /**
  * Cancels the stream task of a stream that is still running on this node and marks the stored stream as cancelled, the first step of
@@ -68,11 +69,10 @@ public class CancelStreamTaskService {
     /**
      * @param security    checks the caller: the owner of the stream task, or a user with the {@code cancel_task} privilege
      * @param taskManager the task manager of this node, which finds and cancels the stream task. A stream of another node has no task here
-     * @param client      the client of the node, from which each call makes the client that reads and marks the metadata of the stream, for
-     *                    the project of the caller and the ESQL origin, see
-     *                    {@link EsqlStreamResultsIndexDescriptor#createSystemIndexClient}
-     * @param projectResolver gives the project of the caller. It is the one project of the stored stream and of the stream task: the task
-     *                    manager serves every project of the node, so a stream task of another project is not found, as for the task API
+     * @param client      the client of the node. Each call reads and marks the metadata of the stream with it, with the ESQL origin. It
+     *                    runs in the project of the request, whose context carries the project header, so it is not made a project client
+     * @param projectResolver gives the project of the caller, to compare it with the project of the stream task: the task manager
+     *                    serves every project of the node, so a stream task of another project is not found, as for the task API
      */
     public CancelStreamTaskService(StreamSearchSecurity security, TaskManager taskManager, Client client, ProjectResolver projectResolver) {
         this.security = Objects.requireNonNull(security);
@@ -100,11 +100,11 @@ public class CancelStreamTaskService {
      */
     public void cancel(StreamId streamId, ActionListener<Boolean> listener) {
         final String id = streamId.encoded();
+        // The request runs in a project already: its context carries the project header, which this client keeps. A client of the project
+        // of the descriptor would enter the project scope a second time, which the resolver refuses.
+        final Client storeClient = new OriginSettingClient(client, ESQL_ORIGIN);
         // resolved before the asynchronous privilege lookup: the project comes from the context of the request
-        final ProjectId project = projectResolver.getProjectId();
-        // the stream is stored in the project of the caller, and so is the stream task that is looked up for it
-        final Client storeClient = createSystemIndexClient(client, project);
-        final ProjectId requestProject = projectResolver.supportsMultipleProjects() ? project : null;
+        final ProjectId requestProject = projectResolver.supportsMultipleProjects() ? projectResolver.getProjectId() : null;
         security.currentUserHasCancelTaskPrivilege(hasCancelTaskPrivilege -> {
             final EsqlStreamQueryRequestTask task = findStreamTask(streamId, requestProject);
             if (task == null) {
@@ -239,8 +239,10 @@ public class CancelStreamTaskService {
     private EsqlStreamQueryRequestTask findStreamTask(StreamId streamId, @Nullable ProjectId requestProject) {
         Task task = taskManager.getTask(streamId.taskId().getId());
         if (task instanceof EsqlStreamQueryRequestTask streamTask && streamTask.streamId().equals(streamId)) {
-            // the task manager is node-wide: a stream task of another project is not found, whatever privilege the caller has there
-            if (requestProject == null || requestProject.id().equals(streamTask.getProjectId())) {
+            // The task manager is node-wide: a stream task of another project is not found, whatever privilege the caller has there. As
+            // in the tasks API, a task that has no project header belongs to the default project.
+            String taskProject = streamTask.getProjectId();
+            if (requestProject == null || requestProject.equals(taskProject == null ? ProjectId.DEFAULT : ProjectId.fromId(taskProject))) {
                 return streamTask;
             }
         }

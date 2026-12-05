@@ -21,12 +21,12 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.VersionInformation;
+import org.elasticsearch.cluster.project.AbstractProjectResolver;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
-import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.get.GetResult;
 import org.elasticsearch.tasks.CancellableTask;
@@ -86,27 +86,19 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     private volatile boolean cancelTaskPrivilege = false;
 
     /**
-     * Resolves the project from the header of the request, as a node of several projects does. {@code executeOnProject} for the project
-     * of the request just runs, as the header is there already: {@link TestProjectResolvers#usingRequestHeader} would add it a second time,
-     * which a context does not allow.
+     * The resolver of a node of several projects, not a stand-in: its {@code executeOnProject} refuses to run when the context carries a
+     * project already, so a call that enters the project scope again from the request of a caller fails here as it does on a node.
      */
     private static ProjectResolver projectOfTheRequestHeader(ThreadContext threadContext) {
-        return new ProjectResolver() {
+        return new AbstractProjectResolver(() -> threadContext) {
             @Override
-            public ProjectId getProjectId() {
-                String project = threadContext.getHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER);
-                return project != null ? ProjectId.fromId(project) : Metadata.DEFAULT_PROJECT_ID;
+            protected ProjectId getFallbackProjectId() {
+                return Metadata.DEFAULT_PROJECT_ID;
             }
 
             @Override
-            public <E extends Exception> void executeOnProject(ProjectId projectId, CheckedRunnable<E> body) throws E {
-                assertThat("the stream is stored in the project of the caller", projectId, equalTo(getProjectId()));
-                body.run();
-            }
-
-            @Override
-            public boolean supportsMultipleProjects() {
-                return true;
+            protected boolean allowAccessToAllProjects(ThreadContext context) {
+                return false;
             }
         };
     }
@@ -273,6 +265,24 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertThat(readInProjects, equalTo(List.of("project-b")));
     }
 
+    /** The tasks API treats a task that has no project header as one of the default project. */
+    public void testStreamTaskWithoutProjectBelongsToTheDefaultProject() throws Exception {
+        cancelTaskPrivilege = true;
+        Authentication admin = realmAuthentication("admin");
+
+        EsqlStreamQueryRequestTask other = registerStreamTaskInProject(null, Map.of());
+        assertThat(cancelInProject("project-b", admin, other.streamId()), is(false));
+        assertThat(other.isCancelled(), is(false));
+
+        // the default project is the one of a request that has no project header, and the one a header can name
+        EsqlStreamQueryRequestTask withoutHeader = registerStreamTaskInProject(null, Map.of());
+        assertThat(cancelInProject(null, admin, withoutHeader.streamId()), is(true));
+        assertThat(withoutHeader.isCancelled(), is(true));
+        EsqlStreamQueryRequestTask named = registerStreamTaskInProject(null, Map.of());
+        assertThat(cancelInProject(ProjectId.DEFAULT.id(), admin, named.streamId()), is(true));
+        assertThat(named.isCancelled(), is(true));
+    }
+
     public void testStreamTaskOfTheSameProjectIsCancelled() throws Exception {
         EsqlStreamQueryRequestTask task = registerStreamTaskInProject("project-a", Map.of());
         cancelTaskPrivilege = true;
@@ -361,18 +371,20 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         );
     }
 
-    private EsqlStreamQueryRequestTask registerStreamTaskInProject(String project, Map<String, String> originHeaders) {
+    private EsqlStreamQueryRequestTask registerStreamTaskInProject(@Nullable String project, Map<String, String> originHeaders) {
         return registerStreamTask(originHeaders, true, project);
     }
 
     /** Cancels with a service for a cluster of several projects, as the request of this caller in the project. */
-    private boolean cancelInProject(String project, Authentication caller, StreamId streamId) throws IOException {
+    private boolean cancelInProject(@Nullable String project, Authentication caller, StreamId streamId) throws IOException {
         ProjectResolver resolver = projectOfTheRequestHeader(threadPool.getThreadContext());
         CancelStreamTaskService multiProject = new CancelStreamTaskService(security, taskManager, storeClient(resolver), resolver);
         ThreadContext threadContext = threadPool.getThreadContext();
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
             caller.writeToContext(threadContext);
-            threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, project);
+            if (project != null) {
+                threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, project);
+            }
             PlainActionFuture<Boolean> result = new PlainActionFuture<>();
             multiProject.cancel(streamId, result);
             return result.actionGet();

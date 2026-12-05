@@ -1,0 +1,262 @@
+###############################################
+# Tests for the TOP_SEMANTIC_CHUNKS function
+#
+# A chunk is cut from the text at its offsets, so most chunks start with the space before their first word. Expected
+# cells are trimmed, so the tests TRIM a single chunk and join several with MV_CONCAT before comparing.
+#
+
+passagesForAPromptSparse
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks METADATA _score
+| WHERE MATCH(body, "dragons breathe fire")
+| SORT _score DESC
+| LIMIT 1
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body, "dragons breathe fire", {"num_chunks": 2})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword                 | chunks:keyword
+Choosing a trail running shoe | on long descents. // A good trail running shoe should grip wet rock, protect your feet from sharp stones and still feel light enough
+;
+
+passagesForAPromptDense
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks METADATA _score
+| WHERE MATCH(body_dense, "dragons breathe fire")
+| SORT _score DESC
+| LIMIT 1
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body_dense, "dragons breathe fire", {"num_chunks": 2})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | Making sourdough bread starts with a living culture of flour and water that you feed every day. Within a week //  hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+oneChunk
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body_dense, "baking bread in a hot pot", {"num_chunks": 1})
+| KEEP title, chunks
+| EVAL chunks = TRIM(chunks)
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+threeChunks
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body_dense, "baking bread in a hot pot", {"num_chunks": 3})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft. //  without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot //  taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the
+;
+
+orderNone
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body_dense, "baking bread in a hot pot", {"num_chunks": 3, "order": "none"})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | taken hold. To bake a loaf you mix a spoonful of starter with flour, water and salt, then let the //  without any kneading. Shape the loaf, let it proof overnight in the fridge, and bake it in a very hot //  hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+numWords
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body_dense, "baking bread in a hot pot", {"num_chunks": 3, "num_words": 4})
+| KEEP title, chunks
+| EVAL chunks = TRIM(MV_CONCAT(chunks, " // "))
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | hot covered pot so //  without any kneading. Shape //  taken hold. To bake
+;
+
+copyToChunk
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Dragons of the northern ridge"
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body, "dragons", {"num_chunks": 20, "order": "none"})
+| EVAL count = MV_COUNT(chunks), copied = MV_LAST(chunks)
+| KEEP title, count, copied
+;
+
+// The six chunks of the body, then the chunk of the summary that copy_to adds
+title:keyword                 | count:integer | copied:keyword
+Dragons of the northern ridge | 7             | A short field guide to the dragons that live along the ridge.
+;
+
+multivaluedField
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Weather proverbs"
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body_dense, "rain soon", {"num_chunks": 2})
+| KEEP title, chunks
+;
+
+title:keyword    | chunks:keyword
+Weather proverbs | [When the swallows fly low it will rain soon, Red sky at night is a shepherd's delight]
+;
+
+rowWithoutBody
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Notes without a body"
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body, "dragons")
+| KEEP title, chunks
+;
+
+title:keyword        | chunks:keyword
+Notes without a body | null
+;
+
+afterRenameAndEval
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| RENAME body_dense AS text
+| EVAL copy = text
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(copy, "baking bread in a hot pot", {"num_chunks": 1})
+| KEEP title, chunks
+| EVAL chunks = TRIM(chunks)
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+sameEvalAlias
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| EVAL copy = body_dense, chunks = TOP_SEMANTIC_CHUNKS(copy, "baking bread in a hot pot", {"num_chunks": 1})
+| KEEP title, chunks
+| EVAL chunks = TRIM(chunks)
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+afterKeepWithUnmappedFieldsLoad
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+required_capability: optional_fields_v5
+
+SET unmapped_fields="load"\;
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| KEEP title, body_dense
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body_dense, "baking bread in a hot pot", {"num_chunks": 1})
+| KEEP title, chunks
+| EVAL chunks = TRIM(chunks)
+;
+
+title:keyword           | chunks:keyword
+Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft.
+;
+
+rerankOnChunks
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+required_capability: rerank
+
+FROM semantic_chunks METADATA _score
+| WHERE MATCH(body, "dragons")
+| SORT _score DESC
+| LIMIT 3
+| RERANK "dragons" ON TOP_SEMANTIC_CHUNKS(body, "dragons", {"num_chunks": 2, "num_words": 10}) WITH { "inference_id" : "test_reranker" }
+| KEEP title, _score
+;
+ignoreOrder: true
+
+title:keyword                 | _score:double
+Choosing a trail running shoe | 0.0555555559694767
+Dragons of the northern ridge | 0.01587301678955555
+Understanding interest rates  | 0.016949152573943138
+;
+
+insideAForkBranch
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+required_capability: fork_v9
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| FORK (EVAL chunks = TOP_SEMANTIC_CHUNKS(body_dense, "baking bread in a hot pot", {"num_chunks": 1}))
+       (EVAL chunks = "none")
+| KEEP _fork, title, chunks
+| EVAL chunks = TRIM(chunks)
+| SORT _fork
+;
+
+_fork:keyword | title:keyword           | chunks:keyword
+fork1         | Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft.
+fork2         | Sourdough for beginners | none
+;
+
+twoCallsWithDifferentTexts
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE title == "Sourdough for beginners"
+| EVAL bread = TOP_SEMANTIC_CHUNKS(body_dense, "baking bread in a hot pot", {"num_chunks": 1}),
+       starter = TOP_SEMANTIC_CHUNKS(body_dense, "feeding the starter culture", {"num_chunks": 1})
+| KEEP title, bread, starter
+| EVAL bread = TRIM(bread), starter = TRIM(starter)
+;
+
+title:keyword           | bread:keyword                                                                   | starter:keyword
+Sourdough for beginners | hot covered pot so that the crust blisters and the steam keeps the inside soft. | week the mixture begins to bubble and smell pleasantly sour, which tells you the wild yeast and bacteria have taken
+;
+
+callInWhere
+required_capability: fn_top_semantic_chunks_engine
+required_capability: semantic_text_field_caps
+
+FROM semantic_chunks
+| WHERE TOP_SEMANTIC_CHUNKS(body, "dragons", {"num_chunks": 1}) IS NOT NULL
+| STATS rows = COUNT(*)
+;
+
+rows:long
+7
+;

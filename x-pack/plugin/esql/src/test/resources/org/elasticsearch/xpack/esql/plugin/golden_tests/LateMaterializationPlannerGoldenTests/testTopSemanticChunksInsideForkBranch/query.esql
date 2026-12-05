@@ -1,0 +1,4 @@
+FROM semantic_chunks
+| FORK (SORT title | LIMIT 10 | EVAL chunks = TOP_SEMANTIC_CHUNKS(body, "dragons"))
+       (SORT title | LIMIT 5 | EVAL chunks = "none")
+| KEEP _fork, title, chunks

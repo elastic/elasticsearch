@@ -13,7 +13,6 @@ import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.InvalidArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.MapExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -46,13 +45,14 @@ import static org.elasticsearch.xpack.esql.expression.Foldables.resolveTypeQuery
  * words as {@link TopSnippets} does.
  * <p>
  * Analysis replaces every call with a chunk column, so this class only carries the signature, options and validation. It is never
- * evaluated or serialized, and until the replacement exists the verifier rejects every call.
+ * evaluated or serialized.
  * </p>
  */
 public class TopSemanticChunks extends EsqlScalarFunction implements OptionalArgument, PostAnalysisVerificationAware {
     // No NamedWriteableRegistry.Entry: the function is replaced during analysis and never travels between nodes as itself.
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(TopSemanticChunks.class)
         .ternary(TopSemanticChunks::new)
+        .snapshotCapabilities("engine")
         .name("top_semantic_chunks");
 
     public static final String NUM_CHUNKS = "num_chunks";
@@ -185,12 +185,18 @@ public class TopSemanticChunks extends EsqlScalarFunction implements OptionalArg
         );
     }
 
+    public Expression field() {
+        return field;
+    }
+
+    public Expression query() {
+        return query;
+    }
+
+    /** {@code ResolveTopSemanticChunks} replaces every resolved call, or turns it into an error with the reason. */
     @Override
     public void postAnalysisVerification(Failures failures) {
-        if (query.foldable() == false) {
-            failures.add(fail(query, "second argument of [{}] must be a constant, received [{}]", sourceText(), Expressions.name(query)));
-        }
-        failures.add(fail(this, "[TOP_SEMANTIC_CHUNKS] is not available yet"));
+        failures.add(fail(this, "[TOP_SEMANTIC_CHUNKS] was not replaced during analysis; this is a bug"));
     }
 
     /** Never folds: there is no evaluator to fold with, even when every argument is a literal. */

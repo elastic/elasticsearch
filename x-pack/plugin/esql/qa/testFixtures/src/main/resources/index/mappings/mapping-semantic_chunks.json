@@ -1,0 +1,29 @@
+{
+  "properties": {
+    "title": {
+      "type": "keyword"
+    },
+    "body": {
+      "type": "semantic_text",
+      "inference_id": "test_sparse_inference",
+      "chunking_settings": {
+        "strategy": "word",
+        "max_chunk_size": 20,
+        "overlap": 1
+      }
+    },
+    "body_dense": {
+      "type": "semantic_text",
+      "inference_id": "test_dense_inference",
+      "chunking_settings": {
+        "strategy": "word",
+        "max_chunk_size": 20,
+        "overlap": 1
+      }
+    },
+    "summary": {
+      "type": "text",
+      "copy_to": "body"
+    }
+  }
+}

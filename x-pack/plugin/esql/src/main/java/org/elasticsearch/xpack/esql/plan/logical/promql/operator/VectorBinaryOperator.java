@@ -20,11 +20,14 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
@@ -205,7 +208,18 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             outputLabels.remove(LabelMatcher.NAME);
         }
 
+        // The label container is no label: a match's lists never name it, and the result carries the container of the side
+        // whose labels it keeps, the left one unless group_right, none for a one-to-one on (...), which names every label.
+        List<Attribute> kept = match.grouping() == VectorMatch.Joining.RIGHT ? rightAttrs
+            : match.grouping() == VectorMatch.Joining.NONE && match.filter() == VectorMatch.Filter.ON ? List.of()
+            : leftAttrs;
+        outputLabels.removeIf(MetadataAttribute::isTimeSeriesAttributeName);
         List<Attribute> result = new ArrayList<>();
+        for (Attribute attribute : kept) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name())) {
+                result.add(attribute);
+            }
+        }
         for (String label : outputLabels) {
             Attribute attr = findAttribute(label, leftAttrs, rightAttrs);
             if (attr != null) {
@@ -240,11 +254,12 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return attrs.stream().anyMatch(attribute -> MetadataAttribute.isTimeSeriesAttributeName(attribute.name()));
     }
 
+    /** The names of the labels among {@code attrs}: a label container is none. */
     private Set<String> extractLabelNames(List<Attribute> attrs) {
         Set<String> labels = new HashSet<>();
         for (Attribute attr : attrs) {
             String name = attr.name();
-            if (name.equals("value") == false) {
+            if (name.equals("value") == false && MetadataAttribute.isTimeSeriesAttributeName(name) == false) {
                 labels.add(name);
             }
         }
@@ -343,45 +358,67 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     /** Translates the operator as a join: on the operands' label containers when an operand's labels stay packed. */
     public IntermediateResult translateMatched(TranslationContext context) {
         if (context.enableTsMetaFunctions()
-            && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()) || matchesOnMetricNames(context))) {
+            && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()) || matchesOnMetricNames())) {
             return translateContainerJoin(context);
         }
         return translateJoin(context);
     }
 
     /**
-     * Whether the match lists {@code __name__} in {@code on(...)} where the source stores no name, beside an operand whose
-     * series carry one in Prometheus: its labels lack the name the match compares, which only the label container join
-     * writes into them.
+     * Whether the match compares or copies {@code __name__} beside an operand whose series carry one in Prometheus. Only the
+     * label container join gives a series that stores no name the metric its selector reads, in the labels it compares and
+     * copies: a source may store the name for some series and not for others, as a pattern over a remote-write index and a
+     * field-per-metric one does.
      */
-    private boolean matchesOnMetricNames(TranslationContext context) {
-        return listsMetricName(context) && (PromqlLabels.metricName(left()) != null || PromqlLabels.metricName(right()) != null);
+    private boolean matchesOnMetricNames() {
+        return (listsMetricName() || match.groupingLabels().contains(LabelMatcher.NAME))
+            && (PromqlLabels.metricName(left()) != null || PromqlLabels.metricName(right()) != null);
     }
 
-    private boolean listsMetricName(TranslationContext context) {
-        return match.filter() == VectorMatch.Filter.ON
-            && match.filterLabels().contains(LabelMatcher.NAME)
-            && context.cmd().storesMetricName() == false;
+    private boolean listsMetricName() {
+        return match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME);
     }
 
     /**
-     * {@code labels} of a series of {@code operand} as the match compares them: where it lists {@code __name__} and the source
-     * stores none, with the name the operand's series carry in Prometheus, the metric its selector reads. Prometheus keeps
-     * the series of different metrics apart there, and so does the match.
+     * {@code labels} of a series of {@code operand} as the match compares them: where it lists {@code __name__}, with the name
+     * the operand's series carry in Prometheus. Prometheus keeps the series of different metrics apart there, and so does the
+     * match.
      */
     private Expression matchedLabels(TranslationContext context, Expression labels, LogicalPlan operand) {
-        String name = listsMetricName(context) ? PromqlLabels.metricName(operand) : null;
-        if (name == null) {
-            return labels;
-        }
-        return new TimeSeriesMetadataSet(
-            labels.source(),
-            labels,
-            Literal.keyword(labels.source(), LabelMatcher.NAME),
-            Literal.keyword(labels.source(), name),
-            context.labelPath(LabelMatcher.NAME),
-            context.roots()
+        String name = listsMetricName() ? PromqlLabels.metricName(operand) : null;
+        return name == null ? labels : withMetricName(context, labels, name);
+    }
+
+    /**
+     * {@code labels} naming the metric {@code metric} where they hold no {@code __name__}: a series that stores its own keeps
+     * it, even where it differs from the field a selector reads, and the container of such a series is not rewritten.
+     */
+    public static Expression withMetricName(TranslationContext context, Expression labels, String metric) {
+        Source source = labels.source();
+        return new Case(
+            source,
+            new IsNull(source, storedMetricName(context, labels)),
+            List.of(
+                new TimeSeriesMetadataSet(
+                    source,
+                    labels,
+                    Literal.keyword(source, LabelMatcher.NAME),
+                    Literal.keyword(source, metric),
+                    context.labelPath(LabelMatcher.NAME),
+                    context.roots()
+                ),
+                labels
+            )
         );
+    }
+
+    /** The metric name of a series with {@code labels}: the one it stores, or {@code metric} where it stores none. */
+    private static Expression metricName(TranslationContext context, Expression labels, String metric) {
+        return new Coalesce(labels.source(), storedMetricName(context, labels), List.of(Literal.keyword(labels.source(), metric)));
+    }
+
+    private static Expression storedMetricName(TranslationContext context, Expression labels) {
+        return new TimeSeriesMetadataPath(labels.source(), labels, Literal.keyword(labels.source(), LabelMatcher.NAME), context.roots());
     }
 
     /**
@@ -413,6 +450,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     /** The one side's labels, under a name of their own since the join merges its output by name. */
     private static final String ONE_LABELS = "$prom_one";
+    /** The build side's labels, from which its signature and the one side's labels read. */
+    private static final String BUILD_LABELS = "$prom_build";
     /** The many side's labels, read before the join so its page holds only what the join reads. */
     private static final String PROBE_LABELS = "$prom_many";
     /** The result labels, from which the result's label columns and packings read. */
@@ -517,7 +556,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             signature(context, matchedLabels(context, probeLabels, probeOperand))
         );
         LogicalPlan probePlan = new Eval(cmd.source(), probe.plan(), List.of(probeSignature));
-        Expression buildLabels = context.labels(build);
+        // The build side's labels once, as a column: the signature and the one side's labels both read them.
+        Alias buildLabelsColumn = new Alias(cmd.source(), BUILD_LABELS, context.labels(build));
+        Attribute buildLabels = buildLabelsColumn.toAttribute();
         Alias buildSignature = new Alias(
             cmd.source(),
             TranslationContext.SIGNATURE,
@@ -532,7 +573,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             oneLabels = one.toAttribute();
             added.add(oneLabels);
         }
-        LogicalPlan buildPlan = new Eval(cmd.source(), build.plan(), buildColumns);
+        LogicalPlan buildPlan = new Eval(cmd.source(), new Eval(cmd.source(), build.plan(), List.of(buildLabelsColumn)), buildColumns);
         List<Attribute> buildFields = List.of(build.step(), buildSignature.toAttribute());
         var projection = new ArrayList<NamedExpression>(buildFields);
         projection.addAll(added);
@@ -546,7 +587,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             added,
             match.grouping() == Joining.NONE ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE
         );
-        Expression labels = resultLabels(context, probeLabels, oneLabels);
+        Expression labels = resultLabels(context, probeLabels, oneLabels, buildOperand);
 
         Expression lhsExpr = new ToDouble(leftValue.source(), leftValue);
         Expression rhsExpr = new ToDouble(rightValue.source(), rightValue);
@@ -607,9 +648,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     /**
      * Prometheus' {@code resultMetric}: the many side's labels, without the metric name for arithmetic and {@code bool},
      * with only the {@code on(...)} labels or without the {@code ignoring(...)} ones when one-to-one, and with each
-     * {@code group_x} included label written from the one side's.
+     * {@code group_x} included label written from the one side's: {@code __name__} as the metric its series carry, where
+     * {@link PromqlLabels#metricName} knows it, also where the source stores no name.
      */
-    private Expression resultLabels(TranslationContext context, Expression many, Attribute one) {
+    private Expression resultLabels(TranslationContext context, Expression many, Attribute one, LogicalPlan oneOperand) {
         Expression labels = many;
         if (dropMetricName) {
             labels = new TimeSeriesMetadataFilter(
@@ -631,8 +673,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             );
         }
         for (String included : match.groupingLabels()) {
-            Expression value = one == null
-                ? new Literal(source(), null, DataType.KEYWORD)
+            String oneName = LabelMatcher.NAME.equals(included) ? PromqlLabels.metricName(oneOperand) : null;
+            Expression value = oneName != null ? (one == null ? Literal.keyword(source(), oneName) : metricName(context, one, oneName))
+                : one == null ? new Literal(source(), null, DataType.KEYWORD)
                 : new TimeSeriesMetadataPath(
                     one.source(),
                     one,

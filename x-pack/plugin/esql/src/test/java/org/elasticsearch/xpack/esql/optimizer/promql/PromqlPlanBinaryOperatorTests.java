@@ -810,13 +810,13 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
-     * Matching on {@code __name__} compares the name the series carry in Prometheus. Where the metric is a field the source
-     * stores no name, so the label container join writes the metric of each operand's selector into the labels it compares,
-     * wherever the operand keeps the name: a selector, an aggregate grouping {@code by (__name__)}, a filter comparison or a
-     * {@code topk} over one, but not a function that drops it, as {@code abs}. An operand that drops it, as an aggregate
-     * grouping by other labels, compares none. Where the source stores the name the labels hold it already. Without the label
-     * container functions operands name their labels and match on those columns, as they did before them, and raw operands
-     * stay rejected.
+     * Matching on {@code __name__} compares the name the series carry in Prometheus, the metric of each operand's selector,
+     * which the label container join writes into the labels it compares and into the label {@code group_left (__name__)}
+     * copies, wherever the operand keeps the name: a selector, an aggregate grouping {@code by (__name__)}, a filter
+     * comparison or a {@code topk} over one, but not a function that drops it, as {@code abs}. An operand that drops it, as an
+     * aggregate grouping by other labels, compares none. A source may store the name for some series only, so the join writes
+     * it whatever the mapping holds. Without the label container functions operands name their labels and match on those
+     * columns, as they did before them, and raw operands stay rejected.
      */
     public void testMatchingOnMetricNameComparesTheNameTheSeriesCarry() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
@@ -874,34 +874,43 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
         // A group modifier copying __name__ compares no name: the on list does not hold it.
         for (String query : List.of(
-            "network.eth0.tx * on (cluster, pod, region) group_left (__name__) network.eth0.rx",
             "count_values by (cluster) (\"__name__\", network.eth0.tx) / on (__name__, cluster) sum by (cluster) (network.eth0.rx)"
         )) {
             HashJoin join = translatedJoin(query);
             assertThat(query, writtenMetricNames(join.left()), equalTo(List.of()));
             assertThat(query, writtenMetricNames(join.right()), equalTo(List.of()));
         }
-        // The source stores the name: the labels hold it.
-        for (String promql : List.of(
+        // Where the source stores the name the match writes the same one: a pattern over indices of both layouts holds
+        // series that store it beside series that do not.
+        Map<String, List<String>> stored = Map.of(
             "node_memory_MemAvailable_bytes / on (__name__, instance, job) node_memory_MemTotal_bytes",
+            List.of("node_memory_MemAvailable_bytes", "node_memory_MemTotal_bytes"),
             "sum by (__name__, instance) (node_memory_MemTotal_bytes) / on (__name__, instance) "
-                + "sum by (__name__, instance) (node_memory_MemTotal_bytes)"
-        )) {
-            LogicalPlan plan = planPrometheusLayout(promql);
-            assertThat(promql, plan.collect(HashJoin.class), hasSize(1));
-            assertThat(promql, writtenMetricNames(plan), equalTo(List.of()));
+                + "sum by (__name__, instance) (node_memory_MemTotal_bytes)",
+            List.of("node_memory_MemTotal_bytes", "node_memory_MemTotal_bytes")
+        );
+        for (var query : stored.entrySet()) {
+            LogicalPlan plan = planPrometheusLayout(query.getKey());
+            assertThat(query.getKey(), plan.collect(HashJoin.class), hasSize(1));
+            assertThat(query.getKey(), writtenMetricNames(plan), containsInAnyOrder(query.getValue().toArray()));
         }
+        // group_left (__name__) copies the metric the one side's series carry, which a field-per-metric source stores nowhere.
+        String copied = "network.eth0.tx > on (cluster, pod, region) group_left (__name__) network.eth0.rx";
+        assertThat(copied, writtenMetricNames(planPromql("PROMQL index=k8s step=5m result=(" + copied + ")")), equalTo(List.of(rx)));
     }
 
-    /** The metric names {@code plan} writes into a label container as {@code __name__}. */
+    /**
+     * The metric names {@code plan} writes into a label container as {@code __name__}, where the series stores none: the value
+     * written, or the fallback of the stored name it is written as.
+     */
     private static List<String> writtenMetricNames(LogicalPlan plan) {
         List<String> names = new ArrayList<>();
         plan.forEachExpressionDown(TimeSeriesMetadataSet.class, set -> {
-            if (set.key() instanceof Literal key
-                && LabelMatcher.NAME.equals(BytesRefs.toString(key.value()))
-                && set.value() instanceof Literal value
-                && value.value() != null) {
-                names.add(BytesRefs.toString(value.value()));
+            if (set.key() instanceof Literal key && LabelMatcher.NAME.equals(BytesRefs.toString(key.value()))) {
+                Expression value = set.value() instanceof Coalesce coalesce ? coalesce.children().getLast() : set.value();
+                if (value instanceof Literal literal && literal.value() != null) {
+                    names.add(BytesRefs.toString(literal.value()));
+                }
             }
         });
         return names;

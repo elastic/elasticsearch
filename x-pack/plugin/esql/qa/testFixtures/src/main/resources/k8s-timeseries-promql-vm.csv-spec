@@ -1726,3 +1726,36 @@ PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z
 
 result:double | step:datetime
 ;
+
+// group_left (__name__) copies the metric name of the one side's series, also where the source stores none: a filter
+// comparison keeps the left series and writes rx's name over its own. The row is Prometheus' own.
+group_left_copies_the_metric_name_of_a_selector
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(network.eth0.tx{cluster="qa", pod="one"} < on (cluster, pod) group_left (__name__) network.eth0.rx{cluster="qa", pod="one"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, __name__;
+
+result:double | __name__:keyword
+506.0         | network.eth0.rx
+;
+
+// _timeseries is no label: ignoring it changes nothing, and the result keeps the labels of each series. The rows are
+// Prometheus' own.
+ignoring_the_label_container_keeps_the_labels
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_opaque_signature_match
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" r=(network.eth0.tx{cluster="qa"} * ignoring (_timeseries) network.eth0.rx{cluster="qa"})
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP r, _timeseries
+| SORT TO_STRING(_timeseries);
+
+r:double | _timeseries:keyword
+413908.0 | "{""cluster"":""qa"",""pod"":""one""}"
+264500.0 | "{""cluster"":""qa"",""pod"":""three""}"
+562960.0 | "{""cluster"":""qa"",""pod"":""two""}"
+;

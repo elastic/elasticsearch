@@ -727,3 +727,8 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStress
   issue: https://github.com/elastic/elasticsearch/issues/166620
+- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testDeleteRemovesMetadataAndPages
+  issue: https://github.com/elastic/elasticsearch/issues/168915

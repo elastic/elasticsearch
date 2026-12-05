@@ -147,10 +147,23 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
     public void testRecentKeysMostlyDistinct() {
         try (var keys = new LongLongRecentKeys(new NoopCircuitBreaker("test"))) {
             final int count = between(20_000, 100_000);
-            // a key repeats 5,000 keys later, which is too far for it to be found
+            // every tenth key repeats one from 4,999 keys back, which is too far for it to be found
             final boolean repeating = randomBoolean();
             for (int i = 0; i < count; i++) {
-                keys.add(repeating && i % 10 == 0 && i >= 5_000 ? i - 5_000 : i, i % 7);
+                keys.add(repeating && i % 10 == 0 && i >= 5_000 ? i - 4_999 : i, 7);
+            }
+            assertEquals(count, keys.size());
+            assertEquals(repeating == false, keys.mostlyDistinct());
+        }
+    }
+
+    public void testLongRecentKeysMostlyDistinct() {
+        try (var keys = new LongRecentKeys(new NoopCircuitBreaker("test"))) {
+            final int count = between(20_000, 100_000);
+            // every tenth key repeats one from 4,999 keys back, which is too far for it to be found
+            final boolean repeating = randomBoolean();
+            for (int i = 0; i < count; i++) {
+                keys.add(repeating && i % 10 == 0 && i >= 5_000 ? i - 4_999 : i);
             }
             assertEquals(count, keys.size());
             assertEquals(repeating == false, keys.mostlyDistinct());

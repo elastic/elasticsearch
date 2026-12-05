@@ -458,10 +458,7 @@ public class QueryRewriteContext {
 
         // if this field is a constant_keyword, and the user's role has FLS rules targeting this field, ensure these are respected
         if (fieldType instanceof ConstantFieldType constantFieldType) {
-            var visible = (mapperService != null && mapperService.isMetadataField(fieldType.name()))
-                || fieldVisibilityPredicate.test(fieldType.name());
-
-            return constantFieldType.applyFieldVisibility(visible);
+            return constantFieldType.applyFieldVisibility(isFieldVisibleInFieldCaps(fieldType.name()));
         }
         return fieldType;
     }
@@ -505,6 +502,11 @@ public class QueryRewriteContext {
      */
     public void setFieldVisibilityPredicate(Predicate<String> fieldVisibilityPredicate) {
         this.fieldVisibilityPredicate = fieldVisibilityPredicate;
+    }
+
+    /** Whether field caps can expose this resolved mapper name. For a field alias, pass its target's name. */
+    public boolean isFieldVisibleInFieldCaps(String concreteName) {
+        return (mapperService != null && mapperService.isMetadataField(concreteName)) || fieldVisibilityPredicate.test(concreteName);
     }
 
     public void setMapUnmappedFieldAsString(boolean mapUnmappedFieldAsString) {

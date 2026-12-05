@@ -4275,12 +4275,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
 
         @Override
         public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
-            if (dims == null) {
-                // No data has been indexed yet
-                return true;
-            }
-
-            if (indexed) {
+            // Before dimensions are known no vector has been indexed, so vector functions can use the null loader.
+            if (dims == null || indexed) {
                 return switch (config.function()) {
                     case V_COSINE, V_DOT_PRODUCT, V_HAMMING, V_L1NORM, V_L2NORM -> true;
                     default -> false;

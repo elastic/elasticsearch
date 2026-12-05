@@ -42,6 +42,7 @@ import org.elasticsearch.index.mapper.NestedLookup;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.TestBlock;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
 import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromOrdsBlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.IntsBlockLoader;
@@ -59,6 +60,7 @@ import org.elasticsearch.search.fetch.StoredFieldsSpec;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.test.IndexSettingsModule;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -67,12 +69,15 @@ import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.optimizer.SemanticChunksRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
+import org.hamcrest.Matcher;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -82,13 +87,16 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
+import java.util.function.Function;
 
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.nullValue;
 
 public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
@@ -645,6 +653,216 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
     }
 
+    /** A field unmapped in this shard loads as constant nulls, even with a chunks config. */
+    public void testSemanticChunksOfUnmappedFieldLoadNulls() {
+        var shardContext = chunksShardContext(null, new ChunksFieldType("body", true));
+        assertThat(chunksBlockLoader(shardContext, "other"), equalTo(ConstantNull.INSTANCE));
+    }
+
+    public void testSemanticChunksOfNestedSubfieldLoadNulls() throws IOException {
+        var context = createSearchExecutionContext(createMapperService("""
+            { "_doc": { "properties": { "item": { "type": "nested", "properties": { "body": { "type": "integer" } } } } } }
+            """));
+        var shard = new EsPhysicalOperationProviders.DefaultShardContext(0, new NoOpReleasable(), context, AliasFilter.EMPTY);
+        // Field caps excluded item.body on this shard; a different index supplied the coordinator's semantic_text mapping.
+        assertThat(chunksBlockLoader(shard, "item.body"), equalTo(ConstantNull.INSTANCE));
+    }
+
+    public void testSemanticChunksDoNotLoadAnUnmappedKeywordFromSource() throws IOException {
+        assertOnlyOrdinaryFieldUsesUnmappedLoader(
+            createSearchExecutionContext(createMapperService("{\"_doc\":{\"dynamic\":false}}")),
+            hasToString("UnmappedFields.Named[body]")
+        );
+    }
+
+    public void testSemanticChunksDoNotLoadAnUnmappedSinkKey() throws IOException {
+        assumeTrue("flattened_unmapped_fields is enabled", FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled());
+        var settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        assertOnlyOrdinaryFieldUsesUnmappedLoader(
+            createSearchExecutionContext(createMapperService(settings, topMapping(b -> b.field("dynamic", "flattened")))),
+            instanceOf(KeyedFlattenedDocValuesBlockLoader.class)
+        );
+    }
+
+    private static void assertOnlyOrdinaryFieldUsesUnmappedLoader(
+        SearchExecutionContext base,
+        Matcher<? super BlockLoader> ordinaryLoader
+    ) {
+        var extract = chunksExtract(null, maybeUnmapped("body"), SemanticChunksRelation.create().chunks());
+        var context = new EsqlSearchExecutionContext(base, QueryWarnings.EMIT, PlannerUtils.unmappedFieldNames(extract));
+        var shard = new EsPhysicalOperationProviders.DefaultShardContext(0, new NoOpReleasable(), context, AliasFilter.EMPTY);
+        var fields = chunksProvider(shard).extractFields(extract);
+        var driver = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        assertThat(fields.get(0).buildLoader().build(driver, 0).loader(), ordinaryLoader);
+        assertThat(fields.get(1).buildLoader().build(driver, 0).loader(), equalTo(ConstantNull.INSTANCE));
+    }
+
+    public void testSemanticChunksRespectAllowedFields() throws IOException {
+        var context = new EsqlSearchExecutionContext(
+            createSearchExecutionContext(createMapperService(mapping(b -> b.startObject("body").field("type", "integer").endObject()))),
+            QueryWarnings.EMIT,
+            Set.of("body")
+        );
+        var shard = new EsPhysicalOperationProviders.DefaultShardContext(0, new NoOpReleasable(), context, AliasFilter.EMPTY);
+        assertCannotLoadChunks(shard);
+        context.setAllowedFields(name -> name.equals("body") == false);
+        assertThat(chunksBlockLoader(shard, "body"), equalTo(ConstantNull.INSTANCE));
+    }
+
+    public void testSemanticChunksRespectFieldVisibilityOfAliasTarget() throws IOException {
+        var base = createSearchExecutionContext(createMapperService("""
+            { "_doc": { "properties": { "target": { "type": "integer" }, "body": { "type": "alias", "path": "target" } } } }
+            """));
+        base.setFieldVisibilityPredicate(name -> name.equals("target") == false);
+        var context = new EsqlSearchExecutionContext(base, QueryWarnings.EMIT);
+        var shard = new EsPhysicalOperationProviders.DefaultShardContext(0, new NoOpReleasable(), context, AliasFilter.EMPTY);
+        assertThat(chunksBlockLoader(shard, "body"), equalTo(ConstantNull.INSTANCE));
+    }
+
+    /** The analyzer only builds the column for a supporting field type, so another one means the mapping changed mid-query. */
+    public void testSemanticChunksOfUnsupportedFieldTypeThrow() {
+        assertCannotLoadChunks(chunksShardContext(null, new ChunksFieldType("body", false)));
+    }
+
+    public void testSemanticChunksOfDenseVectorWithoutDimsThrow() throws IOException {
+        var context = createSearchExecutionContext(
+            createMapperService(mapping(b -> b.startObject("body").field("type", "dense_vector").endObject()))
+        );
+        assertCannotLoadChunks(new EsPhysicalOperationProviders.DefaultShardContext(0, new NoOpReleasable(), context, AliasFilter.EMPTY));
+    }
+
+    private static void assertCannotLoadChunks(EsPhysicalOperationProviders.DefaultShardContext shardContext) {
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> chunksBlockLoader(shardContext, "body"));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "field [body] in index ["
+                    + shardContext.indexSettings().getIndex().getName()
+                    + "] cannot load stored chunks; its mapping changed while the query ran"
+            )
+        );
+    }
+
+    /** The plan cannot know the shard's cluster alias, so it is set into the config the field type sees. */
+    public void testSemanticChunksLoaderSeesTheShardsClusterAlias() {
+        ChunksFieldType fieldType = new ChunksFieldType("body", true);
+        var config = SemanticChunksRelation.create().config();
+        assertThat(config.clusterAlias(), nullValue());
+
+        chunksBlockLoader(chunksShardContext(null, fieldType), "body");
+        assertThat(fieldType.loadedWith.get(), equalTo(config.withClusterAlias(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY)));
+
+        chunksBlockLoader(chunksShardContext("remote", fieldType), "body");
+        assertThat(fieldType.loadedWith.get(), equalTo(config.withClusterAlias("remote")));
+    }
+
+    /** Same, through the path a driver takes: the config comes from the column's field. */
+    public void testSemanticChunksColumnLoadsWithTheShardsClusterAlias() {
+        ChunksFieldType fieldType = new ChunksFieldType("body", true);
+        var provider = chunksProvider(chunksShardContext("remote", fieldType));
+        var relation = SemanticChunksRelation.create();
+        var fieldInfo = provider.extractFields(chunksExtract(null, relation.chunks())).getFirst();
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        fieldInfo.buildLoader().build(driverContext, 0);
+        assertThat(fieldType.loadedWith.get(), equalTo(relation.config().withClusterAlias("remote")));
+    }
+
+    /** {@code WHERE body IS NOT NULL} says nothing about the chunk column; a pushed {@code LENGTH(message)} is still null-filtered. */
+    public void testSemanticChunksColumnIsNotNullsFiltered() {
+        var provider = chunksProvider(chunksShardContext(null, new ChunksFieldType("body", true)));
+        var relation = SemanticChunksRelation.create();
+        FieldAttribute length = new FieldAttribute(
+            Source.EMPTY,
+            null,
+            null,
+            "$$message$length$1",
+            new FunctionEsField(
+                relation.message().field(),
+                DataType.INTEGER,
+                new BlockLoaderFunctionConfig.JustFunction(BlockLoaderFunctionConfig.Function.LENGTH)
+            ),
+            true
+        );
+        QueryBuilder query = new BoolQueryBuilder().filter(new ExistsQueryBuilder("body")).filter(new ExistsQueryBuilder("message"));
+        var fieldInfos = provider.extractFields(chunksExtract(query, relation.body(), relation.message(), length, relation.chunks()));
+        assertThat(
+            fieldInfos.stream().map(ValuesSourceReaderOperator.FieldInfo::name).toList(),
+            equalTo(List.of("body", "message", "message", "body"))
+        );
+        assertThat(
+            fieldInfos.stream().map(ValuesSourceReaderOperator.FieldInfo::nullsFiltered).toList(),
+            equalTo(List.of(true, true, true, false))
+        );
+    }
+
+    /**
+     * Stands in for {@code SemanticTextFieldType}, the only type supporting a chunks config. It lives in the inference plugin
+     * and needs a model registry to build. Records the config that reaches it.
+     */
+    private static class ChunksFieldType extends NumberFieldMapper.NumberFieldType {
+        private final boolean supportsChunks;
+        final AtomicReference<BlockLoaderFunctionConfig> loadedWith = new AtomicReference<>();
+
+        ChunksFieldType(String name, boolean supportsChunks) {
+            super(name, NumberFieldMapper.NumberType.LONG);
+            this.supportsChunks = supportsChunks;
+        }
+
+        @Override
+        public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
+            return supportsChunks && config instanceof BlockLoaderFunctionConfig.SemanticChunks;
+        }
+
+        @Override
+        public BlockLoader blockLoader(BlockLoaderContext blContext) {
+            loadedWith.set(blContext.blockLoaderFunctionConfig());
+            return ConstantNull.INSTANCE;
+        }
+    }
+
+    private static EsPhysicalOperationProviders.DefaultShardContext chunksShardContext(String clusterAlias, ChunksFieldType fieldType) {
+        SearchExecutionContext context = createMockContext(clusterAlias, name -> name.equals(fieldType.name()) ? fieldType : null);
+        return new EsPhysicalOperationProviders.DefaultShardContext(0, () -> {}, context, AliasFilter.EMPTY);
+    }
+
+    private static BlockLoader chunksBlockLoader(EsPhysicalOperationProviders.DefaultShardContext shardContext, String name) {
+        return shardContext.blockLoader(
+            name,
+            false,
+            MappedFieldType.FieldExtractPreference.NONE,
+            SemanticChunksRelation.create().config(),
+            null,
+            ByteSizeValue.ofKb(100),
+            ByteSizeValue.ofKb(300)
+        );
+    }
+
+    private static EsPhysicalOperationProviders chunksProvider(EsPhysicalOperationProviders.DefaultShardContext shardContext) {
+        return new EsPhysicalOperationProviders(
+            FoldContext.small(),
+            TEST_CFG,
+            new IndexedByShardIdFromSingleton<>(shardContext),
+            null,
+            PlannerSettings.DEFAULTS,
+            () -> 0L,
+            QueryWarnings.EMIT
+        );
+    }
+
+    private static FieldExtractExec chunksExtract(QueryBuilder query, FieldAttribute... attributes) {
+        EsQueryExec queryExec = new EsQueryExec(
+            Source.EMPTY,
+            "test",
+            IndexMode.STANDARD,
+            List.of(),
+            null,
+            null,
+            10,
+            List.of(new EsQueryExec.QueryBuilderAndTags(query, List.of()))
+        );
+        return new FieldExtractExec(Source.EMPTY, queryExec, List.of(attributes), MappedFieldType.FieldExtractPreference.NONE);
+    }
+
     private static FieldAttribute maybeUnmapped(String name) {
         return new FieldAttribute(Source.EMPTY, null, null, name, new PotentiallyUnmappedKeywordEsField(name));
     }
@@ -819,6 +1037,16 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
     }
 
     protected static SearchExecutionContext createMockContext() {
+        return createMockContext(
+            null,
+            name -> randomFrom(
+                new KeywordFieldMapper.KeywordFieldType(name),
+                new NumberFieldMapper.NumberFieldType(name, randomFrom(NumberFieldMapper.NumberType.values()))
+            )
+        );
+    }
+
+    protected static SearchExecutionContext createMockContext(String clusterAlias, Function<String, MappedFieldType> fieldTypes) {
         Index index = new Index(randomAlphaOfLengthBetween(1, 10), "_na_");
         IndexSettings idxSettings = IndexSettingsModule.newIndexSettings(
             index,
@@ -845,7 +1073,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
             null,
             null,
             () -> 0,
-            null,
+            clusterAlias,
             null,
             () -> true,
             null,
@@ -856,10 +1084,7 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         ) {
             @Override
             public MappedFieldType getFieldType(String name) {
-                return randomFrom(
-                    new KeywordFieldMapper.KeywordFieldType(name),
-                    new NumberFieldMapper.NumberFieldType(name, randomFrom(NumberFieldMapper.NumberType.values()))
-                );
+                return fieldTypes.apply(name);
             }
 
             @Override

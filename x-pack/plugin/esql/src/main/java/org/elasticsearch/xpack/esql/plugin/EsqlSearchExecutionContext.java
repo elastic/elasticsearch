@@ -78,7 +78,15 @@ public class EsqlSearchExecutionContext extends SearchExecutionContext {
 
     @Override
     public boolean isMappedField(String name) {
-        return super.isMappedField(name) || readsKey(name) || (unmappedFieldNames.contains(name) && fieldType(name) != null);
+        return isExplicitlyMappedField(name) || readsKey(name) || (unmappedFieldNames.contains(name) && fieldType(name) != null);
+    }
+
+    /**
+     * Whether the search context maps this name without ES|QL's resolution of unmapped fields to keys or source.
+     * A column that needs the mapped field itself cannot use those substitutes.
+     */
+    public boolean isExplicitlyMappedField(String name) {
+        return super.isMappedField(name);
     }
 
     /**

@@ -17,6 +17,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.type.MissingEsField;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.optimizer.LocalLogicalOptimizerContext;
@@ -102,6 +103,8 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
         // Do not use the attribute name, this can deviate from the field name for union types; use fieldName() instead.
         // Also retain fields from lookup indices and external sources because we do not have stats for these.
         Predicate<FieldAttribute> shouldBeRetained = f -> f instanceof TimeSeriesMetadataAttribute
+            // The stats describe the parent, not the chunk column. Let its loader resolve the shard mapping.
+            || f.field() instanceof SemanticChunksEsField
             // We should still attempt to load potentially unmapped fields if they're unmapped; that's the whole point! Unless no
             // shard here can hold a value for it outside of its mapping, in which case it is as missing as any other field.
             || (f.isPotentiallyUnmapped() && localLogicalOptimizerContext.searchStats().mayHoldUnmappedField(f.fieldName()))
@@ -197,7 +200,7 @@ public class ReplaceFieldWithConstantOrNull extends ParameterizedRule<LogicalPla
         Map<Attribute, Expression> attrToConstant
     ) {
         for (Attribute attribute : output) {
-            if (attribute instanceof FieldAttribute fa) {
+            if (attribute instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField == false) {
                 // Do not use the attribute name, this can deviate from the field name for union types; use fieldName() instead.
                 String val = context.searchStats().constantValue(fa.fieldName());
                 if (val != null) {

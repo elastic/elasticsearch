@@ -19,7 +19,7 @@ import org.gradle.api.services.BuildServiceRegistration;
 
 public class ParamsUtils {
 
-    private static final String BUILD_PARAMS_SERVICE_NAME = "buildParams";
+    public static final String BUILD_PARAMS_SERVICE_NAME = "buildParams";
 
     /**
      * Applies {@link GlobalBuildInfoPlugin} only when {@code project} is the root project.

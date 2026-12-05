@@ -19,8 +19,9 @@ import org.openjdk.jmh.infra.Blackhole;
 import java.io.IOException;
 
 /**
- * Range, term and prefix queries over the plain layout of a ColumNAR string column, with the plain skip index
- * off ({@code COLUMNAR_PLAIN}) and on ({@code COLUMNAR_PLAIN_BOUNDED}). Unlike
+ * Range, term and prefix queries over the plain layout of a ColumNAR string column, with no plain skip index
+ * ({@code COLUMNAR_PLAIN}), the separators of a primary sort field ({@code COLUMNAR_PLAIN_BOUNDED}) and the bounds
+ * of chunks ({@code COLUMNAR_PLAIN_ADAPTIVE}). Unlike
  * {@link ColumnarStringRangeSlicingBenchmark}, this class keeps the layout plain so the skip-index cost is
  * always in the plain code path. The data shapes cover each way a column can be ordered:
  *
@@ -31,11 +32,13 @@ import java.io.IOException;
  * <li>{@code DESCENDING_POD_NAME}, {@code DESCENDING_HOSTNAME}: values arrive in reverse term order. The reader
  *     cannot bisect, and each chunk covers a narrow portion of the vocabulary, so the skip index prunes the
  *     chunks outside the range and accepts the chunks wholly inside it.</li>
- * <li>{@code CLUSTERED_POD_NAME}: values arrive in runs that restart, so the column is not ordered and has no
- *     skip index. It is a control: both formats must measure the same.</li>
+ * <li>{@code CLUSTERED_POD_NAME}: values arrive in runs that restart, so the column is not ordered and writes no
+ *     separators. The bounds of its chunks rule most of them out.</li>
+ * <li>{@code LONG_PREFIX_CLUSTERED_POD_NAME}: the same behind a long prefix that every value shares.</li>
+ * <li>{@code UUID_V7}: distinct identifiers whose time prefix rises with bounded disorder.</li>
  * <li>{@code SHUFFLED_POD_NAME}: the same multiset in uniformly random document order. Every chunk spans
- *     roughly the full vocabulary. It is a control: both formats must measure the same.</li>
- * <li>{@code TRACE_ID}: all values are distinct hex strings, in no order. It is a control: both formats must
+ *     roughly the full vocabulary. It is a control: all formats must measure the same.</li>
+ * <li>{@code TRACE_ID}: all values are distinct hex strings, in no order. It is a control: all formats must
  *     measure the same.</li>
  * </ul>
  *
@@ -54,7 +57,7 @@ import java.io.IOException;
  */
 public class ColumnarPlainStringRangeSlicingBenchmark extends AbstractStringRangeSlicingBenchmark {
 
-    @Param({ "COLUMNAR_PLAIN", "COLUMNAR_PLAIN_BOUNDED" })
+    @Param({ "COLUMNAR_PLAIN", "COLUMNAR_PLAIN_BOUNDED", "COLUMNAR_PLAIN_ADAPTIVE" })
     private StringFormat format;
 
     @Param(
@@ -64,6 +67,8 @@ public class ColumnarPlainStringRangeSlicingBenchmark extends AbstractStringRang
             "SORTED_HOSTNAME",
             "DESCENDING_HOSTNAME",
             "CLUSTERED_POD_NAME",
+            "LONG_PREFIX_CLUSTERED_POD_NAME",
+            "UUID_V7",
             "SORTED_SERVICE",
             "SHUFFLED_POD_NAME",
             "TRACE_ID" }

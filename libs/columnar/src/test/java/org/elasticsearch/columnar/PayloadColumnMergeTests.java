@@ -311,7 +311,8 @@ public class PayloadColumnMergeTests extends ESTestCase {
             options.sizes(),
             options.singleValued(),
             options.enableSkipIndex(),
-            options.enablePlainSkipIndex()
+            options.enablePlainSkipIndex(),
+            options.enableAdaptivePlainSkipIndex()
         );
     }
 

@@ -1,0 +1,80 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+package org.elasticsearch.columnar.string;
+
+import java.util.Arrays;
+
+/**
+ * Decides, from the bounds a column's chunks would record, whether a region of {@link ChunkRangeSkip} is worth keeping.
+ *
+ * <p>The measure is the overlap fraction: the share of entries whose bounds contain a value drawn from the column,
+ * averaged over such values. One minus it is the share of chunks a term query for a stored value rules out. The values
+ * drawn are the first value of entries taken at a fixed stride, so the same column always gets the same answer.
+ */
+final class ChunkRangeEligibility {
+
+    enum Verdict {
+        /** The region is written. */
+        KEEP,
+        /** Nothing rules chunks out, and the column records it so that a merge need not find out again. */
+        REJECT,
+        /** No region, and nothing is concluded about a merge that includes the column. */
+        UNDECIDED
+    }
+
+    /** The fewest entries a region is written for. */
+    static final int MIN_ENTRIES_TO_KEEP = 8;
+
+    /** The fewest entries a rejection is concluded from. */
+    static final int MIN_ENTRIES_TO_REJECT = 4;
+
+    static final double MAX_OVERLAP_TO_KEEP = 0.75;
+
+    static final double MIN_OVERLAP_TO_REJECT = 0.9;
+
+    private static final int MAX_PROBES = 256;
+
+    private ChunkRangeEligibility() {}
+
+    static Verdict decide(int entries, double overlap) {
+        if (entries >= MIN_ENTRIES_TO_KEEP && overlap <= MAX_OVERLAP_TO_KEEP) {
+            return Verdict.KEEP;
+        }
+        if (entries >= MIN_ENTRIES_TO_REJECT && overlap >= MIN_OVERLAP_TO_REJECT) {
+            return Verdict.REJECT;
+        }
+        return Verdict.UNDECIDED;
+    }
+
+    /**
+     * The overlap fraction of the first {@code entries} entries. A null lower bound marks an entry with no value, which
+     * contains nothing, and a null upper bound beside a lower one has no end. A null probe is not drawn. A column with no
+     * value overlaps entirely.
+     */
+    static double overlapFraction(byte[][] lowers, byte[][] uppers, byte[][] probes, int entries) {
+        final int stride = Math.max(1, entries / MAX_PROBES);
+        long containing = 0;
+        long drawn = 0;
+        for (int p = 0; p < entries; p += stride) {
+            final byte[] probe = probes[p];
+            if (probe == null) {
+                continue;
+            }
+            drawn++;
+            for (int e = 0; e < entries; e++) {
+                if (lowers[e] != null
+                    && Arrays.compareUnsigned(lowers[e], probe) <= 0
+                    && (uppers[e] == null || Arrays.compareUnsigned(probe, uppers[e]) <= 0)) {
+                    containing++;
+                }
+            }
+        }
+        return drawn == 0 ? 1.0 : (double) containing / ((double) drawn * entries);
+    }
+}

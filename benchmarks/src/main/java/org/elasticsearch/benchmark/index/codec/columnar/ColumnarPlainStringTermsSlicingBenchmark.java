@@ -14,8 +14,9 @@ import org.openjdk.jmh.annotations.Param;
 import java.io.IOException;
 
 /**
- * A {@code terms} query over a {@code PLAIN} column, with the plain skip index off ({@code COLUMNAR_PLAIN}) and
- * on ({@code COLUMNAR_PLAIN_BOUNDED}), over the data shapes {@link ColumnarPlainStringRangeSlicingBenchmark}
+ * A {@code terms} query over a {@code PLAIN} column, with no plain skip index ({@code COLUMNAR_PLAIN}), with
+ * separators ({@code COLUMNAR_PLAIN_BOUNDED}) and with the bounds of chunks ({@code COLUMNAR_PLAIN_ADAPTIVE}), which a
+ * {@code terms} query does not consult, over the data shapes {@link ColumnarPlainStringRangeSlicingBenchmark}
  * ranges over. Values in ascending term order are bisected by rank, and with the skip index each term is
  * confined to the chunks it can fall in. The other shapes are compared value by value.
  *
@@ -27,7 +28,7 @@ import java.io.IOException;
  */
 public class ColumnarPlainStringTermsSlicingBenchmark extends AbstractStringTermsSlicingBenchmark {
 
-    @Param({ "COLUMNAR_PLAIN", "COLUMNAR_PLAIN_BOUNDED" })
+    @Param({ "COLUMNAR_PLAIN", "COLUMNAR_PLAIN_BOUNDED", "COLUMNAR_PLAIN_ADAPTIVE" })
     private StringFormat format;
 
     @Param({ "SORTED_POD_NAME", "SORTED_HOSTNAME", "DESCENDING_POD_NAME", "SHUFFLED_POD_NAME", "TRACE_ID" })

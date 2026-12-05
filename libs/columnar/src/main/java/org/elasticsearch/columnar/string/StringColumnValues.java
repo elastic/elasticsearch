@@ -125,6 +125,14 @@ public abstract class StringColumnValues extends DocIdSetIterator {
         return false;
     }
 
+    /**
+     * Whether the columns these values come from already settled that bounds on chunks are not worth having, as
+     * {@link InheritedRejection} decides. A writer that would capture such bounds records the rejection instead.
+     */
+    public boolean boundsRejected() {
+        return false;
+    }
+
     /** Whether the values may arrive in term order. False spares the writer comparing them. */
     public boolean mayBeSorted() {
         return true;

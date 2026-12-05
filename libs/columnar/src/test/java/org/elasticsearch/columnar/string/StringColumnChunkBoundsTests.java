@@ -267,7 +267,8 @@ public class StringColumnChunkBoundsTests extends ColumnarStringTestCase {
             ),
             StringColumnOptions.DEFAULT_SINGLE_VALUED,
             StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
         );
     }
 

@@ -780,10 +780,10 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         /**
          * Returns {@code true} if every key was appended, allowing the caller to apply append-only optimizations.
          */
-        boolean mergeKeys(BytesRefArray keys, int len, int[] ids) {
+        boolean mergeKeys(BytesRefArray keys, int len, int[] ids, boolean distinct) {
             final BytesRef key = new BytesRef();
             final int preSize = size;
-            if (preSize == 0) {
+            if (preSize == 0 && distinct) {
                 for (int i = 0; i < len; i++) {
                     keys.get(i, key);
                     final long hash64 = hash64(key);
@@ -804,11 +804,11 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             return size == preSize + len;
         }
 
-        boolean mergeKeys(byte[] data, int[] offsets, int len, int[] ids) {
+        boolean mergeKeys(byte[] data, int[] offsets, int len, int[] ids, boolean distinct) {
             final BytesRef key = new BytesRef();
             key.bytes = data;
             final int preSize = size;
-            if (preSize == 0) {
+            if (preSize == 0 && distinct) {
                 for (int id = 0; id < len; id++) {
                     key.offset = offsets[id];
                     key.length = offsets[id + 1] - offsets[id];
@@ -830,12 +830,12 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             return size == preSize + len;
         }
 
-        boolean mergeKeys(byte[] data, int fixedLength, int len, int[] ids) {
+        boolean mergeKeys(byte[] data, int fixedLength, int len, int[] ids, boolean distinct) {
             final BytesRef key = new BytesRef();
             key.bytes = data;
             key.length = fixedLength;
             final int preSize = size;
-            if (preSize == 0) {
+            if (preSize == 0 && distinct) {
                 for (int id = 0; id < len; id++) {
                     key.offset = id * fixedLength;
                     final long hash64 = hash64(key);
@@ -991,10 +991,15 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
         assert ownsBytesRefs : "splitPartition is only valid when this hash owns its BytesRefArray; ids are non-consecutive when shared";
-        return splitPartition(breaker, bytesRefs, partitionSplitter);
+        return splitPartition(breaker, bytesRefs, true, partitionSplitter);
     }
 
-    public PartitionedHashKeys splitPartition(CircuitBreaker breaker, BytesRefArray bytesRefs, PartitionSplitter partitionSplitter) {
+    public PartitionedHashKeys splitPartition(
+        CircuitBreaker breaker,
+        BytesRefArray bytesRefs,
+        boolean distinct,
+        PartitionSplitter partitionSplitter
+    ) {
         final int size = Math.toIntExact(bytesRefs.size());
         final int[] batchPartitionCounts = new int[NUM_PARTITIONS];
         final short[] shiftedIds = new short[PARTITION_WRITE_BATCH * NUM_PARTITIONS];
@@ -1003,6 +1008,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         final BytesRefPartitionedHashKeys partitionedKeys = totalKeyBytes <= pagedPartitionBytesThreshold
             ? new FlatBytesRefPartitionedHashKeys(breaker, size, totalKeyBytes, bytesRefs.fixedLength())
             : new PagedBytesRefPartitionedHashKeys(bigArrays, size, totalKeyBytes);
+        partitionedKeys.distinct = distinct;
         final int[] partitionOffsets = partitionedKeys.partitionCounts;
         boolean success = false;
         try {
@@ -1041,7 +1047,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         Objects.checkFromIndexSize(0, len, Math.toIntExact(keys.size()));
         Objects.checkFromIndexSize(0, len, ids.length);
         ensureCapacity(Math.addExact(size, len));
-        return smallCore != null ? smallCore.mergeKeys(keys, len, ids) : bigCore.mergeKeys(keys, len, ids);
+        return smallCore != null ? smallCore.mergeKeys(keys, len, ids) : bigCore.mergeKeys(keys, len, ids, true);
     }
 
     @Override
@@ -1051,12 +1057,13 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         assert keysInPartition <= resultIds.length : keysInPartition + " > " + resultIds.length;
         final int needed = Math.addExact(size, keysInPartition);
         ensureCapacity(needed);
+        final boolean distinct = ((BytesRefPartitionedHashKeys) keys).distinct;
         if (keys instanceof FlatBytesRefPartitionedHashKeys flat) {
             assert flat.partitionData[partitionIndex] != null : "partition [" + partitionIndex + "] was already released";
             if (flat.fixedLength >= 0) {
                 return smallCore != null
                     ? smallCore.mergeKeys(flat.partitionData[partitionIndex], flat.fixedLength, keysInPartition, resultIds)
-                    : bigCore.mergeKeys(flat.partitionData[partitionIndex], flat.fixedLength, keysInPartition, resultIds);
+                    : bigCore.mergeKeys(flat.partitionData[partitionIndex], flat.fixedLength, keysInPartition, resultIds, distinct);
             }
             if (smallCore != null) {
                 return smallCore.mergeKeys(
@@ -1070,7 +1077,8 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
                     flat.partitionData[partitionIndex],
                     flat.partitionOffsets[partitionIndex],
                     keysInPartition,
-                    resultIds
+                    resultIds,
+                    distinct
                 );
             }
         } else {
@@ -1079,7 +1087,7 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
             if (smallCore != null) {
                 return smallCore.mergeKeys(paged.partitionArrays[partitionIndex], keysInPartition, resultIds);
             } else {
-                return bigCore.mergeKeys(paged.partitionArrays[partitionIndex], keysInPartition, resultIds);
+                return bigCore.mergeKeys(paged.partitionArrays[partitionIndex], keysInPartition, resultIds, distinct);
             }
         }
     }
@@ -1088,6 +1096,8 @@ public final class BytesRefSwissHash extends SwissHash implements Accountable, B
         PagedBytesRefPartitionedHashKeys {
 
         final int[] partitionCounts = new int[NUM_PARTITIONS];
+        /** Whether no key appears twice; false when the keys were not all looked up before they were stored. */
+        boolean distinct = true;
 
         @Override
         public int keysInPartition(int partition) {

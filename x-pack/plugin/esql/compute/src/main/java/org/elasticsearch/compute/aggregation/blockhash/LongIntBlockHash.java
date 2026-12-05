@@ -53,7 +53,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
      */
     private double keysPerRow;
     private long rows;
-    private boolean split;
+    boolean split;
 
     public LongIntBlockHash(List<GroupSpec> specs, BlockFactory blockFactory, int emitBatchSize, boolean reverseOutput) {
         super(blockFactory);
@@ -82,7 +82,6 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public void add(Page page, GroupingAggregatorFunction.AddInput addInput) {
-        rows += page.getPositionCount();
         LongBlock longBlock = page.getBlock(longChannel);
         IntBlock intBlock = page.getBlock(intChannel);
         LongVector longVector = longBlock.asVector();
@@ -95,6 +94,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     void addBlock(LongBlock longBlock, IntBlock intBlock, GroupingAggregatorFunction.AddInput addInput) {
+        rows += longBlock.getPositionCount();
         seenBlocks = true;
         try (
             LongBlock dedupedLongs = new MultivalueDedupeLong(longBlock).dedupeToBlockAdaptive(blockFactory);
@@ -106,6 +106,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     void addVector(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
+        rows += longVector.getPositionCount();
         if (hash.supportBulkAdd()) {
             addBatch(longVector, intVector, addInput);
         } else {

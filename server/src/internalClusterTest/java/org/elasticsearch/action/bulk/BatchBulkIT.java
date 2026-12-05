@@ -3834,6 +3834,98 @@ public class BatchBulkIT extends ESIntegTestCase {
     }
 
     /**
+     * An x-content bulk whose items target two aliases and the index they both point to, interleaved, all resolving to the
+     * same concrete index. The batch encoders are keyed by concrete index, so the three index abstractions share one batch
+     * per shard: every shard request must carry a batch whose rows line up with its items, and every document must be
+     * indexed with its own source, retrievable by id (so it was routed to the shard the row path would have chosen).
+     */
+    public void testXContentBulkWithSeveralAbstractionsOfOneIndex() throws Exception {
+        String index = "test-batch-two-aliases";
+        String aliasA = "test-batch-two-aliases-a";
+        String aliasB = "test-batch-two-aliases-b";
+        createBatchIndex(index, 3, 1);
+        assertAcked(
+            indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+                .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(index).alias(aliasA))
+                .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(index).alias(aliasB))
+        );
+        String coordinatingNode = findCoordinatingNode();
+
+        Set<String> shardRequestsWithoutBatch = ConcurrentCollections.newConcurrentSet();
+        Set<String> shardRequestsMisaligned = ConcurrentCollections.newConcurrentSet();
+        Set<String> indicesWithBatch = ConcurrentCollections.newConcurrentSet();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[p]", (handler, request, channel, task) -> {
+                    // the primary action receives the request wrapped for its target allocation id
+                    BulkShardRequest shardRequest = (BulkShardRequest) ((TransportReplicationAction.ConcreteShardRequest<?>) request)
+                        .getRequest();
+                    BulkShardBatch shardBatch = shardRequest.getBulkShardBatch();
+                    if (shardBatch == null) {
+                        shardRequestsWithoutBatch.add(shardRequest.shardId().toString());
+                    } else {
+                        indicesWithBatch.add(shardRequest.shardId().getIndexName());
+                        int rows = shardBatch.getBatch().docCount();
+                        if (rows != shardRequest.items().length) {
+                            shardRequestsMisaligned.add(shardRequest.shardId() + ": " + rows + " rows for " + shardRequest.items().length);
+                        }
+                    }
+                    handler.messageReceived(request, channel, task);
+                });
+        }
+
+        List<String> targets = List.of(aliasA, aliasB, index);
+        Map<String, String> targetById = new LinkedHashMap<>();
+        int numDocs = randomIntBetween(20, 60);
+        try {
+            BulkRequestBuilder bulk = client(coordinatingNode).prepareBulk();
+            for (int i = 0; i < numDocs; i++) {
+                String id = "doc-" + i;
+                // the first three items cover every target, the rest pick one at random
+                String target = i < targets.size() ? targets.get(i) : randomFrom(targets);
+                targetById.put(id, target);
+                bulk.add(
+                    new IndexRequest(target).id(id)
+                        .opType(DocWriteRequest.OpType.CREATE)
+                        .source(Map.of("name", target, "value", i, "message", "hello world " + i))
+                );
+            }
+            BulkResponse response = bulk.get();
+            assertNoFailures(response);
+            for (BulkItemResponse item : response.getItems()) {
+                assertThat(item.getIndex(), equalTo(index));
+            }
+        } finally {
+            for (String node : internalCluster().getNodeNames()) {
+                MockTransportService.getInstance(node).clearAllRules();
+            }
+        }
+
+        assertThat("shard requests indexed from inline source", shardRequestsWithoutBatch, equalTo(Set.of()));
+        assertThat("shard requests whose batch does not line up with their items", shardRequestsMisaligned, equalTo(Set.of()));
+        assertThat(indicesWithBatch, equalTo(Set.of(index)));
+
+        refresh(index);
+        assertHitCount(prepareSearch(index).setSize(0).setTrackTotalHits(true), numDocs);
+        MultiGetRequest multiGet = new MultiGetRequest();
+        for (String id : targetById.keySet()) {
+            multiGet.add(index, id);
+        }
+        MultiGetItemResponse[] gets = client().multiGet(multiGet).actionGet().getResponses();
+        int i = 0;
+        for (Map.Entry<String, String> entry : targetById.entrySet()) {
+            MultiGetItemResponse get = gets[i];
+            assertFalse("get of [" + entry.getKey() + "] failed", get.isFailed());
+            assertTrue("[" + entry.getKey() + "] not found on the shard its id routes to", get.getResponse().isExists());
+            Map<String, Object> source = get.getResponse().getSourceAsMap();
+            assertThat("name of [" + entry.getKey() + "]", source.get("name"), equalTo(entry.getValue()));
+            assertThat("value of [" + entry.getKey() + "]", source.get("value"), equalTo(i));
+            assertThat("message of [" + entry.getKey() + "]", source.get("message"), equalTo("hello world " + i));
+            i++;
+        }
+    }
+
+    /**
      * Verifies that documents with empty-object fields left by an ingest pipeline do not disable batch indexing.
      * The ShardBatchMapper must not emit "batch indexing disabled: unmapped leaf [{}] under dynamic=TRUE parent"
      * for columns where every present row is an empty object.

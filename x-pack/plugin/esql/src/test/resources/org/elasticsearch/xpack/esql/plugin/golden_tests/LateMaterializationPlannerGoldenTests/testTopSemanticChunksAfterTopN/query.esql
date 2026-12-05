@@ -1,0 +1,5 @@
+FROM semantic_chunks
+| SORT title
+| LIMIT 10
+| EVAL chunks = TOP_SEMANTIC_CHUNKS(body, "dragons", {"num_chunks": 2})
+| KEEP title, chunks

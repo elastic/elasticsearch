@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168921
+summary: "TOP_SEMANTIC_CHUNKS returns the stored chunks of semantic_text on snapshot builds"
+type: feature

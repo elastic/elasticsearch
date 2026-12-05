@@ -65,18 +65,30 @@ listed projects are in the suite, so test tasks of other projects that the liste
 come from those jobs, because release builds turn feature flags off and test times differ from snapshot builds.
 Regenerate with `./gradlew generateEsqlReleaseTestPartAssignment`.
 
+## BWC test parts
+
+`bwc/` holds the same three files for `v<version>#bwcTestPart1..N`, which split `v<version>#bwcTest` across the
+`bwc-snapshots` jobs of the pull request and intake pipelines (one job per part and BWC version). One assignment serves
+every version: its keys name the version `{V}`, as in `:qa:rolling-upgrade:v{V}#bwcTest`, and the exporter keeps the
+slowest version's duration of each task. A split task that a version does not have is left out of that version's parts.
+Splitting is off here too (`maxShards` 1), so the long upgrade suites set the slowest parts (with the `yamlBwcTest`
+they wait for, which the planner does not count). With it on, long upgrade suites would be split by test class; each upgrade test class starts its own cluster, so a class never spans shards. Some BWC test tasks depend on another test task of their project (rolling upgrade's `bwcTest` on its
+`yamlBwcTest`); those run in their project's home part only, like every test task that is not split. As for
+`bcUpgradeTest`, the suite holds only the projects its assignment places. The pull request jobs run
+with the configuration cache, which the planner assumes; intake does not use it yet, so its BWC parts take longer. Regenerate with `./gradlew generateBwcTestPartAssignment`.
+
 ## Refreshing
 
 1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` and `gradle-tests` indices:
    ```bash
    CI_STATS_URL=... CI_STATS_API_KEY=... node .buildkite/scripts/ci-parts/export.ts --suite check
    ```
-   `--suite` is `check`, `bc-upgrade` or `esql-release`. By default it reads the last 14 days of the suite's pull request jobs
+   `--suite` is `check`, `bc-upgrade`, `esql-release` or `bwc`. By default it reads the last 14 days of the suite's pull request jobs
    (`--days`); `--builds` reads only the given builds instead, for when main doesn't run the part layout being planned.
 2. Regenerate the assignment and review the per-part estimates it prints:
    ```bash
    ./gradlew generateCiPartAssignment --rerun
    ```
-   (or `generateBcUpgradeTestPartAssignment`, `generateEsqlReleaseTestPartAssignment`).
+   (or `generateBcUpgradeTestPartAssignment`, `generateEsqlReleaseTestPartAssignment`, `generateBwcTestPartAssignment`).
 3. Review the diffs of `durations.json` and `assignment.json`, and commit them together. With splitting on, a test task
    that a mute makes short looks cheap and stops being split; it could be pinned in `pinnedSplits` until it's unmuted.

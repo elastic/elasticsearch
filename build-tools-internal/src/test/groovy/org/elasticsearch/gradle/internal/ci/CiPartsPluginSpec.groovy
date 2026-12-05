@@ -68,6 +68,13 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
             [:],
             [(":lib"): ["releaseTestCheckRest", "releaseTestCheckGone"]]
         ).toJson()
+        new File(workspace, ".ci/test-parts/bwc").mkdirs()
+        new File(workspace, CiPartsPlugin.BWC_ASSIGNMENT_FILE).text = new CiPartAssignment(
+            2,
+            [(":lib"): 1],
+            [(":lib:v{V}#bwcTest"): new Split(2, SplitBy.CLASS)],
+            [(":lib:v{V}#bwcTest#0"): 1, (":lib:v{V}#bwcTest#1"): 2]
+        ).toJson()
         rootProject = buildProject("elasticsearch", null, workspace)
         project = buildProject("lib", rootProject)
         project.pluginManager.apply(JavaPlugin)
@@ -292,6 +299,63 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         runs(other.tasks.getByName("javaRestTest"))
     }
 
+    def "BWC part tasks are created per version on request"() {
+        given:
+        registerBwcTasks("9.1.0")
+        applyPluginUnderTest(project)
+
+        expect:
+        dependencies("v9.1.0#bwcTestPart", 1) == [":lib:v9.1.0#bwcTest"] as Set
+        dependencies("v9.1.0#bwcTestPart", 2) == [":lib:v9.1.0#bwcTest"] as Set
+        project.tasks.findByName("v9.1.0#bwcTestPart3") == null
+        // a version this project has no BWC tasks for
+        dependencies("v9.2.0#bwcTestPart1", 0) == [] as Set
+        dependencies("v9.2.0#bwcTestPart2", 0) == [] as Set
+    }
+
+    def "requested BWC parts narrow split BWC tasks and keep chained ones in the home part"() {
+        given:
+        registerBwcTasks("9.1.0")
+        project.gradle.startParameter.taskNames = ["v9.1.0#bwcTestPart2"]
+        applyPluginUnderTest(project)
+        def bwcTest = project.tasks.getByName("v9.1.0#bwcTest")
+
+        expect:
+        bwcTest.inputs.properties["ciShards"] == "CLASS=2:1"
+        runs(bwcTest)
+        // bwcTest depends on yamlBwcTest, which runs only in the project's home part, part 1
+        runs(project.tasks.getByName("v9.1.0#yamlBwcTest")) == false
+    }
+
+    def "the home BWC part runs its shard and the chained test tasks"() {
+        given:
+        registerBwcTasks("9.1.0")
+        project.gradle.startParameter.taskNames = [":lib:v9.1.0#bwcTestPart1"]
+        applyPluginUnderTest(project)
+
+        expect:
+        project.tasks.getByName("v9.1.0#bwcTest").inputs.properties["ciShards"] == "CLASS=2:0"
+        runs(project.tasks.getByName("v9.1.0#yamlBwcTest"))
+    }
+
+    def "requested BWC parts are read by version"() {
+        expect:
+        CiPartsPlugin.requestedPartsByVersion(CiPartsPlugin.BWC, ["v9.1.0#bwcTestPart2", ":qa:v8.19.10#bwcTestPart1", "v9.1#bwcTestPart3", "checkPart1"]) ==
+            ["9.1.0": [2] as Set, "8.19.10": [1] as Set]
+        CiPartsPlugin.requestedPartsByVersion(CiPartsPlugin.CHECK, ["checkPart1", "v9.1.0#bwcTestPart2"]) == ["": [1] as Set]
+    }
+
+    def "projects outside the BWC assignment keep their test tasks when BWC parts are requested"() {
+        given:
+        def other = buildProject("other", rootProject)
+        other.tasks.register("javaRestTest", Test)
+        other.gradle.startParameter.taskNames = ["v9.1.0#bwcTestPart1", "v9.1.0#bwcTestPart2"]
+        applyPluginUnderTest(other)
+
+        expect:
+        runs(other.tasks.getByName("javaRestTest"))
+    }
+
     def "part tasks of two suites cannot be requested in one build"() {
         given:
         project.gradle.startParameter.taskNames = ["checkPart1", "bcUpgradeTestPart1"]
@@ -308,6 +372,11 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         return CiPartAssignment.parse(new File(workspace, CiPartsPlugin.BC_UPGRADE_ASSIGNMENT_FILE).text).homePart(projectPath)
     }
 
+    private void registerBwcTasks(String version) {
+        def yaml = project.tasks.register("v${version}#yamlBwcTest", Test)
+        project.tasks.register("v${version}#bwcTest", Test) { dependsOn yaml }
+    }
+
     private static boolean runs(task) {
         return (task as TaskInternal).onlyIf.isSatisfiedBy(task as TaskInternal)
     }
@@ -321,7 +390,7 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
     }
 
     private static Set<String> dependencies(Project p, int part, String prefix = "checkPart") {
-        def task = p.tasks.getByName("$prefix$part")
+        def task = p.tasks.getByName(part == 0 ? prefix : "$prefix$part")
         return task.taskDependencies.getDependencies(task).collect { it.path } as Set
     }
 }

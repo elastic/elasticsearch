@@ -130,4 +130,14 @@ public class StSimplifyPreserveTopologyUnitTests extends ESTestCase {
         var result = UNSPECIFIED.wkbToWkt(wkb);
         assertEquals("POLYGON ((0.0 0.0, 2.0 0.0, 2.0 2.0, 0.0 2.0, 0.0 0.0))", result);
     }
+
+    public void testBboxCrossingDateline() {
+        // A geo BBOX with minX > maxX crosses the dateline, so it is split there, not read as the box between -170 and 170
+        var wkb = process("BBOX (170, -170, 10, -10)", 0.1);
+        var result = UNSPECIFIED.wkbToWkt(wkb);
+        assertEquals(
+            "MULTIPOLYGON (((170.0 -10.0, 180.0 -10.0, 180.0 10.0, 170.0 10.0, 170.0 -10.0)),((-180.0 -10.0, -170.0 -10.0, -170.0 10.0, -180.0 10.0, -180.0 -10.0)))",
+            result
+        );
+    }
 }

@@ -242,4 +242,14 @@ public class StBufferUnitTests extends ESTestCase {
         var upper = process("LINESTRING(0 0, 10 0, 10 10)", 2.0, mapOf("join", "MITRE"));
         assertEquals(UNSPECIFIED.wkbToWkt(lower), UNSPECIFIED.wkbToWkt(upper));
     }
+
+    public void testBboxCrossingDateline() {
+        // A geo BBOX with minX > maxX crosses the dateline, so it is split there, not read as the box between -170 and 170
+        var wkb = process("BBOX (170, -170, 10, -10)", -1.0);
+        var result = UNSPECIFIED.wkbToWkt(wkb);
+        assertEquals(
+            "MULTIPOLYGON (((171.0 -9.0, 171.0 9.0, 179.0 9.0, 179.0 -9.0, 171.0 -9.0)),((-179.0 -9.0, -179.0 9.0, -171.0 9.0, -171.0 -9.0, -179.0 -9.0)))",
+            result
+        );
+    }
 }

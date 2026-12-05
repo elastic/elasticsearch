@@ -48,8 +48,8 @@ class GeoTileArrowFormatter extends BlockArrowFormatter {
         }
     }
 
-    GeoTileArrowFormatter(DataType esqlType) {
-        super(esqlType, Types.MinorType.STRUCT);
+    GeoTileArrowFormatter(ArrowResponseState state, DataType esqlType) {
+        super(state, esqlType, Types.MinorType.STRUCT);
     }
 
     @Override

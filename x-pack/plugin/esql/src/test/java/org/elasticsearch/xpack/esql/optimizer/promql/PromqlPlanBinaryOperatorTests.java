@@ -70,6 +70,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.lessThanOf;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
@@ -423,14 +424,338 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(aggregate.aggregates().stream().filter(e -> e.anyMatch(Max.class::isInstance)).count(), equalTo(1L));
     }
 
-    public void testBinaryScalarAndNestedAggregationFailsCleanly() {
-        VerificationException e = assertThrows(
-            VerificationException.class,
-            () -> planPromql(
-                "PROMQL index=k8s step=1m result=(scalar(network.bytes_in) * 100 / count(count by (pod) (network.total_bytes_in)))"
-            )
-        );
+    /** Translates as a join of independent pipelines matched on label containers, which takes the container functions. */
+    public void testBinaryScalarAndNestedAggregation() {
+        String query = "PROMQL index=k8s step=1m result=(scalar(network.bytes_in) * 100 / count(count by (pod) (network.total_bytes_in)))";
+        if (containerFunctions()) {
+            planPromql(query);
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
         assertThat(e.getMessage(), containsString("binary expressions with nested aggregations are not supported at this time"));
+    }
+
+    /**
+     * Prometheus evaluates each operand on its own, so in an instant query an instant selector looks back the lookback
+     * delta whatever range the other operand reads. With the label container functions operands reading different windows
+     * are pipelines of their own, each bucketed by its own window; without them they share one aggregate, bucketed by the
+     * range.
+     */
+    public void testInstantQueryOperandsReadTheirOwnWindows() {
+        var plan = planPromql(
+            "PROMQL index=k8s time=\"2024-05-10T00:26:00Z\" result=(network.eth0.tx - max_over_time(network.eth0.tx[10m]))"
+        );
+        if (containerFunctions()) {
+            assertThat(plan.collect(HashJoin.class), hasSize(1));
+            assertThat(instantBuckets(plan), containsInAnyOrder(PromqlCommand.DEFAULT_LOOKBACK, Duration.ofMinutes(10)));
+        } else {
+            assertThat(plan.collect(HashJoin.class), hasSize(0));
+            assertThat(instantBuckets(plan), equalTo(List.of(Duration.ofMinutes(10))));
+        }
+    }
+
+    /** Operands joined for their different offsets read their own windows too, here one shorter than the lookback delta. */
+    public void testInstantQueryOffsetOperandsReadTheirOwnWindows() {
+        String query = "PROMQL index=k8s time=\"2024-05-10T00:26:00Z\" "
+            + "result=(network.eth0.tx - max_over_time(network.eth0.tx[2m] offset 4m))";
+        if (containerFunctions()) {
+            var plan = planPromql(query);
+            assertThat(plan.collect(HashJoin.class), hasSize(1));
+            assertThat(instantBuckets(plan), containsInAnyOrder(PromqlCommand.DEFAULT_LOOKBACK, Duration.ofMinutes(2)));
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
+        assertThat(e.getMessage(), containsString("binary expressions with different offsets are not supported at this time"));
+    }
+
+    /** Operands reading one window fold into one aggregate, and a range query buckets by its step whatever the windows. */
+    public void testOperandsOfOneBucketShareAnAggregate() {
+        String instant = "PROMQL index=k8s time=\"2024-05-10T00:26:00Z\" ";
+        for (String query : List.of(
+            instant + "result=(max_over_time(network.eth0.tx[10m]) - min_over_time(network.eth0.tx[10m]))",
+            instant + "result=(network.eth0.tx - network.eth0.rx)",
+            "PROMQL index=k8s step=1m result=(network.eth0.tx - max_over_time(network.eth0.tx[10m]))"
+        )) {
+            var plan = planPromql(query);
+            assertThat(query, plan.collect(HashJoin.class), hasSize(0));
+            assertThat(query, plan.collect(TimeSeriesAggregate.class), hasSize(1));
+        }
+    }
+
+    /**
+     * A {@code scalar()} of a vector beside a vector without labels, or beside another scalar, shares their aggregate as it
+     * does without the label container functions: where the vector of the scalar has no element the aggregate still has the
+     * step, for which the scalar is NaN as in Prometheus. Only a vector with labels takes the join, which broadcasts the
+     * scalar to its series.
+     */
+    public void testScalarOfVectorSharesTheAggregateOfAnOperandWithoutLabels() {
+        for (String query : List.of(
+            "sum(network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"})",
+            "vector(1) + scalar(network.eth0.rx{pod=\"one\"})",
+            "scalar(network.eth0.tx{pod=\"one\"}) + scalar(network.eth0.rx{pod=\"two\"})"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(0));
+            assertThat(query, plan.collect(TimeSeriesAggregate.class), hasSize(1));
+        }
+        String labeled = "PROMQL index=k8s step=1m result=(sum by (cluster) (network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"}))";
+        if (containerFunctions()) {
+            assertThat(planPromql(labeled).collect(HashJoin.class), hasSize(1));
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(labeled));
+        assertThat(
+            e.getMessage(),
+            containsString("binary operations between scalar() of a vector and a vector with labels are not supported at this time")
+        );
+    }
+
+    /**
+     * A {@code scalar()} has no row at a step where its vector has no element, and Prometheus answers NaN there for every
+     * series of the other operand. So the join that broadcasts a scalar keeps the rows of the vector no row of the scalar
+     * matches, and reads NaN for the scalar on them. A {@code scalar()} of a metric no index maps broadcasts the same way,
+     * though it is still unresolved when the operator is translated. Vectors keep matching series for series. Without the
+     * label container functions no scalar joins: the verifier rejects one beside a vector with labels, of a mapped metric
+     * as in {@link #testScalarOfVectorSharesTheAggregateOfAnOperandWithoutLabels} or of an unmapped one as here.
+     */
+    public void testJoinedScalarKeepsTheRowsOfTheVector() {
+        if (containerFunctions() == false) {
+            String unmapped = "PROMQL index=k8s step=1m result=(network.eth0.tx / scalar(nonexistent_metric))";
+            VerificationException e = assertThrows(VerificationException.class, () -> planPromql(unmapped));
+            assertThat(
+                e.getMessage(),
+                containsString("binary operations between an aggregated and a raw vector are not supported at this time")
+            );
+            return;
+        }
+        for (String query : List.of(
+            "sum by (cluster) (network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"})",
+            "scalar(network.eth0.rx{pod=\"one\"}) - network.eth0.tx",
+            "sum by (cluster) (network.eth0.tx) + scalar(nonexistent_metric)",
+            "network.eth0.tx / scalar(nonexistent_metric)"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")", false);
+            List<HashJoin> joins = plan.collect(HashJoin.class);
+            assertThat(query, joins, hasSize(1));
+            HashJoin join = joins.getFirst();
+            assertThat(query, join.kind(), equalTo(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+            assertThat(query, join.leftFields(), hasSize(1));
+            assertThat(query, join.addedFields(), hasSize(1));
+            Attribute scalar = join.addedFields().getFirst();
+            List<Coalesce> reads = new ArrayList<>();
+            plan.forEachExpressionDown(Coalesce.class, reads::add);
+            assertThat(query, reads, hasSize(1));
+            assertThat(query, reads.getFirst().children().getFirst().semanticEquals(scalar), equalTo(true));
+            Literal missing = as(reads.getFirst().children().getLast(), Literal.class);
+            assertThat(query, (Double) missing.value(), equalTo(Double.NaN));
+        }
+        var matched = planPromql("PROMQL index=k8s step=1m result=(network.eth0.tx - network.eth0.tx offset 5m)", false);
+        assertThat(matched.collect(HashJoin.class).getFirst().kind(), equalTo(HashJoin.Kind.PROMQL_ONE_TO_ONE));
+        // A scalar of an unmapped metric is one wherever it stands: inside scalar arithmetic, under an aggregate, beside a
+        // scalar or a vector that is unmapped too. The plans resolve, and every join left in them has its fields bound.
+        for (String query : List.of(
+            "network.eth0.tx + (scalar(nonexistent_metric) + 1)",
+            "network.eth0.tx * (scalar(sum(network.eth0.rx)) + scalar(nonexistent_metric))",
+            "sum by (cluster) (network.eth0.tx) + scalar(nonexistent_metric) + scalar(nonexistent_metric)",
+            "sum(network.eth0.tx + scalar(nonexistent_metric))",
+            "scalar(nonexistent_metric) + scalar(sum(network.eth0.rx))",
+            "nonexistent_metric * scalar(nonexistent_metric)"
+        )) {
+            for (boolean optimize : new boolean[] { false, true }) {
+                for (HashJoin join : planPromql("PROMQL index=k8s step=1m result=(" + query + ")", optimize).collect(HashJoin.class)) {
+                    assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                }
+            }
+        }
+    }
+
+    /**
+     * Two scalars that share no aggregate, as a {@code scalar()} of an aggregate or two at different offsets, join on the
+     * steps of the command. A scalar has a value at every step, NaN where its vector has no single element, so the result
+     * keeps every step whichever operand has no row there, as Prometheus' does: the steps probe, and each operand builds.
+     * Probing the right operand, the result lost the steps where it had no row and kept those where the left one had none.
+     */
+    public void testJoinedScalarsKeepEveryStep() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        for (String query : List.of(
+            "scalar(max(network.eth0.tx)) + scalar(nonexistent_metric)",
+            "scalar(nonexistent_metric) + scalar(max(network.eth0.tx))",
+            "scalar(max(network.eth0.tx)) / scalar(max(network.eth0.tx offset 15m))"
+        )) {
+            for (String time : List.of(
+                "start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:20:00Z\" step=5m",
+                "time=\"2024-05-10T00:20:00Z\""
+            )) {
+                var plan = planPromql("PROMQL index=k8s " + time + " result=(" + query + ")", false);
+                List<HashJoin> joins = plan.collect(HashJoin.class);
+                assertThat(query, joins, hasSize(2));
+                HashJoin onSteps = as(joins.getFirst().left(), HashJoin.class);
+                assertThat(query, as(onSteps.left(), MvExpand.class).child(), instanceOf(Row.class));
+                List<Attribute> scalars = new ArrayList<>();
+                for (HashJoin join : joins) {
+                    assertThat(query, join.kind(), equalTo(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+                    assertThat(query, join.leftFields(), equalTo(List.of(onSteps.left().output().getFirst())));
+                    scalars.addAll(join.addedFields());
+                }
+                List<Coalesce> reads = new ArrayList<>();
+                plan.forEachExpressionDown(Coalesce.class, reads::add);
+                assertThat(query, reads, hasSize(2));
+                for (Coalesce read : reads) {
+                    assertThat(query, scalars.stream().anyMatch(read.children().getFirst()::semanticEquals), equalTo(true));
+                }
+            }
+        }
+    }
+
+    /**
+     * An operator composed over an aggregate its operands share learns only from the translated operands that they share
+     * none, and the join it falls back to translates them again as pipelines of their own. The translation remembers that
+     * outcome per operator, so the operators below are not asked twice in each of the two translations, and a chain of such
+     * operators translates in a time polynomial in its length. Asked twice at every operator, the work doubled with each
+     * operand: the first operand of the 40 here would be translated more than 2^38 times, which no run of this test would
+     * see the end of. That is why the test is a long chain and not a count of translations: the count would need a hook in
+     * the translation, the chain needs none.
+     */
+    public void testChainOfJoinedOperandsDoesNotDoubleTheTranslation() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        int operands = 40;
+        String selector = "network.eth0.tx{cluster=\"qa\"}";
+        String range = "max_over_time(" + selector + "[10m])";
+        String without = "sum without (pod) (network.eth0.tx)";
+        // A raw operand beside one that joins operands of its own, and two aggregates that group by a label container.
+        String rawLeft = "(" + selector + " + " + range + ")";
+        String rawRight = rawLeft;
+        String withoutLeft = "(" + without + " + " + without + ")";
+        String withoutRight = withoutLeft;
+        for (int i = 2; i < operands; i++) {
+            rawLeft = rawLeft + " + " + range;
+            rawRight = range + " + (" + rawRight + ")";
+            withoutLeft = withoutLeft + " + " + without;
+            withoutRight = without + " + (" + withoutRight + ")";
+        }
+        for (String query : List.of(rawLeft, rawRight, withoutLeft, withoutRight)) {
+            var plan = planPromql("PROMQL index=k8s time=\"2024-05-10T00:26:00.000Z\" result=(" + query + ")", false);
+            assertThat(plan.collect(HashJoin.class), hasSize(operands - 1));
+        }
+    }
+
+    /**
+     * A filter that reads only the scalar's side of its join, as the comparison of a constant vector with the scalar does,
+     * stays above the join. Copied into the scalar's pipeline it sinks below the projection there, the join never looks
+     * filtered, and the optimizer would copy it again on every pass until it gives up.
+     */
+    public void testFilterOnJoinedScalarAloneDoesNotLoopTheOptimizer() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        var analyzed = planPromql(
+            "PROMQL index=k8s step=1m result=(sum by (cluster) (network.eth0.tx) * scalar(network.eth0.rx{pod=\"one\"}))",
+            false
+        );
+        var filtered = analyzed.transformUp(HashJoin.class, join -> {
+            var scalar = new Coalesce(join.source(), join.addedFields().getFirst(), List.of(Literal.fromDouble(join.source(), Double.NaN)));
+            return new Filter(join.source(), join, lessThanOf(Literal.fromDouble(join.source(), 5.0), scalar));
+        });
+        var optimized = logicalOptimizerWithLatestVersion.optimize(filtered);
+        HashJoin join = optimized.collect(HashJoin.class).getFirst();
+        assertThat(join.kind(), equalTo(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+        assertThat(
+            join.right().anyMatch(p -> p instanceof Filter filter && filter.condition().anyMatch(Coalesce.class::isInstance)),
+            equalTo(false)
+        );
+        assertThat(
+            optimized.anyMatch(p -> p instanceof Filter filter && filter.condition().anyMatch(Coalesce.class::isInstance)),
+            equalTo(true)
+        );
+    }
+
+    /**
+     * An operand over a metric no index maps still holds attributes the analyzer has not bound when a join takes it as its
+     * build side. Renamed in place they are never bound, and the join is left with an unbound value among its added fields,
+     * so with the label container functions only its value moves under a name of its own, pinned for the join.
+     */
+    public void testJoinedOperandOverUnmappedMetricIsBound() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        for (String query : List.of(
+            "sum by (cluster) (network.eth0.tx) + scalar(nonexistent_metric)",
+            "count_values(\"v\", network.eth0.tx) + scalar(nonexistent_metric)",
+            "sum by (cluster) (network.eth0.tx) - count(count by (cluster) (nonexistent_metric))",
+            "vector(1) * on () absent(nonexistent_metric)"
+        )) {
+            String promql = "PROMQL index=k8s step=1m start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:20:00Z\" result=(" + query + ")";
+            List<HashJoin> joins = planPromql(promql, false).collect(HashJoin.class);
+            assertThat(query, joins, hasSize(1));
+            for (boolean optimize : new boolean[] { false, true }) {
+                for (HashJoin join : planPromql(promql, optimize).collect(HashJoin.class)) {
+                    assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                    assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+                }
+            }
+        }
+    }
+
+    /**
+     * A branch translated on its own defines its step under an id of its own. {@code time()} in such a branch reads that
+     * step: the optimizer fails a plan reading a step no child defines.
+     */
+    public void testTimeInAnOperandTranslatedOnItsOwn() {
+        assumeTrue("the label container functions are required", containerFunctions());
+        for (String query : List.of(
+            "(network.eth0.tx + time()) - network.eth0.tx offset 5m",
+            "sum by (cluster) (network.eth0.tx + time()) / on(cluster) sum by (cluster) (network.eth0.rx)",
+            "(network.eth0.tx + time()) or network.cost"
+        )) {
+            planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
+        }
+    }
+
+    /**
+     * A vector that reads no source, as {@code vector(1)}, has one element without labels. Beside a vector with labels it
+     * matches on labels like any vector, so it joins; beside a vector without labels it folds into that one's aggregate.
+     * Without the label container functions it folds into every vector, as a scalar does.
+     */
+    public void testConstantVectorMatchesOnLabels() {
+        for (String query : List.of(
+            "network.eth0.tx + vector(1)",
+            "vector(1) + network.eth0.tx",
+            "max_over_time(network.eth0.tx[5m]) * vector(time())"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(containerFunctions() ? 1 : 0));
+        }
+        var plan = planPromql("PROMQL index=k8s step=1m result=(sum(network.eth0.tx) + vector(1))");
+        assertThat(plan.collect(HashJoin.class), hasSize(0));
+    }
+
+    /**
+     * An operand that joins operands of its own, for a constant vector beside labels or for the windows they read, shares no
+     * aggregate with an operand that still reads its series: the operator joins the two as well. A scalar reading no source
+     * stays an expression over the join.
+     */
+    public void testOperandBesideJoinedOperandsJoins() {
+        for (String query : List.of(
+            "network.eth0.tx * (network.eth0.tx + vector(1))",
+            "(network.eth0.tx + vector(1)) * network.eth0.tx",
+            "abs(network.eth0.tx + vector(1)) * max_over_time(network.eth0.tx[5m])"
+        )) {
+            var plan = planPromql("PROMQL index=k8s step=1m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(containerFunctions() ? 2 : 0));
+        }
+        var plan = planPromql(
+            "PROMQL index=k8s time=\"2024-05-10T00:26:00Z\" "
+                + "result=(max_over_time(network.eth0.tx[10m]) - (network.eth0.tx + min_over_time(network.eth0.tx[10m])))"
+        );
+        assertThat(plan.collect(HashJoin.class), hasSize(containerFunctions() ? 2 : 0));
+        plan = planPromql("PROMQL index=k8s step=1m result=((network.eth0.tx + vector(1)) * 2)");
+        assertThat(plan.collect(HashJoin.class), hasSize(containerFunctions() ? 1 : 0));
+    }
+
+    private static List<Duration> instantBuckets(LogicalPlan plan) {
+        return plan.collect(TimeSeriesAggregate.class)
+            .stream()
+            .map(aggregate -> (Duration) aggregate.timeBucket().buckets().fold(FoldContext.small()))
+            .toList();
     }
 
     public void testNestedBinaryAggregationsWithScalar() {
@@ -874,12 +1199,10 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
     }
 
     /**
-     * A query that reads a metric no index maps, or holds a constant vector, is not matched on label containers yet: a join
-     * cannot take an operand over an unmapped metric as its build side, and a constant vector folds into the aggregate of
-     * the operand beside it as a scalar does. With the label container functions such a query keeps the limits it has
-     * without them.
+     * A query that reads a metric no index maps, or holds a constant vector, matches on label containers like any other: it
+     * plans its joins, and each binds its fields. Without the label container functions it keeps the limits it has on main.
      */
-    public void testQueryOverUnmappedMetricOrConstantVectorKeepsItsLimits() {
+    public void testQueryOverUnmappedMetricOrConstantVectorMatchesOnContainers() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String concreteLabels = "vector matching requires operands with concrete label sets";
         String without = "binary expressions with WITHOUT are not supported at this time";
@@ -901,15 +1224,37 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         );
         for (var limit : limits.entrySet()) {
             String query = "PROMQL index=k8s step=5m result=(" + limit.getKey() + ")";
-            VerificationException e = assertThrows(query, VerificationException.class, () -> planPromql(query));
-            assertThat(query, e.getMessage(), containsString(limit.getValue()));
+            if (containerFunctions()) {
+                assertJoinsBound(query, planPromql(query, false), true);
+                assertJoinsBound(query, planPromql(query, true), false);
+            } else {
+                VerificationException e = assertThrows(query, VerificationException.class, () -> planPromql(query));
+                assertThat(query, e.getMessage(), containsString(limit.getValue()));
+            }
         }
         String promql = "node_memory_MemAvailable_bytes / nonexistent_metric";
-        VerificationException e = assertThrows(promql, VerificationException.class, () -> planPrometheusLayout(promql));
-        assertThat(
-            e.getMessage(),
-            containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
-        );
+        if (containerFunctions()) {
+            assertJoinsBound(promql, planPrometheusLayout(promql), false);
+        } else {
+            VerificationException e = assertThrows(promql, VerificationException.class, () -> planPrometheusLayout(promql));
+            assertThat(
+                e.getMessage(),
+                containsString("binary operations between different metrics require aggregating both operands by the labels to match on")
+            );
+        }
+    }
+
+    /** Every join of {@code plan} binds its fields; {@code planned} where the plan must hold one. */
+    private static void assertJoinsBound(String query, LogicalPlan plan, boolean planned) {
+        List<HashJoin> joins = plan.collect(HashJoin.class);
+        if (planned) {
+            assertThat(query, joins.isEmpty(), equalTo(false));
+        }
+        for (HashJoin join : joins) {
+            assertThat(query, join.leftFields().stream().allMatch(Attribute::resolved), equalTo(true));
+            assertThat(query, join.rightFields().stream().allMatch(Attribute::resolved), equalTo(true));
+            assertThat(query, join.addedFields().stream().allMatch(Attribute::resolved), equalTo(true));
+        }
     }
 
     public void testVectorMatchOpaqueWithoutOperand() {
@@ -936,26 +1281,17 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         assertThat(e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
     }
 
-    public void testVectorMatchComposedWithOpaqueOperandRejected() {
+    /** Translates as a join of independent pipelines matched on label containers, which takes the container functions. */
+    public void testVectorMatchComposedWithOpaqueOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
-        // The unmatched + composes over a vector match and therefore translates as another join: it inherits the
-        // concrete-label requirement, which the bare selector operand does not satisfy, and with the label container
-        // functions pairs an aggregated operand with a raw one.
-        VerificationException e = assertThrows(
-            VerificationException.class,
-            () -> planPromql(
-                "PROMQL index=k8s step=5m result=((sum by (cluster) (network.eth0.tx) "
-                    + "/ on (cluster) sum by (cluster) (network.eth0.rx)) + network.eth0.rx)"
-            )
-        );
-        assertThat(
-            e.getMessage(),
-            containsString(
-                containerFunctions()
-                    ? "binary operations between an aggregated and a raw vector are not supported at this time"
-                    : "vector matching requires operands with concrete label sets"
-            )
-        );
+        String query = "PROMQL index=k8s step=5m result=((sum by (cluster) (network.eth0.tx) "
+            + "/ on (cluster) sum by (cluster) (network.eth0.rx)) + network.eth0.rx)";
+        if (containerFunctions()) {
+            planPromql(query);
+            return;
+        }
+        VerificationException e = assertThrows(VerificationException.class, () -> planPromql(query));
+        assertThat(e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
     }
 
     public void testGroupLabelMissingFromBuildDoesNotLeakFromProbe() {
@@ -1236,17 +1572,17 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                 // TODO: Compare vectors below the top level and beside a selector once comparisons support it.
                 VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
                 assertThat(promql, e.getMessage(), containsString("comparison operators with non-literal right-hand side"));
-            } else if (promql.startsWith("sum(")) {
-                // TODO: Join an aggregate with a raw vector once operands are translated as independent pipelines.
-                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
-                assertThat(promql, e.getMessage(), containsString("binary operations between an aggregated and a raw vector"));
             } else {
-                // The operands join on their labels without __name__, as Prometheus' signatures do.
+                // The operands join on their labels without __name__, as Prometheus' signatures do. An aggregate without
+                // grouping has no labels, the name included, so its signature leaves nothing out.
                 List<HashJoin> joins = planPrometheusLayout(promql).collect(HashJoin.class);
                 assertThat(promql, joins, hasSize(1));
-                for (LogicalPlan side : List.of(joins.getFirst().left(), joins.getFirst().right())) {
-                    assertThat(promql, labelsLeftOutOfSignature(side), equalTo(List.of(LabelMatcher.NAME)));
-                }
+                List<String> name = List.of(LabelMatcher.NAME);
+                assertThat(
+                    promql,
+                    List.of(labelsLeftOutOfSignature(joins.getFirst().left()), labelsLeftOutOfSignature(joins.getFirst().right())),
+                    containsInAnyOrder(name, promql.startsWith("sum(") ? List.of() : name)
+                );
             }
         }
     }

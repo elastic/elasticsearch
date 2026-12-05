@@ -72,6 +72,396 @@ clients:double | step:datetime            | cluster:keyword
 205.0          | 2024-05-10T00:06:00.000Z | staging
 ;
 
+// The operands of an instant query are evaluated on their own: an instant selector looks back 5m whatever range the other
+// operand reads. At 00:26 the last network.eth0.tx samples of prod/three and qa/two are older than 5m, so neither is an
+// element of the left operand, though both have samples in the 10m range of the right one.
+instant_binary_operands_read_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  max by (cluster, pod) (network.eth0.tx - min_over_time(network.eth0.tx[10m]))
+)
+| SORT cluster, pod;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+362.0         | 2024-05-10T00:26:00.000Z | prod            | one
+397.0         | 2024-05-10T00:26:00.000Z | prod            | two
+414.0         | 2024-05-10T00:26:00.000Z | qa              | one
+227.0         | 2024-05-10T00:26:00.000Z | qa              | three
+45.0          | 2024-05-10T00:26:00.000Z | staging         | one
+159.0         | 2024-05-10T00:26:00.000Z | staging         | three
+273.0         | 2024-05-10T00:26:00.000Z | staging         | two
+;
+
+// The right operand reads (00:20, 00:22], a range shorter than the 5m the left operand looks back: the last samples, between
+// 00:22:12 and 00:22:59, are older than 2m at 00:26. qa/three has no sample in the range of the right operand.
+instant_binary_offset_operands_read_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_offset_modifier
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  max by (cluster, pod) (network.eth0.tx - max_over_time(network.eth0.tx[2m] offset 4m))
+)
+| SORT cluster, pod;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+92.0          | 2024-05-10T00:26:00.000Z | prod            | one
+94.0          | 2024-05-10T00:26:00.000Z | prod            | two
+1.0           | 2024-05-10T00:26:00.000Z | qa              | one
+29.0          | 2024-05-10T00:26:00.000Z | staging         | one
+19.0          | 2024-05-10T00:26:00.000Z | staging         | three
+25.0          | 2024-05-10T00:26:00.000Z | staging         | two
+;
+
+// 5 series have a sample in the last 5m, 6 in the last 10m: qa/two is no element of the left operand.
+instant_binary_aggregates_read_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  count(network.eth0.tx{cluster!="prod"}) / count(max_over_time(network.eth0.tx{cluster!="prod"}[10m]))
+);
+
+result:double      | step:datetime
+0.8333333333333334 | 2024-05-10T00:26:00.000Z
+;
+
+// The scalar counts the 6 series with a sample in the last 10m. The qa maximum is 1380, of qa/one: the 1716 of qa/two is
+// older than 5m.
+instant_binary_scalar_reads_own_window
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) / scalar(count(max_over_time(network.eth0.tx{cluster!="prod"}[10m])))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+191.5         | 2024-05-10T00:26:00.000Z | prod
+230.0         | 2024-05-10T00:26:00.000Z | qa
+201.5         | 2024-05-10T00:26:00.000Z | staging
+;
+
+// The left operand wins every cluster: qa counts the 2 series with a sample in the last 5m, not the 3 of the last 10m.
+instant_union_operands_read_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_set_operator_union
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  count by (cluster) (network.eth0.tx{cluster!="prod"}) or count by (cluster) (max_over_time(network.eth0.tx{cluster!="prod"}[10m]))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+2.0           | 2024-05-10T00:26:00.000Z | qa
+3.0           | 2024-05-10T00:26:00.000Z | staging
+;
+
+// time() in an operand translated on its own reads the step of that operand: 1715300400 at 00:20, added to the last
+// sample of each series before the sample of 5m earlier is taken off.
+instant_binary_time_in_offset_operand
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+required_capability: promql_time
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) ((network.eth0.tx + time()) - network.eth0.tx offset 5m)
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.715300757E9 | 2024-05-10T00:20:00.000Z | prod
+1.715300953E9 | 2024-05-10T00:20:00.000Z | qa
+1.715300698E9 | 2024-05-10T00:20:00.000Z | staging
+;
+
+instant_binary_time_in_matched_operand
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+required_capability: promql_time
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) ((network.eth0.tx + time()) - on(cluster, pod, region) network.eth0.tx offset 5m)
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.715300757E9 | 2024-05-10T00:20:00.000Z | prod
+1.715300953E9 | 2024-05-10T00:20:00.000Z | qa
+1.715300698E9 | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The left branch is qa/one, 1248 + 1715300400; the right one adds qa/two as it is.
+instant_union_time_in_branch
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_set_operator_union
+required_capability: promql_time
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  (network.eth0.tx{cluster="qa", pod="one"} + time()) or network.eth0.tx{cluster="qa", pod="two"}
+)
+| KEEP result, step
+| SORT result;
+
+result:double | step:datetime
+1709.0        | 2024-05-10T00:20:00.000Z
+1.715301648E9 | 2024-05-10T00:20:00.000Z
+;
+
+// vector(1) has one element without labels, which matches no series that has labels.
+instant_binary_constant_vector_matches_on_labels
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(network.eth0.tx + vector(1))
+| KEEP result, step;
+
+result:double | step:datetime
+;
+
+// Beside a vector without labels it matches: the 6 series of qa and staging sum to 6673.
+instant_binary_constant_vector_beside_no_labels
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(sum(network.eth0.tx{cluster!="prod"}) + vector(1));
+
+result:double | step:datetime
+6674.0        | 2024-05-10T00:20:00.000Z
+;
+
+// An operand that joins operands of its own for the windows they read shares no aggregate with the other operand, so the
+// operator joins the two. Each selector still reads its own window: prod/three and qa/two, last sampled more than 5m before
+// 00:26, are no elements of the instant selector and so none of the result.
+instant_binary_operand_beside_operands_reading_own_windows
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:26:00.000Z" result=(
+  max by (cluster, pod) (max_over_time(network.eth0.tx[10m]) - (network.eth0.tx + min_over_time(network.eth0.tx[10m])))
+)
+| SORT cluster, pod;
+
+result:double | step:datetime            | cluster:keyword | pod:keyword
+-787.0        | 2024-05-10T00:26:00.000Z | prod            | one
+-570.0        | 2024-05-10T00:26:00.000Z | prod            | two
+-966.0        | 2024-05-10T00:26:00.000Z | qa              | one
+-1014.0       | 2024-05-10T00:26:00.000Z | qa              | three
+-536.0        | 2024-05-10T00:26:00.000Z | staging         | one
+-1050.0       | 2024-05-10T00:26:00.000Z | staging         | three
+-700.0        | 2024-05-10T00:26:00.000Z | staging         | two
+;
+
+// A vector without labels matches no vector with labels, so the operand holding the pair is empty, and so is the operator
+// over it and a vector that still reads its series.
+instant_binary_operand_beside_constant_vector_match
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(network.eth0.tx * (network.eth0.tx + vector(1)))
+| KEEP result, step;
+
+result:double | step:datetime
+;
+
+// A scalar() of a vector without an element is NaN for every series of the other operand, which the join keeps.
+instant_binary_scalar_of_empty_vector_is_nan
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) + scalar(network.eth0.tx{cluster="nope"})
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The same with the scalar on the left, of a metric no index maps.
+instant_binary_scalar_of_unmapped_metric_on_the_left
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  scalar(no_such_metric) - max by (cluster) (network.eth0.tx)
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A scalar computed from two, one of them of a vector without an element, is NaN as well.
+instant_binary_scalar_arithmetic_over_empty_vector_is_nan
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) * (scalar(max(network.eth0.tx)) - scalar(max(network.eth0.tx{cluster="nope"})))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The other operand joins operands of its own, for their offsets. The scalar is 439, the maximum at 00:05, and the
+// differences are 605, 801 and 669.
+instant_binary_scalar_beside_joined_operands
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  (max by (cluster) (network.eth0.tx) - max by (cluster) (network.eth0.tx offset 10m))
+    * scalar(max(network.eth0.tx offset 15m))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+265595.0      | 2024-05-10T00:20:00.000Z | prod
+351639.0      | 2024-05-10T00:20:00.000Z | qa
+293691.0      | 2024-05-10T00:20:00.000Z | staging
+;
+
+// The same operands beside a scalar() of a vector without an element.
+instant_binary_scalar_of_empty_vector_beside_joined_operands
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: promql_offset_modifier
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  (max by (cluster) (network.eth0.tx) - max by (cluster) (network.eth0.tx offset 10m))
+    * scalar(max(network.eth0.tx{cluster="nope"}))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A scalar computed from one of a metric no index maps broadcasts the same way.
+instant_binary_scalar_arithmetic_over_unmapped_metric_is_nan
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  max by (cluster) (network.eth0.tx) + (scalar(no_such_metric) + 1)
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | prod
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A sum of NaN is NaN: the aggregate over the join sees the series the scalar has no value for.
+instant_binary_sum_over_scalar_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  sum by (cluster) (network.eth0.tx{cluster!="prod"} + scalar(no_such_metric))
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+NaN           | 2024-05-10T00:20:00.000Z | qa
+NaN           | 2024-05-10T00:20:00.000Z | staging
+;
+
+// Two scalars, the left one of a metric no index maps.
+instant_binary_scalar_of_unmapped_metric_beside_scalar
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+
+PROMQL index=prometheus-k8s time="2024-05-10T00:20:00.000Z" result=(
+  scalar(no_such_metric) + scalar(max(network.eth0.tx))
+);
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:20:00.000Z
+;
+
+// Neither scalar has an element 10s after midnight, and the sum is NaN there all the same.
+instant_binary_scalars_without_an_element_keep_the_step
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:00:10.000Z" result=(
+  scalar(max(network.eth0.tx)) + scalar(no_such_metric)
+);
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:00:10.000Z
+;
+
+instant_binary_scalar_over_offset_scalar_without_an_element
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_binary_independent_join
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s time="2024-05-10T00:10:00.000Z" result=(
+  scalar(max(network.eth0.tx)) / scalar(max(network.eth0.tx offset 15m))
+);
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:10:00.000Z
+;
+
 instant_first_over_time_bytes
 required_capability: promql_command_v0
 required_capability: promql_instant_query

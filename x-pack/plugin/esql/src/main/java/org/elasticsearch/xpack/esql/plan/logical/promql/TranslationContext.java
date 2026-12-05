@@ -83,6 +83,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -111,7 +112,9 @@ public record TranslationContext(
     /* The current evaluation time (default: @timestamp). */
     Expression time,
     /* The roots of the label names in the queried indices, see AbstractTimeSeriesMetadataFunction#roots. */
-    List<String> roots
+    List<String> roots,
+    /* The operators found to join their operands, by the columns required of them: one map for the whole translation. */
+    Map<VectorBinaryOperator, Set<TranslationSchema>> joiningOperators
 ) {
     // Sentinel bounds for open-ended range queries (PROMQL step=X without explicit start/end): TStep requires explicit bounds,
     // so pass the widest representable range. EPOCH/MAX_MILLIS_BEFORE_9999 avoid time boundary handling in the engine.
@@ -129,7 +132,15 @@ public record TranslationContext(
 
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
-        this(cmd, analyzer, null, open(), null, AbstractTimeSeriesMetadataFunction.roots(analyzer.indexResolution().values()));
+        this(
+            cmd,
+            analyzer,
+            null,
+            open(),
+            null,
+            AbstractTimeSeriesMetadataFunction.roots(analyzer.indexResolution().values()),
+            new IdentityHashMap<>()
+        );
     }
 
     /**
@@ -196,7 +207,23 @@ public record TranslationContext(
 
     /** Translate an independent child without changing the enclosing branch's timing or aggregation state. */
     public TranslationContext withRequired(TranslationSchema childRequired) {
-        return new TranslationContext(cmd, analyzer, stepBucketAlias, childRequired, time, roots);
+        return new TranslationContext(cmd, analyzer, stepBucketAlias, childRequired, time, roots, joiningOperators);
+    }
+
+    /**
+     * Whether {@code operator} is known to join its operands under the columns required here. An operator composed over an
+     * aggregate its operands share learns only from its translated operands that they share none, and the join it falls back to
+     * translates them again, as pipelines of their own. Each operator below meets the same question in each of the two
+     * translations, so without this memory every operator of a chain translates its operand twice and the work doubles with
+     * each operand. The outcome depends on the operator and on the columns required of it alone.
+     */
+    public boolean joins(VectorBinaryOperator operator) {
+        return joiningOperators.getOrDefault(operator, Set.of()).contains(required);
+    }
+
+    /** Remembers that {@code operator} joins its operands under the columns required here, see {@link #joins}. */
+    public void joining(VectorBinaryOperator operator) {
+        joiningOperators.computeIfAbsent(operator, o -> new HashSet<>()).add(required);
     }
 
     /**
@@ -243,11 +270,22 @@ public record TranslationContext(
         return stepBucketAlias != null ? stepBucketAlias.toAttribute() : cmd.stepAttribute();
     }
 
+    /**
+     * The step a function of the evaluation time, as {@code time()}, reads. A branch translated on its own defines its step
+     * under an id of its own, so with the label container functions it is the step of this branch; without them it is the
+     * command's, which only the top branch defines. The reference is typed whether or not the step is bound yet, as the
+     * functions reading it ask for its type.
+     */
+    public Attribute evaluationStep() {
+        Attribute step = cmd.stepAttribute();
+        return enableTsMetaFunctions() && stepBucketAlias != null ? step.withId(stepBucketAlias.id()) : step;
+    }
+
     /** Translates one merge branch with its own step bucket and evaluation time. */
     public IntermediateResult translateIntermediate(LogicalPlan branch, NameId stepId, NameId valueId) {
         Expression branchTime = cmd.collectEvaluationTimestampForBranch(branch);
-        Alias step = canCreateStepBucket() ? emitStepBucketExpression(stepId, branchTime) : null;
-        var run = new TranslationContext(cmd, analyzer, step, required, branchTime, roots);
+        Alias step = canCreateStepBucket() ? emitStepBucketExpression(stepId, branchTime, branch) : null;
+        var run = new TranslationContext(cmd, analyzer, step, required, branchTime, roots, joiningOperators);
         return run.translateIntermediate(branch, valueId);
     }
 
@@ -528,7 +566,7 @@ public record TranslationContext(
 
     /** Folds a branch whose value depends on nothing but the step column into a compile-time step/value relation. */
     private IntermediateResult doTranslateTryInline(IntermediateResult result) {
-        Attribute stepAttr = cmd.stepAttribute();
+        Attribute stepAttr = evaluationStep();
         if (result.kind().constant
             || cmd.start().value() == null
             || result.value().references().stream().allMatch(ref -> ref.semanticEquals(stepAttr)) == false) {
@@ -998,7 +1036,7 @@ public record TranslationContext(
         var source = cmd.source();
         var offset = cmd.collectFirstOffsetForBranch(branch);
         var timestamp = cmd.timestamp();
-        var window = cmd.sourceFilterWindow();
+        var window = cmd.sourceFilterWindow(windowed(branch));
         var lo = new Sub(source, cmd.start(), Literal.timeDuration(source, window.plus(offset)), configuration());
         var hi = new Sub(source, cmd.end(), Literal.timeDuration(source, offset), configuration());
         return new And(source, new GreaterThanOrEqual(source, timestamp, lo), new LessThanOrEqual(source, timestamp, hi));
@@ -1043,13 +1081,14 @@ public record TranslationContext(
      * The {@code step} bucket for a branch: the {@link TStep} grouping key shared across all aggregation groupings,
      * derived from the (possibly offset-shifted) evaluation timestamp - so an {@code offset} shifts which samples
      * fall into each fixed output bucket without moving the buckets. {@code stepId} names the synthetic column.
+     * The bucket of an instant query is the window the selectors of {@link #windowed} read.
      */
-    private Alias emitStepBucketExpression(NameId stepId, Expression time) {
+    private Alias emitStepBucketExpression(NameId stepId, Expression time, LogicalPlan branch) {
         Expression size;
         Expression start;
         Expression end;
         if (cmd.isInstantQuery()) {
-            size = Literal.timeDuration(cmd.source(), cmd.resolveInstantQueryWindow());
+            size = Literal.timeDuration(cmd.source(), cmd.resolveInstantQueryWindow(windowed(branch)));
             start = new Sub(cmd.source(), cmd.start(), size, configuration());
             end = cmd.end();
         } else {
@@ -1059,6 +1098,15 @@ public record TranslationContext(
         }
         var tstep = new TStep(size.source(), size, start, end, time, configuration());
         return new Alias(tstep.source(), cmd.stepColumnName(), tstep, stepId);
+    }
+
+    /**
+     * The plan whose selectors give the window a {@code branch} reads. With the label container functions an instant query
+     * evaluates every branch on its own, as Prometheus does: a range selector of one operand neither widens nor narrows what
+     * another looks back for. Otherwise the branches share the widest window of the command.
+     */
+    private LogicalPlan windowed(LogicalPlan branch) {
+        return cmd.isInstantQuery() && enableTsMetaFunctions() ? branch : cmd.promqlPlan();
     }
 
     private boolean canCreateStepBucket() {

@@ -7,6 +7,10 @@
 :::{include} brief-summary/absent_over_time.md
 :::
 
+The result is a single series with the value `1` at every evaluation step where no selected series has a sample in the range. It carries the labels of the selector's equality matchers, such as `job="api"` for `absent_over_time(http_requests_total{job="api"}[5m])`, as `absent` does.
+
+The query needs a time range (`start` and `end`, `time`, or a `@timestamp` range filter on the request), because `absent_over_time` returns a value at the evaluation steps where the range vector has no element.
+
 **Return type**
 
 `instant_vector`
@@ -25,5 +29,5 @@ absent_over_time(nonexistent_metric[5m])
 :::{note}
 **Differences from {{prom}}**
 
-Evaluated per series: returns `1` for a series that has documents in the range but no value of the field. {{prom}} instead reports a selector without any sample by synthesizing a single `1` from the selector labels. {{es}} evaluates only series that already exist in the data, so it cannot flag a metric that is entirely absent, nor a gap in a field mapped as a time series metric, because only documents with a value of such a field are read.
+`absent_over_time` as an operand of an arithmetic or comparison operator whose other operand reads data, such as `absent_over_time(a[5m]) + b`, isn't supported yet. An equality matcher on a label named `step` or on the value column, such as `absent_over_time(x{step="a"}[5m])`, isn't supported yet.
 :::

@@ -132,7 +132,9 @@ public class IgnoreNullMetricsPhysicalPlannerTests extends AbstractLocalPhysical
      */
     public void testPushdownOfPromqlCountAndPresenceOverCounter() {
         assumeTrue("requires PROMQL command", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
-        for (String function : List.of("present_over_time", "absent_over_time", "count_over_time")) {
+        // absent_over_time is the anti join of the steps against present_over_time, which this planner does not map; its presence
+        // side over the counter is checked in PromqlPlanAbsentTests#testAbsentOverTimeOfCounterReadsItsPresence.
+        for (String function : List.of("present_over_time", "count_over_time")) {
             String query = "PROMQL index=k8s step=1h result=(" + function + "(network.total_bytes_in[1h]))";
             PhysicalPlan actualPlan = plannerOptimizerTimeSeries.plan(query);
             EsQueryExec queryExec = (EsQueryExec) actualPlan.collect(node -> node instanceof EsQueryExec).get(0);

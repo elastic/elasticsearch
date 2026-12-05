@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.PresentOverTime;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
@@ -35,6 +36,7 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.Inter
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.InstantSelector;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.RangeSelector;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -47,7 +49,9 @@ import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema
 
 /**
  * PromQL {@code absent(v)}: a single series with the value {@code 1} at every evaluation step where {@code v} has no
- * element, and nothing at the other steps.
+ * element, and nothing at the other steps. {@code absent_over_time(v[r])} is the same over the range vector: a step is
+ * absent where no series of {@code v} has a sample in its window, which is where {@code present_over_time(v[r])} has no
+ * element. It is not a function of each series: it has to report a step that no series covers.
  * <p>
  * Steps only exist in a translated plan where documents exist, so a step without any element of {@code v} cannot be
  * produced from {@code v}'s own rows. The node therefore enumerates every evaluation step from the command's time range
@@ -94,15 +98,15 @@ public final class AbsentFunction extends PromqlFunctionCall {
 
     /**
      * The labels Prometheus puts on the result ({@code createLabelsForAbsentFunction}), as label name to value in matcher
-     * order. Only a selector argument has any: a label takes the value of its first equality matcher unless a later matcher
-     * names the same label, and the metadata labels are skipped. An empty value counts as set but adds nothing, since an empty
-     * label is no label.
+     * order. Only a selector argument, instant or range, has any: a label takes the value of its first equality matcher
+     * unless a later matcher names the same label, and the metadata labels are skipped. An empty value counts as set but
+     * adds nothing, since an empty label is no label.
      */
     static Map<String, String> absentLabels(LogicalPlan child) {
-        if (child instanceof InstantSelector == false) {
+        if (child instanceof InstantSelector == false && child instanceof RangeSelector == false) {
             return Map.of();
         }
-        InstantSelector selector = (InstantSelector) child;
+        Selector selector = (Selector) child;
         Map<String, String> set = new LinkedHashMap<>();
         Set<String> named = new HashSet<>();
         for (LabelMatcher matcher : selector.labelMatchers().matchers()) {
@@ -159,7 +163,8 @@ public final class AbsentFunction extends PromqlFunctionCall {
 
     /**
      * Lowers {@code absent(v)} to {@code steps ANTI JOIN presence ON step}: the left side lists every evaluation step of the
-     * command's range, the right side the steps where {@code count(v)} has a value. Every surviving step gets the value
+     * command's range, the right side the steps where {@code count(v)} has a value. For a range vector the right side is
+     * {@code count(present_over_time(v[r]))}: the steps where some series has a sample in the window. Every surviving step gets the value
      * {@code 1} and the derived labels as constants.
      * <p>
      * An argument that reads no source data outside {@code scalar()} has an element at every step (a literal or
@@ -185,9 +190,12 @@ public final class AbsentFunction extends PromqlFunctionCall {
             );
         }
 
+        LogicalPlan argument = PromqlPlan.getType(child()) == PromqlDataType.RANGE_VECTOR
+            ? new WithinSeriesAggregate(source, child(), PresentOverTime.PROMQL_DEFINITION, List.of())
+            : child();
         var count = new AcrossSeriesAggregate(
             source,
-            child(),
+            argument,
             Count.PROMQL_DEFINITION,
             List.of(),
             AcrossSeriesAggregate.Grouping.NONE,

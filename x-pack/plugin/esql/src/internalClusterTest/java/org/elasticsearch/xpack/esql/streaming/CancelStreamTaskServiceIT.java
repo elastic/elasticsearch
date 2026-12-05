@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -19,6 +20,7 @@ import org.elasticsearch.action.index.TransportIndexAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
+import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.settings.Settings;
@@ -193,10 +195,7 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
 
     public void testStoredMetadataThatCannotBeParsedFailsTheCancelAfterTheTaskWasCancelled() throws IOException {
         EsqlStreamQueryRequestTask task = registerStreamTask();
-        IndexRequest unparsable = StreamMetadataDocument.indexRequest(started(task));
-        Map<String, Object> source = XContentHelper.convertToMap(unparsable.source(), false, unparsable.getContentType()).v2();
-        source.put(STREAM_STATUS, "FROM_A_NEWER_NODE");
-        nodeClient.index(unparsable.source(source)).actionGet();
+        storeWithStatusOfANewerNode(started(task));
 
         PlainActionFuture<Boolean> result = new PlainActionFuture<>();
         service(nodeClient).cancel(task.streamId(), result);
@@ -208,7 +207,29 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(stored.getSourceAsMap().get(STREAM_STATUS), equalTo("FROM_A_NEWER_NODE"));
     }
 
+    /**
+     * The failure of the read must not tell a caller that is not known to own the stream that it exists: with no stream task to cancel and
+     * no privilege, the caller gets the not found of an unknown stream, as the async delete gives for every failure of this read.
+     */
+    public void testUnparsableStoredMetadataIsNotFoundWhenNoStreamTaskIsRunning() throws IOException {
+        StreamId streamId = StreamId.newStreamId(new TaskId(nodeId, randomNonNegativeLong()));
+        storeWithStatusOfANewerNode(started(streamId));
+
+        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
+        service(nodeClient).cancel(streamId, result);
+
+        expectThrows(ResourceNotFoundException.class, equalTo(streamId.encoded()), result::actionGet);
+    }
+
     // helpers
+
+    /** Stores the metadata as a node that is newer than this one may leave it: with a status that this node does not know. */
+    private void storeWithStatusOfANewerNode(StreamMetadata metadata) throws IOException {
+        IndexRequest unparsable = StreamMetadataDocument.indexRequest(metadata);
+        Map<String, Object> source = XContentHelper.convertToMap(unparsable.source(), false, unparsable.getContentType()).v2();
+        source.put(STREAM_STATUS, "FROM_A_NEWER_NODE");
+        nodeClient.index(unparsable.source(source)).actionGet();
+    }
 
     /** A client whose requests of the action fail when {@code failsOn} accepts their number, counted from 1. Other requests are sent on. */
     private Client failingCalls(ActionType<?> type, IntPredicate failsOn, Exception failure) {
@@ -251,18 +272,22 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
     }
 
     /** Security is off in these tests: the stream tasks have no owner, so every caller may cancel them. */
-    private CancelStreamTaskService service(Client storeClient) {
+    private CancelStreamTaskService service(Client client) {
         StreamSearchSecurity security = new StreamSearchSecurity(
             new SecurityContext(Settings.EMPTY, nodeClient.threadPool().getThreadContext()),
             nodeClient
         );
-        return new CancelStreamTaskService(security, taskManager, storeClient);
+        return new CancelStreamTaskService(security, taskManager, client, internalCluster().getInstance(ProjectResolver.class));
     }
 
     private StreamMetadata started(EsqlStreamQueryRequestTask task) {
+        return started(task.streamId());
+    }
+
+    private StreamMetadata started(StreamId streamId) {
         return StreamMetadata.started(
-            task.streamId().encoded(),
-            task.streamId().taskId(),
+            streamId.encoded(),
+            streamId.taskId(),
             Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600)),
             ZoneOffset.UTC,
             randomList(1, 5, () -> new ColumnInfoImpl(randomIdentifier(), randomFrom("integer", "long", "keyword"), null)),

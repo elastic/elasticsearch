@@ -436,3 +436,8 @@ tests:
   - :x-pack:plugin:ml:test
   method: testTransientRevalidationFailureShouldKeepLastResolvedSize
   issue: https://github.com/elastic/elasticsearch/issues/168876
+- class: org.elasticsearch.xpack.esql.datasource.parquet.ParquetPreWarmReleaseTests
+  tasks:
+  - :x-pack:plugin:esql-datasource-parquet:test
+  method: testConcurrentReadsAgainstSmallCap
+  issue: https://github.com/elastic/elasticsearch/issues/168889

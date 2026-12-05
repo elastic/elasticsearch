@@ -162,7 +162,7 @@ public class TopSnippets extends EsqlScalarFunction
      * Whether the {@code type} option exists. Every piece of work added for it checks this first, so release builds do none of it.
      * Releasing the option removes the flag.
      */
-    private static final boolean TYPE_OPTION_ENABLED = Build.current().isSnapshot();
+    public static final boolean TYPE_OPTION_ENABLED = Build.current().isSnapshot();
 
     /** Release builds cannot set the option, so their default is pinned to {@code lexical}. Releasing the option flips this. */
     static final Type DEFAULT_TYPE = TYPE_OPTION_ENABLED ? Type.AUTO : Type.LEXICAL;

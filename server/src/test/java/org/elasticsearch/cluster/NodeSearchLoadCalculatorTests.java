@@ -302,7 +302,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
      * Removing every measured copy should leave a zero charge.
      * This test is only required because maths such as {@code 0.3 + 0.6 - 0.3 - 0.6} is slightly negative in double arithmetic
      */
-    public void testRemovingCopiesFloorsNodeChargeAtZero() {
+    public void testRemovingEveryMeasuredCopy() {
         final IndexMetadata indexMetadata = buildIndexMetadata(3, 1);
         final String nodeName = randomIdentifier();
         final String targetNodeName = randomValueOtherThan(nodeName, ESTestCase::randomIdentifier);

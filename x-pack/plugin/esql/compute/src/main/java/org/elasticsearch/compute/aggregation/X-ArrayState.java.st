@@ -202,6 +202,10 @@ $endif$
         }
     }
 
+    int capacity() {
+        return capacity;
+    }
+
     void ensureCapacity(int minSize) {
         if (minSize > capacity) {
             grow(minSize);
@@ -515,6 +519,24 @@ $endif$
         trackGroupIds(firstId, end);
     }
 
+$if(long)$
+    void appendPartition(int[] src, int firstId, int length) {
+        final int end = firstId + length;
+        assert end <= capacity : end + " > " + capacity;
+        for (int id = firstId, i = 0; id < end;) {
+            final long[] page = pages[id >>> PAGE_SHIFT];
+            final int indexInPage = id & PAGE_MASK;
+            final int copyLength = Math.min(PAGE_SIZE - indexInPage, end - id);
+            for (int j = 0; j < copyLength; j++) {
+                page[indexInPage + j] = src[i + j];
+            }
+            id += copyLength;
+            i += copyLength;
+        }
+        trackGroupIds(firstId, end);
+    }
+
+$endif$
     @Override
     public void close() {
         pages = null;

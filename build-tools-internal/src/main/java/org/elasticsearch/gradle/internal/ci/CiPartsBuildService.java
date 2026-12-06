@@ -26,6 +26,9 @@ public abstract class CiPartsBuildService implements BuildService<CiPartsBuildSe
     private static final Logger LOGGER = Logging.getLogger(CiPartsBuildService.class);
 
     public interface Params extends BuildServiceParameters {
+        /** Path of the assignment file relative to the root of the build, for error messages. */
+        Property<String> getAssignmentFile();
+
         /** Contents of the assignment file; absent when the file does not exist. */
         Property<String> getAssignmentJson();
     }
@@ -36,7 +39,7 @@ public abstract class CiPartsBuildService implements BuildService<CiPartsBuildSe
     public synchronized CiPartAssignment assignment() {
         if (assignment == null) {
             if (getParameters().getAssignmentJson().isPresent() == false) {
-                throw new IllegalStateException("CI part assignment " + CiPartsPlugin.ASSIGNMENT_FILE + " is missing");
+                throw new IllegalStateException("CI part assignment " + getParameters().getAssignmentFile().get() + " is missing");
             }
             assignment = CiPartAssignment.parse(getParameters().getAssignmentJson().get());
         }
@@ -54,7 +57,7 @@ public abstract class CiPartsBuildService implements BuildService<CiPartsBuildSe
                 "Test task [{}] is not in [{}]; CI part [{}] runs it, chosen by a hash of its path. Regenerate the assignment "
                     + "to place it by its duration, see .ci/test-parts/README.md.",
                 taskPath,
-                CiPartsPlugin.ASSIGNMENT_FILE,
+                getParameters().getAssignmentFile().get(),
                 part
             );
         }

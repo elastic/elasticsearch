@@ -69,6 +69,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -642,6 +643,71 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             )
         );
         assertThat(e.getMessage(), containsString("vector matching requires operands with concrete label sets"));
+    }
+
+    /**
+     * A selector over a metric no index maps is an empty vector, and an operand like any other. The names of a command that
+     * no index maps are nullified before the command is translated, so the translation builds its plan over a null-typed
+     * field. Translated first, such an operand stayed unresolved and so did every column built over it: a join could not
+     * rename it as its build side, and the value of a shared aggregate or of the first branch of a union was a reference by a
+     * name that is no field.
+     */
+    public void testOperandOverUnmappedMetric() {
+        for (String query : List.of(
+            // the build side of a join
+            "sum by (cluster) (network.eth0.tx) * on (cluster) sum by (cluster) (nosuchmetric)",
+            "sum by (cluster) (network.eth0.tx) * on (cluster) group_left sum by (cluster) (nosuchmetric)",
+            "sum by (cluster) (nosuchmetric) * on (cluster) group_right sum by (cluster) (network.eth0.tx)",
+            "sum by (cluster) (network.eth0.tx) > on (cluster) sum by (cluster) (nosuchmetric)",
+            "sum by (cluster) (network.eth0.tx) * on (cluster) sum by (cluster) (rate(nosuchmetric[5m]))",
+            // an operand of a shared aggregate, on either side
+            "sum(network.eth0.tx) / sum(nosuchmetric)",
+            "sum(nosuchmetric) / sum(network.eth0.tx)",
+            "sum by (cluster) (network.eth0.tx) / sum by (cluster) (nosuchmetric)",
+            "sum(rate(nosuchmetric[5m])) / sum(rate(network.total_bytes_in[5m]))",
+            "sum(nosuchmetric) + sum(nosuchmetric2)",
+            "sum(network.eth0.tx) + scalar(nosuchmetric)",
+            // the first branch of a union, which resolves like the others
+            "sum(nosuchmetric) or vector(0)",
+            "nosuchmetric or network.eth0.tx",
+            "sum(nosuchmetric) or sum(nosuchmetric2)"
+        )) {
+            for (String time : List.of("step=5m", "time=\"2024-05-10T00:20:00.000Z\"")) {
+                String promql = "PROMQL index=k8s " + time + " result=(" + query + ")";
+                var analyzed = planPromql(promql, false);
+                assertThat(promql, analyzed.resolved(), equalTo(true));
+                for (EsRelation relation : analyzed.collect(EsRelation.class)) {
+                    Attribute metric = relation.output().stream().filter(a -> a.name().equals("nosuchmetric")).findFirst().orElseThrow();
+                    assertThat(promql, metric.dataType(), equalTo(DataType.NULL));
+                }
+                planPromql(promql);
+            }
+        }
+    }
+
+    /**
+     * {@code _timeseries} is the label container of the source, which the translation adds to it. A label written under that
+     * name is one no series has, so a {@code without} naming it changes nothing, as in Prometheus. It is not nullified into a
+     * field of the source, where it would collide with the container.
+     */
+    public void testWithoutLabelNamedLikeTheLabelContainer() {
+        var queries = new ArrayList<>(List.of("sum without (_timeseries) (network.eth0.tx)"));
+        if (containerFunctions()) {
+            queries.add("topk without (_timeseries) (1, network.eth0.tx)");
+        }
+        for (String query : queries) {
+            for (String time : List.of("step=5m", "time=\"2024-05-10T00:20:00.000Z\"")) {
+                String promql = "PROMQL index=k8s " + time + " result=(" + query + ")";
+                for (EsRelation relation : planPromql(promql).collect(EsRelation.class)) {
+                    List<String> containers = relation.output()
+                        .stream()
+                        .map(Attribute::name)
+                        .filter(MetadataAttribute::isTimeSeriesAttributeName)
+                        .toList();
+                    assertThat(promql, containers.size(), lessThanOrEqualTo(1));
+                }
+            }
+        }
     }
 
     public void testGroupLabelMissingFromBuildDoesNotLeakFromProbe() {

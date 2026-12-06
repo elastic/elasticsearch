@@ -403,6 +403,39 @@ public class PromqlVerifierTests extends ESTestCase {
         assertTrue(tsdb.query("PROMQL index=test step=5m sum(does_not_exist)").resolved());
     }
 
+    // A missing metric is an empty vector whatever reads it: the other operand of an operator, of a match, of a union.
+    public void testNullifyMissingOperandInsidePromqlResolves() {
+        for (String query : List.of(
+            "sum(network.connections) / sum(does_not_exist)",
+            "sum(does_not_exist) / sum(network.connections)",
+            "sum by (host) (network.connections) * on (host) sum by (host) (does_not_exist)",
+            "sum by (host) (network.connections) * on (host) group_left sum by (host) (does_not_exist)",
+            "sum by (host) (network.connections) > on (host) sum by (host) (does_not_exist)",
+            "sum(rate(does_not_exist[5m])) / sum(rate(network.bytes_in[5m]))",
+            "sum(does_not_exist) or vector(0)",
+            "does_not_exist or network.connections"
+        )) {
+            assertTrue(query, tsdb.query("PROMQL index=test step=5m " + query).resolved());
+        }
+    }
+
+    // The command is verified with its missing names nullified, so a missing metric meets the limits of a mapped one.
+    public void testMissingOperandInsidePromqlIsVerifiedAsMapped() {
+        String limit = "binary operations between scalar() of a vector and a vector with labels are not supported at this time";
+        tsdb.error("PROMQL index=test step=5m sum by (host) (network.connections) + scalar(network.bytes_in)", containsString(limit));
+        tsdb.error("PROMQL index=test step=5m sum by (host) (network.connections) + scalar(does_not_exist)", containsString(limit));
+        tsdb.error(
+            "PROMQL index=test step=5m sum(network.connections) or scalar(does_not_exist)",
+            containsString("set operator \"or\" not allowed in binary scalar expression")
+        );
+    }
+
+    // In default mode a missing metric inside the command stays unresolved, and the query fails as it did.
+    public void testMissingFieldInsidePromqlFailsInDefaultMode() {
+        tsdb.unmappedResolution(UnmappedResolution.DEFAULT)
+            .error("PROMQL index=test step=5m sum(does_not_exist)", containsString("Unknown column [does_not_exist]"));
+    }
+
     public void testCounterMetricWithUnsupportedFunction() {
         // network.bytes_in is a counter metric; avg_over_time auto-wraps counters with to_gauge()
         var plan = tsdb.query("PROMQL index=test step=5m avg_over_time(network.bytes_in[5m])");

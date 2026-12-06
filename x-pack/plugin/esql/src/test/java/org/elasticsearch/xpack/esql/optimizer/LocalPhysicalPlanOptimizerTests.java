@@ -78,6 +78,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.index.EsIndexGenerator;
@@ -86,11 +88,16 @@ import org.elasticsearch.xpack.esql.io.stream.ExpressionQueryBuilder;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ExtractAggregateCommonFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.InsertPartialWindowAggregates;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.ExtractDimensionFieldsAfterAggregation;
+import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushStatsToSource;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.DissectExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
@@ -118,6 +125,7 @@ import org.elasticsearch.xpack.esql.plan.physical.TopNByExec;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.plan.physical.UnpackDimsExec;
 import org.elasticsearch.xpack.esql.plan.physical.UriPartsExec;
+import org.elasticsearch.xpack.esql.planner.AbstractPhysicalOperationProviders;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -4362,5 +4370,91 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 .relation("contains")
         );
         assertThat(esQueryExec.query().toString(), equalTo(expected.toString()));
+    }
+
+    /**
+     * {@code COUNT(chunks)} must not become an exists query on {@code body}. The planned query cannot show it, as the
+     * {@code IS NOT NULL} filter kept under the count leaves the rule no query to push into, so the rule is also applied directly
+     * to an aggregation over the query.
+     */
+    public void testCountOfChunksIsNotPushedToSource() {
+        var relation = SemanticChunksRelation.create();
+
+        var countOfMessage = plannerOptimizer.plan(count(relation, relation.message()), IS_SV_STATS);
+        var stat = as(as(countOfMessage.collectLeaves().getFirst(), EsStatsQueryExec.class).stat(), EsStatsQueryExec.BasicStat.class);
+        assertThat(stat.query(), is(existsQuery("message")));
+
+        var countOfChunks = plannerOptimizer.plan(count(relation, relation.chunks()), IS_SV_STATS);
+        assertThat(countOfChunks.anyMatch(EsStatsQueryExec.class::isInstance), is(false));
+
+        assertThat(pushStatsToSource(relation.message()), instanceOf(EsStatsQueryExec.class));
+        var chunksAggregate = as(pushStatsToSource(relation.chunks()), AggregateExec.class);
+        assertThat(as(chunksAggregate.child(), EsQueryExec.class).query(), is(nullValue()));
+    }
+
+    /**
+     * Nothing is indexed under the chunk column, so a predicate or sort over it stays in the compute engine even though
+     * {@code body} is indexed.
+     */
+    public void testPredicatesAndSortsOverChunksAreNotPushedToLucene() {
+        var relation = SemanticChunksRelation.create();
+        List<Expression> predicates = List.of(
+            new IsNull(Source.EMPTY, relation.chunks()),
+            new Equals(Source.EMPTY, relation.chunks(), Literal.keyword(Source.EMPTY, "x"), null)
+        );
+        for (Expression predicate : predicates) {
+            var plan = plannerOptimizer.plan(limit(new Filter(Source.EMPTY, relation.relation(), predicate)), IS_SV_STATS);
+            assertThat(predicate.toString(), plan.anyMatch(FilterExec.class::isInstance), is(true));
+            assertThat(predicate.toString(), pushedQuery(plan), is(nullValue()));
+        }
+        // the same predicate over body is pushed, so the column is what stops it
+        var onBody = plannerOptimizer.plan(
+            limit(new Filter(Source.EMPTY, relation.relation(), new IsNull(Source.EMPTY, relation.body()))),
+            IS_SV_STATS
+        );
+        assertThat(pushedQuery(onBody), is(notNullValue()));
+
+        Order order = new Order(Source.EMPTY, relation.chunks(), Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+        var sorted = plannerOptimizer.plan(limit(new OrderBy(Source.EMPTY, relation.relation(), List.of(order))), IS_SV_STATS);
+        assertThat(sorted.anyMatch(TopNExec.class::isInstance), is(true));
+        var esQueryExec = as(sorted.collectLeaves().getFirst(), EsQueryExec.class);
+        assertThat(esQueryExec.sorts(), is(nullValue()));
+    }
+
+    private PhysicalPlan pushStatsToSource(FieldAttribute field) {
+        EsQueryExec queryExec = new EsQueryExec(
+            Source.EMPTY,
+            "test",
+            IndexMode.STANDARD,
+            List.of(),
+            null,
+            null,
+            null,
+            List.of(new EsQueryExec.QueryBuilderAndTags(null, List.of()))
+        );
+        Alias count = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, field));
+        List<Attribute> intermediate = AbstractPhysicalOperationProviders.intermediateAttributes(List.of(count), List.of());
+        var aggregate = new AggregateExec(Source.EMPTY, queryExec, List.of(), List.of(count), AggregatorMode.INITIAL, intermediate, null);
+        var context = new LocalPhysicalOptimizerContext(
+            PlannerSettings.DEFAULTS,
+            EsqlFlags.DEFAULTS,
+            config,
+            FoldContext.small(),
+            IS_SV_STATS
+        );
+        return new PushStatsToSource().apply(aggregate, context);
+    }
+
+    private static LogicalPlan count(SemanticChunksRelation relation, FieldAttribute field) {
+        return new Aggregate(
+            Source.EMPTY,
+            relation.relation(),
+            List.of(),
+            List.of(new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, field)))
+        );
+    }
+
+    private static LogicalPlan limit(LogicalPlan child) {
+        return new Limit(Source.EMPTY, new Literal(Source.EMPTY, 10, DataType.INTEGER), child);
     }
 }

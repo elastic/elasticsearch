@@ -707,19 +707,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      */
     private void verifyMetadataManipulationPlacement(LogicalPlan node, LogicalPlan consumer, Failures failures) {
         if (node instanceof MetadataManipulationFunction relabel) {
-            String destination = PromqlLabels.labelName(relabel.destination());
-            if (MetadataAttribute.isTimeSeriesAttributeName(destination)) {
-                failures.add(
-                    fail(
-                        relabel,
-                        "label [{}] in call to function [{}] collides with a reserved column [{}] [{}]",
-                        destination,
-                        relabel.definition().name(),
-                        destination,
-                        relabel.sourceText()
-                    )
-                );
-            }
+            checkReservedLabel(relabel, PromqlLabels.labelName(relabel.destination()), failures);
             checkRelabelConsumer(relabel, consumer, failures);
             // A relabel passes identity through unchanged, so a nested relabel is consumed by the same enclosing consumer.
             verifyMetadataManipulationPlacement(relabel.child(), consumer, failures);

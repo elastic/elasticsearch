@@ -122,7 +122,8 @@ public final class NodeSearchLoadCalculator {
             }
             if (initializingShard.relocatingNodeId() != null) {
                 final NodeState source = nodes.get(initializingShard.relocatingNodeId());
-                if (source != null && source.remove(initializingShard.shardId())) {
+                assert source != null : "The source node should not be null";
+                if (source.remove(initializingShard.shardId())) {
                     recompute(initializingShard.relocatingNodeId());
                 }
             }

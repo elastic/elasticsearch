@@ -1594,14 +1594,14 @@ public class RestEsqlIT extends RestEsqlTestCase {
             Request bulk = new Request("POST", "/_bulk");
             bulk.addParameter("refresh", "true");
             bulk.addParameter("filter_path", "errors");
-            bulk.setJsonEntity("""
+            bulk.setJsonEntity(String.format(Locale.ROOT, """
                 {"create":{"_index":"%1$s","_id":"1"}}
                 {"a": 1, "b": 2}
                 {"create":{"_index":"%1$s","_id":"2"}}
                 {"b": 2, "a": 1}
                 {"create":{"_index":"%1$s","_id":"3"}}
                 {"a": 1, "b": 2}
-                """.formatted(index));
+                """, index));
             Response bulkResponse = client().performRequest(bulk);
             assertEquals("{\"errors\":false}", EntityUtils.toString(bulkResponse.getEntity(), StandardCharsets.UTF_8));
 

@@ -12,10 +12,12 @@ import org.elasticsearch.geo.GeometryTestUtils;
 import org.elasticsearch.geo.ShapeTestUtils;
 import org.elasticsearch.geometry.Geometry;
 import org.elasticsearch.geometry.Point;
+import org.elasticsearch.geometry.Rectangle;
 import org.elasticsearch.geometry.utils.GeometryValidator;
 import org.elasticsearch.geometry.utils.WellKnownBinary;
 import org.elasticsearch.geometry.utils.WellKnownText;
 import org.elasticsearch.test.ESTestCase;
+import org.locationtech.jts.io.WKTReader;
 import org.locationtech.jts.operation.union.UnaryUnionOp;
 
 import java.nio.ByteOrder;
@@ -99,5 +101,24 @@ public class SpatialCoordinateTypesTests extends ESTestCase {
         assertNotNull("jtsGeometryToWkb should not return null for union result", resultWkb);
         String resultWkt = SpatialCoordinateTypes.UNSPECIFIED.wkbToWkt(resultWkb);
         logger.info("Round-trip WKT: {}", resultWkt);
+    }
+
+    public void testWkbToJtsGeometryOfRectangle() throws Exception {
+        assertWkbToJts("POLYGON ((1 2, 3 2, 3 4, 1 4, 1 2))", new Rectangle(1, 3, 4, 2));
+    }
+
+    /** A geo rectangle with {@code minX > maxX} crosses the dateline, so it is split there into two polygons. */
+    public void testWkbToJtsGeometryOfRectangleCrossingDateline() throws Exception {
+        assertWkbToJts(
+            "MULTIPOLYGON (((170 -10, 180 -10, 180 10, 170 10, 170 -10)), ((-180 -10, -170 -10, -170 10, -180 10, -180 -10)))",
+            new Rectangle(170, -170, 10, -10)
+        );
+    }
+
+    private static void assertWkbToJts(String expectedWkt, Geometry geometry) throws Exception {
+        BytesRef wkb = new BytesRef(WellKnownBinary.toWKB(geometry, ByteOrder.LITTLE_ENDIAN));
+        org.locationtech.jts.geom.Geometry jts = SpatialCoordinateTypes.UNSPECIFIED.wkbToJtsGeometry(wkb);
+        org.locationtech.jts.geom.Geometry expected = new WKTReader().read(expectedWkt);
+        assertTrue("expected " + expected + " but was " + jts, jts.equalsExact(expected));
     }
 }

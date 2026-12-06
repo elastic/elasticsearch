@@ -171,19 +171,32 @@ public enum SpatialCoordinateTypes {
         if (wkt.startsWith("BBOX")) {
             Geometry geometry = WellKnownBinary.fromWKB(GeometryValidator.NOOP, true, wkb.bytes, wkb.offset, wkb.length);
             if (geometry instanceof Rectangle rect) {
-                var bottomLeft = new Coordinate(rect.getMinX(), rect.getMinY());
-                var bottomRight = new Coordinate(rect.getMaxX(), rect.getMinY());
-                var topRight = new Coordinate(rect.getMaxX(), rect.getMaxY());
-                var topLeft = new Coordinate(rect.getMinX(), rect.getMaxY());
-
-                var coordinates = new Coordinate[] { bottomLeft, bottomRight, topRight, topLeft, bottomLeft };
                 var geomFactory = new GeometryFactory();
-                var linearRing = new LinearRing(new CoordinateArraySequence(coordinates), geomFactory);
-                return new Polygon(linearRing, null, geomFactory);
+                if (rect.getMinX() > rect.getMaxX()) {
+                    // Only geo rectangles can have minX > maxX, which means they cross the dateline, so split them there as
+                    // the geo indexer does, instead of covering the rest of the world between maxX and minX
+                    return geomFactory.createMultiPolygon(
+                        new Polygon[] {
+                            box(geomFactory, rect.getMinX(), 180, rect.getMinY(), rect.getMaxY()),
+                            box(geomFactory, -180, rect.getMaxX(), rect.getMinY(), rect.getMaxY()) }
+                    );
+                }
+                return box(geomFactory, rect.getMinX(), rect.getMaxX(), rect.getMinY(), rect.getMaxY());
             }
         }
         WKTReader reader = new WKTReader();
         return reader.read(wkt);
+    }
+
+    private static Polygon box(GeometryFactory geomFactory, double minX, double maxX, double minY, double maxY) {
+        var bottomLeft = new Coordinate(minX, minY);
+        var bottomRight = new Coordinate(maxX, minY);
+        var topRight = new Coordinate(maxX, maxY);
+        var topLeft = new Coordinate(minX, maxY);
+
+        var coordinates = new Coordinate[] { bottomLeft, bottomRight, topRight, topLeft, bottomLeft };
+        var linearRing = new LinearRing(new CoordinateArraySequence(coordinates), geomFactory);
+        return new Polygon(linearRing, null, geomFactory);
     }
 
     public BytesRef jtsGeometryToWkb(org.locationtech.jts.geom.Geometry jtsGeometry) {

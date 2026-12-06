@@ -432,6 +432,66 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         test().statement(setUnmappedLoad("FROM test | FORK (STATS c = COUNT(*)) (STATS d = AVG(salary))"));
     }
 
+    // #165752: the field that a grouping alias reads is an input field, even when the alias has the same name. The Aggregate also exports
+    // the alias, which is not a field to load.
+    public void testLoadModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoad("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    public void testLoadAllModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedLoadAll("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    public void testNullifyModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
+        assertGroupingAliasReadsUnmappedFieldOfTheSameName(
+            setUnmappedNullify("FROM test | STATS c = COUNT(*) BY does_not_exist = TO_UPPER(does_not_exist)")
+        );
+    }
+
+    // #165752: a bare grouping that is named like an aliased grouping reads an input field, whichever of the two comes last. ES|QL keeps
+    // the last one of the groupings with a name, and with a mapped field both orders are valid.
+    public void testLoadModeBareGroupingNamedLikeAnAliasedGrouping() {
+        for (String groupings : List.of(
+            "does_not_exist = TO_UPPER(first_name), does_not_exist",
+            "does_not_exist, does_not_exist = TO_UPPER(first_name)"
+        )) {
+            assertLoadsUnmappedField(setUnmappedLoad("FROM test | STATS c = COUNT(*) BY " + groupings), "does_not_exist");
+            assertLoadsUnmappedField(setUnmappedLoadAll("FROM test | STATS c = COUNT(*) BY " + groupings), "does_not_exist");
+            // Nullify has nothing to load: the query must analyze, and not fail with an unknown column.
+            test().statement(setUnmappedNullify("FROM test | STATS c = COUNT(*) BY " + groupings)).collect(Aggregate.class);
+        }
+    }
+
+    // #165752: only what an Aggregate exports for its own aliases is not a field to load. A reference of another node that has the name
+    // of such an alias is, as in a subquery whose STATS names an alias like an unmapped field that the outer query reads.
+    public void testLoadModeReferenceOutsideAnAggregateNamedLikeItsGroupingAlias() {
+        assertLoadsUnmappedField(
+            setUnmappedLoad(
+                "FROM test | WHERE does_not_exist IN (FROM test | STATS BY does_not_exist = TO_UPPER(first_name)) | KEEP does_not_exist"
+            ),
+            "does_not_exist"
+        );
+    }
+
+    private void assertLoadsUnmappedField(String query, String field) {
+        var relations = test().statement(query).collect(EsRelation.class);
+        assertThat(
+            "[" + field + "] is loaded from _source by the query: " + query,
+            relations.stream().anyMatch(r -> Expressions.names(r.output()).contains(field)),
+            is(true)
+        );
+    }
+
+    private void assertGroupingAliasReadsUnmappedFieldOfTheSameName(String query) {
+        var aggregates = test().statement(query).collect(Aggregate.class);
+        assertThat(aggregates, hasSize(1));
+        assertThat(Expressions.names(aggregates.get(0).output()), equalTo(List.of("c", "does_not_exist")));
+    }
+
     public void testLoadModeAllowsForkWithMultipleBranches() {
         test().statement(setUnmappedLoad("FROM test | FORK (WHERE emp_no > 1) (WHERE emp_no < 100) (WHERE salary > 50000)"));
     }

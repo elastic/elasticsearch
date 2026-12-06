@@ -18,6 +18,7 @@ import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
+import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.CountDownActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -32,6 +33,7 @@ import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.coordination.ApplyCommitRequest;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
@@ -53,7 +55,9 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.MergePolicyConfig;
 import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.shard.IllegalIndexShardStateException;
+import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
@@ -69,6 +73,7 @@ import org.elasticsearch.snapshots.mockstore.MockRepository;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.InternalSettingsPlugin;
+import org.elasticsearch.test.MockIndexEventListener;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.test.junit.annotations.TestLogging;
@@ -172,6 +177,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
         plugins.remove(TestUtils.StatelessPluginWithTrialLicense.class);
         plugins.add(StatelessTestPlugin.class);
         plugins.add(MockRepository.Plugin.class);
+        plugins.add(MockIndexEventListener.TestPlugin.class);
         plugins.add(InternalSettingsPlugin.class);
         return List.copyOf(plugins);
     }
@@ -335,6 +341,83 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
 
         ensureGreen(indexName);
         assertEquals(Set.of(targetNode), internalCluster().nodesInclude(indexName));
+    }
+
+    public void testStalePrewarmRequestIsRejected() throws Exception {
+        startMasterOnlyNode();
+        final var nodeSettings = Settings.builder().put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false).build();
+        final var sourceNode = startIndexNode(nodeSettings);
+        final var targetNode = startIndexNode(nodeSettings);
+
+        final var indexName = randomIdentifier();
+        createIndex(indexName, indexSettings(1, 0).put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_PREFIX + "._name", sourceNode).build());
+        ensureGreen(indexName);
+        indexDocs(indexName, randomIntBetween(10, 30));
+        flush(indexName);
+
+        final var prewarmReceived = new CountDownLatch(1);
+        final var releasePrewarm = new CountDownLatch(1);
+        final var stalePrewarmFailure = new PlainActionFuture<Exception>();
+        final var targetTransportService = MockTransportService.getInstance(targetNode);
+        targetTransportService.addRequestHandlingBehavior(PREWARM_RELOCATION_ACTION_NAME, (handler, request, channel, task) -> {
+            prewarmReceived.countDown();
+            safeAwait(releasePrewarm);
+            final var observingChannel = new TestTransportChannel(ActionListener.wrap(r -> {
+                stalePrewarmFailure.onFailure(new IllegalStateException("expected stale prewarm to fail, got response: " + r));
+                channel.sendResponse(r);
+            }, e -> {
+                stalePrewarmFailure.onResponse(e);
+                channel.sendResponse(e);
+            }));
+            try {
+                handler.messageReceived(request, observingChannel, task);
+            } catch (Exception e) {
+                observingChannel.sendResponse(e);
+            }
+        });
+
+        final var existingStoreRecovering = new CountDownLatch(1);
+        final var releaseExistingStoreRecovery = new SubscribableListener<Void>();
+        final var targetEventListener = internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, targetNode);
+
+        try {
+            updateIndexSettings(Settings.builder().put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_PREFIX + "._name", targetNode), indexName);
+            safeAwait(prewarmReceived);
+            targetTransportService.clearInboundRules();
+
+            // Close and reopen the index while the peer relocation prewarm request is still in-flight so that
+            // targetNode replaces the peer-recovering shard copy with a recovering EXISTING_STORE primary copy.
+            assertAcked(admin().indices().prepareClose(indexName));
+
+            targetEventListener.setNewDelegate(new IndexEventListener() {
+                @Override
+                public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                    if (indexShard.shardId().getIndexName().equals(indexName)
+                        && indexShard.recoveryState().getRecoverySource().getType() == RecoverySource.Type.EXISTING_STORE) {
+                        existingStoreRecovering.countDown();
+                        releaseExistingStoreRecovery.addListener(listener);
+                    } else {
+                        listener.onResponse(null);
+                    }
+                }
+            });
+
+            assertAcked(admin().indices().prepareOpen(indexName).setWaitForActiveShards(ActiveShardCount.NONE));
+            safeAwait(existingStoreRecovering);
+
+            final var replacementShard = findIndexShard(resolveIndex(indexName), 0, targetNode);
+            assertThat(replacementShard.state(), equalTo(IndexShardState.RECOVERING));
+            assertThat(replacementShard.recoveryState().getRecoverySource().getType(), equalTo(RecoverySource.Type.EXISTING_STORE));
+
+            releasePrewarm.countDown();
+            final Exception failure = safeGet(stalePrewarmFailure);
+            assertThat(failure, instanceOf(IndexShardClosedException.class));
+        } finally {
+            targetTransportService.clearAllRules();
+            releaseExistingStoreRecovery.onResponse(null);
+            releasePrewarm.countDown();
+        }
+        ensureGreen(indexName);
     }
 
     public void testFailedRelocatingIndexShardHasNoCurrentRecoveries() {

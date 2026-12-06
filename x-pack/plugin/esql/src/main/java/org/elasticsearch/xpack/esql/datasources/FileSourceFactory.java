@@ -13,8 +13,11 @@ import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.util.Check;
@@ -30,6 +33,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ConfigKeyValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalPlanningIo;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
@@ -41,6 +45,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -715,6 +720,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 // Once per read, so the two stats arguments below cannot straddle a toggle.
                 boolean harvestStatistics = externalSourceCacheEnabled.getAsBoolean();
 
+                wirePagedRefill(context);
+
                 AsyncExternalSourceOperatorFactory built = AsyncExternalSourceOperatorFactory.builder(
                     storage,
                     format,
@@ -766,6 +773,41 @@ final class FileSourceFactory implements ExternalSourceFactory {
                 }
             }
         };
+    }
+
+    /**
+     * Wires single-flight paged refill onto a coordinator slice queue that still has a listing
+     * continuation. Live cancel and listing-memory are rebound on each page; failures go through
+     * {@link SplitDiscoveryPhase#wrapDiscoveryFailure(ListingContinuation, Exception)}.
+     * Page warnings ride {@link SplitDiscoveryResult#warnings()} to the producer thread.
+     */
+    private void wirePagedRefill(SourceOperatorContext context) {
+        ExternalSliceQueue queue = context.sliceQueue();
+        if (queue == null || queue.hasContinuation() == false) {
+            return;
+        }
+        SplitProvider provider = splitProvider();
+        Executor fileIo = context.fileReadExecutor() != null ? context.fileReadExecutor() : context.executor();
+        final Executor io = fileIo != null ? fileIo : Runnable::run;
+        ThreadContext threadContext = storageRegistry.threadContext();
+        Supplier<ThreadContext.StoredContext> restorable = threadContext == null ? null : threadContext.newRestorableContext(true);
+        queue.setRefill((cont, cancelled, listener) -> {
+            Executor restoring = ExternalIoExecutors.restoring(io, restorable, cancelled);
+            restoring.execute(new AbstractRunnable() {
+                @Override
+                protected void doRun() {
+                    try (Releasable ignored = ExternalPlanningIo.activate(cont.planningIo())) {
+                        SplitDiscoveryResult result = provider.discoverSplits(cont.refillContext(cancelled, cont.seed().listingMemory()));
+                        listener.onResponse(result);
+                    }
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    listener.onFailure(SplitDiscoveryPhase.wrapDiscoveryFailure(cont, e));
+                }
+            });
+        });
     }
 
     /**

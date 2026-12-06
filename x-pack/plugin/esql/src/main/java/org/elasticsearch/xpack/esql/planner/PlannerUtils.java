@@ -67,6 +67,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PipelineBreaker;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.physical.AggregateExec;
 import org.elasticsearch.xpack.esql.plan.physical.EsSourceExec;
@@ -844,7 +845,8 @@ public class PlannerUtils {
     /**
      * Checks that the input rows of the plan have been reduced by LIMIT.
      * In the case where non-unary plans are used, such as {@link org.elasticsearch.xpack.esql.plan.logical.MergePlan},
-     * we check that the rows from each branch are reduced by LIMIT.
+     * we check that the rows from each branch are reduced by LIMIT. The subquery of an {@link IndependentSubqueryJoin} is not
+     * such a branch: the rows come from its left side, and a LIMIT in the subquery only limits the subquery.
      */
     public static boolean hasLimitedInput(LogicalPlan plan) {
         while (true) {
@@ -854,6 +856,7 @@ public class PlannerUtils {
                 }
                 case UnaryPlan unaryPlan -> plan = unaryPlan.child();
                 case LookupJoin lookupJoin -> plan = lookupJoin.left();
+                case IndependentSubqueryJoin subqueryJoin -> plan = subqueryJoin.left();
                 case Row ignored -> {
                     return true;
                 }

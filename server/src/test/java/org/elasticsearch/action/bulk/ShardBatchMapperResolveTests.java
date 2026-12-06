@@ -37,6 +37,7 @@ import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper.BatchMapperResolution;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
+import org.elasticsearch.index.mapper.StrictDynamicMappingException;
 import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
@@ -55,6 +56,15 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
 public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolveTestCase {
+
+    /** A strict columnar index created before {@code dynamic: false} was ignored there, for the batch path's handling of such indices. */
+    private MapperService columnarMapperServiceAcceptingDynamicFalse(Settings extra, XContentBuilder mapping) throws IOException {
+        return createMapperService(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE),
+            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).put(extra).build(),
+            mapping
+        );
+    }
 
     /** A mapping whose root sets {@code dynamic: flattened}, so unmapped leaves are absorbed by the {@code _unmapped} sink. */
     private static XContentBuilder dynamicFlattened(CheckedConsumer<XContentBuilder, IOException> properties) throws IOException {
@@ -165,7 +175,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
     @TestLogging(reason = "asserts the fallback reason", value = "org.elasticsearch.index.mapper.ShardBatchMapper:DEBUG")
     public void testUnmappedLeafUnderDynamicFalseFallsBack() throws IOException {
         final String value = Long.toString(randomLong());
-        final MapperService rootFalse = columnarMapperService(topMapping(b -> {
+        final MapperService rootFalse = columnarMapperServiceAcceptingDynamicFalse(Settings.EMPTY, topMapping(b -> {
             b.field("dynamic", "false");
             b.startObject("properties");
             b.startObject("obj").startObject("properties");
@@ -202,7 +212,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
         );
 
         // dynamic: false on the object only, with the root left at its default.
-        final MapperService objectFalse = columnarMapperService(mapping(b -> {
+        final MapperService objectFalse = columnarMapperServiceAcceptingDynamicFalse(Settings.EMPTY, mapping(b -> {
             b.startObject("obj").field("dynamic", "false");
             b.startObject("properties").startObject("field").field("type", "long").endObject().endObject();
             b.endObject();
@@ -232,7 +242,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
     @TestLogging(reason = "asserts the fallback reason", value = "org.elasticsearch.index.mapper.ShardBatchMapper:DEBUG")
     public void testUnmappedLeafUnderEnabledFalseFallsBack() throws IOException {
         final boolean rootFalse = randomBoolean();
-        final MapperService ms = columnarMapperService(topMapping(b -> {
+        final XContentBuilder mapping = topMapping(b -> {
             if (rootFalse) {
                 b.field("dynamic", "false");
             }
@@ -240,7 +250,10 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
             b.startObject("known").field("type", "keyword").endObject();
             b.startObject("off").field("type", "object").field("enabled", false).endObject();
             b.endObject();
-        }));
+        });
+        final MapperService ms = rootFalse
+            ? columnarMapperServiceAcceptingDynamicFalse(Settings.EMPTY, mapping)
+            : columnarMapperService(mapping);
         final String value = randomAlphanumericOfLength(5);
         for (String json : List.of(
             "{\"known\":\"" + value + "\",\"off\":{\"x\":\"" + value + "\",\"y\":{\"z\":\"" + value + "\"}}}",
@@ -578,7 +591,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
     }
 
     public void testNestedLeafUnderNestedDynamicFalseFallsBack() throws IOException {
-        MapperService ms = columnarMapperService(mapping(b -> {
+        MapperService ms = columnarMapperServiceAcceptingDynamicFalse(Settings.EMPTY, mapping(b -> {
             b.startObject("outer");
             b.field("dynamic", "false");
             b.startObject("properties");
@@ -1133,7 +1146,7 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
     /** The sink exists on every new strict columnar index, but a root {@code dynamic: false} falls back rather than absorbing the leaf. */
     public void testRootDynamicFalseDoesNotAbsorb() throws IOException {
         assumeUnmappedSinkAvailable();
-        MapperService ms = columnarMapperService(topMapping(b -> {
+        MapperService ms = columnarMapperServiceAcceptingDynamicFalse(Settings.EMPTY, topMapping(b -> {
             b.field("dynamic", "false");
             b.startObject("properties");
             b.startObject("host").field("type", "keyword").endObject();
@@ -1170,23 +1183,26 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
     @TestLogging(reason = "asserts the fallback reason", value = "org.elasticsearch.index.mapper.ShardBatchMapper:DEBUG")
     public void testUnmappedObjectMatchingDynamicTemplateFallsBack() throws IOException {
         for (boolean disabledObject : new boolean[] { true, false }) {
-            final MapperService ms = columnarMapperService(
-                Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.LOGSDB_COLUMNAR.getName()).build(),
-                topMapping(b -> {
-                    if (disabledObject == false) {
-                        b.field("dynamic", "false");
-                    }
-                    b.startArray("dynamic_templates").startObject().startObject("objects_under_off_as_flattened");
-                    b.field("path_match", "off.*").field("match_mapping_type", "object");
-                    b.startObject("mapping").field("type", "flattened").endObject();
-                    b.endObject().endObject().endArray();
-                    b.startObject("properties");
-                    if (disabledObject) {
-                        b.startObject("off").field("type", "object").field("enabled", false).endObject();
-                    }
-                    b.endObject();
-                })
-            );
+            final Settings logsdbColumnar = Settings.builder()
+                .put(IndexSettings.MODE.getKey(), IndexMode.LOGSDB_COLUMNAR.getName())
+                .build();
+            final XContentBuilder mapping = topMapping(b -> {
+                if (disabledObject == false) {
+                    b.field("dynamic", "false");
+                }
+                b.startArray("dynamic_templates").startObject().startObject("objects_under_off_as_flattened");
+                b.field("path_match", "off.*").field("match_mapping_type", "object");
+                b.startObject("mapping").field("type", "flattened").endObject();
+                b.endObject().endObject().endArray();
+                b.startObject("properties");
+                if (disabledObject) {
+                    b.startObject("off").field("type", "object").field("enabled", false).endObject();
+                }
+                b.endObject();
+            });
+            final MapperService ms = disabledObject
+                ? columnarMapperService(logsdbColumnar, mapping)
+                : columnarMapperServiceAcceptingDynamicFalse(logsdbColumnar, mapping);
             assertTrue(ms.getIndexSettings().getMode().isStrictColumnar());
             final String object = randomAlphaOfLength(5);
             final String json = "{\"@timestamp\":"
@@ -1353,6 +1369,37 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
                 "empty-object skip must not apply outside strict-columnar mode",
                 ShardBatchMapper.resolveMappers(batch, ms.mappingLookup(), standardSettings)
             );
+        }
+    }
+
+    /**
+     * Under {@code dynamic: strict} the sequential path rejects an unmapped empty object or null, so the empty-object skip must not
+     * apply: the batch falls back and the sequential path raises the error. Covers a root {@code dynamic: strict} and a strict object
+     * prefix, which strict columnar modes keep in {@code prefix_properties}.
+     */
+    public void testEmptyObjectColumnUnderDynamicStrictFallsBack() throws IOException {
+        MapperService rootStrict = columnarMapperService(topMapping(b -> {
+            b.field("dynamic", "strict");
+            b.startObject("properties");
+            b.startObject("host").field("type", "keyword").endObject();
+            b.endObject();
+        }));
+        MapperService objectStrict = columnarMapperService(mapping(b -> {
+            b.startObject("host").field("type", "keyword").endObject();
+            b.startObject("obj").field("dynamic", "strict");
+            b.startObject("properties").startObject("field").field("type", "long").endObject().endObject();
+            b.endObject();
+        }));
+        assertStrictEmptyValueFallsBack(rootStrict, "{\"host\":\"srv\",\"sibling\":{}}");
+        assertStrictEmptyValueFallsBack(rootStrict, "{\"host\":\"srv\",\"sibling\":null}");
+        assertStrictEmptyValueFallsBack(objectStrict, "{\"host\":\"srv\",\"obj\":{\"sibling\":{}}}");
+        assertStrictEmptyValueFallsBack(objectStrict, "{\"host\":\"srv\",\"obj\":{\"sibling\":null}}");
+    }
+
+    private void assertStrictEmptyValueFallsBack(MapperService ms, String json) throws IOException {
+        expectThrows(StrictDynamicMappingException.class, () -> ms.documentMapper().parse(source(json)));
+        try (EscfBatch batch = batchOfJson(json)) {
+            assertNull(json, ShardBatchMapper.resolveMappers(batch, ms.mappingLookup(), ms.getIndexSettings()));
         }
     }
 

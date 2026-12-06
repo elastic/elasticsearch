@@ -27,15 +27,44 @@ public class SystemIndexStreamReader {
         this.client = client;
     }
 
+    /**
+     * The metadata of a stream with the version of the document it was read from. The sequence number and primary term tell an exact
+     * version of the document, so that a later write can be made conditional on the document not having changed since this read.
+     */
+    public record VersionedStreamMetadata(StreamMetadata metadata, long seqNo, long primaryTerm) {}
+
+    /**
+     * Completes with the metadata of the stream, or fails with a {@link ResourceNotFoundException} if none is stored. Use
+     * {@link #findVersionedStreamMetadata} when a stream that is not stored is an expected answer.
+     */
     public void getStreamMetadata(String streamId, ActionListener<StreamMetadata> listener) {
-        client.prepareGet(INDEX, streamId).setRouting(streamId).execute(ActionListener.wrap(get -> {
-            if (get.isExists() == false) {
-                throw new ResourceNotFoundException(streamId);
+        findVersionedStreamMetadata(streamId, listener.delegateFailureAndWrap((l, found) -> {
+            if (found == null) {
+                l.onFailure(new ResourceNotFoundException(streamId));
+            } else {
+                l.onResponse(found.metadata());
             }
-            listener.onResponse(StreamMetadataDocument.fromSource(get.getSourceAsMap()));
+        }));
+    }
+
+    /**
+     * Completes with the metadata of the stream and the version of its document, or with {@code null} if none is stored, which includes
+     * that the stream index does not exist yet. A document that cannot be parsed fails the read.
+     */
+    public void findVersionedStreamMetadata(String streamId, ActionListener<VersionedStreamMetadata> listener) {
+        client.prepareGet(INDEX, streamId).setRouting(streamId).execute(ActionListener.wrap(get -> {
+            listener.onResponse(
+                get.isExists()
+                    ? new VersionedStreamMetadata(
+                        StreamMetadataDocument.fromSource(get.getSourceAsMap()),
+                        get.getSeqNo(),
+                        get.getPrimaryTerm()
+                    )
+                    : null
+            );
         }, e -> {
             if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
-                listener.onFailure(new ResourceNotFoundException(streamId));
+                listener.onResponse(null);
             } else {
                 listener.onFailure(e);
             }

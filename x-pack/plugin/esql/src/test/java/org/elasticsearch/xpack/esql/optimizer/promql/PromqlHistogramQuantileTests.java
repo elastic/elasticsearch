@@ -29,6 +29,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 
 import java.time.Instant;
@@ -135,6 +136,28 @@ public class PromqlHistogramQuantileTests extends AbstractPromqlPlanOptimizerTes
         );
 
         assertThat(collectQuantiles(translated), hasSize(1));
+    }
+
+    /**
+     * A relabel below the histogram rewrites the stored {@code instance}. The enclosing {@code by (job)} does not ask for it, but
+     * the buckets regroup by the rewritten column: the series still holds the old value, so regrouping by the series alone
+     * splits the buckets by the old {@code instance}.
+     */
+    public void testHistogramQuantileOverRelabelRegroupsByTheRewrittenLabel() {
+        LogicalPlan translated = planHistogramPromql(
+            "PROMQL index=prom_hist step=5m start=\"2024-05-10T00:10:00Z\" end=\"2024-05-10T00:10:00Z\" "
+                + "result=(sum by (job) (histogram_quantile(0.9, label_replace(request_duration_seconds_bucket, \"instance\", \"\", "
+                + "\"instance\", \".*\"))))",
+            false
+        );
+        Aggregate histogram = translated.collect(Aggregate.class)
+            .stream()
+            .filter(aggregate -> aggregate.aggregates().stream().anyMatch(agg -> agg.anyMatch(PromqlHistogramQuantile.class::isInstance)))
+            .findFirst()
+            .orElseThrow();
+        // The buckets regroup by packed keys: the closest PackDims below the histogram's aggregate lists the key columns.
+        PackDims keys = histogram.child().collect(PackDims.class).getFirst();
+        assertThat(keys.dims().stream().map(Attribute::name).toList(), hasItem("instance"));
     }
 
     public void testHistogramQuantileRateWithoutLePreservesTimeseriesOutput() {

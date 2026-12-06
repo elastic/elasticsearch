@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
 
 import java.util.List;
+import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.plan.logical.promql.PromqlLabels.PROMETHEUS_LABELS_PREFIX;
 import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.finite;
@@ -90,7 +91,13 @@ public abstract sealed class HistogramFunctionCall extends PromqlFunctionCall pe
         // Classic histogram functions collapse the `le` bucket dimension like a `without (le)` would, and read the
         // bucket bound off the `le` column itself, so the child must also expose it by name.
         List<String> le = List.of(HistogramFunctionCall.LE_LABEL);
-        TranslationSchema childRequired = union(union(subtract(context.required(), le), open(le)), finite(le));
+        // A label a relabel below wrote is a column this node outputs, while the stored series keeps the old value. Like `le`,
+        // it is read off its column and left out of the packed series, so the buckets regroup by the value the relabel wrote.
+        List<String> written = TranslationContext.mapFinite(
+            output().stream().filter(a -> MetadataAttribute.isTimeSeriesAttributeName(a.name()) == false).toList()
+        );
+        List<String> keys = Stream.concat(le.stream(), written.stream()).toList();
+        TranslationSchema childRequired = union(union(subtract(context.required(), keys), open(keys)), finite(keys));
         IntermediateResult result = context.withRequired(childRequired).translate(child());
         if (result.kind().constant) {
             return result;
@@ -122,7 +129,7 @@ public abstract sealed class HistogramFunctionCall extends PromqlFunctionCall pe
         }
 
         // Bucket counts are consumed as doubles; counter buckets are frequently integer/long typed, so cast explicitly.
-        TranslationSchema schema = context.regroupWithout(result.schema(), le);
+        TranslationSchema schema = union(context.regroupWithout(result.schema(), keys), finite(written));
         Expression count = new ToDouble(source(), result.value());
         return context.regroup(result, schema, true, buildAggregateFunction(count, leColumn));
     }

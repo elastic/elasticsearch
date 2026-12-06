@@ -234,9 +234,9 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
     private void createIndexReadFromTranslog() {
         assertAcked(
             prepareCreate(INDEX).setSettings(
-                indexSettings(1, 0).put("index.refresh_interval", -1)
-                    .put("index.translog.flush_threshold_size", "1pb")
-                    .put("index.translog.flush_threshold_age", "1h")
+                indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1)
+                    .put(IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_SIZE_SETTING.getKey(), "1pb")
+                    .put(IndexSettings.INDEX_TRANSLOG_FLUSH_THRESHOLD_AGE_SETTING.getKey(), "1h")
             ).setMapping("payload", "type=keyword,index=false,doc_values=false")
         );
         ensureGreen(INDEX);

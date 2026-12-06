@@ -133,7 +133,7 @@ esac
     writeFileSync(join(dir, "test.log"), opts.testLog ?? promcheckLog(tested));
     if (opts.controlRc !== undefined) writeFileSync(join(dir, "control.rc"), String(opts.controlRc));
     if (opts.testRc !== undefined) writeFileSync(join(dir, "test.rc"), String(opts.testRc));
-    const result = spawnSync("bash", [SCRIPT, "oneshot", ...(opts.args ?? [])], {
+    const result = spawnSync("bash", [SCRIPT, "--on-demand", ...(opts.args ?? [])], {
       cwd: repo,
       env: {
         ...process.env,
@@ -658,14 +658,17 @@ exec "${JQ}" "$@"
     expect(r.output).toContain('"both_rejected":2');
   });
 
+  test("runs with the checkout's Gradle wrapper when the CI Gradle command is absent", () => {
+    const r = run(STABLE, STABLE, { env: { GRADLEW: "" } });
+    expect(r.status, r.output).toBe(0);
+    expect(r.args).toContain(" -- --configuration-cache ");
+  });
+
   test("a misconfigured pipeline fails the job", () => {
     const r = run(STABLE, STABLE, { env: { PROMCHECK_TEST_INSTANCE_TIMEOUT: "soon" } });
     expect(r.status).toBe(1);
     expect(r.output).toContain("PROMCHECK_TEST_INSTANCE_TIMEOUT must be a positive integer: soon");
     expect(r.agent).toBe("");
-    const noGradlew = run(STABLE, STABLE, { env: { GRADLEW: "" } });
-    expect(noGradlew.status).toBe(1);
-    expect(noGradlew.output).toContain("GRADLEW must be set");
     const badConcurrency = run(STABLE, STABLE, { env: { PROMCHECK_CONCURRENCY: "lots" } });
     expect(badConcurrency.status).toBe(1);
     expect(badConcurrency.output).toContain("PROMCHECK_CONCURRENCY must be a positive integer: lots");

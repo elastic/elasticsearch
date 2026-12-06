@@ -1011,9 +1011,13 @@ public abstract class FullTextFunction extends Function
                 // (not just as a direct child), the push-down optimizer could not move the filter to the data
                 // nodes. An index-backed search requires a Lucene shard context that the coordinator does not have;
                 // a runtime search scans the values already in the page, so it runs there just as well. This check
-                // sees the final answer from isRuntimeSearch(), running after push-down has settled it.
+                // sees the final answer from isRuntimeSearch(), running after push-down has settled it. A join in an IN
+                // subquery doesn't count, that runs on its own.
                 if (isRuntimeSearch() == false
-                    && f.anyMatch(p -> p instanceof Join join && join.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR)) {
+                    && IndependentSubqueryJoin.anyMatchInMainScope(
+                        f,
+                        p -> p instanceof Join join && join.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR
+                    )) {
                     failures.add(
                         fail(
                             this,

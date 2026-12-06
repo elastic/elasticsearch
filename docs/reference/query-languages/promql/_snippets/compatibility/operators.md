@@ -141,7 +141,7 @@ For example: `sum by (instance) (a) / on(instance) sum by (instance) (b)`.
 | 42 | Parameter that isn't a number literal | `topk(scalar(a), b)`, `quantile(scalar(a), b)` | Use a number | [#164225]({{es-issue}}164225) |
 | 43 | Nested `without(...)` | `sum without (pod) (max without (container) (x))` | Use `by(...)` | [#157671]({{es-issue}}157671) |
 | 44 | `without(...)` as an operand | `sum without (method) (x) * 2` | Use `by(...)` | [#145308]({{es-issue}}145308) |
-| 45 | Grouping by a label named `step`, or a `count_values` label named `step`, `_timeseries`, or with the same name as the value column (set by `name=(...)`). Grouping `by(...)`, matching `on(...)` or `group_left(...)`/`group_right(...)`, or a selector matcher on a label named `_timeseries` {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `sum by (step) (x)`, `count_values("step", x)`, `value=(count_values("value", x))`, `sum by (_timeseries) (x)`, `x{_timeseries=""}` | `step`, `_timeseries`, and the value column are output columns of the `PROMQL` command | - |
+| 45 | Grouping by a label named `step`, or a `count_values` label named `step`, `_timeseries`, or with the same name as the value column (set by `name=(...)`) | `sum by (step) (x)`, `count_values("step", x)`, `value=(count_values("value", x))` | `step`, `_timeseries`, and the value column are output columns of the `PROMQL` command | - |
 :::
 
 **Behaves differently**

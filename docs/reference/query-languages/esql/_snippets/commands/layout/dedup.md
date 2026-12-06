@@ -24,7 +24,8 @@ vertices from another starting point is a different value. Stored `_source` keep
 is part of the comparison. Synthetic `_source` normally reconstructs objects in a fixed field order, but settings such
 as `synthetic_source_keep: all` can preserve the original representation. Documents that differ only in key order can
 therefore still form distinct groups. The same holds for `_unmapped_fields`, whose keys are written in the order in
-which the fields are found in the document.
+which the fields are found in the `_source` bytes it reads. On stored `_source` that is the indexed order. On synthetic
+`_source` it follows the reconstruction described above, so a fixed field order there is a fixed key order here too.
 
 After a [`SORT`](/reference/query-languages/esql/commands/sort.md), the rows that `DEDUP` keeps stay in sort order, each at the position of its first occurrence. Without a `SORT`, the order of the output rows is not defined.
 

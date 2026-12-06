@@ -1584,7 +1584,7 @@ public class RestEsqlIT extends RestEsqlTestCase {
         Request create = new Request("PUT", index);
         create.setJsonEntity("""
             {
-              "settings": { "index": { "number_of_shards": 1 } },
+              "settings": { "index": { "number_of_shards": 1, "mapping.source.mode": "stored" } },
               "mappings": { "dynamic": false }
             }""");
         client().performRequest(create);
@@ -1595,13 +1595,13 @@ public class RestEsqlIT extends RestEsqlTestCase {
             bulk.addParameter("refresh", "true");
             bulk.addParameter("filter_path", "errors");
             bulk.setJsonEntity("""
-                {"create":{"_index":"dedup_key_order","_id":"1"}}
+                {"create":{"_index":"%1$s","_id":"1"}}
                 {"a": 1, "b": 2}
-                {"create":{"_index":"dedup_key_order","_id":"2"}}
+                {"create":{"_index":"%1$s","_id":"2"}}
                 {"b": 2, "a": 1}
-                {"create":{"_index":"dedup_key_order","_id":"3"}}
+                {"create":{"_index":"%1$s","_id":"3"}}
                 {"a": 1, "b": 2}
-                """);
+                """.formatted(index));
             Response bulkResponse = client().performRequest(bulk);
             assertEquals("{\"errors\":false}", EntityUtils.toString(bulkResponse.getEntity(), StandardCharsets.UTF_8));
 

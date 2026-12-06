@@ -1264,6 +1264,28 @@ public class PromqlVerifierTests extends ESTestCase {
         assertThat(matched, instanceOf(FieldAttribute.class));
     }
 
+    public void testRelabelPrefixedDestinationGroupedOnRejected() {
+        // Prometheus writes `labels.host` as a label of its own beside `host`, so `by (host)` groups on the stored host. Here the
+        // prefixed name is `host` itself, which the grouping would read relabeled.
+        for (String grouping : List.of("host", "labels.host", "cluster, host")) {
+            tsdb.error(
+                "PROMQL index=test step=5m sum by ("
+                    + grouping
+                    + ") (label_replace(network.bytes_in, \"labels.host\", \"$1\", \"host\", \"(.+)\"))",
+                containsString("destination [labels.host] in call to function [label_replace] names the label [host] of its operand")
+            );
+        }
+        tsdb.error(
+            "PROMQL index=test step=5m sum by (host) (label_join(network.bytes_in, \"labels.host\", \"-\", \"cluster\"))",
+            containsString("destination [labels.host] in call to function [label_join] names the label [host] of its operand")
+        );
+        // A grouping that leaves the label out reads no relabeled value, and the bare destination is the label it overwrites.
+        tsdb.query(
+            "PROMQL index=test step=5m sum by (cluster) (label_replace(network.bytes_in, \"labels.host\", \"$1\", \"host\", \"(.+)\"))"
+        );
+        tsdb.query("PROMQL index=test step=5m sum by (host) (label_replace(network.bytes_in, \"host\", \"$1\", \"host\", \"(.+)\"))");
+    }
+
     public void testRelabelOverCountValuesMustAddNewLabel() {
         tsdb.error(
             "PROMQL index=test step=5m label_replace(count_values(\"v\", network.connections), \"v\", \"$1\", \"v\", \"(.*)\")",

@@ -543,6 +543,8 @@ public final class ClusterSettings extends AbstractScopedSettings {
         MultiBucketConsumerService.MAX_BUCKET_SETTING,
         SearchService.LOW_LEVEL_CANCELLATION_SETTING,
         SearchService.MAX_OPEN_SCROLL_CONTEXT,
+        SearchService.MAX_IN_FLIGHT_QUERIES,
+        SearchService.MAX_IN_FLIGHT_QUERY_MEMORY,
         SearchService.ENABLE_REWRITE_AGGS_TO_FILTER_BY_FILTER,
         SearchService.MAX_ASYNC_SEARCH_RESPONSE_SIZE_SETTING,
         SearchService.ASYNC_SEARCH_DEFAULT_KEEP_ALIVE_SETTING,

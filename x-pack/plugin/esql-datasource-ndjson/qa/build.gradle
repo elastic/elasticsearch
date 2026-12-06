@@ -5,8 +5,6 @@
  * 2.0.
  */
 
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
-
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.esql-datasource-bwc'
@@ -160,7 +158,7 @@ tasks.named('processCsvSpecTestResources').configure {
 // JVM, separate from javaRestTest. Both extend AbstractNdJsonExternalSpecTestCase, which
 // declares the shared ElasticsearchCluster at the abstract-class level — INGEST fires exactly
 // once for the entire suite.
-def csvSpecTests = tasks.register('csvSpecTests', StandaloneRestIntegTestTask) {
+def csvSpecTests = restTests.register('csvSpecTests') {
   dependsOn 'generateStandaloneNdjsonFixtures'
   dependsOn generateEsqlSpecTests
   usesDefaultDistribution("to be triaged")

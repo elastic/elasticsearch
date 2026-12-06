@@ -4388,6 +4388,13 @@ public class EsqlCapabilities {
         FIX_PROMQL_TOPK_OVER_AGGREGATE,
 
         /**
+         * Fix PromQL {@code scalar()} of a vector reading nothing but the step, such as {@code scalar(vector(time()))}: it is
+         * that expression at every step, rather than an aggregate over the documents of the index, which answered
+         * {@code NaN} alone and failed beside a vector.
+         */
+        FIX_PROMQL_SCALAR_OF_STEP_EXPRESSION,
+
+        /**
          * Support for the PromQL {@code label_replace} and {@code label_join} metadata-manipulation functions, when the
          * derived destination label is consumed by an enclosing {@code by(...)} aggregation. The destination may be a new
          * label or may overwrite a stored label (a dimension or {@code __name__}).

@@ -198,11 +198,9 @@ public final class FetchSearchResult extends SearchPhaseResult {
         }
         circuitBreaker.addEstimateBytesAndMaybeBreak(notCharged, label);
         if (searchHitsSizeBytesBreaker != circuitBreaker) {
-            // The shard charges its query's breaker, which counts every byte on the node's request breaker too, so the move
-            // leaves the node's usage as it is. The shard's breaker is decremented first, so another request charging in between
-            // sees too little, never the bytes twice.
-            searchHitsSizeBytesBreaker.addWithoutBreaking(-searchHitsSizeBytes, ChildMemoryCircuitBreaker.CATEGORY_FETCH);
-            circuitBreaker.addWithoutBreaking(searchHitsSizeBytes, label);
+            // The shard charges its query's breaker, which counts every byte on the node's request breaker too. Handing the bytes
+            // over to that breaker leaves its usage as it is, so no other request can charge them in between.
+            searchHitsSizeBytesBreaker.handOver(searchHitsSizeBytes, ChildMemoryCircuitBreaker.CATEGORY_FETCH, circuitBreaker, label);
             searchHitsSizeBytesBreaker = circuitBreaker;
         }
         searchHitsSizeBytes += notCharged;

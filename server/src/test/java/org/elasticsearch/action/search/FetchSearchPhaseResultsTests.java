@@ -205,9 +205,10 @@ public class FetchSearchPhaseResultsTests extends ESTestCase {
         PeakRecordingCircuitBreaker breaker = new PeakRecordingCircuitBreaker(requestBreaker("1gb"));
         // The shard's fetch charges the breaker of its query, which counts every byte on the node's request breaker too.
         QueryScheduler scheduler = new QueryScheduler(System::nanoTime, breaker);
+        TaskId queryId = new TaskId("node", 1);
         FetchSearchResult result = fetchResult(0, randomIntBetween(1, 4));
         try (
-            QueryScheduler.QueryPart part = scheduler.part(new TaskId("node", 1), 1);
+            QueryScheduler.QueryPart part = scheduler.part(queryId, 1);
             FetchSearchPhaseResults results = new FetchSearchPhaseResults(1, breaker)
         ) {
             chargeLikeALocalShard(result, part.breaker());
@@ -215,6 +216,9 @@ public class FetchSearchPhaseResultsTests extends ESTestCase {
             results.reserve(result);
             assertThat(breaker.getUsed(), equalTo(hitBytes(result)));
             assertThat("moving the charge must never count it twice", breaker.peak(), equalTo(hitBytes(result)));
+            // Another request could charge bytes released on the way before they are added back.
+            assertThat("moving the charge must never release it on the way", breaker.released(), equalTo(0L));
+            assertThat("the query no longer holds the hits", scheduler.memoryBytes(queryId), equalTo(0L));
 
             // The query breaker asserts that the query never releases more than it charged.
             result.releaseCircuitBreakerBytes();

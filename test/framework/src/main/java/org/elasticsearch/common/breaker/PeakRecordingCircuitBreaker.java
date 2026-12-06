@@ -12,13 +12,14 @@ package org.elasticsearch.common.breaker;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * Wraps a breaker and records the most it was charged at once, through any kind of add. That shows a charge that passes between
- * breakers is never counted twice on the way, which {@link TrackingCircuitBreaker#peak()} can't, since it only sees
- * {@link #addEstimateBytesAndMaybeBreak}. Use it from one thread.
+ * Wraps a breaker and records the most it was charged at once, and the bytes released from it, through any kind of add. That
+ * shows a charge that passes between breakers is never counted twice or let go of on the way, which
+ * {@link TrackingCircuitBreaker#peak()} can't, since it only sees {@link #addEstimateBytesAndMaybeBreak}. Use it from one thread.
  */
 public class PeakRecordingCircuitBreaker implements CircuitBreaker {
     private final CircuitBreaker delegate;
     private final AtomicLong peak = new AtomicLong();
+    private final AtomicLong released = new AtomicLong();
 
     public PeakRecordingCircuitBreaker(CircuitBreaker delegate) {
         this.delegate = delegate;
@@ -31,8 +32,21 @@ public class PeakRecordingCircuitBreaker implements CircuitBreaker {
         return peak.get();
     }
 
+    /**
+     * The bytes released by adds, not counting {@link #moveHeld}, which keeps them.
+     */
+    public long released() {
+        return released.get();
+    }
+
     private void recordPeak() {
         peak.accumulateAndGet(delegate.getUsed(), Math::max);
+    }
+
+    private void recordRelease(long bytes) {
+        if (bytes < 0) {
+            released.addAndGet(-bytes);
+        }
     }
 
     @Override
@@ -50,11 +64,19 @@ public class PeakRecordingCircuitBreaker implements CircuitBreaker {
     public void addWithoutBreaking(long bytes) {
         delegate.addWithoutBreaking(bytes);
         recordPeak();
+        recordRelease(bytes);
     }
 
     @Override
     public void addWithoutBreaking(long bytes, String label) {
         delegate.addWithoutBreaking(bytes, label);
+        recordPeak();
+        recordRelease(bytes);
+    }
+
+    @Override
+    public void moveHeld(long bytes, String fromLabel, String toLabel) {
+        delegate.moveHeld(bytes, fromLabel, toLabel);
         recordPeak();
     }
 

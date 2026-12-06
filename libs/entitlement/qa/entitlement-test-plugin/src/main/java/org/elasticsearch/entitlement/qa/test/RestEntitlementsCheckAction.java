@@ -36,6 +36,7 @@ import java.util.stream.Collectors;
 import static java.util.Map.entry;
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.ALWAYS_ALLOWED;
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.ALWAYS_DENIED;
+import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.ES_MODULES_ONLY;
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.PLUGINS;
 import static org.elasticsearch.rest.RestRequest.Method.GET;
 
@@ -70,6 +71,7 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         PathActions.class,
         SpiActions.class,
         SystemActions.class,
+        SystemPropertiesActions.class,
         URLConnectionFileActions.class,
         URLConnectionNetworkActions.class
     );
@@ -221,6 +223,25 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
             .collect(Collectors.toSet());
     }
 
+    /**
+     * The actions that read and write single system properties.
+     * Code that may write all system properties is allowed to do every one of them.
+     */
+    public static Set<String> getSystemPropertiesCheckActions() {
+        return collectTests(SystemPropertiesActions.class).keySet();
+    }
+
+    /**
+     * The system property actions that only the entitlement to write all system properties allows.
+     */
+    public static Set<String> getSystemPropertiesCheckActionsAllowedInModulesOnly() {
+        return collectTests(SystemPropertiesActions.class).entrySet()
+            .stream()
+            .filter(kv -> kv.getValue().expectedAccess().equals(ES_MODULES_ONLY))
+            .map(Map.Entry::getKey)
+            .collect(Collectors.toSet());
+    }
+
     private static final String NOT_ENTITLED_EXCEPTION_NAME = "org.elasticsearch.entitlement.bridge.NotEntitledException";
 
     private static boolean hasCause(Throwable e, String className) {
@@ -286,6 +307,11 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
                 response = new RestResponse(channel, statusCode, e);
                 response.addHeader("actualException", e.getClass().getName());
                 response.addHeader("expectedException", checkAction.expectedExceptionIfDenied.getName());
+                // an action that is denied quietly must return, so the test must not accept an exception from it
+                boolean deniedQuietly = checkAction.isExpectedNoOp()
+                    || checkAction.isExpectedDefaultNull()
+                    || checkAction.expectedDefaultIfDenied().length == 1;
+                response.addHeader("deniedQuietly", String.valueOf(deniedQuietly));
                 if (statusCode == RestStatus.FORBIDDEN && e.getCause() != null) {
                     response.addHeader("notEntitledCause", String.valueOf(hasCause(e, NOT_ENTITLED_EXCEPTION_NAME)));
                 }

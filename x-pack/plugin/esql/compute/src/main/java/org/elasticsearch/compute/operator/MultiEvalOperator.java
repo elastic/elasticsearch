@@ -35,6 +35,38 @@ import java.util.List;
 public class MultiEvalOperator extends AbstractPageMappingOperator {
     private static final long BASE_RAM_BYTES_USED = RamUsageEstimator.shallowSizeOfInstance(MultiEvalOperator.class);
 
+    /**
+     * At most this many evaluators are listed in the operator description; the rest are summarised as a count. The
+     * description is carried on every {@link Driver} status update and in the PROFILE response, and a wide batched
+     * {@code EVAL} (such as {@code FILLNULL <value> ON *} over many columns) can hold hundreds of evaluators, so listing
+     * them all would bloat that string without adding diagnostic value.
+     */
+    static final int MAX_DESCRIBED_EVALUATORS = 10;
+
+    /**
+     * A bounded {@code [e1, e2, ..., ... and N more]} rendering of the evaluators for the operator description, listing
+     * at most {@link #MAX_DESCRIBED_EVALUATORS} of them. Used for both the factory's {@code describe()} and the operator's
+     * {@link #toString()} so the two stay consistent.
+     */
+    static String describeEvaluators(List<?> evaluators) {
+        int shown = Math.min(evaluators.size(), MAX_DESCRIBED_EVALUATORS);
+        StringBuilder description = new StringBuilder("[");
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) {
+                description.append(", ");
+            }
+            description.append(evaluators.get(i));
+        }
+        int remaining = evaluators.size() - shown;
+        if (remaining > 0) {
+            if (shown > 0) {
+                description.append(", ");
+            }
+            description.append("... and ").append(remaining).append(" more");
+        }
+        return description.append("]").toString();
+    }
+
     public record MultiEvalOperatorFactory(List<ExpressionEvaluator.Factory> evaluators) implements OperatorFactory {
 
         @Override
@@ -57,7 +89,7 @@ public class MultiEvalOperator extends AbstractPageMappingOperator {
 
         @Override
         public String describe() {
-            return "MultiEvalOperator[evaluators=" + evaluators + "]";
+            return "MultiEvalOperator[evaluators=" + describeEvaluators(evaluators) + "]";
         }
     }
 
@@ -68,7 +100,7 @@ public class MultiEvalOperator extends AbstractPageMappingOperator {
      * Cached {@link #toString()} representation. The evaluator trees are immutable after construction,
      * so their combined string form is deterministic. {@link Driver} reads this on every status update;
      * caching avoids walking every evaluator tree per call, which matters for the wide batches this
-     * operator targets.
+     * operator targets. Bounded by {@link #describeEvaluators} so it stays small for those wide batches.
      */
     private final String description;
 
@@ -80,7 +112,7 @@ public class MultiEvalOperator extends AbstractPageMappingOperator {
             ramBytesUsed += evaluator.baseRamBytesUsed();
         }
         this.evaluatorsRamBytesUsed = ramBytesUsed;
-        this.description = getClass().getSimpleName() + "[evaluators=" + List.of(this.evaluators) + "]";
+        this.description = getClass().getSimpleName() + "[evaluators=" + describeEvaluators(List.of(this.evaluators)) + "]";
         ctx.breaker().addEstimateBytesAndMaybeBreak(BASE_RAM_BYTES_USED + evaluatorsRamBytesUsed, "ESQL");
     }
 

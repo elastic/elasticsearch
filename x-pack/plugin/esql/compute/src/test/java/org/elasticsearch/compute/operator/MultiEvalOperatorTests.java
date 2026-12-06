@@ -150,6 +150,31 @@ public class MultiEvalOperatorTests extends OperatorTestCase {
     }
 
     /**
+     * A wide batch lists at most {@link MultiEvalOperator#MAX_DESCRIBED_EVALUATORS} evaluators in its description and
+     * summarises the rest as a count, so the string a hundreds-wide {@code EVAL} carries on every status update and in
+     * the PROFILE response stays small.
+     */
+    public void testDescriptionCapsEvaluators() {
+        int total = MultiEvalOperator.MAX_DESCRIBED_EVALUATORS + 240;
+        List<ExpressionEvaluator.Factory> factories = IntStream.range(0, total).<ExpressionEvaluator.Factory>mapToObj(
+            i -> additionFactory(0, 1)
+        ).toList();
+        String description = new MultiEvalOperatorFactory(factories).describe();
+
+        // The first MAX_DESCRIBED_EVALUATORS are listed, then the overflow is summarised rather than listed.
+        assertThat(
+            description,
+            equalTo(
+                "MultiEvalOperator[evaluators=["
+                    + ("Addition[lhs=0, rhs=1], ".repeat(MultiEvalOperator.MAX_DESCRIBED_EVALUATORS))
+                    + "... and 240 more]]"
+            )
+        );
+        long listed = description.split("Addition", -1).length - 1;
+        assertThat(listed, equalTo((long) MultiEvalOperator.MAX_DESCRIBED_EVALUATORS));
+    }
+
+    /**
      * When the driver is cancelled or early-terminated part way through a batch, the operator bails out between
      * evaluator calls and releases the blocks it has already produced, so nothing leaks.
      */

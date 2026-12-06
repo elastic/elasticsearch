@@ -77,7 +77,7 @@ public final class NodeSearchLoadCalculator {
         private final Metadata metadata;
         private final Map<ShardId, SearchCopyDemand> shardDemands;
         // Immutable per-shard demands. Replaced only when a shard id is first recorded.
-        private Map<ShardId, PerReplicaDemand> perReplicaDemands = Map.of();
+        private Map<ShardId, SearchCopyDemand> perReplicaDemands = Map.of();
         private final Map<String, NodeState> nodes;
         // We cache the node loads for optimisation purposes. Whenever a shard moves or is started, then we clear this
         // cache and force the caller to recompute the new node loads
@@ -104,7 +104,11 @@ public final class NodeSearchLoadCalculator {
                         }
                         recordShard(shardRouting.shardId());
                         final SearchCopyDemand searchCopyDemand = searchCopyDemand(routingNode.nodeId(), shardRouting.shardId());
-                        final boolean added = nodeState.add(shardRouting.shardId(), searchCopyDemand.cpuDemand(), searchCopyDemand.threadDemand());
+                        final boolean added = nodeState.add(
+                            shardRouting.shardId(),
+                            searchCopyDemand.cpuDemand(),
+                            searchCopyDemand.threadDemand()
+                        );
                         assert added : "search copy of " + shardRouting.shardId() + " is already placed on [" + routingNode.nodeId() + "]";
                     }
                 }
@@ -168,9 +172,9 @@ public final class NodeSearchLoadCalculator {
         }
 
         private SearchCopyDemand perReplicaShare(ShardId shardId) {
-            final PerReplicaDemand perReplicaDemand = perReplicaDemands.get(shardId);
+            final SearchCopyDemand perReplicaDemand = perReplicaDemands.get(shardId);
             assert perReplicaDemand != null : "per-replica demand was not recorded for [" + shardId + "]";
-            return new SearchCopyDemand(perReplicaDemand.cpu(), perReplicaDemand.threads());
+            return perReplicaDemand;
         }
 
         /** Records the per-replica share the first time {@code shardId} is placed. Later placements reuse the map. */
@@ -178,7 +182,7 @@ public final class NodeSearchLoadCalculator {
             if (perReplicaDemands.containsKey(shardId)) {
                 return;
             }
-            final Map<ShardId, PerReplicaDemand> extended = Maps.newHashMapWithExpectedSize(perReplicaDemands.size() + 1);
+            final Map<ShardId, SearchCopyDemand> extended = Maps.newHashMapWithExpectedSize(perReplicaDemands.size() + 1);
             extended.putAll(perReplicaDemands);
             extended.put(shardId, perReplicaDemand(shardId));
             perReplicaDemands = Map.copyOf(extended);
@@ -205,13 +209,13 @@ public final class NodeSearchLoadCalculator {
         /**
          * {@code index.number_of_replicas} is the configured search-replica count
          */
-        private PerReplicaDemand perReplicaDemand(ShardId shardId) {
+        private SearchCopyDemand perReplicaDemand(ShardId shardId) {
             final SearchCopyDemand demand = shardDemands.get(shardId);
             final double cpu = demand == null ? 0d : demand.cpuDemand();
             final double threads = demand == null ? 0d : demand.threadDemand();
             final int replicas = replicaCount(shardId.getIndex());
             assert replicas >= 1 : "number_of_replicas [" + replicas + "] for [" + shardId + "] must be at least 1";
-            return new PerReplicaDemand(cpu / (double) replicas, threads / (double) replicas);
+            return new SearchCopyDemand(cpu / (double) replicas, threads / (double) replicas);
         }
 
         private int replicaCount(Index index) {
@@ -263,7 +267,7 @@ public final class NodeSearchLoadCalculator {
      * Summed charge of the active search copies attributed to one node, and the search demand for each shard normalised by the
      * number of replicas
      */
-    public record NodeSearchLoads(Map<String, NodeLoad> nodeLoads, Map<ShardId, PerReplicaDemand> perReplicaDemands) {
+    public record NodeSearchLoads(Map<String, NodeLoad> nodeLoads, Map<ShardId, SearchCopyDemand> perReplicaDemands) {
 
         public static final NodeSearchLoads EMPTY = new NodeSearchLoads(Map.of(), Map.of());
 
@@ -289,14 +293,4 @@ public final class NodeSearchLoadCalculator {
         }
     }
 
-    /**
-     * The {@code cpu_demand} and {@code thread_demand} of a shard divided by the number of replicas of that shard
-     */
-    public record PerReplicaDemand(double cpu, double threads) {
-
-        public PerReplicaDemand {
-            assert Double.isFinite(cpu) && cpu >= 0d : "cpu must be finite and non-negative: " + cpu;
-            assert Double.isFinite(threads) && threads >= 0d : "threads must be finite and non-negative: " + threads;
-        }
-    }
 }

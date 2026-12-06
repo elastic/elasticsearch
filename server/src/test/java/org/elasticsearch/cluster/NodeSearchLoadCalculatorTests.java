@@ -94,13 +94,13 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         assertThat(nodeSearchLoads.nodeLoads(), not(hasKey(primaryNodeName)));
 
         // However, the average load should factor in all search shards
-        final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
+        final SearchCopyDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
         assertThat(
-            perReplicaDemand.cpu(),
+            perReplicaDemand.cpuDemand(),
             equalTo((node1SearchCopyDemand.cpuDemand() + node2SearchCopyDemand.cpuDemand()) / numberOfReplicas)
         );
         assertThat(
-            perReplicaDemand.threads(),
+            perReplicaDemand.threadDemand(),
             equalTo((node1SearchCopyDemand.threadDemand() + node2SearchCopyDemand.threadDemand()) / numberOfReplicas)
         );
     }
@@ -182,9 +182,9 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         );
 
         // Nothing was reported, so the average and the node's charge are zero
-        final NodeSearchLoadCalculator.PerReplicaDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
-        assertThat(perReplicaDemand.cpu(), equalTo(0d));
-        assertThat(perReplicaDemand.threads(), equalTo(0d));
+        final SearchCopyDemand perReplicaDemand = nodeSearchLoads.perReplicaDemands().get(shardId);
+        assertThat(perReplicaDemand.cpuDemand(), equalTo(0d));
+        assertThat(perReplicaDemand.threadDemand(), equalTo(0d));
 
         final NodeSearchLoadCalculator.NodeLoad nodeLoad = nodeSearchLoads.nodeLoads().get(nodeName);
         assertThat(nodeLoad.cpuCharge(), equalTo(0d));
@@ -283,7 +283,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
                 Map.of(sourceNodeName, randomNodeSearchCapacity()),
                 metadata
             );
-        final Map<ShardId, NodeSearchLoadCalculator.PerReplicaDemand> before = calculation.calculation().perReplicaDemands();
+        final Map<ShardId, SearchCopyDemand> before = calculation.calculation().perReplicaDemands();
 
         calculation.onShardStarted(
             sourceCopy.relocate(targetNodeName, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO)

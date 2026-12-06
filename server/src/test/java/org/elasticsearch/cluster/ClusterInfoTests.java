@@ -11,7 +11,6 @@ package org.elasticsearch.cluster;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.NodeSearchLoadCalculator.NodeLoad;
 import org.elasticsearch.cluster.NodeSearchLoadCalculator.NodeSearchLoads;
-import org.elasticsearch.cluster.NodeSearchLoadCalculator.PerReplicaDemand;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.Maps;
@@ -160,7 +159,7 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         final double threadBudget = randomDoubleBetween(0.1, 64.0, true);
         return new NodeSearchLoads(
             Map.of(randomIdentifier(), new NodeLoad(cpuCharge, threadCharge, cpuCharge / nodeCompute, threadCharge / threadBudget)),
-            Map.of(randomShardId(), new PerReplicaDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true)))
+            Map.of(randomShardId(), new SearchCopyDemand(randomDoubleBetween(0d, 1_000d, true), randomDoubleBetween(0d, 1_000d, true)))
         );
     }
 

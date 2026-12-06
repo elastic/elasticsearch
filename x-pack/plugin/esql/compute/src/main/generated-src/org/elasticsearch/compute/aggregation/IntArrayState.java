@@ -116,6 +116,10 @@ final class IntArrayState extends AbstractArrayState implements GroupingAggregat
         }
     }
 
+    int capacity() {
+        return capacity;
+    }
+
     void ensureCapacity(int minSize) {
         if (minSize > capacity) {
             grow(minSize);

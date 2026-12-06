@@ -15,6 +15,7 @@ import org.apache.lucene.search.Query;
 import org.apache.lucene.search.TermRangeQuery;
 import org.elasticsearch.columnar.ColumnarNumericRangeQuery;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.plain.ColumnarLongIndexFieldData;
 import org.elasticsearch.index.mapper.NumberFieldMapper.NumberType;
@@ -74,8 +75,8 @@ enum ColumnarNumbers {
         }
 
         @Override
-        BlockLoader blockLoader(String field) {
-            return new ColumnarLongsBlockLoader(field);
+        BlockLoader blockLoader(String field, @Nullable long[] roundToPoints) {
+            return new ColumnarLongsBlockLoader(field, roundToPoints);
         }
     };
 
@@ -103,6 +104,6 @@ enum ColumnarNumbers {
     /** Field data for aggregations, sorting and scripts. */
     abstract IndexFieldData.Builder fieldDataBuilder(MappedFieldType ft, ValuesSourceType valuesSourceType);
 
-    /** Loads the column into ES|QL blocks. */
-    abstract BlockLoader blockLoader(String field);
+    /** Loads the column into ES|QL blocks, rounding values down to {@code roundToPoints} if set. */
+    abstract BlockLoader blockLoader(String field, @Nullable long[] roundToPoints);
 }

@@ -177,6 +177,21 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
         final int slotCountsBlockSize,
         final ColumnCheck check
     ) throws IOException {
+        withColumn(
+            docSlots,
+            randomizedOptions(blockSize, chunkCodec, targetChunkBytes, policy, compressedOrdinalBlockSize, slotCountsBlockSize),
+            check
+        );
+    }
+
+    protected static StringColumnOptions randomizedOptions(
+        final int blockSize,
+        final ChunkCodec chunkCodec,
+        final int targetChunkBytes,
+        final DictionaryPolicy policy,
+        final int compressedOrdinalBlockSize,
+        final int slotCountsBlockSize
+    ) {
         // A test that names a byte target is naming how small a chunk should be, not that it must be cut by
         // bytes alone, so the value bound is randomized under it.
         final StringColumnOptions.Sizes sizes = new StringColumnOptions.Sizes(
@@ -189,18 +204,15 @@ public abstract class ColumnarStringTestCase extends ESTestCase {
             slotCountsBlockSize,
             randomLengthBlockSize(blockSize)
         );
-        withColumn(
-            docSlots,
-            new StringColumnOptions(
-                policy,
-                StringColumnOptions.DEFAULT_SUMMARY,
-                chunkCodec,
-                sizes,
-                StringColumnOptions.DEFAULT_SINGLE_VALUED,
-                StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-                StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
-            ),
-            check
+        return new StringColumnOptions(
+            policy,
+            StringColumnOptions.DEFAULT_SUMMARY,
+            chunkCodec,
+            sizes,
+            StringColumnOptions.DEFAULT_SINGLE_VALUED,
+            StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
         );
     }
 

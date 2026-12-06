@@ -77,6 +77,39 @@ public class PlainSkipBoundsFormatTests extends ESTestCase {
         }
     }
 
+    public void testTheBoundsOfChunksAnswerAlikeAfterFlushAndMerge() throws IOException {
+        final int docs = 300_000;
+        for (StringData data : new StringData[] {
+            StringData.UUID_V7,
+            StringData.CLUSTERED_POD_NAME,
+            StringData.LONG_PREFIX_CLUSTERED_POD_NAME,
+            StringData.RUNS_UNRELATED_POD_NAME,
+            StringData.TRACE_ID }) {
+            final BytesRef[] values = data.generate(docs, new Random(randomLong()));
+            final BytesRef[] sorted = values.clone();
+            Arrays.sort(sorted);
+            for (boolean merge : new boolean[] { false, true }) {
+                final int segmentSize = merge ? docs / 3 : docs;
+                try (Directory plainDirectory = newDirectory(); Directory adaptiveDirectory = newDirectory()) {
+                    StringFormat.COLUMNAR_PLAIN.writeSegments(plainDirectory, values, segmentSize, merge);
+                    StringFormat.COLUMNAR_PLAIN_ADAPTIVE.writeSegments(adaptiveDirectory, values, segmentSize, merge);
+                    try (
+                        StringFormat.Column plain = StringFormat.COLUMNAR_PLAIN.open(plainDirectory, docs, 1024);
+                        StringFormat.Column adaptive = StringFormat.COLUMNAR_PLAIN_ADAPTIVE.open(adaptiveDirectory, docs, 1024)
+                    ) {
+                        if (data == StringData.UUID_V7) {
+                            assertThat(data + " merge " + merge, adaptive.skipIndexBytes(), greaterThan(plain.skipIndexBytes()));
+                        }
+                        if (data == StringData.TRACE_ID) {
+                            assertEquals(data + " merge " + merge, plain.skipIndexBytes(), adaptive.skipIndexBytes());
+                        }
+                        assertSameAnswers(data + " merge " + merge, plain, adaptive, sorted);
+                    }
+                }
+            }
+        }
+    }
+
     private static void assertSameAnswers(String label, StringFormat.Column plain, StringFormat.Column bounded, BytesRef[] sorted)
         throws IOException {
         for (int i = 0; i < 20; i++) {

@@ -166,8 +166,9 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      *                          it: values that did not cover enough of the column to earn one do not repeat
      *                          enough for a page to earn one either. A column written under no dictionary
      *                          policy was never surveyed, and leaves the page to decide as it always has
-     * @param skipper      where the bounds on the values each chunk owns are in the skip-index file;
-     *                     null for a column that wrote none
+     * @param skipper      where the bounds on the values each chunk owns are in the skip-index file, or
+     *                     {@link Skipper#REJECTION} for a column judged not worth bounds; null for a column that
+     *                     records neither
      */
     record Plain(
         ColumnIteratorMetadata iterator,
@@ -188,29 +189,53 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
         /**
          * Where the skip-index region of a column is: {@code kind} is the id of the {@link PlainSkipKind} that wrote it and
          * so reads it, followed in the skip-index file by {@code entryCount} directory entries, then {@code payloadLength}
-         * bytes.
+         * bytes. {@link #REJECTION} is the exception: it names no kind and has no region.
          */
         record Skipper(byte kind, long dataOffset, int entryCount, long payloadLength) {
 
             static final byte NONE = 0;
 
+            /** Written in place of a kind when the column was judged and no region is worth having. */
+            static final byte REJECTED = 3;
+
+            /** A column that records that no region is worth having. It has nothing in the skip-index file. */
+            static final Skipper REJECTION = new Skipper(REJECTED, 0, 0, 0);
+
+            boolean hasRegion() {
+                return kind != REJECTED;
+            }
+
+            /** The first layout version whose metadata can hold this skipper. */
+            FormatVersion since() {
+                return kind == SortedSeparatorsSkip.ID ? FormatVersion.VERSION_SKIP_INDEX_PLAIN : FormatVersion.VERSION_PLAIN_CHUNK_RANGES;
+            }
+
             void writeTo(DataOutput out) throws IOException {
                 out.writeByte(kind);
+                if (hasRegion() == false) {
+                    return;
+                }
                 out.writeVLong(dataOffset);
                 out.writeVInt(entryCount);
                 out.writeVLong(payloadLength);
             }
 
-            static Skipper readOptionally(DataInput in, long numValues) throws IOException {
+            static Skipper readOptionally(DataInput in, long numValues, FormatVersion formatVersion) throws IOException {
                 final byte kind = in.readByte();
-                return kind == NONE ? null : readFrom(kind, in, numValues);
+                if (kind == NONE) {
+                    return null;
+                }
+                final Skipper skipper = kind == REJECTED ? REJECTION : readRegion(kind, in, numValues);
+                if (formatVersion.onOrAfter(skipper.since()) == false) {
+                    throw new CorruptIndexException(
+                        "format version [" + formatVersion.version() + "] cannot hold the plain skip kind [" + kind + "]",
+                        in
+                    );
+                }
+                return skipper;
             }
 
-            static Skipper readFrom(DataInput in, long numValues) throws IOException {
-                return readFrom(in.readByte(), in, numValues);
-            }
-
-            private static Skipper readFrom(byte kind, DataInput in, long numValues) throws IOException {
+            private static Skipper readRegion(byte kind, DataInput in, long numValues) throws IOException {
                 try {
                     PlainSkipKind.forId(kind);
                 } catch (IllegalArgumentException e) {
@@ -273,8 +298,12 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
             if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
                 if (skipper == null) {
                     out.writeByte(Skipper.NONE);
-                } else {
+                } else if (formatVersion.onOrAfter(skipper.since())) {
                     skipper.writeTo(out);
+                } else {
+                    throw new IllegalStateException(
+                        "format version [" + formatVersion.version() + "] cannot hold the plain skip kind [" + skipper.kind() + "]"
+                    );
                 }
             } else if (skipper != null) {
                 throw new IllegalStateException("format version [" + formatVersion.version() + "] has no room for a plain skipper");
@@ -494,7 +523,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
      * layout version are gated on it:
      * <pre>{@code
      * if (formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)) {
-     *     skipper = Plain.Skipper.readOptionally(in, numValues);
+     *     skipper = Plain.Skipper.readOptionally(in, numValues, formatVersion);
      * }
      * }</pre>
      */
@@ -517,7 +546,7 @@ public sealed interface StringColumnMetadata extends ColumnMetadata permits Stri
                 final PlainValues.Metadata values = PlainValues.Metadata.readFrom(in);
                 final boolean valuesWorthNaming = in.readByte() != 0;
                 final Plain.Skipper skipper = formatVersion.onOrAfter(FormatVersion.VERSION_SKIP_INDEX_PLAIN)
-                    ? Plain.Skipper.readOptionally(in, values.numValues())
+                    ? Plain.Skipper.readOptionally(in, values.numValues(), formatVersion)
                     : null;
                 yield plain(
                     iterator,

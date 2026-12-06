@@ -1,0 +1,76 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the "Elastic License
+ * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
+ * Public License v 1"; you may not use this file except in compliance with, at
+ * your election, the "Elastic License 2.0", the "GNU Affero General Public
+ * License v3.0 only", or the "Server Side Public License, v 1".
+ */
+package org.elasticsearch.columnar.string;
+
+import org.apache.lucene.store.Directory;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
+
+import java.io.IOException;
+
+/**
+ * The kind for a plain column whose values are not in order. Each entry, one compressed chunk, records a lower and an
+ * upper bound of the values it owns. Entries are not in order, so a reader checks them one at a time.
+ *
+ * <p>With {@code s} the number of bytes the smallest and the largest value of an entry share, capped at
+ * {@link #MAX_SHARED_BYTES}, both bounds are cut to {@code s + }{@link #BOUND_BYTES} bytes. A lower bound is a prefix,
+ * so it is never above the smallest value. An upper bound that was cut is rounded up, so it is never below the largest
+ * value. Cutting after the shared part keeps entries apart whose values start with the same long text.
+ *
+ * <p>The region is a directory of {@link #ENTRY_BYTES} per entry, followed by a payload. An entry records its first
+ * slot, the document that holds it, its flags, the length of the prefix its two bounds share, the length of what
+ * follows that prefix in each bound, and where in the payload it starts. The payload of an entry is the shared prefix,
+ * then the rest of the lower bound, then the rest of the upper bound.
+ */
+final class ChunkRangeSkip implements PlainSkipKind {
+
+    static final byte ID = 2;
+
+    static final ChunkRangeSkip INSTANCE = new ChunkRangeSkip();
+
+    /** The most bytes of the prefix that the smallest and the largest value share that a bound is extended by. */
+    static final int MAX_SHARED_BYTES = 256;
+
+    /** The bytes a bound keeps after the shared part. */
+    static final int BOUND_BYTES = 32;
+
+    static final int MAX_BOUND_LENGTH = MAX_SHARED_BYTES + BOUND_BYTES;
+
+    /** The entry owns no value, only nulls. */
+    static final byte NO_VALUES = 1;
+
+    /** The upper bound has no finite value: every byte it would keep of the largest value is {@code 0xFF}. */
+    static final byte UNBOUNDED_ABOVE = 2;
+
+    static final int ENTRY_BYTES = Long.BYTES + Integer.BYTES + Byte.BYTES + 3 * Short.BYTES + Long.BYTES;
+
+    static final int DOC_FIELD = Long.BYTES;
+    static final int FLAGS_FIELD = DOC_FIELD + Integer.BYTES;
+    static final int SHARED_LENGTH_FIELD = FLAGS_FIELD + Byte.BYTES;
+    static final int LOWER_LENGTH_FIELD = SHARED_LENGTH_FIELD + Short.BYTES;
+    static final int UPPER_LENGTH_FIELD = LOWER_LENGTH_FIELD + Short.BYTES;
+    static final int OFFSET_FIELD = UPPER_LENGTH_FIELD + Short.BYTES;
+
+    private ChunkRangeSkip() {}
+
+    @Override
+    public byte id() {
+        return ID;
+    }
+
+    @Override
+    public Writer newWriter(Directory directory, IOContext context, String dataName, long numValues) {
+        return new ChunkRangeWriter(numValues);
+    }
+
+    @Override
+    public Reader newReader(StringColumnMetadata.Plain.Skipper skipper, long numValues, IndexInput skipIndex) throws IOException {
+        return new ChunkRangeReader(skipper, numValues, skipIndex);
+    }
+}

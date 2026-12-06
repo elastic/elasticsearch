@@ -82,7 +82,8 @@ public class ColumnarPrefetchTests extends ESTestCase {
             ),
             false,
             true,
-            false
+            false,
+            StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
         );
         Codec codec = ColumnarTestUtils.columnarCodec(
             new ColumNARDocValuesFormat(

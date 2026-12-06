@@ -71,7 +71,8 @@ public class StringColumnTempFileTests extends ColumnarStringTestCase {
                     ),
                     StringColumnOptions.DEFAULT_SINGLE_VALUED,
                     StringColumnOptions.DEFAULT_ENABLE_SKIP_INDEX,
-                    StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+                    StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+                    StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
                 ),
                 null,
                 null,
@@ -272,7 +273,8 @@ public class StringColumnTempFileTests extends ColumnarStringTestCase {
             sizes,
             StringColumnOptions.DEFAULT_SINGLE_VALUED,
             skipIndex,
-            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX
+            StringColumnOptions.DEFAULT_ENABLE_PLAIN_SKIP_INDEX,
+            StringColumnOptions.DEFAULT_ENABLE_ADAPTIVE_PLAIN_SKIP_INDEX
         );
         final long numValues = numValues(docSlots);
         withColumn(docSlots, options, (metadata, reader) -> {

@@ -317,6 +317,14 @@ final class PlainValues {
             return runs;
         }
 
+        /**
+         * The last value taken through {@link #add}, which {@link #addRepeat} stores again. The caller must not keep or
+         * change the returned bytes: the next call of {@link #add} overwrites them.
+         */
+        BytesRef previousValue() {
+            return previous.get();
+        }
+
         long valueBytes() {
             return valueBytes;
         }

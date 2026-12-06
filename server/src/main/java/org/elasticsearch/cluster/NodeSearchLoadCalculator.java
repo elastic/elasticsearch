@@ -100,8 +100,8 @@ public final class NodeSearchLoadCalculator {
                             nodeState = new NodeState();
                             nodes.put(routingNode.nodeId(), nodeState);
                         }
-                        assert nodeState.add(shardRouting.shardId())
-                            : "search copy of " + shardRouting.shardId() + " is already placed on [" + routingNode.nodeId() + "]";
+                        final boolean added = nodeState.add(shardRouting.shardId());
+                        assert added : "search copy of " + shardRouting.shardId() + " is already placed on [" + routingNode.nodeId() + "]";
                         recordShard(shardRouting.shardId());
                     }
                 }
@@ -128,8 +128,8 @@ public final class NodeSearchLoadCalculator {
             }
             final String targetNodeId = initializingShard.currentNodeId();
             final NodeState target = nodes.computeIfAbsent(targetNodeId, ignored -> new NodeState());
-            assert target.add(initializingShard.shardId())
-                : "search copy of " + initializingShard.shardId() + " is already placed on [" + targetNodeId + "]";
+            final boolean added = target.add(initializingShard.shardId());
+            assert added : "search copy of " + initializingShard.shardId() + " is already placed on [" + targetNodeId + "]";
             recordShard(initializingShard.shardId());
             recompute(targetNodeId);
         }

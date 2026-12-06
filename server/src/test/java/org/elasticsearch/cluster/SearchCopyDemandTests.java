@@ -48,6 +48,25 @@ public class SearchCopyDemandTests extends AbstractWireSerializingTestCase<Searc
         assertThat(zero.threadDemand(), equalTo(0d));
     }
 
+    public void testAddToSumsEachResource() {
+        final SearchCopyDemand left = randomSearchCopyDemand();
+        final SearchCopyDemand right = randomSearchCopyDemand();
+
+        final SearchCopyDemand sum = left.addTo(right);
+
+        assertThat(sum.cpuDemand(), equalTo(left.cpuDemand() + right.cpuDemand()));
+        assertThat(sum.threadDemand(), equalTo(left.threadDemand() + right.threadDemand()));
+    }
+
+    public void testAddToZeroDemandLeavesTheOtherDemand() {
+        final SearchCopyDemand demand = randomSearchCopyDemand();
+        final SearchCopyDemand zero = new SearchCopyDemand(0d, 0d);
+
+        final SearchCopyDemand sum = randomBoolean() ? demand.addTo(zero) : zero.addTo(demand);
+
+        assertThat(sum, equalTo(demand));
+    }
+
     public void testRejectsInvalidValues() {
         final double valid = randomNonNegativeDouble();
         for (double rejected : new double[] { Double.NaN, Double.POSITIVE_INFINITY, randomDoubleBetween(-100.0d, 0.0d, true) }) {

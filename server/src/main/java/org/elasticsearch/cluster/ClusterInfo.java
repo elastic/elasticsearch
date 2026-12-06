@@ -92,6 +92,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     final Map<NodeAndShard, SearchCopyDemand> searchCopyDemands;
     // per-node search capacity
     final Map<String, NodeSearchCapacity> nodeSearchCapacities;
+    final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads;
     // max heap size per node ID
     final Map<String, ByteSizeValue> maxHeapSizePerNode;
     final Set<String> nodeIdsWriteLoadHotspotting;
@@ -189,7 +190,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             shardSearchLaneRequirements,
             shardSearchLoads,
             searchCopyDemands,
-            nodeSearchCapacities
+            nodeSearchCapacities,
+            NodeSearchLoadCalculator.NodeSearchLoads.EMPTY
         );
     }
 
@@ -214,7 +216,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<ShardId, Double> shardSearchLaneRequirements,
         Map<ShardId, Double> shardSearchLoads,
         Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
-        Map<String, NodeSearchCapacity> nodeSearchCapacities
+        Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads
     ) {
         this.leastAvailableSpaceUsage = Map.copyOf(leastAvailableSpaceUsage);
         this.mostAvailableSpaceUsage = Map.copyOf(mostAvailableSpaceUsage);
@@ -237,6 +240,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         this.shardSearchLoads = Map.copyOf(shardSearchLoads);
         this.searchCopyDemands = Map.copyOf(searchCopyDemands);
         this.nodeSearchCapacities = Map.copyOf(nodeSearchCapacities);
+        this.nodeSearchLoads = nodeSearchLoads;
     }
 
     public ClusterInfo(StreamInput in) throws IOException {
@@ -311,6 +315,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             this.searchCopyDemands = Map.of();
             this.nodeSearchCapacities = Map.of();
         }
+        this.nodeSearchLoads = NodeSearchLoadCalculator.NodeSearchLoads.EMPTY;
     }
 
     ClusterInfo updateWith(
@@ -322,7 +327,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<ShardId, ShardAndIndexHeapUsage> estimatedShardHeapUsages,
         Map<String, NodeUsageStatsForThreadPools> nodeUsageStatsForThreadPools,
         Map<ShardId, BoostedAndUnboostedCacheRequirements> shardCacheRequirements,
-        Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments
+        Map<String, NodeCacheSizeAndCommitments> nodeCacheSizeAndCommitments,
+        NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads
     ) {
         return new ClusterInfo(
             leastAvailableSpaceUsage,
@@ -347,7 +353,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             shardSearchLaneRequirements,
             shardSearchLoads,
             searchCopyDemands,
-            nodeSearchCapacities
+            nodeSearchCapacities,
+            nodeSearchLoads
         );
     }
 
@@ -595,6 +602,13 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
      */
     public Map<String, NodeSearchCapacity> getNodeSearchCapacities() {
         return nodeSearchCapacities;
+    }
+
+    /**
+     * Returns the per-node search load
+     */
+    public NodeSearchLoadCalculator.NodeSearchLoads getNodeSearchLoads() {
+        return nodeSearchLoads;
     }
 
     /**

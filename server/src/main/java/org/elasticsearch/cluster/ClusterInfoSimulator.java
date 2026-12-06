@@ -47,6 +47,7 @@ public class ClusterInfoSimulator {
     private final ShardAndIndexHeapUsage defaultShardHeapUsageForShardsWithoutMetrics;
     private final ShardMovementWriteLoadSimulator shardMovementWriteLoadSimulator;
     private final ShardMoveNodeCacheCommitmentSimulator shardMoveNodeCacheCommitmentSimulator;
+    private final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation incrementalSearchLoad;
 
     public ClusterInfoSimulator(RoutingAllocation allocation) {
         this.allocation = allocation;
@@ -58,6 +59,13 @@ public class ClusterInfoSimulator {
         this.defaultShardHeapUsageForShardsWithoutMetrics = allocation.clusterInfo().getDefaultShardHeapUsageForShardsWithoutMetrics();
         this.shardMovementWriteLoadSimulator = new ShardMovementWriteLoadSimulator(allocation);
         this.shardMoveNodeCacheCommitmentSimulator = new ShardMoveNodeCacheCommitmentSimulator(allocation.clusterInfo());
+        // Seeded from the routing table before any shard start is simulated. Later starts are reported one at a time.
+        this.incrementalSearchLoad = new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+            allocation.routingNodes(),
+            allocation.clusterInfo().getSearchCopyDemands(),
+            allocation.clusterInfo().getNodeSearchCapacities(),
+            allocation.metadata()
+        );
     }
 
     /**
@@ -108,7 +116,15 @@ public class ClusterInfoSimulator {
      */
     public void simulateShardStarted(ShardRouting shard) {
         assert shard.initializing() : "expected an initializing shard, but got: " + shard;
+        simulateShardStartedDeltas(shard);
+        incrementalSearchLoad.onShardStarted(shard);
+    }
 
+    /**
+     * Simulates a shard start for disk, write load, and cache. Search load is not updated, so this is for shard starts that the
+     * routing table already reflected when this simulator was created.
+     */
+    public void simulateShardStartedDeltas(ShardRouting shard) {
         var project = allocation.metadata().projectFor(shard.index());
         var size = getExpectedShardSize(
             shard,
@@ -255,11 +271,12 @@ public class ClusterInfoSimulator {
                 .moveToStarted(expectedShardSize)
                 .relocate(startedShard.currentNodeId(), expectedShardSize, recoveryPriority)
                 .getTargetRelocatingShard();
-            simulateShardStarted(relocatingShard);
+            // the shard is already active in the routing table, so search load already accounts for it
+            simulateShardStartedDeltas(relocatingShard);
         } else {
             final var initializingShard = startedShard.moveToUnassigned(new UnassignedInfo(REINITIALIZED, "simulation"), recoveryPriority)
                 .initialize(startedShard.currentNodeId(), null, expectedShardSize);
-            simulateShardStarted(initializingShard);
+            simulateShardStartedDeltas(initializingShard);
         }
     }
 
@@ -307,7 +324,8 @@ public class ClusterInfoSimulator {
                 estimatedShardHeapUsages,
                 shardMovementWriteLoadSimulator.simulatedNodeUsageStatsForThreadPools(),
                 shardMoveNodeCacheCommitmentSimulator.getShardCacheRequirements(),
-                shardMoveNodeCacheCommitmentSimulator.getSimulatedNodeCacheSizeAndCommitments()
+                shardMoveNodeCacheCommitmentSimulator.getSimulatedNodeCacheSizeAndCommitments(),
+                incrementalSearchLoad.calculation()
             );
     }
 

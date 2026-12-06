@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.NodeCacheSizeAndCommitments;
 import org.elasticsearch.cluster.NodeHeapEstimates;
 import org.elasticsearch.cluster.NodeHeapMetrics;
 import org.elasticsearch.cluster.NodeSearchCapacity;
+import org.elasticsearch.cluster.NodeSearchLoadCalculator;
 import org.elasticsearch.cluster.SearchCopyDemand;
 import org.elasticsearch.cluster.ShardAndIndexHeapUsage;
 import org.elasticsearch.cluster.TestShardRoutingRoleStrategies;
@@ -73,9 +74,12 @@ import static org.elasticsearch.index.IndexModule.INDEX_STORE_TYPE_SETTING;
 import static org.elasticsearch.snapshots.SearchableSnapshotsSettings.SEARCHABLE_SNAPSHOT_STORE_TYPE;
 import static org.elasticsearch.snapshots.SearchableSnapshotsSettings.SNAPSHOT_PARTIAL_SETTING;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
@@ -762,7 +766,8 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
         {
             final ArgumentCaptor<ShardRouting> shardCaptor = ArgumentCaptor.forClass(ShardRouting.class);
             clusterInfoSimulator.simulateAlreadyStartedShard(startedShard, null);
-            verify(clusterInfoSimulator).simulateShardStarted(shardCaptor.capture());
+            verify(clusterInfoSimulator).simulateShardStartedDeltas(shardCaptor.capture());
+            verify(clusterInfoSimulator, never()).simulateShardStarted(any());
             final var captureShard = shardCaptor.getValue();
             assertTrue(captureShard.initializing());
             assertNull(captureShard.relocatingNodeId());
@@ -777,7 +782,8 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
             final ArgumentCaptor<ShardRouting> shardCaptor = ArgumentCaptor.forClass(ShardRouting.class);
             final String sourceNodeId = randomIdentifier();
             clusterInfoSimulator.simulateAlreadyStartedShard(startedShard, sourceNodeId);
-            verify(clusterInfoSimulator).simulateShardStarted(shardCaptor.capture());
+            verify(clusterInfoSimulator).simulateShardStartedDeltas(shardCaptor.capture());
+            verify(clusterInfoSimulator, never()).simulateShardStarted(any());
             final var captureShard = shardCaptor.getValue();
             assertTrue(captureShard.initializing());
             assertThat(captureShard.relocatingNodeId(), equalTo(sourceNodeId));
@@ -1110,6 +1116,193 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
                     .build()
             )
         );
+    }
+
+    public void testGetClusterInfoReturnsCalculatedNodeSearchLoads() {
+        final int replicas = randomIntBetween(1, 6);
+        final IndexMetadata index = IndexMetadata.builder(randomIdentifier())
+            .settings(indexSettings(IndexVersion.current(), 1, replicas))
+            .build();
+        final String indexNode = randomIdentifier();
+        final String searchNode = randomValueOtherThan(indexNode, ESAllocationTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(index.getIndex(), 0);
+        final ShardRouting primary = shardRoutingBuilder(shardId, indexNode, true, STARTED).withRole(ShardRouting.Role.INDEX_ONLY).build();
+        final ShardRouting searchCopy = shardRoutingBuilder(shardId, searchNode, false, STARTED).withRole(ShardRouting.Role.SEARCH_ONLY)
+            .build();
+        final SearchCopyDemand measured = new SearchCopyDemand(
+            randomDoubleBetween(0d, 1_000d, true),
+            randomDoubleBetween(0d, 1_000d, true)
+        );
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = Map.of(new ClusterInfo.NodeAndShard(searchNode, shardId), measured);
+        final Map<String, NodeSearchCapacity> capacities = Map.of(
+            searchNode,
+            new NodeSearchCapacity(randomDoubleBetween(0.1, 64.0, true), randomDoubleBetween(0.1, 64.0, true))
+        );
+        final ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(newNode(indexNode)).add(newNode(searchNode)))
+            .metadata(Metadata.builder().put(index, false))
+            .routingTable(RoutingTable.builder().add(IndexRoutingTable.builder(index.getIndex()).addShard(primary).addShard(searchCopy)))
+            .build();
+        final ClusterInfo clusterInfo = ClusterInfo.builder().searchCopyDemands(demands).nodeSearchCapacities(capacities).build();
+        final RoutingAllocation allocation = createRoutingAllocation(state, clusterInfo, SnapshotShardSizeInfo.EMPTY);
+        final ClusterInfoSimulator simulator = new ClusterInfoSimulator(allocation);
+
+        final NodeSearchLoadCalculator.NodeSearchLoads expected = new NodeSearchLoadCalculator(demands, capacities, state.metadata())
+            .calculate(allocation.routingNodes());
+
+        assertThat(simulator.getClusterInfo().getNodeSearchLoads(), equalTo(expected));
+        assertThat(expected.nodeLoads().get(searchNode).cpuCharge(), equalTo(measured.cpuDemand()));
+        assertThat(expected.nodeLoads().get(searchNode).threadCharge(), equalTo(measured.threadDemand()));
+    }
+
+    /**
+     * A search copy that moves is placed on the target and removed from the source. The target has no published measurement, so its
+     * recomputed total is the per-replica share. The source has no copy left, so it is absent. The other copy keeps the demand it
+     * reported.
+     */
+    public void testSearchCopyRelocation() {
+        final int numberOfReplicas = randomIntBetween(2, 6);
+        final IndexMetadata indexMetadata = IndexMetadata.builder(randomIdentifier())
+            .settings(indexSettings(IndexVersion.current(), 1, numberOfReplicas))
+            .build();
+        final String sourceNodeName = randomIdentifier();
+        final String otherNodeName = randomValueOtherThan(sourceNodeName, ESAllocationTestCase::randomIdentifier);
+        final String targetNodeName = randomValueOtherThan(
+            sourceNodeName,
+            () -> randomValueOtherThan(otherNodeName, ESAllocationTestCase::randomIdentifier)
+        );
+        final String indexNodeName = randomValueOtherThan(
+            sourceNodeName,
+            () -> randomValueOtherThan(otherNodeName, () -> randomValueOtherThan(targetNodeName, ESAllocationTestCase::randomIdentifier))
+        );
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand searchCopyDemand = new SearchCopyDemand(
+            randomDoubleBetween(0d, 100d, true),
+            randomDoubleBetween(0d, 100d, true)
+        );
+        final SearchCopyDemand searchCopyDemand2 = new SearchCopyDemand(
+            randomDoubleBetween(100d, 1_000d, false),
+            randomDoubleBetween(100d, 1_000d, false)
+        );
+        final ShardRouting indexCopy = shardRoutingBuilder(shardId, indexNodeName, true, STARTED).withRole(ShardRouting.Role.INDEX_ONLY)
+            .build();
+        final ShardRouting searchCopy1 = shardRoutingBuilder(shardId, sourceNodeName, false, STARTED).withRole(
+            ShardRouting.Role.SEARCH_ONLY
+        ).build();
+        final ShardRouting searchCopy2 = shardRoutingBuilder(shardId, otherNodeName, false, STARTED).withRole(ShardRouting.Role.SEARCH_ONLY)
+            .build();
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(sourceNodeName, shardId),
+            searchCopyDemand2,
+            new ClusterInfo.NodeAndShard(otherNodeName, shardId),
+            searchCopyDemand
+        );
+        final ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(
+                DiscoveryNodes.builder()
+                    .add(newNode(sourceNodeName))
+                    .add(newNode(otherNodeName))
+                    .add(newNode(targetNodeName))
+                    .add(newNode(indexNodeName))
+            )
+            .metadata(Metadata.builder().put(indexMetadata, false))
+            .routingTable(
+                RoutingTable.builder()
+                    .add(
+                        IndexRoutingTable.builder(indexMetadata.getIndex()).addShard(indexCopy).addShard(searchCopy1).addShard(searchCopy2)
+                    )
+            )
+            .build();
+        final ClusterInfo clusterInfo = ClusterInfo.builder().searchCopyDemands(searchCopyDemands).build();
+        final RoutingAllocation allocation = createRoutingAllocation(state, clusterInfo, SnapshotShardSizeInfo.EMPTY);
+        final ClusterInfoSimulator simulator = new ClusterInfoSimulator(allocation);
+        final ShardRouting relocatingTarget = allocation.routingNodes()
+            .relocateShard(
+                allocation.routingNodes().node(sourceNodeName).getByShardId(shardId),
+                targetNodeName,
+                0L,
+                MoveReason.REBALANCE,
+                allocation.changes(),
+                RecoveryPriority.RELOCATION_CAN_REMAIN_NO
+            )
+            .v2();
+        simulator.simulateShardStarted(relocatingTarget);
+
+        final double perReplicaCpu = (searchCopyDemand.cpuDemand() + searchCopyDemand2.cpuDemand()) / numberOfReplicas;
+        final double perReplicaThreads = (searchCopyDemand.threadDemand() + searchCopyDemand2.threadDemand()) / numberOfReplicas;
+        final Map<String, NodeSearchLoadCalculator.NodeLoad> nodeLoads = simulator.getClusterInfo().getNodeSearchLoads().nodeLoads();
+
+        // We expect the search copy on the target load to have the averaged per-replica share
+        final NodeSearchLoadCalculator.NodeLoad targetNodeLoad = nodeLoads.get(targetNodeName);
+        assertThat(targetNodeLoad.cpuCharge(), equalTo(perReplicaCpu));
+        assertThat(targetNodeLoad.threadCharge(), equalTo(perReplicaThreads));
+
+        // The source no longer holds a search copy, so its recomputed total is absent
+        assertThat(nodeLoads, not(hasKey(sourceNodeName)));
+
+        // The other search copy is still charged the demand it reported
+        final NodeSearchLoadCalculator.NodeLoad otherNodeLoad = nodeLoads.get(otherNodeName);
+        assertThat(otherNodeLoad.cpuCharge(), equalTo(searchCopyDemand.cpuDemand()));
+        assertThat(otherNodeLoad.threadCharge(), equalTo(searchCopyDemand.threadDemand()));
+
+        // Starting the shard in the routing table does not recompute the loads
+        allocation.routingNodes().startShard(relocatingTarget, allocation.changes(), 0L);
+        assertThat(simulator.getClusterInfo().getNodeSearchLoads().nodeLoads(), equalTo(nodeLoads));
+    }
+
+    /**
+     * Copies the initial routing table so replaying them as already started must not change search load.
+     */
+    public void testSearchLoadIsNotChangedBySimulatingAlreadyStartedShards() {
+        final int numberOfReplicas = randomIntBetween(2, 6);
+        final IndexMetadata indexMetadata = IndexMetadata.builder(randomIdentifier())
+            .settings(indexSettings(IndexVersion.current(), 1, numberOfReplicas))
+            .build();
+        final String sourceNodeName = randomIdentifier();
+        final String otherNodeName = randomValueOtherThan(sourceNodeName, ESAllocationTestCase::randomIdentifier);
+        final String indexNodeName = randomValueOtherThan(
+            sourceNodeName,
+            () -> randomValueOtherThan(otherNodeName, ESAllocationTestCase::randomIdentifier)
+        );
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final ShardRouting indexCopy = shardRoutingBuilder(shardId, indexNodeName, true, STARTED).withRole(ShardRouting.Role.INDEX_ONLY)
+            .build();
+        final ShardRouting searchCopy1 = shardRoutingBuilder(shardId, sourceNodeName, false, STARTED).withRole(
+            ShardRouting.Role.SEARCH_ONLY
+        ).build();
+        final ShardRouting searchCopy2 = shardRoutingBuilder(shardId, otherNodeName, false, STARTED).withRole(ShardRouting.Role.SEARCH_ONLY)
+            .build();
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(sourceNodeName, shardId),
+            new SearchCopyDemand(randomDoubleBetween(100d, 1_000d, false), randomDoubleBetween(100d, 1_000d, false)),
+            new ClusterInfo.NodeAndShard(otherNodeName, shardId),
+            new SearchCopyDemand(randomDoubleBetween(0d, 100d, true), randomDoubleBetween(0d, 100d, true))
+        );
+        final ClusterState state = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(newNode(sourceNodeName)).add(newNode(otherNodeName)).add(newNode(indexNodeName)))
+            .metadata(Metadata.builder().put(indexMetadata, false))
+            .routingTable(
+                RoutingTable.builder()
+                    .add(
+                        IndexRoutingTable.builder(indexMetadata.getIndex()).addShard(indexCopy).addShard(searchCopy1).addShard(searchCopy2)
+                    )
+            )
+            .build();
+        final RoutingAllocation allocation = createRoutingAllocation(
+            state,
+            ClusterInfo.builder().searchCopyDemands(searchCopyDemands).build(),
+            SnapshotShardSizeInfo.EMPTY
+        );
+        final ClusterInfoSimulator simulator = new ClusterInfoSimulator(allocation);
+        final NodeSearchLoadCalculator.NodeSearchLoads seeded = simulator.getClusterInfo().getNodeSearchLoads();
+
+        // a relocation that already completed in routing
+        simulator.simulateAlreadyStartedShard(allocation.routingNodes().node(otherNodeName).getByShardId(shardId), sourceNodeName);
+        assertThat(simulator.getClusterInfo().getNodeSearchLoads(), equalTo(seeded));
+
+        // a search copy that already started in routing
+        simulator.simulateAlreadyStartedShard(allocation.routingNodes().node(sourceNodeName).getByShardId(shardId), null);
+        assertThat(simulator.getClusterInfo().getNodeSearchLoads(), equalTo(seeded));
     }
 
     private static ClusterState clusterStateWithRoles(

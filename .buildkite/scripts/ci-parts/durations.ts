@@ -110,6 +110,18 @@ export interface JobItemSum {
   ms: number;
 }
 
+/**
+ * The test classes a test task ran over the selected jobs: their summed duration and how many there were, and in how
+ * many builds the task ran. Each class runs in a test JVM (fork) that holds a Gradle worker lease, so a build's summed
+ * class time is the lease time of one execution of the whole task, however it was split or forked.
+ */
+export interface LeaseRow {
+  task: string;
+  ms: number;
+  builds: number;
+  classes: number;
+}
+
 export interface Items {
   by: SplitBy;
   seconds: Record<string, number>;
@@ -121,6 +133,10 @@ export interface Durations {
   projects: Record<string, number>;
   overheads: Record<string, number>;
   items: Record<string, Items>;
+  /** Lease time (s) of one execution of each test task, for the planner's lease model; only when exported. */
+  leases?: Record<string, number>;
+  /** Number of test classes of each test task, the most forks it can use; only when exported. */
+  classes?: Record<string, number>;
 }
 
 export const median = (values: number[]): number => {
@@ -313,6 +329,19 @@ export const splitCandidates = (tests: Map<string, number>, config: PlannerConfi
   return [...candidates].filter((t) => tests.has(t)).sort();
 };
 
+/** Lease time (s) per build of each test task, and its class count. */
+export const leaseSeconds = (rows: LeaseRow[]): { leases: Map<string, number>; classes: Map<string, number> } => {
+  const leases = new Map<string, number>();
+  const classes = new Map<string, number>();
+  for (const row of rows) {
+    if (row.builds > 0) {
+      leases.set(row.task, row.ms / row.builds / 1000);
+      classes.set(row.task, row.classes);
+    }
+  }
+  return { leases, classes };
+};
+
 export interface DurationInputs {
   source: string;
   /** Rows of several BWC versions folded by key (versioned* below): split task durations then take the slowest version. */
@@ -324,6 +353,8 @@ export interface DurationInputs {
   executions: ExecutionRow[];
   itemRows: ItemRow[];
   itemSums: JobItemSum[];
+  /** Class time of every test task; leaves `leases` and `classes` out when absent. */
+  leaseRows?: LeaseRow[];
 }
 
 export const buildDurations = (inputs: DurationInputs): Durations => {
@@ -339,13 +370,19 @@ export const buildDurations = (inputs: DurationInputs): Durations => {
   }
   const items = itemsByTask(inputs.itemRows.filter((r) => tests.has(r.task)));
   const round = (m: Map<string, number>): Record<string, number> => sortedRecord([...m].map(([k, v]): [string, number] => [k, Math.round(v)]));
-  return {
+  const durations: Durations = {
     source: inputs.source,
     tests: round(tests),
     projects: round(projectSeconds(inputs.taskRows, inputs.projectWork, tests)),
     overheads: round(new Map([...overheads].filter(([task]) => items.has(task) || inputs.currentSplits.has(task)))),
     items: sortedRecord(items),
   };
+  if (inputs.leaseRows !== undefined) {
+    const { leases, classes } = leaseSeconds(inputs.leaseRows);
+    durations.leases = round(new Map([...leases].filter(([task]) => tests.has(task))));
+    durations.classes = round(new Map([...classes].filter(([task]) => tests.has(task))));
+  }
+  return durations;
 };
 
 // One assignment serves every BWC version (CiPartsPlugin's BWC suite), so the BWC suite's rows are folded by key before
@@ -407,6 +444,15 @@ export const versionedSplitTaskSeconds = (
   }
   return slowest;
 };
+
+/** One lease row per key, the slowest version's, for the BWC suite. */
+export const versionedLeaseRows = (rows: LeaseRow[]): LeaseRow[] =>
+  foldByKey(
+    rows,
+    (r) => versionKey(r.task),
+    (r) => (r.builds > 0 ? r.ms / r.builds : 0),
+    (r) => ({ ...r, task: versionKey(r.task) })
+  );
 
 export const versionedItemSums = (rows: JobItemSum[]): JobItemSum[] => rows.map((r) => ({ ...r, task: versionKey(r.task) }));
 

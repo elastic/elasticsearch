@@ -5,5 +5,8 @@
   "heavyTestLimit": 8,
   "shardOverheadSeconds": 90,
   "shardTargetSeconds": 720,
-  "maxShards": 1
+  "maxShards": 1,
+  "leases": 12,
+  "forkBudget": [7, 2, 1, 1, 1],
+  "forkTargetSeconds": 900
 }

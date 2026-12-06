@@ -14,6 +14,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.BoundSemantics;
 import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtractor.OpenTimestampBounds;
@@ -50,11 +51,13 @@ final class MetricsInfoTimeRangeRewriter {
      * The range of {@code @timestamp} that the query itself restricts each {@code METRICS_INFO} and {@code TS_INFO} to, with
      * a {@code WHERE} ahead of it. A command with no such {@code WHERE} has the range with no ends.
      * <p>
-     * The ranges are read from the parsed plan and used on the analyzed one, so a command is found by its place in the query,
-     * which analysis keeps. Each command has a range of its own: two branches of a {@code FORK} can read time ranges that are
-     * far apart, and a cap that goes by a range covering both would leave nothing of the earlier one.
+     * The ranges are read from the parsed plan and used on the analyzed one, so a command is found by the id of its first
+     * column. The command makes its columns when it is parsed and analysis keeps them, and no two commands share an id, also
+     * in a plan that is built rather than parsed, where every command has the same source. Each command has a range of its
+     * own: two branches of a {@code FORK} can read time ranges that are far apart, and a cap that goes by a range covering
+     * both would leave nothing of the earlier one.
      */
-    record QueryTimeRanges(Map<Source, TimeRange> byCommand) {
+    record QueryTimeRanges(Map<NameId, TimeRange> byCommand) {
         /** No range from the query, for a plan with none of these commands or when the cap is off. */
         static final QueryTimeRanges NONE = new QueryTimeRanges(Map.of());
 
@@ -63,11 +66,16 @@ final class MetricsInfoTimeRangeRewriter {
          * of all the commands, which is at least as wide as its own.
          */
         TimeRange of(LogicalPlan infoCommand) {
-            TimeRange range = byCommand.get(infoCommand.source());
+            TimeRange range = byCommand.get(id(infoCommand));
             if (range != null) {
                 return range;
             }
             return byCommand.values().stream().reduce(TimeRange::cover).orElse(TimeRange.UNBOUNDED);
+        }
+
+        /** What tells an info command apart, in the parsed plan and in the analyzed one: the id of its first column. */
+        static NameId id(LogicalPlan infoCommand) {
+            return infoCommand.output().getFirst().id();
         }
     }
 
@@ -91,7 +99,7 @@ final class MetricsInfoTimeRangeRewriter {
         if (isCapped(maxTimeRange) == false) {
             return QueryTimeRanges.NONE;
         }
-        Map<Source, TimeRange> byCommand = new HashMap<>();
+        Map<NameId, TimeRange> byCommand = new HashMap<>();
         for (LogicalPlan info : parsed.collect(MetricsInfoTimeRangeRewriter::isInfoCommand)) {
             TimeRange covering = null;
             // Only what sits below the command filters the data that it reads
@@ -100,8 +108,8 @@ final class MetricsInfoTimeRangeRewriter {
                     covering = covering == null ? range : covering.cover(range);
                 }
             }
-            // Commands that can't be told apart, as in a plan that is built rather than parsed, share the range that covers them
-            byCommand.merge(info.source(), covering == null ? TimeRange.UNBOUNDED : covering, TimeRange::cover);
+            // A command ahead of a FORK is in the plan once for each branch
+            byCommand.merge(QueryTimeRanges.id(info), covering == null ? TimeRange.UNBOUNDED : covering, TimeRange::cover);
         }
         return byCommand.isEmpty() ? QueryTimeRanges.NONE : new QueryTimeRanges(byCommand);
     }

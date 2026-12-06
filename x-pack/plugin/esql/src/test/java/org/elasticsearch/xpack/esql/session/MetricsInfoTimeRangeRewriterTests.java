@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
+import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -31,11 +32,14 @@ import org.elasticsearch.xpack.esql.session.QueryTimeRangeExtractor.TimeRange;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Collection;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_PARSER;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
@@ -51,6 +55,11 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
      * A range of a day, which a cap of an hour narrows if it is on and the plan has an info command.
      */
     private static final QueryBuilder WIDE_RANGE = range(NOW.minus(1, ChronoUnit.DAYS), NOW);
+
+    /**
+     * The ranges that each query of {@link #analyze} asks for, by the plan that it was analyzed to.
+     */
+    private final Map<LogicalPlan, QueryTimeRanges> queryTimeRanges = new IdentityHashMap<>();
 
     public MetricsInfoTimeRangeRewriterTests(VersionMode versionMode) {
         super(versionMode);
@@ -210,7 +219,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
 
         String query = "TS k8s | WHERE @timestamp >= \"2026-10-26T00:00:00Z\" AND @timestamp <= \"2026-11-02T00:00:00Z\" | METRICS_INFO";
         LogicalPlan plan = analyze(k8s(), query);
-        assertLimitedFrom(anHourAgo, cap(plan, query, null));
+        assertLimitedFrom(anHourAgo, cap(plan, null));
         assertWarnings(WARNING);
     }
 
@@ -222,11 +231,11 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         for (String command : INFO_COMMANDS) {
             String within = "TS k8s | WHERE @timestamp >= \"1969-07-20T20:00:00Z\" AND @timestamp <= \"1969-07-20T20:30:00Z\" | " + command;
             LogicalPlan plan = analyze(k8s(), within);
-            assertSame(plan, cap(plan, within, null));
+            assertSame(plan, cap(plan, null));
 
             String wider = "TS k8s | WHERE @timestamp >= \"1969-07-20T00:00:00Z\" AND @timestamp <= \"1969-07-20T05:00:00Z\" | " + command;
             plan = analyze(k8s(), wider);
-            assertLimitedFrom(Instant.parse("1969-07-20T04:00:00Z"), cap(plan, wider, null));
+            assertLimitedFrom(Instant.parse("1969-07-20T04:00:00Z"), cap(plan, null));
             assertWarnings(WARNING);
 
             // the upper end of the filter is rounded up to the end of its second
@@ -252,7 +261,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         String query = "TS k8s | WHERE @timestamp >= \"2024-05-10T06:00:00Z\" | METRICS_INFO";
         LogicalPlan plan = analyze(k8s(), query);
         QueryBuilder until = QueryBuilders.rangeQuery("@timestamp").lte("2024-05-10").timeZone("+01:00");
-        assertLimitedFrom(Instant.parse("2024-05-10T21:59:59.999Z"), cap(plan, query, until));
+        assertLimitedFrom(Instant.parse("2024-05-10T21:59:59.999Z"), cap(plan, until));
         assertWarnings(WARNING);
     }
 
@@ -264,7 +273,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         for (String command : INFO_COMMANDS) {
             String query = "TS k8s | WHERE @timestamp >= \"2024-05-10T00:00:00Z\" AND @timestamp <= \"2024-05-10T00:30:00Z\" | " + command;
             LogicalPlan plan = analyze(k8s(), query);
-            assertSame(plan, cap(plan, query, null));
+            assertSame(plan, cap(plan, null));
         }
     }
 
@@ -272,7 +281,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         for (String command : INFO_COMMANDS) {
             String query = "TS k8s | WHERE @timestamp >= \"2024-05-10T00:00:00Z\" AND @timestamp <= \"2024-05-10T05:00:00Z\" | " + command;
             LogicalPlan plan = analyze(k8s(), query);
-            assertLimitedFrom(Instant.parse("2024-05-10T04:00:00Z"), cap(plan, query, null));
+            assertLimitedFrom(Instant.parse("2024-05-10T04:00:00Z"), cap(plan, null));
             assertWarnings(WARNING);
         }
     }
@@ -280,18 +289,18 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     public void testWhereWithoutAnEndEndsNow() {
         String query = "TS k8s | WHERE @timestamp >= \"2026-10-29T06:00:00Z\" | METRICS_INFO";
         LogicalPlan plan = analyze(k8s(), query);
-        assertLimitedFrom(NOW.minus(1, ChronoUnit.HOURS), cap(plan, query, null));
+        assertLimitedFrom(NOW.minus(1, ChronoUnit.HOURS), cap(plan, null));
         assertWarnings(WARNING);
 
         String withinTheCap = "TS k8s | WHERE @timestamp >= \"2026-10-29T11:30:00Z\" | METRICS_INFO";
         plan = analyze(k8s(), withinTheCap);
-        assertSame(plan, cap(plan, withinTheCap, null));
+        assertSame(plan, cap(plan, null));
     }
 
     public void testWhereWithoutAStartReadsTheCapBeforeItsEnd() {
         String query = "TS k8s | WHERE @timestamp <= \"2024-05-10T05:00:00Z\" | METRICS_INFO";
         LogicalPlan plan = analyze(k8s(), query);
-        assertLimitedFrom(Instant.parse("2024-05-10T04:00:00Z"), cap(plan, query, null));
+        assertLimitedFrom(Instant.parse("2024-05-10T04:00:00Z"), cap(plan, null));
         assertWarnings(WARNING);
     }
 
@@ -302,10 +311,10 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         String query = "TS k8s | WHERE @timestamp >= \"2024-05-10T00:00:00Z\" AND @timestamp <= \"2024-05-10T05:00:00Z\" | METRICS_INFO";
         LogicalPlan plan = analyze(k8s(), query);
         QueryBuilder withinTheCap = range(Instant.parse("2024-05-10T02:00:00Z"), Instant.parse("2024-05-10T02:30:00Z"));
-        assertSame(plan, cap(plan, query, withinTheCap));
+        assertSame(plan, cap(plan, withinTheCap));
 
         QueryBuilder endsEarlier = range(Instant.parse("2024-05-09T00:00:00Z"), Instant.parse("2024-05-10T03:00:00Z"));
-        assertLimitedFrom(Instant.parse("2024-05-10T02:00:00Z"), cap(plan, query, endsEarlier));
+        assertLimitedFrom(Instant.parse("2024-05-10T02:00:00Z"), cap(plan, endsEarlier));
         assertWarnings(WARNING);
     }
 
@@ -317,12 +326,12 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         String from = "TS k8s | WHERE @timestamp >= \"2024-05-10T00:00:00Z\" | METRICS_INFO";
         LogicalPlan plan = analyze(k8s(), from);
         QueryBuilder to = QueryBuilders.rangeQuery("@timestamp").lte(Instant.parse("2024-05-10T00:30:00Z").toEpochMilli());
-        assertSame(plan, cap(plan, from, to));
+        assertSame(plan, cap(plan, to));
 
         String until = "TS k8s | WHERE @timestamp <= \"2024-05-10T00:30:00Z\" | METRICS_INFO";
         plan = analyze(k8s(), until);
         QueryBuilder since = QueryBuilders.rangeQuery("@timestamp").gte(Instant.parse("2024-05-10T00:00:00Z").toEpochMilli());
-        assertSame(plan, cap(plan, until, since));
+        assertSame(plan, cap(plan, since));
     }
 
     /**
@@ -355,7 +364,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
     public void testWhereOnTruncatedTimestampEndsBeforeTheBucket() {
         String query = "TS k8s | WHERE DATE_TRUNC(1 day, @timestamp) < \"2024-05-10T00:00:00Z\" | METRICS_INFO";
         LogicalPlan plan = analyze(k8s(), query);
-        assertLimitedFrom(Instant.parse("2024-05-09T22:59:59.999Z"), cap(plan, query, null));
+        assertLimitedFrom(Instant.parse("2024-05-09T22:59:59.999Z"), cap(plan, null));
         assertWarnings(WARNING);
     }
 
@@ -385,13 +394,13 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         String bothWithinTheCap = "TS k8s | FORK (" + earlier + " | METRICS_INFO) (" + later + " | METRICS_INFO)";
         assertThat(queryTimeRanges(bothWithinTheCap, CAP).byCommand().values(), hasSize(2));
         LogicalPlan plan = analyze(k8s(), bothWithinTheCap);
-        assertSame(plan, cap(plan, bothWithinTheCap, null));
+        assertSame(plan, cap(plan, null));
 
         // Only the command that asks for more than the cap is narrowed, to the most recent part of its own range
         String laterAndWider = "WHERE @timestamp >= \"2024-05-12T00:00:00Z\" AND @timestamp <= \"2024-05-12T05:00:00Z\"";
         String oneWider = "TS k8s | FORK (" + earlier + " | METRICS_INFO) (" + laterAndWider + " | TS_INFO)";
         plan = analyze(k8s(), oneWider);
-        LogicalPlan limited = cap(plan, oneWider, null);
+        LogicalPlan limited = cap(plan, null);
         assertLimitedFrom(Instant.parse("2024-05-12T04:00:00Z"), limited);
         assertTrue(
             "the bound sits under TS_INFO",
@@ -406,7 +415,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         // A command with no range of its own reads the cap before now, whatever the other one asks for
         String oneWithoutARange = "TS k8s | FORK (" + earlier + " | METRICS_INFO) (TS_INFO)";
         plan = analyze(k8s(), oneWithoutARange);
-        limited = cap(plan, oneWithoutARange, null);
+        limited = cap(plan, null);
         assertLimitedFrom(NOW.minus(1, ChronoUnit.HOURS), limited);
         assertTrue(
             "the bound sits under TS_INFO",
@@ -417,7 +426,7 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         // The request filter narrows the range of each command
         plan = analyze(k8s(), oneWider);
         QueryBuilder until = QueryBuilders.rangeQuery("@timestamp").lte(Instant.parse("2024-05-12T02:00:00Z").toEpochMilli());
-        limited = cap(plan, oneWider, until);
+        limited = cap(plan, until);
         assertLimitedFrom(Instant.parse("2024-05-12T01:00:00Z"), limited);
         assertFalse(
             "METRICS_INFO is left alone",
@@ -439,13 +448,59 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
             Instant.parse("2024-05-12T00:00:00Z").toEpochMilli(),
             Instant.parse("2024-05-12T00:30:00Z").toEpochMilli()
         );
-        QueryTimeRanges ranges = new QueryTimeRanges(Map.of(new Source(1, 1, "a"), earlier, new Source(2, 1, "b"), later));
+        QueryTimeRanges ranges = new QueryTimeRanges(Map.of(new NameId(), earlier, new NameId(), later));
         LogicalPlan plan = analyze(k8s(), "TS k8s | METRICS_INFO");
         assertThat(ranges.of(plan.collect(MetricsInfo.class).getFirst()), equalTo(earlier.cover(later)));
         assertLimitedFrom(Instant.parse("2024-05-11T23:30:00Z"), MetricsInfoTimeRangeRewriter.capTimeRange(plan, CAP, null, ranges, NOW));
         assertWarnings(WARNING);
 
         assertThat(QueryTimeRanges.NONE.of(plan.collect(MetricsInfo.class).getFirst()), equalTo(TimeRange.UNBOUNDED));
+    }
+
+    /**
+     * A plan that is built rather than parsed can have the same source on every command. Its info commands are still told
+     * apart, as each of them has columns of its own, so that each keeps its range rather than the one that covers both.
+     */
+    public void testCommandsWithTheSameSourceHaveTheirOwnRange() {
+        TimeRange earlier = new TimeRange(
+            Instant.parse("2024-05-10T00:00:00Z").toEpochMilli(),
+            Instant.parse("2024-05-10T00:30:00Z").toEpochMilli()
+        );
+        TimeRange later = new TimeRange(
+            Instant.parse("2024-05-12T00:00:00Z").toEpochMilli(),
+            Instant.parse("2024-05-12T00:30:00Z").toEpochMilli()
+        );
+        LogicalPlan parsed = TEST_PARSER.parseQuery("""
+            TS k8s
+            | FORK (WHERE @timestamp >= "2024-05-10T00:00:00Z" AND @timestamp <= "2024-05-10T00:30:00Z" | METRICS_INFO)
+                   (WHERE @timestamp >= "2024-05-12T00:00:00Z" AND @timestamp <= "2024-05-12T00:30:00Z" | METRICS_INFO)
+            """);
+        LogicalPlan built = parsed.transformUp(MetricsInfo.class, info -> new MetricsInfo(Source.EMPTY, info.child()));
+        QueryTimeRanges ranges = MetricsInfoTimeRangeRewriter.queryTimeRanges(built, CAP, TEST_CFG, new EsqlFunctionRegistry());
+        assertThat(ranges.byCommand().values(), containsInAnyOrder(earlier, later));
+        for (MetricsInfo info : built.collect(MetricsInfo.class)) {
+            assertThat(ranges.of(info), not(equalTo(earlier.cover(later))));
+        }
+    }
+
+    /**
+     * A command ahead of a {@code FORK} is part of each of its branches, and still one command with one range.
+     */
+    public void testCommandAheadOfForkHasOneRange() {
+        String query = """
+            TS k8s
+            | WHERE @timestamp >= "2024-05-10T00:00:00Z" AND @timestamp <= "2024-05-10T00:30:00Z"
+            | METRICS_INFO
+            | FORK (WHERE metric_type == "gauge") (WHERE metric_type == "counter")
+            """;
+        assertThat(
+            queryTimeRanges(query, CAP).byCommand().values(),
+            contains(
+                new TimeRange(Instant.parse("2024-05-10T00:00:00Z").toEpochMilli(), Instant.parse("2024-05-10T00:30:00Z").toEpochMilli())
+            )
+        );
+        LogicalPlan plan = analyze(k8s(), query);
+        assertSame(plan, cap(plan, null));
     }
 
     public void testOtherCommandsAreNotLimited() {
@@ -485,10 +540,18 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         return analyzer().addK8s();
     }
 
+    /**
+     * Parses the query once, reads the ranges of its info commands from the parsed plan and analyzes that plan, the way that the
+     * session does. The ranges are kept for {@link #cap}: a command is found by the ids that parsing gave its columns, which
+     * parsing the query again would not give it.
+     */
     private LogicalPlan analyze(TestAnalyzer analyzer, String query) {
-        LogicalPlan plan = analyzer.query(query);
+        LogicalPlan parsed = analyzer.resolveViewsAndInSubqueries(TEST_PARSER.parseQuery(query));
+        QueryTimeRanges ranges = MetricsInfoTimeRangeRewriter.queryTimeRanges(parsed, CAP, TEST_CFG, new EsqlFunctionRegistry());
+        LogicalPlan plan = analyzer.buildAnalyzer().analyze(parsed);
         // The analyzer warns about the missing LIMIT, which has nothing to do with the time range
         takeResponseWarnings();
+        queryTimeRanges.put(plan, ranges);
         return plan;
     }
 
@@ -514,8 +577,11 @@ public class MetricsInfoTimeRangeRewriterTests extends AnalyzerTestCase {
         );
     }
 
-    private static LogicalPlan cap(LogicalPlan analyzed, String query, QueryBuilder requestFilter) {
-        return MetricsInfoTimeRangeRewriter.capTimeRange(analyzed, CAP, requestFilter, queryTimeRanges(query, CAP), NOW);
+    /**
+     * Caps a plan from {@link #analyze} on the ranges that its query asks for with a {@code WHERE}.
+     */
+    private LogicalPlan cap(LogicalPlan analyzed, QueryBuilder requestFilter) {
+        return MetricsInfoTimeRangeRewriter.capTimeRange(analyzed, CAP, requestFilter, queryTimeRanges.get(analyzed), NOW);
     }
 
     private static void assertLimitedFrom(Instant from, LogicalPlan limited) {

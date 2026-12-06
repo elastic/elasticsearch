@@ -10,10 +10,14 @@
 package org.elasticsearch.indices.recovery;
 
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
+import org.elasticsearch.cluster.routing.allocation.decider.ConcurrentRebalanceAllocationDecider;
+import org.elasticsearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
 import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.RatioValue;
+import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings.IncomingRecoveryLimits;
 import org.elasticsearch.test.ESTestCase;
 
@@ -21,6 +25,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING;
 import static org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING;
@@ -34,9 +39,82 @@ import static org.elasticsearch.test.NodeRoles.addRoles;
 import static org.elasticsearch.test.NodeRoles.indexOnlyNode;
 import static org.elasticsearch.test.NodeRoles.onlyRole;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 public class DataNodeRecoveryThrottlingSettingsTests extends ESTestCase {
+
+    /// Guards against enabling DNRT in stateful before it is ready (see elasticsearch-team#5535).
+    public void testSettingsNotRegisteredInStateful() {
+        final var builtInKeys = ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream().map(Setting::getKey).collect(Collectors.toSet());
+        for (final var setting : DataNodeRecoveryThrottlingSettings.settings()) {
+            assertFalse(
+                "DNRT setting [" + setting.getKey() + "] must not be registered in BUILT_IN_CLUSTER_SETTINGS yet.",
+                builtInKeys.contains(setting.getKey())
+            );
+        }
+    }
+
+    /// Guards against unbounding the master-side recovery limits by default. A cluster state that assigns too many shards
+    /// to one node stalls its cluster state applier. Resolution of this issue is tracked in elasticsearch-team#5797.
+    public void testMasterSideRecoveryLimitDefaultsAreBounded() {
+        DataNodeRecoveryThrottlingSettings.validateMasterSideRecoveryLimits(Settings.EMPTY);
+    }
+
+    public void testValidateMasterSideRecoveryLimits() {
+        final List<Setting<Integer>> nodeLimitSettings = List.of(
+            ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_RECOVERIES_SETTING,
+            ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING,
+            ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING,
+            ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING
+        );
+        final List<Setting<Integer>> rebalanceLimitSettings = List.of(
+            ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REBALANCE_SETTING,
+            ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_FROZEN_REBALANCE_SETTING
+        );
+        final int max = DataNodeRecoveryThrottlingSettings.MAX_MASTER_SIDE_RECOVERY_LIMIT;
+
+        final var withinBounds = Settings.builder();
+        for (final var setting : randomNonEmptySubsetOf(CollectionUtils.concatLists(nodeLimitSettings, rebalanceLimitSettings))) {
+            withinBounds.put(setting.getKey(), randomFrom(0, max, randomIntBetween(0, max)));
+        }
+        DataNodeRecoveryThrottlingSettings.validateMasterSideRecoveryLimits(withinBounds.build());
+
+        final var tooHigh = randomFrom(CollectionUtils.concatLists(nodeLimitSettings, rebalanceLimitSettings));
+        final var tooHighException = expectThrows(
+            IllegalArgumentException.class,
+            () -> DataNodeRecoveryThrottlingSettings.validateMasterSideRecoveryLimits(
+                Settings.builder().put(tooHigh.getKey(), randomIntBetween(max + 1, Integer.MAX_VALUE)).build()
+            )
+        );
+        assertThat(tooHighException.getMessage(), containsString(tooHigh.getKey()));
+
+        final var unboundedRebalance = randomFrom(rebalanceLimitSettings);
+        final var unboundedException = expectThrows(
+            IllegalArgumentException.class,
+            () -> DataNodeRecoveryThrottlingSettings.validateMasterSideRecoveryLimits(
+                Settings.builder().put(unboundedRebalance.getKey(), -1).build()
+            )
+        );
+        assertThat(unboundedException.getMessage(), containsString(unboundedRebalance.getKey() + "=-1"));
+
+        // The incoming and outgoing limits fall back to node_concurrent_recoveries, so raising it alone fails all three.
+        final var fallbackException = expectThrows(
+            IllegalArgumentException.class,
+            () -> DataNodeRecoveryThrottlingSettings.validateMasterSideRecoveryLimits(
+                Settings.builder()
+                    .put(ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_RECOVERIES_SETTING.getKey(), max + 1)
+                    .build()
+            )
+        );
+        for (final var setting : List.of(
+            ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_RECOVERIES_SETTING,
+            ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING,
+            ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING
+        )) {
+            assertThat(fallbackException.getMessage(), containsString(setting.getKey()));
+        }
+    }
 
     public void testHeapBasedLimitRejectsZero() {
         expectThrows(

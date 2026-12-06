@@ -121,9 +121,15 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             for (int i = 0; i < batchSize; i++) {
                 batchKeys2[i] = intVector.getInt(offset + i) & WIDEN;
             }
+            final long sizeBefore = hash.size();
             hash.bulkAdd(batchKeys1, batchKeys2, batchIds, batchSize);
             try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
-                addInput.add(offset, groupIds);
+                if (hash.size() - sizeBefore == batchSize) {
+                    // every key was new
+                    addInput.appendRange(offset, groupIds);
+                } else {
+                    addInput.add(offset, groupIds);
+                }
             }
             offset += batchSize;
         }
@@ -150,20 +156,16 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     private void appendVectors(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
-        int position = longVector.getPositionCount();
-        appendOnly.ensureCapacityForKeysOnly(position);
+        final int positions = longVector.getPositionCount();
+        appendOnly.ensureCapacityForKeysOnly(positions);
         int offset = 0;
-        while (offset < position) {
-            final int batchSize = Math.min(batchIds.length, position - offset);
-            try (var groupIdsBuilder = blockFactory.newIntVectorFixedBuilder(batchSize, true)) {
-                for (int i = 0; i < batchSize; i++) {
-                    long longKey = longVector.getLong(offset + i);
-                    long intValue = intVector.getInt(offset + i) & WIDEN;
-                    groupIdsBuilder.appendInt(i, appendOnly.appendAcceptDuplicates(longKey, intValue));
-                }
-                try (var groupIds = groupIdsBuilder.build()) {
-                    addInput.add(offset, groupIds);
-                }
+        while (offset < positions) {
+            final int batchSize = Math.min(batchIds.length, positions - offset);
+            for (int i = 0; i < batchSize; i++) {
+                batchIds[i] = appendOnly.appendAcceptDuplicates(longVector.getLong(offset + i), intVector.getInt(offset + i) & WIDEN);
+            }
+            try (var groupIds = blockFactory.newIntArrayVector(batchIds, batchSize)) {
+                addInput.appendRange(offset, groupIds);
             }
             offset += batchSize;
         }

@@ -140,6 +140,15 @@ public class CountGroupingAggregatorFunction implements GroupingAggregatorFuncti
             }
 
             @Override
+            public void appendRange(int positionOffset, IntVector groupIds) {
+                if (intPages != null && groupIds.getPositionCount() > 0) {
+                    appendOnes(groupIds.getInt(0), groupIds.getPositionCount());
+                } else {
+                    addRawInput(groupIds);
+                }
+            }
+
+            @Override
             public void close() {}
         };
     }

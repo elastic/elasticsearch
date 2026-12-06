@@ -520,6 +520,22 @@ $endif$
     }
 
 $if(long)$
+    /** Sets the groups from {@code firstId} to {@code end} to the ints of {@code values} that start at {@code position}. */
+    void appendInts(IntVector values, int position, int firstId, int end) {
+        ensureCapacity(end);
+        for (int id = firstId; id < end;) {
+            final long[] page = pages[id >>> PAGE_SHIFT];
+            final int indexInPage = id & PAGE_MASK;
+            final int copyLength = Math.min(PAGE_SIZE - indexInPage, end - id);
+            for (int j = 0; j < copyLength; j++) {
+                page[indexInPage + j] = values.getInt(position + j);
+            }
+            id += copyLength;
+            position += copyLength;
+        }
+        trackGroupIds(firstId, end);
+    }
+
     void appendPartition(int[] src, int firstId, int length) {
         final int end = firstId + length;
         assert end <= capacity : end + " > " + capacity;

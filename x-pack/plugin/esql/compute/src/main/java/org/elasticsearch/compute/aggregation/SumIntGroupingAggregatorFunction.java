@@ -120,6 +120,14 @@ public final class SumIntGroupingAggregatorFunction implements GroupingAggregato
             }
 
             @Override
+            public void appendRange(int positionOffset, IntVector groupIds) {
+                if (groupIds.getPositionCount() > 0) {
+                    final int firstId = groupIds.getInt(0);
+                    state.appendInts(vVector, positionOffset, firstId, firstId + groupIds.getPositionCount());
+                }
+            }
+
+            @Override
             public void close() {}
         };
     }

@@ -405,12 +405,15 @@ public class StoredStreamPageProducer {
                 // The stored status is null when its code is one this node does not know, which a newer node may have written. The
                 // failure is still reported, with its reason, as an internal error.
                 RestStatus status = failure.status() == null ? RestStatus.INTERNAL_SERVER_ERROR : failure.status();
+                String type = failure.type();
                 // the reason is an argument, not the message, so that braces in it are not read as placeholders
-                Exception error = new ElasticsearchStatusException(
-                    "{}",
-                    status,
-                    failure.reason() == null ? failure.type() : failure.reason()
-                );
+                Exception error = new ElasticsearchStatusException("{}", status, failure.reason() == null ? type : failure.reason()) {
+                    @Override
+                    protected String getExceptionName() {
+                        // the type the failure was stored with, which is the one the POST reported it with
+                        return type;
+                    }
+                };
                 yield footer(status.getStatus(), tookMillis, partial, metadata, error);
             }
             case CANCELED -> {

@@ -56,6 +56,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -80,6 +81,17 @@ public class WatcherService implements WatcherEventConsumer {
     private final Client client;
     private final TimeValue defaultSearchTimeout;
     private final AtomicLong processedClusterStateVersion = new AtomicLong(0);
+
+    // Visible for testing
+    void setProcessedClusterStateVersion(long version) {
+        processedClusterStateVersion.set(version);
+    }
+
+    // Visible for testing
+    void executeManualReload(ClusterState state) {
+        reload(state, "test", e -> {});
+    }
+    private final AtomicBoolean triggeredWatchesPending = new AtomicBoolean(false);
     private final ExecutorService executor;
     private final Map<String, Watch> pendingWatches = new HashMap<>();
 
@@ -214,17 +226,19 @@ public class WatcherService implements WatcherEventConsumer {
         // thread
         //
         // this method itself is called by the cluster state listener, so will never be called in parallel
-        // setting the cluster state version allows us to know if the async method has been overtaken by another async method
-        // this is unlikely, but can happen, if the thread pool schedules two of those runnables at the same time
-        // by checking the cluster state version before and after loading the watches we can potentially just exit without applying the
-        // changes
-        processedClusterStateVersion.set(state.getVersion());
-
-        triggerService.pauseExecution();
-        int cancelledTaskCount = executionService.clearExecutionsAndQueue(() -> {});
-        logger.info("reloading watcher, reason [{}], cancelled [{}] queued tasks", reason, cancelledTaskCount);
-
-        executor.execute(wrapWatcherService(() -> reloadInner(state, reason, false), e -> {
+        // the cluster state version is only updated if the reload succeeds.
+        // use monotonic max to ensure reloads never overwrite a newer invalidation version
+        executor.execute(wrapWatcherService(() -> {
+            // Pause trigger execution and clear the execution queue at the start of the reload task.
+            // This ensures old schedules are stopped before the new scroll/reload begins.
+            triggerService.pauseExecution();
+            int cancelledTaskCount = executionService.clearExecutionsAndQueue(() -> {});
+            logger.info("paused before reload, reason [{}], cancelled [{}] queued tasks", reason, cancelledTaskCount);
+            
+            if (reloadInner(state, reason, false)) {
+                processedClusterStateVersion.updateAndGet(current -> Math.max(current, state.getVersion()));
+            }
+        }, e -> {
             logger.error("error reloading watcher", e);
             exceptionConsumer.accept(e);
         }));
@@ -237,10 +251,15 @@ public class WatcherService implements WatcherEventConsumer {
      * @param postWatchesLoadedCallback the callback to be triggered, when watches where loaded successfully
      */
     public void start(ClusterState state, Runnable postWatchesLoadedCallback, Consumer<Exception> exceptionConsumer) {
-        executionService.unPause();
-        processedClusterStateVersion.set(state.getVersion());
         executor.execute(wrapWatcherService(() -> {
+            // Pause trigger execution and clear the execution queue at the start of the start task.
+            // This ensures a clean state before loading watches.
+            triggerService.pauseExecution();
+            int cancelledTaskCount = executionService.clearExecutionsAndQueue(() -> {});
+            logger.info("paused before start, cancelled [{}] queued tasks", cancelledTaskCount);
+            
             if (reloadInner(state, "starting", true)) {
+                processedClusterStateVersion.updateAndGet(current -> Math.max(current, state.getVersion()));
                 postWatchesLoadedCallback.run();
             }
         }, e -> {
@@ -260,52 +279,125 @@ public class WatcherService implements WatcherEventConsumer {
     private boolean reloadInner(ClusterState state, String reason, boolean loadTriggeredWatches) {
         assert ThreadPool.assertCurrentThreadPool(LIFECYCLE_THREADPOOL_NAME)
             : "reloadInner must run on the single threaded [" + LIFECYCLE_THREADPOOL_NAME + "] thread pool";
-        // exit early if another thread has come in between
-        if (processedClusterStateVersion.get() != state.getVersion()) {
+        
+        // Capture the state version at the start of this reload. We will compare against this
+        // to detect if a newer state (e.g., from a pause) has been processed while we were loading.
+        final long stateVersion = state.getVersion();
+        
+        // exit early if another thread has come in between, or if this reload is for an older version
+        // (e.g., a pause set a newer version, and this reload was queued before that)
+        long currentVersion = processedClusterStateVersion.get();
+        if (stateVersion < currentVersion) {
             logger.debug(
-                "watch service has not been reloaded for state [{}], another reload for state [{}] in progress",
-                state.getVersion(),
-                processedClusterStateVersion.get()
+                "watch service reload rejected for state [{}], newer state [{}] already processed",
+                stateVersion,
+                currentVersion
             );
             return false;
         }
 
-        Collection<Watch> watches = loadWatches(state);
+        // If triggered watches are pending from a previous superseded reload, load them now.
+        // This ensures that triggered watches are not lost when a reload is interrupted.
+        final boolean loadTriggeredWatchesActual = loadTriggeredWatches || triggeredWatchesPending.get();
+
+        // Set the pending flag before loading watches to ensure that even if this reload
+        // is superseded by a newer state, the requirement to load triggered watches is preserved.
+        if (loadTriggeredWatchesActual) {
+            triggeredWatchesPending.set(true);
+        }
+
+        Collection<Watch> watches;
         Collection<TriggeredWatch> triggeredWatches = Collections.emptyList();
-        if (loadTriggeredWatches) {
-            triggeredWatches = triggeredWatchStore.findTriggeredWatches(watches, state);
+        try {
+            watches = loadWatches(state);
+            if (loadTriggeredWatchesActual) {
+                triggeredWatches = triggeredWatchStore.findTriggeredWatches(watches, state);
+            }
+        } catch (Exception e) {
+            logger.error("error reloading watcher", e);
+            // Trigger execution is already paused at the start of the reload/start task.
+            // Re-throw to ensure the exception propagates to the outer error handler.
+            throw e;
         }
 
-        // if we had another state coming in the meantime, we will not start the trigger engines with these watches, but wait
-        // until the others are loaded also this is the place where we pause the trigger service execution and clear the current
-        // execution service, so that we make sure that existing executions finish, but no new ones are executed
-        if (processedClusterStateVersion.get() == state.getVersion()) {
-            executionService.unPause();
-            triggerService.start(watches);
-            addPendingWatches(state);
-            if (triggeredWatches.isEmpty() == false) {
-                executionService.executeTriggeredWatches(triggeredWatches);
-            }
-            logger.debug("watch service has been reloaded, reason [{}]", reason);
-            return true;
-        } else {
+        // Check version again after loading watches. Since the lifecycle executor is single-threaded,
+        // a pause that arrives during loadWatches() will enqueue a pause task that runs after this
+        // reload completes. However, the pause sets processedClusterStateVersion synchronously
+        // on the cluster-applier thread before enqueuing. We check if our original state version
+        // is still the latest - if a newer state has been processed, our reload is stale.
+        currentVersion = processedClusterStateVersion.get();
+        if (stateVersion < currentVersion) {
             logger.debug(
-                "watch service has not been reloaded for state [{}], another reload for state [{}] in progress",
-                state.getVersion(),
-                processedClusterStateVersion.get()
+                "watch service reload aborted after loadWatches for state [{}], newer state [{}] processed during load",
+                stateVersion,
+                currentVersion
             );
+            // Do not clear triggeredWatchesPending - the pending requirement is preserved
+            // for the subsequent reload with the newer version.
             return false;
         }
+
+        // Apply the loaded state - we verified the version is still current after loadWatches
+        executionService.unPause();
+        triggerService.start(watches);
+        addPendingWatches(state);
+        // Clear the pending flag only after successfully applying the reload with triggered watches
+        if (loadTriggeredWatchesActual) {
+            triggeredWatchesPending.set(false);
+        }
+        // Execute triggered watches if any were loaded. The version check above ensures
+        // this reload was not invalidated by a newer state during loadWatches.
+        if (triggeredWatches.isEmpty() == false) {
+            executionService.executeTriggeredWatches(triggeredWatches);
+        }
+        logger.debug("watch service has been reloaded, reason [{}]", reason);
+        return true;
     }
 
     /**
      * Stop execution of watches on this node, do not try to reload anything, but still allow
-     * manual watch execution, i.e. via the execute watch API
+     * manual watch execution, i.e. via the execute watch API.
+     *
+     * This method publishes the invalidating cluster-state version to processedClusterStateVersion
+     * synchronously before enqueuing the actual pause work on the lifecycle executor. This prevents
+     * stale watch data from being applied by queued reloads that have not yet started, or by reloads
+     * that are in the middle of loading watches (via the post-load version check). See issue #161574.
+     *
+     * The lifecycle executor serializes all reload and pause tasks. A reload checks the version
+     * at the start and again after loading watches. The pause sets the invalidating version
+     * synchronously, so even if a pause arrives while a reload is in loadWatches(), the post-load
+     * check will detect the newer version and abort the stale reload.
+     *
+     * This ensures that:
+     * - A reload for a stale state cannot apply watches or execute triggered watches.
+     * - A pause task for an older state cannot undo a newer valid reload that has already succeeded.
+     * - The cluster-applier thread is never blocked waiting for lifecycle work.
+     *
+     * @param reason the reason for pausing
+     * @param invalidatingStateVersion the cluster-state version that invalidates in-flight reloads
      */
-    public void pauseExecution(String reason) {
-        triggerService.pauseExecution();
-        int cancelledTaskCount = executionService.pause(() -> {});
-        logger.info("paused watch execution, reason [{}], cancelled [{}] queued tasks", reason, cancelledTaskCount);
+    public void pauseExecution(String reason, long invalidatingStateVersion) {
+        processedClusterStateVersion.set(invalidatingStateVersion);
+        executor.execute(wrapWatcherService(() -> {
+            // Only pause if this invalidating version is still current.
+            // If a newer reload has already succeeded with a higher version,
+            // skip pausing to avoid undoing that valid state.
+            if (processedClusterStateVersion.get() == invalidatingStateVersion) {
+                triggerService.pauseExecution();
+                int cancelledTaskCount = executionService.pause(() -> {});
+                // Do NOT clear triggeredWatchesPending here. The pending flag should only be cleared
+                // after a successful reload with triggered watches. If a pause invalidates a reload
+                // that was loading triggered watches, the requirement persists for the subsequent reload.
+                logger.info("paused watch execution, reason [{}], cancelled [{}] queued tasks", reason, cancelledTaskCount);
+            } else {
+                logger.debug(
+                    "skipping pause execution, reason [{}], invalidating version [{}] no longer current (now [{}])",
+                    reason,
+                    invalidatingStateVersion,
+                    processedClusterStateVersion.get()
+                );
+            }
+        }, e -> { logger.error("error pausing watch execution", e); }));
     }
 
     /**
@@ -489,4 +581,8 @@ public class WatcherService implements WatcherEventConsumer {
         };
     }
 
+    // Test helper: check if a given cluster state version is stale relative to the current processed version
+    boolean isStateVersionStale(long stateVersion) {
+        return stateVersion < processedClusterStateVersion.get();
+    }
 }

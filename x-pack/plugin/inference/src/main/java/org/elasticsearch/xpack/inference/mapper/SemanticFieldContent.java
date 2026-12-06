@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.inference.mapper;
 
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.ValueFetcher;
@@ -95,6 +96,15 @@ public class SemanticFieldContent {
         throws IOException {
         fetcher.setNextReader(readerContext);
         return new SemanticFieldContent(fetcher.fetchValues(source, docId, new ArrayList<>()));
+    }
+
+    /** The heap held by the text values; object values are not counted. */
+    public long ramBytesUsed() {
+        long bytes = 0;
+        for (String text : textValues) {
+            bytes += RamUsageEstimator.sizeOf(text);
+        }
+        return bytes;
     }
 
     /**

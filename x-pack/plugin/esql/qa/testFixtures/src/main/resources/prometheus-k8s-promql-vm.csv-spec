@@ -1563,6 +1563,47 @@ PROMQL index=prometheus-k8s step=10m result=(network.eth0.tx + ignoring (pod) su
 result:double | step:datetime
 ;
 
+// label_replace over opaque group_left: keep includes (region) and derive dst from pod. Rest must retain child unset
+// (not collapse to {dst} only - that produced Prometheus label-name mismatches) and still carry cluster/pod.
+vector_match_label_replace_over_opaque_group_left
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_label_functions
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_label_functions_anywhere
+PROMQL index=prometheus-k8s step=10m result=(label_replace(network.eth0.tx / on (cluster) group_left (region) sum by (cluster, region) (network.eth0.rx{cluster="staging"}), "dst", "$1", "pod", "(.+)"))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, dst, cluster, region, _timeseries
+| SORT dst;
+
+result:double | dst:keyword | cluster:keyword | region:keyword | _timeseries:keyword
+0.255351      | one         | staging         | us             | "{""labels"":{""pod"":""one""}}"
+0.330627      | three       | staging         | us             | "{""labels"":{""pod"":""three""}}"
+0.348339      | two         | staging         | us             | "{""labels"":{""pod"":""two""}}"
+;
+
+// Deep nesting: label_replace over group_left ratio, then sum by the derived label. ROUND guards float sum order.
+vector_match_nested_label_replace_group_left_sum_by
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_label_functions
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_label_functions_anywhere
+PROMQL index=prometheus-k8s step=10m result=(sum by (dst) (label_replace(sum by (cluster, pod) (network.eth0.tx) / on (cluster) group_left sum by (cluster) (network.eth0.rx), "dst", "$1", "pod", "(.+)")))
+| EVAL result = ROUND(result, 9)
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, dst
+| SORT dst;
+
+result:double | dst:keyword
+0.935115749   | one
+0.957755395   | three
+1.117807398   | two
+;
+
 // Nested across-series next to another source-backed operand joins on step.
 // count(count by (cluster)) is one series whose value is 3; sum(rx) at 00:10 is 4290.
 binary_independent_nested_count_over_sum
@@ -2048,6 +2089,33 @@ result:double | step:datetime            | cluster:keyword
 1.3542        | 2024-05-10T00:20:00.000Z | qa
 0.782753      | 2024-05-10T00:10:00.000Z | staging
 1.232181      | 2024-05-10T00:20:00.000Z | staging
+;
+
+// A relabel to another label leaves an aggregate without a metric name, so group_left (__name__) beside it copies nothing
+// and the result keeps the labels of the relabeled operand. The rows are Prometheus' own: every aggregate is a max, which
+// the two values of region in prod do not change.
+group_left_metric_name_beside_relabeled_aggregate
+required_capability: promql_command_v0
+required_capability: promql_vector_matching_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_label_functions
+required_capability: promql_timeseries_metadata_functions
+required_capability: promql_label_functions_anywhere
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(label_replace(max by (cluster, pod) (last_over_time(network.eth0.tx[5m])), "site", "$1", "cluster", "(.*)") * on (cluster) group_left (__name__) max by (cluster) (last_over_time(network.eth0.rx[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, cluster, pod, site
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword | site:keyword
+179960.0      | prod            | one         | prod
+158840.0      | prod            | three       | prod
+131120.0      | prod            | two         | prod
+413908.0      | qa              | one         | qa
+409000.0      | qa              | three       | qa
+742744.0      | qa              | two         | qa
+208638.0      | staging         | one         | staging
+270144.0      | staging         | three       | staging
+284616.0      | staging         | two         | staging
 ;
 
 // A one-to-one on(...) names every label of its result, so it carries no label container: a without over it regroups the

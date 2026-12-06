@@ -356,3 +356,94 @@ result:double | step:datetime            | _timeseries:keyword
 1.143         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""worker""}}"
 1.5           | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""r"",""job"":""repair""}}"
 ;
+
+// histogram_quantile directly above a label_replace of the raw buckets: the label the relabel writes, new or overwriting a
+// stored one, stays a label of the result. The quantiles are the ones of histogram_quantile_raw_selector.
+histogram_quantile_over_label_replace_of_raw_buckets
+required_capability: promql_command_v0
+required_capability: promql_histogram_quantile
+required_capability: promql_histogram_quantile_implicit_le
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_quantile(0.5, label_replace(request_duration_seconds_bucket, "team", "team-$1", "job", "(.+)")), 0.001))
+| KEEP result, step, team
+| SORT result;
+
+result:double      | step:datetime            | team:keyword
+1.25               | 2024-05-10T00:10:00.000Z | team-worker
+1.375              | 2024-05-10T00:10:00.000Z | team-api
+1.5                | 2024-05-10T00:10:00.000Z | team-worker
+1.583              | 2024-05-10T00:10:00.000Z | team-api
+2.167              | 2024-05-10T00:10:00.000Z | team-repair
+;
+
+histogram_quantile_over_label_replace_overwriting_a_label_of_raw_buckets
+required_capability: promql_command_v0
+required_capability: promql_histogram_quantile
+required_capability: promql_histogram_quantile_implicit_le
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_quantile(0.5, label_replace(request_duration_seconds_bucket, "instance", "i-$1", "instance", "(.+)")), 0.001))
+| KEEP result, step, instance
+| SORT result;
+
+result:double      | step:datetime            | instance:keyword
+1.25               | 2024-05-10T00:10:00.000Z | i-b
+1.375              | 2024-05-10T00:10:00.000Z | i-b
+1.5                | 2024-05-10T00:10:00.000Z | i-a
+1.583              | 2024-05-10T00:10:00.000Z | i-a
+2.167              | 2024-05-10T00:10:00.000Z | i-r
+;
+
+// The same over a relabel of a function and of a reduction of the buckets, which change no bucket here.
+histogram_quantile_over_label_replace_of_a_function
+required_capability: promql_command_v0
+required_capability: promql_histogram_quantile
+required_capability: promql_histogram_quantile_implicit_le
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_quantile(0.5, label_replace(abs(request_duration_seconds_bucket), "team", "team-$1", "job", "(.+)")), 0.001))
+| KEEP result, step, team
+| SORT result;
+
+result:double      | step:datetime            | team:keyword
+1.25               | 2024-05-10T00:10:00.000Z | team-worker
+1.375              | 2024-05-10T00:10:00.000Z | team-api
+1.5                | 2024-05-10T00:10:00.000Z | team-worker
+1.583              | 2024-05-10T00:10:00.000Z | team-api
+2.167              | 2024-05-10T00:10:00.000Z | team-repair
+;
+
+histogram_quantile_over_label_replace_of_a_reduction
+required_capability: promql_command_v0
+required_capability: promql_histogram_quantile
+required_capability: promql_histogram_quantile_implicit_le
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_quantile(0.5, label_replace(topk(100, request_duration_seconds_bucket), "team", "team-$1", "job", "(.+)")), 0.001))
+| KEEP result, step, team
+| SORT result;
+
+result:double      | step:datetime            | team:keyword
+1.25               | 2024-05-10T00:10:00.000Z | team-worker
+1.375              | 2024-05-10T00:10:00.000Z | team-api
+1.5                | 2024-05-10T00:10:00.000Z | team-worker
+1.583              | 2024-05-10T00:10:00.000Z | team-api
+2.167              | 2024-05-10T00:10:00.000Z | team-repair
+;
+
+// Over a relabel of a without() aggregate of a rate: the quantiles are the ones of histogram_quantile_rate_by_job.
+histogram_quantile_over_label_join_of_a_without_aggregate
+required_capability: promql_command_v0
+required_capability: promql_histogram_quantile
+required_capability: promql_label_functions_anywhere
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_quantile(0.5, label_join(sum without (instance) (rate(request_duration_seconds_bucket[5m])), "team", "-", "job")), 0.001))
+| KEEP result, step, team
+| SORT team;
+
+result:double      | step:datetime            | team:keyword
+1.5                | 2024-05-10T00:10:00.000Z | api
+2.167              | 2024-05-10T00:10:00.000Z | repair
+1.333              | 2024-05-10T00:10:00.000Z | worker
+;

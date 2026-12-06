@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -427,7 +428,11 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
     }
 
-    public void verify(Failures failures, int maxBranches, String limitSource, boolean containerFunctions) {
+    /**
+     * Verifies the PromQL plan before translation. {@code roots} are the passthrough objects of the queried indices, below which
+     * a field is a label of its name there, as {@code attributes.cpu} is {@code cpu}.
+     */
+    public void verify(Failures failures, int maxBranches, String limitSource, boolean containerFunctions, List<String> roots) {
         LogicalPlan p = promqlPlan();
         boolean hasStep = step.value() != null;
         boolean hasRangeAndBuckets = start.value() != null && end.value() != null && buckets.value() != null;
@@ -727,7 +732,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             root.set(false);
         });
 
-        verifyMetadataManipulationPlacement(p, null, failures);
+        verifyMetadataManipulationPlacement(p, null, Set.of(), failures, containerFunctions, roots);
     }
 
     /**
@@ -741,25 +746,115 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * consumes it; a bare (non-aggregated) call or an {@link AcrossSeriesReduction} only when the relabel refines an
      * aggregated identity; a {@code without(...)} grouping or a binary operator would require identity-blob rewriting and is
      * rejected.
+     * <p>
+     * A relabel rewrites the label containers too where every node knows the label container functions, so it may then
+     * sit anywhere and overwrite a label.
      *
      * @param consumer the nearest enclosing identity consumer for a relabel at this position, or {@code null} at the root
+     * @param dropped the labels a node between the consumer and this position drops from a series' label set, or may
+     *     overwrite, before it checks the series for duplicates: {@code __name__} under a function dropping the metric name, the
+     *     destination of a relabel
+     * @param containerFunctions whether the translation may use the label container functions
      */
-    private void verifyMetadataManipulationPlacement(LogicalPlan node, LogicalPlan consumer, Failures failures) {
+    private void verifyMetadataManipulationPlacement(
+        LogicalPlan node,
+        LogicalPlan consumer,
+        Set<String> dropped,
+        Failures failures,
+        boolean containerFunctions,
+        List<String> roots
+    ) {
         if (node instanceof MetadataManipulationFunction relabel) {
-            checkRelabelConsumer(relabel, consumer, failures);
+            checkRelabelConsumer(relabel, consumer, dropped, failures, containerFunctions, roots);
             // A relabel passes identity through unchanged, so a nested relabel is consumed by the same enclosing consumer.
-            verifyMetadataManipulationPlacement(relabel.child(), consumer, failures);
+            Set<String> below = new HashSet<>(dropped);
+            below.add(AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(relabel.destination().name()), roots));
+            verifyMetadataManipulationPlacement(relabel.child(), consumer, below, failures, containerFunctions, roots);
             return;
         }
         // A relabel appearing beneath an identity-consuming node (see PromqlPlan#isIdentityTransparent) is consumed by it;
         // identity-transparent nodes (and any non-PromqlPlan node such as a relation) keep the parent's consumer.
-        LogicalPlan childConsumer = node instanceof PromqlPlan promqlPlan && promqlPlan.isIdentityTransparent() == false ? node : consumer;
+        boolean consumes = node instanceof PromqlPlan promqlPlan && promqlPlan.isIdentityTransparent() == false;
+        LogicalPlan childConsumer = consumes ? node : consumer;
+        Set<String> below = consumes ? Set.of() : dropped;
+        if (consumes == false && node instanceof PromqlFunctionCall call && call.dropsMetricName()) {
+            below = new HashSet<>(dropped);
+            below.add(LabelMatcher.NAME);
+        }
         for (LogicalPlan child : node.children()) {
-            verifyMetadataManipulationPlacement(child, childConsumer, failures);
+            verifyMetadataManipulationPlacement(child, childConsumer, below, failures, containerFunctions, roots);
         }
     }
 
-    private void checkRelabelConsumer(MetadataManipulationFunction relabel, LogicalPlan consumer, Failures failures) {
+    private void checkRelabelConsumer(
+        MetadataManipulationFunction relabel,
+        LogicalPlan consumer,
+        Set<String> dropped,
+        Failures failures,
+        boolean containerFunctions,
+        List<String> roots
+    ) {
+        if (containerFunctions) {
+            // The label a destination names: written below the prefix of the stored labels or below a passthrough object of the
+            // source, as labels.pod or attributes.cpu, it names pod or cpu, as the label containers hold them.
+            String destination = AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(relabel.destination().name()), roots);
+            // Under a `by(...)` aggregation the derived label is grouped on or dropped; elsewhere it may reach the output.
+            boolean underBy = consumer instanceof AcrossSeriesAggregate by && by.grouping() == AcrossSeriesAggregate.Grouping.BY;
+            if (underBy == false) {
+                checkBuiltInColumnCollision(relabel, destination, failures);
+            }
+            // A destination written with the prefix of the stored labels names the label without it, and the result would
+            // show it under the written name: where the operand may hold that label, the query has to name it. A `by(...)`
+            // grouping on that label would group on the relabeled one, where Prometheus groups on the label it held.
+            String written = relabel.destination().name();
+            // A grouping names a label as a destination does, with or without the prefix or the root: by (attributes.cpu) is cpu.
+            // Where a node below the aggregate drops a label the relabel reads before it checks the series for duplicates, the
+            // relabeled label, a label of its own in Prometheus, may be what keeps two series apart there: it shows too.
+            boolean shown = underBy == false
+                || ((AcrossSeriesAggregate) consumer).groupings()
+                    .stream()
+                    .anyMatch(g -> AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(g), roots).equals(destination))
+                || relabel.sourceLabels()
+                    .stream()
+                    .anyMatch(
+                        label -> dropped.contains(AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(label), roots))
+                    );
+            if (written.equals(destination) == false
+                && shown
+                && (overwritesLabel(relabel, destination)
+                    || storesLabel(destination)
+                    || storesLabel(destination, roots)
+                    || mayPackLabel(relabel.child(), destination))) {
+                failures.add(
+                    fail(
+                        relabel,
+                        "destination [{}] in call to function [{}] names the label [{}] of its operand, write it as [{}] [{}]",
+                        written,
+                        relabel.definition().name(),
+                        destination,
+                        destination,
+                        relabel.sourceText()
+                    )
+                );
+            }
+            // The destination is a column of the relabeled table, beside its label container and the keys derived from it, and
+            // of the command's output, beside the tag of a merge branch. Named like the timestamp field it would shadow it.
+            if (TranslationContext.isReserved(destination)
+                || BRANCH_COLUMN.equals(destination)
+                || timestamp instanceof NamedExpression time && time.name().equals(destination)) {
+                failures.add(
+                    fail(
+                        relabel,
+                        "label [{}] in call to function [{}] collides with a reserved column [{}] [{}]",
+                        destination,
+                        relabel.definition().name(),
+                        destination,
+                        relabel.sourceText()
+                    )
+                );
+            }
+            return;
+        }
         String name = relabel.definition().name();
         if (consumer instanceof AcrossSeriesAggregate agg) {
             if (agg.grouping() == AcrossSeriesAggregate.Grouping.BY) {
@@ -871,7 +966,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * operands: where that name reaches {@code operand}, the branches' names do too; a node that drops the name, as an
      * aggregate or {@code abs} does, keeps them from it.
      */
-    private static boolean holdsUnionOfMetrics(LogicalPlan operand) {
+    public static boolean holdsUnionOfMetrics(LogicalPlan operand) {
         return PromqlLabels.metricName(operand) == null
             && PromqlLabels.metricName(operand.transformUp(VectorBinarySet.class, PromqlCommand::namedOperand)) != null;
     }
@@ -1203,6 +1298,31 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
+     * Whether the label container of {@code operand} may hold {@code label} that no column of its output lists: a node of the
+     * operand names it, as a relabel writing it does, and the operand keeps its labels packed, where a {@code without(...)}
+     * aggregation above that node carries the label on without naming it.
+     */
+    public static boolean mayPackLabel(LogicalPlan operand, String label) {
+        return hasConcreteLabels(operand) == false && operand.anyMatch(node -> namesLabel(node, label));
+    }
+
+    /**
+     * Whether {@code node} names {@code label} among the labels of its result. An aggregate grouping {@code by (__name__)}
+     * does whether or not the source maps the label: where the metric is a field the grouping reads no name and leaves it out
+     * of its output, while Prometheus groups by the name every series has.
+     */
+    private static boolean namesLabel(LogicalPlan node, String label) {
+        List<Attribute> labels = new ArrayList<>(node.output());
+        if (node instanceof AcrossSeriesAggregate aggregate && aggregate.grouping() == AcrossSeriesAggregate.Grouping.BY) {
+            labels.addAll(aggregate.groupings());
+        }
+        if (node instanceof CountValuesAggregate countValues) {
+            labels.add(countValues.valueLabel());
+        }
+        return labels.stream().anyMatch(attribute -> label.equals(PromqlLabels.labelName(attribute)));
+    }
+
+    /**
      * Whether an opaque operand pairs different metrics on a source mapping {@code __name__} as a dimension, as Prometheus
      * remote write does. Every metric then has series of its own, so folding both into one shared frame yields no rows.
      */
@@ -1232,6 +1352,32 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         return child().output()
             .stream()
             .anyMatch(a -> a instanceof FieldAttribute f && f.isDimension() && LabelMatcher.NAME.equals(PromqlLabels.labelName(f)));
+    }
+
+    /** Whether a dimension the source stores below one of {@code roots}, as {@code attributes.cpu}, is the label {@code label}. */
+    private boolean storesLabel(String label, List<String> roots) {
+        return child().output()
+            .stream()
+            .anyMatch(
+                a -> a instanceof FieldAttribute f
+                    && f.isDimension()
+                    && label.equals(AbstractTimeSeriesMetadataFunction.labelName(f.fieldName().string(), roots))
+            );
+    }
+
+    /** Whether the source stores a label named {@code label} as a dimension. */
+    public boolean storesLabel(String label) {
+        return child().output()
+            .stream()
+            .anyMatch(a -> a instanceof FieldAttribute f && f.isDimension() && label.equals(PromqlLabels.labelName(f)));
+    }
+
+    /** Whether a relabel of the query writes a metric name, which its series then hold like one the source stores. */
+    public boolean writesMetricName() {
+        return promqlPlan().anyMatch(
+            node -> node instanceof MetadataManipulationFunction relabel
+                && LabelMatcher.NAME.equals(PromqlLabels.labelName(relabel.destination()))
+        );
     }
 
     private static Set<String> metricNames(LogicalPlan plan) {

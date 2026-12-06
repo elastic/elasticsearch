@@ -570,6 +570,16 @@ public class HashAggregationOperator implements Operator {
                     end();
                 }
 
+                @Override
+                public void addRange(int positionOffset, IntVector groupIds) {
+                    startAggEndHash();
+                    assert assertGroupAssignments(page, positionOffset, groupIds);
+                    for (GroupingAggregatorFunction.AddInput p : prepared) {
+                        p.addRange(positionOffset, groupIds);
+                    }
+                    end();
+                }
+
                 /**
                  * The sort-aware hash calls this instead of {@link #add(int, IntVector)} when it split its group ids into
                  * runs. Every aggregator gets the same ids either way: the ones that can combine a run at a time do, and
@@ -674,6 +684,8 @@ public class HashAggregationOperator implements Operator {
 
     void clearCurrentBatch() {
         rowsAddedInCurrentBatch = 0;
+        // hashes that keep id 0 for the null key hand out ids up to and including their number of keys
+        final int groups = blockHash.numKeys() + 1;
         if (blockHash instanceof PartitionedBlockHash partitionedBlockHash) {
             partitionedBlockHash.clear();
         } else {
@@ -682,7 +694,9 @@ public class HashAggregationOperator implements Operator {
             blockHash = blockHashSupplier.apply(driverContext);
         }
         for (int i = 0; i < aggregators.size(); i++) {
-            Releasables.close(aggregators.set(i, aggregatorFactories.get(i).apply(driverContext)));
+            if (aggregators.get(i).aggregatorFunction().reset(groups) == false) {
+                Releasables.close(aggregators.set(i, aggregatorFactories.get(i).apply(driverContext)));
+            }
         }
     }
 
@@ -796,6 +810,11 @@ public class HashAggregationOperator implements Operator {
 
     protected GroupingAggregatorEvaluationContext evaluationContext(BlockHash blockHash) {
         return new GroupingAggregatorEvaluationContext(driverContext);
+    }
+
+    /** The top aggregation, if this operator only emits the groups it selects; null otherwise. */
+    TopAggregation emittedTopAggregation() {
+        return aggregatorMode.isOutputPartial() ? null : topAggregation;
     }
 
     boolean partitioningThresholdReached() {

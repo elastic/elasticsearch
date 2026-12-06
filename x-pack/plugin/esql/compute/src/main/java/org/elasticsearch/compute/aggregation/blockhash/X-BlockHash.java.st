@@ -42,6 +42,7 @@ $if(BytesRef)$
 import org.elasticsearch.swisshash.BytesRefSwissHash;
 $endif$
 $if(long || int)$
+import org.elasticsearch.swisshash.LongRecentKeys;
 import org.elasticsearch.swisshash.LongSwissHash;
 $endif$
 $if(partitioned)$
@@ -61,7 +62,17 @@ $else$
 final class $Type$BlockHash extends BlockHash {
 $endif$
     private final int channel;
+$if(partitioned && !BytesRef)$
+    $Hash$Table hash;
+    /**
+     * A table that was split had mostly new keys, so after the first split the keys are no longer looked up among all
+     * keys, see {@link LongRecentKeys}, until too many of them repeat.
+     */
+    private boolean split;
+    private boolean manyRepeats;
+$else$
     final $Hash$Table hash;
+$endif$
 
     /**
      * Have we seen any {@code null} values?
@@ -626,7 +637,12 @@ $if(partitioned)$
         CircuitBreaker breaker,
         PartitionedHashTable.PartitionSplitter partitionSplitter
     ) {
+$if(BytesRef)$
         if (hash instanceof $swissHash$ swiss) {
+$else$
+        split = true;
+        if (hash instanceof PartitionedHashTable swiss) {
+$endif$
             // Swiss ordinals are 0-indexed but group IDs reserve 0 for null, so non-null keys start at 1.
             // withOffset(+1) shifts firstId so the aggregation splitter reads from the correct group-ID slots.
             var groupIdSplitter = PartitionedHashTable.PartitionSplitter.withOffset(partitionSplitter, 1);
@@ -656,6 +672,13 @@ $if(partitioned)$
 
     @Override
     public boolean combinePartition(PartitionedHashTable.PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
+$if(!BytesRef)$
+        if (hash instanceof LongRecentKeys) {
+            // combining looks every key up
+            assert hash.size() == 0 : hash.size();
+            replaceHash(HashImplFactory.new$Hash$(blockFactory));
+        }
+$endif$
         if (hash instanceof $swissHash$ swiss) {
             PartitionedHashKeysWithSeenNull withSeenNull = (PartitionedHashKeysWithSeenNull) keys;
             int numNonNullKeys = withSeenNull.delegate().keysInPartition(partitionIndex);
@@ -685,8 +708,29 @@ $if(partitioned)$
     @Override
     public void clear() {
         seenNull = false;
+$if(!BytesRef)$
+        if (split && manyRepeats == false) {
+            if (hash instanceof LongRecentKeys recent) {
+                if (recent.mostlyDistinct() == false) {
+                    manyRepeats = true;
+                    replaceHash(HashImplFactory.new$Hash$(blockFactory));
+                }
+            } else {
+                replaceHash(new LongRecentKeys(blockFactory.breaker()));
+            }
+        }
+        split = false;
+$endif$
         hash.clear();
     }
+
+$if(!BytesRef)$
+    private void replaceHash($Hash$Table newHash) {
+        hash.close();
+        hash = newHash;
+    }
+
+$endif$
 
 $endif$
     @Override

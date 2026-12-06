@@ -34,6 +34,7 @@ import org.elasticsearch.compute.operator.mvdedupe.MultivalueDedupe;
 import org.elasticsearch.compute.operator.mvdedupe.MultivalueDedupeInt;
 import org.elasticsearch.compute.operator.mvdedupe.MultivalueDedupeInt;
 import org.elasticsearch.core.ReleasableIterator;
+import org.elasticsearch.swisshash.LongRecentKeys;
 import org.elasticsearch.swisshash.LongSwissHash;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.PartitionedHashTable;
@@ -46,8 +47,13 @@ import java.util.BitSet;
  */
 final class IntBlockHash extends PartitionedBlockHash {
     private final int channel;
-    final LongHashTable hash;
-
+    LongHashTable hash;
+    /**
+     * A table that was split had mostly new keys, so after the first split the keys are no longer looked up among all
+     * keys, see {@link LongRecentKeys}, until too many of them repeat.
+     */
+    private boolean split;
+    private boolean manyRepeats;
     /**
      * Have we seen any {@code null} values?
      * <p>
@@ -335,7 +341,8 @@ final class IntBlockHash extends PartitionedBlockHash {
         CircuitBreaker breaker,
         PartitionedHashTable.PartitionSplitter partitionSplitter
     ) {
-        if (hash instanceof LongSwissHash swiss) {
+        split = true;
+        if (hash instanceof PartitionedHashTable swiss) {
             // Swiss ordinals are 0-indexed but group IDs reserve 0 for null, so non-null keys start at 1.
             // withOffset(+1) shifts firstId so the aggregation splitter reads from the correct group-ID slots.
             var groupIdSplitter = PartitionedHashTable.PartitionSplitter.withOffset(partitionSplitter, 1);
@@ -365,6 +372,11 @@ final class IntBlockHash extends PartitionedBlockHash {
 
     @Override
     public boolean combinePartition(PartitionedHashTable.PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
+        if (hash instanceof LongRecentKeys) {
+            // combining looks every key up
+            assert hash.size() == 0 : hash.size();
+            replaceHash(HashImplFactory.newLongHash(blockFactory));
+        }
         if (hash instanceof LongSwissHash swiss) {
             PartitionedHashKeysWithSeenNull withSeenNull = (PartitionedHashKeysWithSeenNull) keys;
             int numNonNullKeys = withSeenNull.delegate().keysInPartition(partitionIndex);
@@ -394,7 +406,23 @@ final class IntBlockHash extends PartitionedBlockHash {
     @Override
     public void clear() {
         seenNull = false;
+        if (split && manyRepeats == false) {
+            if (hash instanceof LongRecentKeys recent) {
+                if (recent.mostlyDistinct() == false) {
+                    manyRepeats = true;
+                    replaceHash(HashImplFactory.newLongHash(blockFactory));
+                }
+            } else {
+                replaceHash(new LongRecentKeys(blockFactory.breaker()));
+            }
+        }
+        split = false;
         hash.clear();
+    }
+
+    private void replaceHash(LongHashTable newHash) {
+        hash.close();
+        hash = newHash;
     }
 
     @Override

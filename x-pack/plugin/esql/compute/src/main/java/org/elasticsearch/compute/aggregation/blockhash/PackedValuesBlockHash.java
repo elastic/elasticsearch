@@ -84,6 +84,12 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
 
     private final int emitBatchSize;
     final BytesRefHashTable bytesRefHash;
+    /**
+     * A table that was split had mostly new keys, so after the first split the keys are no longer looked up among all
+     * keys, see {@link BytesRefSwissHash#useRecentKeys}, until too many of them repeat.
+     */
+    private boolean split;
+    private boolean manyRepeats;
     private final int nullTrackingBytes;
     private final BreakingBytesRefBuilder bytes;
     private final List<GroupSpec> specs;
@@ -772,7 +778,14 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
     @Override
     public void clear() {
         seenNull = false;
-        bytesRefHash.clear();
+        if (split && manyRepeats == false && bytesRefHash instanceof BytesRefSwissHash swiss) {
+            manyRepeats = swiss.usesRecentKeys() && swiss.mostlyDistinct() == false;
+            swiss.clear();
+            swiss.useRecentKeys(manyRepeats == false);
+        } else {
+            bytesRefHash.clear();
+        }
+        split = false;
     }
 
     private record PartitionedHashKeysWithSeenNull(PartitionedHashKeys delegate, boolean seenNull) implements PartitionedHashKeys {
@@ -797,6 +810,7 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         CircuitBreaker breaker,
         PartitionedHashTable.PartitionSplitter partitionSplitter
     ) {
+        split = true;
         if (bytesRefHash instanceof BytesRefSwissHash swiss) {
             PartitionedHashKeys keys = swiss.splitPartition(breaker, partitionSplitter);
             return new PartitionedHashKeysWithSeenNull(keys, seenNull);
@@ -809,6 +823,8 @@ public final class PackedValuesBlockHash extends PartitionedBlockHash {
         if (bytesRefHash instanceof BytesRefSwissHash swiss) {
             PartitionedHashKeysWithSeenNull withSeenNull = (PartitionedHashKeysWithSeenNull) keys;
             seenNull |= withSeenNull.seenNull;
+            // combining looks every key up
+            swiss.useRecentKeys(false);
             return swiss.combinePartition(withSeenNull.delegate, partitionIndex, resultIds);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");

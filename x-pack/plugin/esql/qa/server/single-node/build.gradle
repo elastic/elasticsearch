@@ -173,8 +173,12 @@ restTests.register('generativeTests') {
 
 def csvSpecTests = restTests.register('csvSpecTests') {
   usesDefaultDistribution("to be triaged")
-  // AbstractEsqlSpecIT declares its cluster with shared(true), which is incompatible with parallel forks
-  maxParallelForks = 1
+  // AbstractEsqlSpecIT declares its cluster with sharedPerFork(), so each fork starts its own cluster and loads the
+  // test data once. This is the longest check task (~24 min in one fork, ~1200 classes, the largest ~1.5 min). Packing
+  // class durations onto forks estimates ~10 min with 2 forks and ~7 min with 3, before the cluster start and data load
+  // that each fork repeats (~6 min locally). Two forks keep that overhead and the ES nodes running at once (up to 4,
+  // counting PromqlVectorMatchingIT's cluster) small.
+  maxParallelForks = 2
   jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
   classpath = sourceSets.csvSpecTest.runtimeClasspath
@@ -188,7 +192,7 @@ tasks.named('check').configure { dependsOn csvSpecTests }
 // system properties. No test classes are modified.
 restTests.register('javaRestTestSecure') {
   usesDefaultDistribution("to be triaged")
-  // Runs the csvSpecTest source set, whose cluster is shared(true)
+  // Runs the csvSpecTest source set, whose cluster is sharedPerFork(). Not part of 'check', so kept to one fork.
   maxParallelForks = 1
   jvmArgs('--add-opens=java.base/java.nio=ALL-UNNAMED')
   testClassesDirs = sourceSets.csvSpecTest.output.classesDirs
@@ -206,15 +210,15 @@ tasks.named('yamlRestTest') {
   usesDefaultDistribution("to be triaged")
 }
 
-// Runs only the CSV spec suite — used by the dedicated releaseTestCheckEsqlQa1 CI job.
+// Runs only the CSV spec suite. The ES|QL release test jobs run this and releaseTestCheckRest for this project, as
+// .ci/test-parts/esql-release/config.json lists, rather than its whole releaseTestCheck.
 tasks.register('releaseTestCheckCsvSpec') {
   group = 'Verification'
   description = 'Runs csvSpecTests against a release distribution.'
   dependsOn csvSpecTests
 }
 
-// Runs only the two REST test variants — used by the releaseTestCheckEsqlQa3 CI job.
-// csvSpecTests is excluded here; it runs in its own job via releaseTestCheckCsvSpec.
+// Runs only the two REST test variants; csvSpecTests runs through releaseTestCheckCsvSpec.
 tasks.register('releaseTestCheckRest') {
   group = 'Verification'
   description = 'Runs the REST test suites against a release distribution.'

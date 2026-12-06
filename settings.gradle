@@ -199,6 +199,11 @@ if (extraProjects.exists()) {
 include 'qa:vector'
 
 gradle.lifecycle.beforeProject { Project project ->
+  // CI part tasks, like checkPartN, in every project with lifecycle tasks. Applied here rather than from the root build
+  // script's allprojects block, which is a cross-project access under Isolated Projects.
+  project.pluginManager.withPlugin('lifecycle-base') {
+    project.pluginManager.apply('elasticsearch.ci-parts')
+  }
   if (project == project.rootProject) {
     // Subprojects must not apply plugins to the root project (Isolated Projects). Apply it here as
     // plugins like develocity can trigger subproject configuration before the root build script runs.

@@ -76,9 +76,11 @@ public final class NodeSearchLoadCalculator {
         private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
         private final Metadata metadata;
         private final Map<ShardId, SearchCopyDemand> shardDemands;
-        /** Immutable per-shard demands. Replaced only when a shard id is first recorded. */
+        // Immutable per-shard demands. Replaced only when a shard id is first recorded.
         private Map<ShardId, PerReplicaDemand> perReplicaDemands = Map.of();
         private final Map<String, NodeState> nodes;
+        // We cache the node loads for optimisation purposes. Whenever a shard moves or is started, then we clear this
+        // cache and force the caller to recompute the new node loads
         private NodeSearchLoads calculation;
 
         IncrementalRoutingNodeSearchLoadCalculation(
@@ -100,13 +102,11 @@ public final class NodeSearchLoadCalculator {
                             nodeState = new NodeState();
                             nodes.put(routingNode.nodeId(), nodeState);
                         }
-                        final boolean added = nodeState.add(shardRouting.shardId());
-                        assert added : "search copy of " + shardRouting.shardId() + " is already placed on [" + routingNode.nodeId() + "]";
                         recordShard(shardRouting.shardId());
+                        final SearchCopyDemand searchCopyDemand = searchCopyDemand(routingNode.nodeId(), shardRouting.shardId());
+                        final boolean added = nodeState.add(shardRouting.shardId(), searchCopyDemand.cpuDemand(), searchCopyDemand.threadDemand());
+                        assert added : "search copy of " + shardRouting.shardId() + " is already placed on [" + routingNode.nodeId() + "]";
                     }
-                }
-                if (nodeState != null) {
-                    recompute(routingNode.nodeId());
                 }
             }
         }
@@ -120,19 +120,25 @@ public final class NodeSearchLoadCalculator {
             if (initializingShard.role() != ShardRouting.Role.SEARCH_ONLY) {
                 return;
             }
+            // If a shard is moving then we want to subtract the search load from the source node
             if (initializingShard.relocatingNodeId() != null) {
-                final NodeState source = nodes.get(initializingShard.relocatingNodeId());
+                final String sourceNodeId = initializingShard.relocatingNodeId();
+                final NodeState source = nodes.get(sourceNodeId);
                 assert source != null : "The source node should not be null";
-                if (source.remove(initializingShard.shardId())) {
-                    recompute(initializingShard.relocatingNodeId());
-                }
+                final SearchCopyDemand searchCopyDemand = searchCopyDemand(sourceNodeId, initializingShard.shardId());
+                source.remove(initializingShard.shardId(), searchCopyDemand.cpuDemand(), searchCopyDemand.threadDemand());
             }
+
+            // Add the search load of the new shard
             final String targetNodeId = initializingShard.currentNodeId();
             final NodeState target = nodes.computeIfAbsent(targetNodeId, ignored -> new NodeState());
-            final boolean added = target.add(initializingShard.shardId());
-            assert added : "search copy of " + initializingShard.shardId() + " is already placed on [" + targetNodeId + "]";
             recordShard(initializingShard.shardId());
-            recompute(targetNodeId);
+            final SearchCopyDemand searchCopyDemand = searchCopyDemand(targetNodeId, initializingShard.shardId());
+            final boolean added = target.add(initializingShard.shardId(), searchCopyDemand.cpuDemand(), searchCopyDemand.threadDemand());
+            assert added : "search copy of " + initializingShard.shardId() + " is already placed on [" + targetNodeId + "]";
+
+            // The search loads have changed so clear the cached copy
+            calculation = null;
         }
 
         NodeSearchLoads calculation() {
@@ -147,26 +153,13 @@ public final class NodeSearchLoadCalculator {
                 }
                 calculation = new NodeSearchLoads(nodeLoads, perReplicaDemands);
             }
+
+            // If we've cached a previous calculation, just return that
             return calculation;
         }
 
-        /** Totals {@code nodeId} from the demand each copy it holds is charged now. */
-        private void recompute(String nodeId) {
-            final NodeState nodeState = nodes.get(nodeId);
-            assert nodeState != null : "no search-load state for [" + nodeId + "]";
-            double cpuCharge = 0d;
-            double threadCharge = 0d;
-            for (ShardId shardId : nodeState.shardIds()) {
-                final SearchCopyDemand charge = chargeFor(nodeId, shardId);
-                cpuCharge += charge.cpuDemand();
-                threadCharge += charge.threadDemand();
-            }
-            nodeState.setCharges(cpuCharge, threadCharge);
-            calculation = null;
-        }
-
         /** Measured demand published for this node and shard, otherwise the per-replica share. */
-        private SearchCopyDemand chargeFor(String nodeId, ShardId shardId) {
+        private SearchCopyDemand searchCopyDemand(String nodeId, ShardId shardId) {
             final SearchCopyDemand measured = searchCopyDemands.get(new ClusterInfo.NodeAndShard(nodeId, shardId));
             if (measured != null) {
                 return measured;
@@ -232,20 +225,29 @@ public final class NodeSearchLoadCalculator {
         private double cpuCharge;
         private double threadCharge;
 
-        private boolean add(ShardId shardId) {
-            return shardIds.add(shardId);
+        /** @return {@code true} when {@code shardId} was not already placed on this node */
+        private boolean add(ShardId shardId, double cpu, double threads) {
+            if (shardIds.add(shardId) == false) {
+                return false;
+            }
+            cpuCharge += cpu;
+            threadCharge += threads;
+            return true;
         }
 
-        private boolean remove(ShardId shardId) {
-            return shardIds.remove(shardId);
+        /**
+         * Removes search load for the given shard ID
+         */
+        private void remove(ShardId shardId, double cpu, double threads) {
+            if (shardIds.remove(shardId) == false) {
+                return;
+            }
+            cpuCharge = Math.max(0d, cpuCharge - cpu);
+            threadCharge = Math.max(0d, threadCharge - threads);
         }
 
         private boolean isEmpty() {
             return shardIds.isEmpty();
-        }
-
-        private Set<ShardId> shardIds() {
-            return shardIds;
         }
 
         private double cpuCharge() {
@@ -254,13 +256,6 @@ public final class NodeSearchLoadCalculator {
 
         private double threadCharge() {
             return threadCharge;
-        }
-
-        private void setCharges(double cpuCharge, double threadCharge) {
-            assert cpuCharge >= 0d : "cpuCharge must be non-negative: " + cpuCharge;
-            assert threadCharge >= 0d : "threadCharge must be non-negative: " + threadCharge;
-            this.cpuCharge = cpuCharge;
-            this.threadCharge = threadCharge;
         }
     }
 

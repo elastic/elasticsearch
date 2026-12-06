@@ -265,7 +265,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     }
 
     /**
-     * A simulated relocation recomputes the source and target totals and keeps the per-replica map already published.
+     * A simulated relocation moves the source charge onto the target and keeps the per-replica map already published.
      */
     public void testRelocationReusesPerReplicaDemands() {
         final int numberOfReplicas = randomIntBetween(1, 6);
@@ -296,6 +296,57 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         assertThat(after.nodeLoads().get(targetNodeName).cpuCharge(), equalTo(measured.cpuDemand() / numberOfReplicas));
         assertThat(after.nodeLoads().get(targetNodeName).threadCharge(), equalTo(measured.threadDemand() / numberOfReplicas));
         assertThat(after.nodeLoads(), not(hasKey(sourceNodeName)));
+    }
+
+    /**
+     * Removing every measured copy should leave a zero charge.
+     * This test is only required because maths such as {@code 0.3 + 0.6 - 0.3 - 0.6} is slightly negative in double arithmetic
+     */
+    public void testRemovingCopiesFloorsNodeChargeAtZero() {
+        final IndexMetadata indexMetadata = buildIndexMetadata(3, 1);
+        final String nodeName = randomIdentifier();
+        final String targetNodeName = randomValueOtherThan(nodeName, ESTestCase::randomIdentifier);
+        final ShardId firstShardId = new ShardId(indexMetadata.getIndex(), 0);
+        final ShardId secondShardId = new ShardId(indexMetadata.getIndex(), 1);
+        final ShardId remainingShardId = new ShardId(indexMetadata.getIndex(), 2);
+        final ShardRouting firstCopy = buildSearchCopy(indexMetadata, 0, nodeName, STARTED);
+        final ShardRouting secondCopy = buildSearchCopy(indexMetadata, 1, nodeName, STARTED);
+        final Metadata metadata = Metadata.builder().put(indexMetadata, false).build();
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
+            new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+                routingNodes(
+                    indexMetadata,
+                    buildPrimary(indexMetadata, 0, randomIdentifier()),
+                    buildPrimary(indexMetadata, 1, randomIdentifier()),
+                    buildPrimary(indexMetadata, 2, randomIdentifier()),
+                    firstCopy,
+                    secondCopy,
+                    buildSearchCopy(indexMetadata, 2, nodeName, STARTED)
+                ),
+                Map.of(
+                    new ClusterInfo.NodeAndShard(nodeName, firstShardId),
+                    new SearchCopyDemand(0.3d, 0.3d),
+                    new ClusterInfo.NodeAndShard(nodeName, secondShardId),
+                    new SearchCopyDemand(0.6d, 0.6d),
+                    new ClusterInfo.NodeAndShard(nodeName, remainingShardId),
+                    new SearchCopyDemand(0d, 0d)
+                ),
+                Map.of(nodeName, new NodeSearchCapacity(1d, 1d)),
+                metadata
+            );
+
+        calculation.onShardStarted(
+            firstCopy.relocate(targetNodeName, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO)
+                .getTargetRelocatingShard()
+        );
+        calculation.onShardStarted(
+            secondCopy.relocate(targetNodeName, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO)
+                .getTargetRelocatingShard()
+        );
+
+        final NodeSearchLoadCalculator.NodeLoad remaining = calculation.calculation().nodeLoads().get(nodeName);
+        assertThat(remaining.cpuCharge(), equalTo(0d));
+        assertThat(remaining.threadCharge(), equalTo(0d));
     }
 
     /**

@@ -49,10 +49,7 @@ public class DataNodeRecoveryThrottlingSettingsTests extends ESTestCase {
         final var builtInKeys = ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream().map(Setting::getKey).collect(Collectors.toSet());
         for (final var setting : DataNodeRecoveryThrottlingSettings.settings()) {
             assertFalse(
-                "DNRT setting ["
-                    + setting.getKey()
-                    + "] must not be registered in BUILT_IN_CLUSTER_SETTINGS yet, "
-                    + "see the WARNING in DataNodeRecoveryThrottlingSettings before removing this test",
+                "DNRT setting [" + setting.getKey() + "] must not be registered in BUILT_IN_CLUSTER_SETTINGS yet.",
                 builtInKeys.contains(setting.getKey())
             );
         }
@@ -77,14 +74,12 @@ public class DataNodeRecoveryThrottlingSettingsTests extends ESTestCase {
         );
         final int max = DataNodeRecoveryThrottlingSettings.MAX_MASTER_SIDE_RECOVERY_LIMIT;
 
-        // Every limit within bounds, including the bounds themselves.
         final var withinBounds = Settings.builder();
         for (final var setting : randomNonEmptySubsetOf(CollectionUtils.concatLists(nodeLimitSettings, rebalanceLimitSettings))) {
             withinBounds.put(setting.getKey(), randomFrom(0, max, randomIntBetween(0, max)));
         }
         DataNodeRecoveryThrottlingSettings.validateMasterSideRecoveryLimits(withinBounds.build());
 
-        // A limit above the cap.
         final var tooHigh = randomFrom(CollectionUtils.concatLists(nodeLimitSettings, rebalanceLimitSettings));
         final var tooHighException = expectThrows(
             IllegalArgumentException.class,
@@ -94,15 +89,14 @@ public class DataNodeRecoveryThrottlingSettingsTests extends ESTestCase {
         );
         assertThat(tooHighException.getMessage(), containsString(tooHigh.getKey()));
 
-        // An unbounded rebalance limit.
-        final var unbounded = randomFrom(rebalanceLimitSettings);
+        final var unboundedRebalance = randomFrom(rebalanceLimitSettings);
         final var unboundedException = expectThrows(
             IllegalArgumentException.class,
             () -> DataNodeRecoveryThrottlingSettings.validateMasterSideRecoveryLimits(
-                Settings.builder().put(unbounded.getKey(), -1).build()
+                Settings.builder().put(unboundedRebalance.getKey(), -1).build()
             )
         );
-        assertThat(unboundedException.getMessage(), containsString(unbounded.getKey() + "=-1"));
+        assertThat(unboundedException.getMessage(), containsString(unboundedRebalance.getKey() + "=-1"));
 
         // The incoming and outgoing limits fall back to node_concurrent_recoveries, so raising it alone fails all three.
         final var fallbackException = expectThrows(

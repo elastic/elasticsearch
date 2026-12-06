@@ -13,7 +13,6 @@ import com.carrotsearch.randomizedtesting.generators.RandomPicks;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.common.unit.ByteSizeValue;
-import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.test.cluster.local.DefaultSettingsProvider;
 import org.elasticsearch.test.cluster.local.LocalClusterSpec;
 
@@ -40,21 +39,17 @@ public class DefaultStatelessSettingsProvider extends DefaultSettingsProvider {
     );
 
     /// Master-side recovery throttling settings that leave throttling to the data nodes.
-    ///
-    /// The master-side limits are capped at [DataNodeRecoveryThrottlingSettings#MAX_MASTER_SIDE_RECOVERY_LIMIT] rather than
-    /// unbounded, like in production (see [DataNodeRecoveryThrottlingSettings#validateMasterSideRecoveryLimits]). That is high
-    /// enough to leave throttling to the data nodes in test clusters.
     private static final Map<String, String> UNTHROTTLED_MASTER_RECOVERY_SETTINGS = Map.of(
         "cluster.routing.allocation.node_concurrent_recoveries",
-        String.valueOf(DataNodeRecoveryThrottlingSettings.MAX_MASTER_SIDE_RECOVERY_LIMIT),
+        String.valueOf(Integer.MAX_VALUE),
         "cluster.routing.allocation.node_initial_primaries_recoveries",
-        String.valueOf(DataNodeRecoveryThrottlingSettings.MAX_MASTER_SIDE_RECOVERY_LIMIT),
+        String.valueOf(Integer.MAX_VALUE),
         "cluster.routing.allocation.min_heap_required_for_concurrent_primary_recoveries",
         "0b",
         "cluster.routing.allocation.concurrent_primary_recoveries_per_heap_gb",
         "1000000",
         "cluster.routing.allocation.cluster_concurrent_rebalance",
-        String.valueOf(DataNodeRecoveryThrottlingSettings.MAX_MASTER_SIDE_RECOVERY_LIMIT)
+        "-1"
     );
 
     @Override

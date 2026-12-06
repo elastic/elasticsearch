@@ -46,8 +46,8 @@ import java.util.function.IntConsumer;
 ///
 /// A cluster state that assigns too many shards to a single node stalls that node's cluster state applier
 /// (elasticsearch-team#5797). Until that is resolved, [#validateMasterSideRecoveryLimits] checks that the master-side
-/// recovery limits stay bounded. `DataNodeRecoveryThrottlingSettingsTests` applies it to the defaults, and serverless
-/// applies it to its default settings.
+/// recovery limits stay bounded. `DataNodeRecoveryThrottlingSettingsTests` checks the built-in defaults with it, and
+/// serverless checks its own default settings.
 ///
 /// Target (incoming) and source (outgoing) recovery throttling each use distinct levers.
 ///
@@ -185,7 +185,7 @@ public final class DataNodeRecoveryThrottlingSettings {
         Setting.Property.NodeScope
     );
 
-    /// Highest value allowed for each of the master-side recovery limits (see [#validateMasterSideRecoveryLimits]).
+    /// Highest value allowed for the master-side recovery limits (see [#validateMasterSideRecoveryLimits]).
     /// See: elasticsearch-team#5797.
     public static final int MAX_MASTER_SIDE_RECOVERY_LIMIT = 64;
 
@@ -204,7 +204,7 @@ public final class DataNodeRecoveryThrottlingSettings {
 
     /// Checks that none of the master-side recovery limits in `settings` is unbounded or above [#MAX_MASTER_SIDE_RECOVERY_LIMIT].
     ///
-    /// The bound is enforced here rather than as a maximum on the settings themselves, because that limit is temporary
+    /// The bound is enforced here rather than as a maximum on the settings themselves, both because that limit is temporary
     /// (elasticsearch-team#5797) and so that individual projects may still override these limits beyond it (for example,
     /// as a mitigation). Callers apply this check only to the defaults they ship, such as the serverless default settings.
     ///

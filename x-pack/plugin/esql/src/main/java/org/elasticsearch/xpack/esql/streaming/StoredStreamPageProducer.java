@@ -64,6 +64,11 @@ public class StoredStreamPageProducer {
     private final PageStreamPublisher publisher = new PageStreamPublisher();
     private final PageStreamPublisher.Producer producer = publisher.registerProducer();
     private final AtomicBoolean actionListenerCompleted = new AtomicBoolean();
+    /**
+     * Set by the first of {@link #finish} and {@link #failRequest} to end the stream. The other one then does nothing, so the last
+     * line always belongs to what ended the stream: the end of the read or a failure of the read, such as a cancelled task.
+     */
+    private final AtomicBoolean ended = new AtomicBoolean();
 
     /** The metadata the footer is built from: the one the stream was found with, or a newer one. */
     private volatile StreamMetadata latest;
@@ -298,9 +303,14 @@ public class StoredStreamPageProducer {
         StreamMetadata metadata = latest;
         // A request for the status reads no rows, so it asks whether the stream is complete, not whether this response has every row:
         // otherwise a client that waits for a stream to end by asking for its status would never see it end.
-        readComplete = request.statusOnly() ? metadata.status() == StreamMetadata.Status.COMPLETE : completeAt(metadata, readToEnd);
-        producer.finish();
+        boolean complete = request.statusOnly() ? metadata.status() == StreamMetadata.Status.COMPLETE : completeAt(metadata, readToEnd);
         PageStreamPublisher.StreamFooter footer = footer(metadata, reportStoredFailure);
+        if (ended.compareAndSet(false, true) == false) {
+            // the read failed first, for example its task was cancelled: the stream has its last line
+            return;
+        }
+        readComplete = complete;
+        producer.finish();
         // The rows that were published are delivered first, and then the last line, which carries the failure of the stream, if it failed.
         // The response is a success even when there is no row: the read worked, and the failure is the one of the query that stored the
         // stream, which was reported when it happened. An HTTP error for each read of it would report that failure again every time.
@@ -338,10 +348,14 @@ public class StoredStreamPageProducer {
     }
 
     /**
-     * Fails the stream the client is reading and the action, once. The last line carries the failure of this read, with the stored took
-     * and warnings of the stream.
+     * Fails the stream the client is reading and the action, once, unless the read already ended. The last line carries the failure of
+     * this read, with the stored took and warnings of the stream.
      */
     private void failRequest(Exception e) {
+        if (ended.compareAndSet(false, true) == false) {
+            // the read already ended: what it published is delivered, with its last line
+            return;
+        }
         StreamMetadata metadata = latest;
         StreamMetadata.StreamCompletionInfo completion = metadata.completionInfo();
         publisher.failStream(

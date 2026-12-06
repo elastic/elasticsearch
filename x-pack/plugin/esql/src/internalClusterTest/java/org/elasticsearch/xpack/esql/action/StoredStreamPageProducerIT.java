@@ -12,6 +12,7 @@ import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
+import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
 import org.elasticsearch.action.index.IndexRequestBuilder;
@@ -29,6 +30,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
@@ -91,6 +93,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * Tests {@code StoredStreamPageProducer} against the real stream index: it reads a stored stream and publishes its rows to the
@@ -517,6 +520,68 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat(read.rows.get(), equalTo(0));
     }
 
+    /**
+     * A cancel and the end of the read race: the task is cancelled while the subscriber is busy with a page, so the error is
+     * delivered later, and then the read ends. The last line must be the one of the cancellation, which ended the stream, not the
+     * stored failure of the query.
+     */
+    public void testACancelThatRacesTheEndOfTheReadKeepsItsLastLine() throws Exception {
+        Writer writer = createStream("cancel-race").append(3).append(3);
+        awaitStored();
+        // found running, so the end of the read reads the metadata again, which the test holds
+        ManualRead read = new ManualRead(id("cancel-race"));
+        writer.fail(new IllegalStateException("boom"));
+        awaitStored();
+        read.holdMetadataReads = true;
+        read.subscription.request(1);
+        assertBusy(() -> assertNotNull("the read reached its end and reads the metadata again", read.heldMetadataRead.get()));
+        assertThat("the first page was delivered, the second one waits for demand", read.rows.get(), equalTo(3));
+
+        // the subscriber is busy with the second page, on another thread
+        read.blockNext = new CountDownLatch(1);
+        Thread subscriberThread = new Thread(() -> read.subscription.request(1));
+        subscriberThread.start();
+        try {
+            safeAwait(read.inNext);
+            TaskCancelHelper.cancel(read.task, "test");
+            assertThat("the error waits for the subscriber", read.error.get(), nullValue());
+            // the read ends now, after the cancel
+            read.heldMetadataRead.get().run();
+            safeAwait(read.metadataReadReturned);
+
+            assertThat(
+                "the last line is the one of the cancellation: " + read.publisher.footer(),
+                read.publisher.footer().error(),
+                instanceOf(TaskCancelledException.class)
+            );
+        } finally {
+            read.blockNext.countDown();
+            subscriberThread.join(TimeUnit.SECONDS.toMillis(10));
+        }
+        assertThat(read.error.get(), instanceOf(TaskCancelledException.class));
+        assertThat(read.completions, hasSize(1));
+        assertThat(read.completions.getFirst(), instanceOf(TaskCancelledException.class));
+    }
+
+    /** A cancel after the read ended changes nothing: the rows that wait for the subscriber are delivered, and then the last line. */
+    public void testACancelAfterTheReadEndedStillDeliversItsRows() throws Exception {
+        createStream("cancel-late").append(3).append(3).fail(new IllegalStateException("boom"));
+        awaitStored();
+        ManualRead read = new ManualRead(id("cancel-late"));
+        read.subscription.request(1);
+        assertBusy(() -> assertThat("the read ended", read.completions, hasSize(1)));
+        assertThat("the first page was delivered, the second one waits for demand", read.rows.get(), equalTo(3));
+
+        TaskCancelHelper.cancel(read.task, "test");
+        read.subscription.request(2);
+
+        assertThat("the rows that were read are delivered", read.rows.get(), equalTo(6));
+        assertThat(read.error.get(), nullValue());
+        assertTrue("the stream completed", read.completed);
+        assertThat("the last line is the stored failure: " + read.publisher.footer(), read.publisher.footer().status(), equalTo(500));
+        assertThat("the action completed once, as a success", read.completions, equalTo(List.of(ActionResponse.Empty.INSTANCE)));
+    }
+
     // ---- warnings
 
     /** A read cut short by max_rows or max_bytes must not drop the stored warnings. */
@@ -817,9 +882,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * A read that the test drives by hand, to end it at a chosen moment: the subscriber asks for pages only when the test does, and
-     * a page read can be held before it is sent. The reader is the real one, which only delays its reads. The pages are decoded with
-     * the block factory of the test, so a page that is not released is seen.
+     * A read that the test drives by hand, to end it at a chosen moment: the subscriber asks for pages only when the test does, and a read
+     * of pages or of the metadata can be held before it is sent. The reader is the real one, which only delays its reads. The pages are
+     * decoded with the block factory of the test, so a page that is not released is seen.
      */
     private final class ManualRead implements Flow.Subscriber<Page> {
         final CancellableTask task = new CancellableTask(1, "test", "test", "read of a stored stream", TaskId.EMPTY_TASK_ID, Map.of());
@@ -830,8 +895,16 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         final AtomicInteger reads = new AtomicInteger();
         final AtomicReference<Runnable> heldRead = new AtomicReference<>();
         final CountDownLatch readReturned = new CountDownLatch(1);
+        final AtomicReference<Runnable> heldMetadataRead = new AtomicReference<>();
+        final CountDownLatch metadataReadReturned = new CountDownLatch(1);
+        final CountDownLatch inNext = new CountDownLatch(1);
         volatile boolean holdReads;
+        volatile boolean holdMetadataReads;
+        /** When set, {@code onNext} counts down {@link #inNext} and waits for it. */
+        volatile CountDownLatch blockNext;
+        volatile boolean completed;
         volatile Flow.Subscription subscription;
+        volatile PageStreamPublisher publisher;
 
         ManualRead(String streamId) {
             Client client = internalCluster().client(readNode);
@@ -851,9 +924,25 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                         read.run();
                     }
                 }
+
+                @Override
+                public void getStreamMetadata(String streamId, ActionListener<StreamMetadata> listener) {
+                    Runnable read = () -> super.getStreamMetadata(
+                        streamId,
+                        ActionListener.runAfter(listener, metadataReadReturned::countDown)
+                    );
+                    if (holdMetadataReads) {
+                        heldMetadataRead.set(read);
+                    } else {
+                        read.run();
+                    }
+                }
             };
             GetStreamResultRequest request = new GetStreamResultRequest(streamId, 0, NO_LIMIT, NO_LIMIT, null).withResultStreamListener(
-                ActionListener.wrap(stream -> stream.publisher().subscribe(this), completions::add)
+                ActionListener.wrap(stream -> {
+                    publisher = stream.publisher();
+                    publisher.subscribe(this);
+                }, completions::add)
             );
             new StoredStreamPageProducer(
                 task,
@@ -874,6 +963,11 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         public void onNext(Page page) {
             rows.addAndGet(page.getPositionCount());
             page.releaseBlocks();
+            CountDownLatch block = blockNext;
+            if (block != null) {
+                inNext.countDown();
+                safeAwait(block);
+            }
         }
 
         @Override
@@ -882,6 +976,8 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         @Override
-        public void onComplete() {}
+        public void onComplete() {
+            completed = true;
+        }
     }
 }

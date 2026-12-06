@@ -90,6 +90,7 @@ import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
+import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -114,8 +115,12 @@ import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThanOrEqual;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.junit.After;
 import org.junit.Before;
@@ -139,6 +144,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -159,6 +165,9 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
+import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch.AMBIGUOUS;
+import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch.MATCH;
+import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.classifyExpression;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -326,10 +335,24 @@ public class ParquetFormatReaderTests extends ESTestCase {
         // so findColumn hits, but with an unknown null count so COUNT/IS NOT NULL fall back to scan.
         assertTrue("list column must be registered under its attribute name", cols.containsKey("ints"));
         assertEquals("list column null count must be unknown", OptionalLong.empty(), cols.get("ints").nullCount());
+        assertEquals("list column value_count must be unknown", OptionalLong.empty(), cols.get("ints").valueCount());
 
         // The flat control keeps a concrete null count — the footer fast path is preserved for it.
         assertTrue(cols.containsKey("id"));
         assertEquals(OptionalLong.of(0L), cols.get("id").nullCount());
+        assertEquals("required scalar value_count equals rowCount", OptionalLong.of(5L), cols.get("id").valueCount());
+
+        List<RangeAwareFormatReader.SplitRange> ranges = reader.discoverSplitRanges(createStorageObject(parquetData));
+        assertFalse(ranges.isEmpty());
+        for (RangeAwareFormatReader.SplitRange range : ranges) {
+            Map<String, Object> stats = range.statistics();
+            assertFalse(
+                "LIST leaf must not publish value_count",
+                stats.containsKey(SourceStatisticsSerializer.columnValueCountKey("ints"))
+            );
+            assertFalse("LIST leaf must not publish null_count", stats.containsKey(SourceStatisticsSerializer.columnNullCountKey("ints")));
+            assertEquals(5L, stats.get(SourceStatisticsSerializer.columnValueCountKey("id")));
+        }
     }
 
     /**
@@ -369,9 +392,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
         // The nested list is published under its flattener name with an unknown null count (#1055).
         assertTrue("nested list must be registered under its logical name", cols.containsKey("s.blist"));
         assertEquals("nested list null count must be unknown", OptionalLong.empty(), cols.get("s.blist").nullCount());
+        assertEquals("nested list value_count must be unknown", OptionalLong.empty(), cols.get("s.blist").valueCount());
         // The flat struct leaf still publishes normally with a concrete null count.
         assertTrue(cols.containsKey("s.a"));
         assertEquals(OptionalLong.of(0L), cols.get("s.a").nullCount());
+        assertEquals(OptionalLong.of(3L), cols.get("s.a").valueCount());
     }
 
     /**
@@ -620,10 +645,12 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertNull("no folded map min in split stats", stats.get("_stats.columns.m.min"));
         assertNull("no folded map max in split stats", stats.get("_stats.columns.m.max"));
         assertNull("no folded map null_count in split stats", stats.get("_stats.columns.m.null_count"));
+        assertNull("no folded map value_count in split stats", stats.get("_stats.columns.m.value_count"));
         assertNull("no folded map size in split stats", stats.get("_stats.columns.m.size_bytes"));
         // The sibling scalar still publishes its real per-split stats.
         assertEquals(0L, stats.get("_stats.columns.id.min"));
         assertEquals(2L, stats.get("_stats.columns.id.max"));
+        assertEquals(3L, stats.get("_stats.columns.id.value_count"));
     }
 
     /**
@@ -815,6 +842,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertNull("no folded variant min in split stats", stats.get("_stats.columns.var.min"));
         assertNull("no folded variant max in split stats", stats.get("_stats.columns.var.max"));
         assertNull("no folded variant null_count in split stats", stats.get("_stats.columns.var.null_count"));
+        assertNull("no folded variant value_count in split stats", stats.get("_stats.columns.var.value_count"));
         assertNull("no folded variant size in split stats", stats.get("_stats.columns.var.size_bytes"));
         // Nothing under the variant may be published either. Asserting on the folded "var" keys alone would
         // pass on a fully pre-fix tree, where the leaves keep their own distinct names
@@ -827,6 +855,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         // The sibling scalar still publishes its real per-split stats.
         assertEquals(0L, stats.get("_stats.columns.id.min"));
         assertEquals(2L, stats.get("_stats.columns.id.max"));
+        assertEquals(3L, stats.get("_stats.columns.id.value_count"));
     }
 
     /**
@@ -2124,6 +2153,94 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertSame("withBlockFactory copy must hit the root's parsed-footer cache", rootSeeded, perRead.parsedFooterForTests(key));
     }
 
+    /**
+     * Every split range reports the file's own column types, keyed and typed exactly as schema inference flattens
+     * the same footer, on the sync, async and cached paths. Split discovery relies on that parity to read a
+     * first_file_wins sibling's stats without a captured inference snapshot.
+     */
+    public void testSplitRangesReportFileColumnTypesMatchingInference() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        StorageObject single = vpcGlob(createVpcFlowShapedParquet(), 1).get(0);
+        assertSplitRangesCarryInferredTypes(reader, single, true);
+        StorageObject multi = createStorageObject(createWideMultiRowGroupFile(500));
+        assertTrue("fixture must span several row groups", reader.discoverSplitRanges(multi).size() > 1);
+        assertSplitRangesCarryInferredTypes(reader, multi, false);
+    }
+
+    /**
+     * Split discovery refuses a footer that {@link ParquetFormatReader#metadata} would refuse, before its types and
+     * statistics are trusted: a covering aggregate answered from them would otherwise never open the bad page. The
+     * footer is seeded into the parsed-footer cache, as the sync loader stores it without validating, and read back
+     * through the sync discovery and the cached peek.
+     */
+    public void testSplitRangesRefuseCachedFooterFailingIntegrity() throws Exception {
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        reader.clearFooterCachesForTests();
+        StorageObject file = vpcGlob(createVpcFlowShapedParquet(), 1).get(0);
+        boolean requiredWithNulls = randomBoolean();
+        CompressionCodecName codec = requiredWithNulls
+            ? CompressionCodecName.UNCOMPRESSED
+            : randomFrom(CompressionCodecName.BROTLI, CompressionCodecName.LZO);
+        PrimitiveType type = requiredWithNulls
+            ? Types.required(PrimitiveType.PrimitiveTypeName.INT64).named("id")
+            : Types.optional(PrimitiveType.PrimitiveTypeName.INT64).named("id");
+        MessageType schema = new MessageType("test_schema", type);
+        org.apache.parquet.column.statistics.LongStatistics stats = new org.apache.parquet.column.statistics.LongStatistics();
+        stats.setMinMax(1L, 100L);
+        stats.setNumNulls(requiredWithNulls ? 5 : 0);
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(100);
+        block.addColumn(
+            org.apache.parquet.hadoop.metadata.ColumnChunkMetaData.get(
+                org.apache.parquet.hadoop.metadata.ColumnPath.get("id"),
+                type,
+                codec,
+                null,
+                java.util.EnumSet.of(Encoding.PLAIN),
+                stats,
+                0L,
+                0L,
+                100L,
+                0L,
+                0L
+            )
+        );
+        FooterByteCache.Key key = FooterByteCache.Key.keyFor(file);
+        assertNotNull(key);
+        reader.seedParsedFooterForTests(key, new ParquetMetadata(new FileMetaData(schema, Map.of(), "test"), List.of(block)));
+
+        String expected = requiredWithNulls ? "is declared required" : codec.name();
+        IllegalArgumentException sync = expectThrows(IllegalArgumentException.class, () -> reader.discoverSplitRanges(file));
+        assertThat(sync.getMessage(), containsString(expected));
+        assertEquals(RestStatus.BAD_REQUEST, ExceptionsHelper.status(ExternalFailures.classify(sync)));
+        IllegalArgumentException cached = expectThrows(IllegalArgumentException.class, () -> reader.cachedSplitRanges(file));
+        assertThat(cached.getMessage(), containsString(expected));
+    }
+
+    private static void assertSplitRangesCarryInferredTypes(ParquetFormatReader reader, StorageObject file, boolean cacheable)
+        throws Exception {
+        Map<String, DataType> inferred = new HashMap<>();
+        for (Attribute attribute : reader.metadata(file).schema()) {
+            inferred.put(attribute.name(), attribute.dataType());
+        }
+        assertFalse(inferred.isEmpty());
+        List<List<RangeAwareFormatReader.SplitRange>> paths = new ArrayList<>();
+        paths.add(reader.discoverSplitRanges(file));
+        PlainActionFuture<List<RangeAwareFormatReader.SplitRange>> async = new PlainActionFuture<>();
+        reader.discoverSplitRangesAsync(file, Runnable::run, async);
+        paths.add(async.actionGet(30, TimeUnit.SECONDS));
+        if (cacheable) {
+            paths.add(reader.cachedSplitRanges(file));
+        }
+        for (List<RangeAwareFormatReader.SplitRange> ranges : paths) {
+            assertFalse(ranges.isEmpty());
+            for (RangeAwareFormatReader.SplitRange range : ranges) {
+                assertEquals(inferred, range.fileColumnTypes());
+            }
+        }
+    }
+
     /** {@link ParquetFormatReader#cachedSplitRanges} is a hash-get after a parse, never a GET. */
     public void testCachedSplitRangesHitsParsedFooterWithoutGet() throws Exception {
         byte[] parquetData = createVpcFlowShapedParquet();
@@ -2403,6 +2520,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             SourceStatistics.ColumnStatistics actualCol = actualCols.get(entry.getKey());
             String col = entry.getKey();
             assertEquals("null count [" + col + "]", expectedCol.nullCount(), actualCol.nullCount());
+            assertEquals("value count [" + col + "]", expectedCol.valueCount(), actualCol.valueCount());
             assertEquals("min value [" + col + "]", expectedCol.minValue(), actualCol.minValue());
             assertEquals("max value [" + col + "]", expectedCol.maxValue(), actualCol.maxValue());
             assertEquals("column size [" + col + "]", expectedCol.sizeInBytes(), actualCol.sizeInBytes());
@@ -5828,9 +5946,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
 
         assertEquals(100L, enriched.get("_stats.row_count"));
         assertEquals(0L, enriched.get("_stats.columns.age.null_count"));
+        assertEquals(100L, enriched.get("_stats.columns.age.value_count"));
         assertEquals(20, enriched.get("_stats.columns.age.min"));
         assertEquals(79, enriched.get("_stats.columns.age.max"));
         assertEquals(0L, enriched.get("_stats.columns.score.null_count"));
+        assertEquals(100L, enriched.get("_stats.columns.score.value_count"));
         assertNotNull("Score min should be present", enriched.get("_stats.columns.score.min"));
         assertNotNull("Score max should be present", enriched.get("_stats.columns.score.max"));
     }
@@ -5961,13 +6081,20 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(100L, stats.get("_stats.row_count"));
         assertNotNull("Column null count should be present", stats.get("_stats.columns.id.null_count"));
         assertEquals(0L, stats.get("_stats.columns.id.null_count"));
+        assertEquals("required scalar value_count equals rowCount", 100L, stats.get("_stats.columns.id.value_count"));
         assertNotNull("Column min should be present", stats.get("_stats.columns.id.min"));
         assertEquals(0L, stats.get("_stats.columns.id.min"));
         assertNotNull("Column max should be present", stats.get("_stats.columns.id.max"));
         assertEquals(99L, stats.get("_stats.columns.id.max"));
         assertEquals(0L, stats.get("_stats.columns.age.null_count"));
+        assertEquals(100L, stats.get("_stats.columns.age.value_count"));
         assertEquals(20, stats.get("_stats.columns.age.min"));
         assertEquals(69, stats.get("_stats.columns.age.max"));
+
+        SourceMetadata metadata = reader.metadata(storageObject);
+        var colStats = metadata.statistics().get().columnStatistics().orElseThrow();
+        assertEquals(OptionalLong.of(100L), colStats.get("id").valueCount());
+        assertEquals(OptionalLong.of(100L), colStats.get("age").valueCount());
     }
 
     public void testInvalidParquetOpenGarbageIncludesUriInMessage() throws Exception {
@@ -10604,6 +10731,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals(Optional.of(1L), eventIdStats.minValue());
         assertEquals(Optional.of(1050L), eventIdStats.maxValue());
         assertEquals(OptionalLong.of(0L), eventIdStats.nullCount());
+        assertEquals("50 + 51 rows, no nulls", OptionalLong.of(101L), eventIdStats.valueCount());
 
         // event.action: KEYWORD → min/max are BytesRef-backed; we only assert presence to avoid
         // coupling to parquet-mr's internal Binary representation.
@@ -10678,7 +10806,13 @@ public class ParquetFormatReaderTests extends ESTestCase {
         var colStats = metadata.statistics().get().columnStatistics().orElseThrow();
 
         assertEquals("no-null column keeps a known zero null count", OptionalLong.of(0L), colStats.get("n").nullCount());
+        assertEquals("optional scalar with no nulls: value_count == rowCount", OptionalLong.of(200L), colStats.get("n").valueCount());
         assertEquals("partially-null column keeps its exact null count", OptionalLong.of(196L), colStats.get("rare").nullCount());
+        assertEquals(
+            "scalar with known nulls: value_count == rowCount - nullCount",
+            OptionalLong.of(4L),
+            colStats.get("rare").valueCount()
+        );
 
         var alwaysNullStats = colStats.get("always_null");
         assertNotNull("always_null must still be published (it is a present column)", alwaysNullStats);
@@ -10687,6 +10821,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             OptionalLong.empty(),
             alwaysNullStats.nullCount()
         );
+        assertEquals("footer omitted num_nulls must not invent value_count", OptionalLong.empty(), alwaysNullStats.valueCount());
         assertTrue("always_null has no non-null values, so no min", alwaysNullStats.minValue().isEmpty());
         assertTrue("always_null has no non-null values, so no max", alwaysNullStats.maxValue().isEmpty());
         assertTrue("always_null column is present, so its size is known", alwaysNullStats.sizeInBytes().isPresent());
@@ -10706,7 +10841,76 @@ public class ParquetFormatReaderTests extends ESTestCase {
             );
             assertEquals("rare keeps its exact null count in split stats", 196L, stats.get("_stats.columns.rare.null_count"));
             assertEquals("n keeps a known zero null count in split stats", 0L, stats.get("_stats.columns.n.null_count"));
+            assertEquals("n value_count equals rowCount", 200L, stats.get("_stats.columns.n.value_count"));
+            assertEquals("rare value_count is rowCount - nullCount", 4L, stats.get("_stats.columns.rare.value_count"));
+            assertFalse(
+                "always_null must not carry a value_count key when the footer omits the statistic",
+                stats.containsKey("_stats.columns.always_null.value_count")
+            );
         }
+    }
+
+    /**
+     * Harvested {@code value_count == rowCount} is what {@code SplitFilterClassifier.matchableColumn}
+     * needs for a covering range / {@code mv_in_range} to MATCH. Unknown {@code value_count} stays
+     * AMBIGUOUS even when min/max cover the predicate — today's Parquet footer until value_count is
+     * published.
+     */
+    public void testHarvestedValueCountMakesCoveringRangeMatch() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("id")
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("n")
+            .named("test_schema");
+
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            List<Group> rows = new ArrayList<>();
+            for (int i = 0; i < 10; i++) {
+                Group g = factory.newGroup();
+                g.add("id", (long) i);
+                g.add("n", (long) i);
+                rows.add(g);
+            }
+            return rows;
+        });
+
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
+        StorageObject so = createStorageObject(parquetData);
+        SourceMetadata metadata = reader.metadata(so);
+        var colStats = metadata.statistics().get().columnStatistics().orElseThrow();
+        assertEquals(OptionalLong.of(10L), colStats.get("id").valueCount());
+        assertEquals(OptionalLong.of(10L), colStats.get("n").valueCount());
+
+        ReferenceAttribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG);
+        Expression covering = new And(
+            Source.EMPTY,
+            new GreaterThanOrEqual(Source.EMPTY, id, new Literal(Source.EMPTY, -1L, DataType.LONG), null),
+            new LessThanOrEqual(Source.EMPTY, id, new Literal(Source.EMPTY, 1000L, DataType.LONG), null)
+        );
+        Expression mvInRange = new MvInRange(
+            Source.EMPTY,
+            id,
+            new Literal(Source.EMPTY, -1L, DataType.LONG),
+            new Literal(Source.EMPTY, 1000L, DataType.LONG)
+        );
+
+        Map<String, Object> fileHarvest = SourceStatisticsSerializer.embedStatistics(Map.of(), metadata.statistics().get());
+        SplitStats fileStats = SplitStats.of(fileHarvest);
+        assertEquals(MATCH, classifyExpression(covering, fileStats, true));
+        assertEquals(MATCH, classifyExpression(mvInRange, fileStats, true));
+
+        List<RangeAwareFormatReader.SplitRange> ranges = reader.discoverSplitRanges(so);
+        assertFalse(ranges.isEmpty());
+        Map<String, Object> harvested = new HashMap<>(ranges.getFirst().statistics());
+        SplitStats withValueCount = SplitStats.of(harvested);
+        assertEquals(MATCH, classifyExpression(covering, withValueCount, true));
+        assertEquals(MATCH, classifyExpression(mvInRange, withValueCount, true));
+
+        harvested.remove(SourceStatisticsSerializer.columnValueCountKey("id"));
+        SplitStats withoutValueCount = SplitStats.of(harvested);
+        assertEquals("unknown value_count stays AMBIGUOUS", AMBIGUOUS, classifyExpression(covering, withoutValueCount, true));
+        assertEquals(AMBIGUOUS, classifyExpression(mvInRange, withoutValueCount, true));
     }
 
     /**
@@ -12506,6 +12710,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertEquals("out-of-range timestamp[us] min must be omitted", Optional.empty(), tusStats.minValue());
         assertEquals("out-of-range timestamp[us] max must be omitted", Optional.empty(), tusStats.maxValue());
         assertEquals("out-of-range timestamp[us] null count must be unknown", OptionalLong.empty(), tusStats.nullCount());
+        assertEquals("poisoned temporal must not invent value_count", OptionalLong.empty(), tusStats.valueCount());
 
         // --- buildRowGroupStats path (discoverSplitRanges): min/max + null_count keys dropped ---
         List<RangeAwareFormatReader.SplitRange> ranges = reader.discoverSplitRanges(storageObject);
@@ -12523,6 +12728,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 if (max != null) {
                     assertNotEquals("must never publish raw micros as max", microsOverflow, ((Number) max).longValue());
                 }
+            }
+            if (stats.containsKey("_stats.columns.tus.null_count") == false) {
+                assertFalse("poisoned temporal drops value_count with null_count", stats.containsKey("_stats.columns.tus.value_count"));
             }
         }
 

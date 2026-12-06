@@ -342,7 +342,7 @@ public class CsvLoadAllUnmappedKeywordIT extends CsvIT {
         CsvTestsDataLoader.TestDataset dataset = CsvTestsDataLoader.CSV_DATASET.get(indexName);
         if (dataset == null
             || dataset.mappingFileName() == null
-            || dataset.dataFileName() == null
+            || dataset.hasData() == false
             || ENRICH_SOURCE_INDICES.contains(indexName)) {
             return Set.of();
         }

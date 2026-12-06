@@ -9,11 +9,16 @@ package org.elasticsearch.xpack.inference.vectors;
 
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.inference.EndpointClusterState;
+import org.elasticsearch.inference.InferenceServiceResults;
 import org.elasticsearch.inference.InferenceStringGroup;
 import org.elasticsearch.inference.InferenceStringGroupTests;
+import org.elasticsearch.inference.SimilarityMeasure;
 import org.elasticsearch.inference.TaskType;
 import org.elasticsearch.plugins.SearchPlugin;
 import org.elasticsearch.test.AbstractQueryVectorBuilderTestCase;
@@ -23,9 +28,14 @@ import org.elasticsearch.xpack.core.inference.action.InferenceAction;
 import org.elasticsearch.xpack.core.inference.results.EmbeddingFloatResults;
 import org.elasticsearch.xpack.core.inference.results.GenericDenseEmbeddingFloatResults;
 import org.elasticsearch.xpack.inference.InferencePlugin;
+import org.elasticsearch.xpack.inference.queries.MockInferenceClient;
+import org.elasticsearch.xpack.inference.queries.MockInferenceGenerator;
 
 import java.io.IOException;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BiConsumer;
 
 import static org.elasticsearch.xpack.core.inference.action.BaseInferenceActionRequest.TIMEOUT_NOT_DETERMINED;
 import static org.hamcrest.Matchers.hasSize;
@@ -89,5 +99,50 @@ public class EmbeddingQueryVectorBuilderTests extends AbstractQueryVectorBuilder
     @Override
     protected EmbeddingQueryVectorBuilder doParseInstance(XContentParser parser) throws IOException {
         return EmbeddingQueryVectorBuilder.fromXContent(parser);
+    }
+
+    /**
+     * Verify that {@link EmbeddingQueryVectorBuilder} combines multiple float embeddings returned by the inference service by averaging
+     * them.
+     */
+    public void testVectorFetchWithAveraging() {
+        try (var threadPool = createThreadPool()) {
+            BiConsumer<SimilarityMeasure, float[]> assertBuiltVector = (similarity, expected) -> {
+                String randomInferenceId = randomAlphaOfLength(8);
+                Map<String, EndpointClusterState> endpoints = Map.of(
+                    randomInferenceId,
+                    new EndpointClusterState(null, TaskType.EMBEDDING, 2, similarity, DenseVectorFieldMapper.ElementType.FLOAT)
+                );
+
+                // The input does not affect dense results, so return the same embeddings for every input
+                MockInferenceGenerator generator = new MockInferenceGenerator(endpoints) {
+                    @Override
+                    public InferenceServiceResults generateServiceResults(String inferenceId, String input) {
+                        assertEquals(randomInferenceId, inferenceId);
+                        return new GenericDenseEmbeddingFloatResults(
+                            List.of(
+                                new EmbeddingFloatResults.Embedding(new float[] { 1.0f, 0.0f }),
+                                new EmbeddingFloatResults.Embedding(new float[] { 0.0f, 1.0f })
+                            )
+                        );
+                    }
+                };
+
+                var client = new MockInferenceClient(threadPool, endpoints, Map.of(), generator);
+                var builder = new EmbeddingQueryVectorBuilder(randomInferenceId, new InferenceStringGroup(randomAlphaOfLength(10)), null);
+
+                PlainActionFuture<float[]> future = new PlainActionFuture<>();
+                builder.buildVector(client, future);
+
+                assertArrayEquals(expected, future.actionGet(TEST_REQUEST_TIMEOUT), 1e-6f);
+            };
+
+            float unitComponent = (float) (1.0 / Math.sqrt(2.0));
+            assertBuiltVector.accept(SimilarityMeasure.DOT_PRODUCT, new float[] { unitComponent, unitComponent });
+            assertBuiltVector.accept(
+                randomFrom(EnumSet.complementOf(EnumSet.of(SimilarityMeasure.DOT_PRODUCT))),
+                new float[] { 0.5f, 0.5f }
+            );
+        }
     }
 }

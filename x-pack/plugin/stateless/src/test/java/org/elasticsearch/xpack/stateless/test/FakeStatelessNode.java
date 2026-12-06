@@ -397,6 +397,7 @@ public class FakeStatelessNode implements Closeable {
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_SOURCE_SHUTDOWN_SHARE_FACTOR_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_CACHE_RATIO_SETTING,
             SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_FILTER_SOURCE_SHARDS_BY_TARGET_SETTING,
+            SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING,
             SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING,
             SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING,
             SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING,
@@ -697,8 +698,16 @@ public class FakeStatelessNode implements Closeable {
         return commits;
     }
 
+    // Chosen once per node, so that every call of nodeSettings() agrees, and so that the tests that do not care how the offline warming
+    // orders its fetches cover both ways of doing it. The tests that do care set the setting explicitly.
+    private final boolean offlineWarmingEarlyRegionsFirst = ESTestCase.randomBoolean();
+
     protected Settings nodeSettings() {
         return Settings.builder()
+            .put(
+                SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(),
+                offlineWarmingEarlyRegionsFirst
+            )
             .put(Environment.PATH_HOME_SETTING.getKey(), pathHome)
             .put(PATH_REPO_SETTING.getKey(), repoPath)
             .put(BUCKET_SETTING.getKey(), repoPath)

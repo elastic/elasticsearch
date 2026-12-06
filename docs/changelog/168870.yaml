@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168870
+summary: Leave the metric name out of a PromQL match signature
+type: bug

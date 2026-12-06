@@ -9167,7 +9167,7 @@ tx:long | cluster:keyword | _fork:keyword
 3022    | qa              | fork2
 ;
 
-// #165752: a grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
+// A grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
 statsGroupingAliasOfTheUnmappedFieldItReads
 required_capability: optional_fields_load_all_single_source_column
 required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field

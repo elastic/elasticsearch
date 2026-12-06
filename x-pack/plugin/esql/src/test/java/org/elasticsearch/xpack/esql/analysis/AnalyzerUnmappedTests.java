@@ -437,7 +437,7 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         test().statement(setUnmappedLoad("FROM test | FORK (STATS c = COUNT(*)) (STATS d = AVG(salary))"));
     }
 
-    // #165752: the field that a grouping alias reads is an input field, even when the alias has the same name. The Aggregate also exports
+    // The field that a grouping alias reads is an input field, even when the alias has the same name. The Aggregate also exports
     // the alias, which is not a field to load.
     public void testLoadModeGroupingAliasReadsUnmappedFieldOfTheSameName() {
         assertGroupingAliasReadsUnmappedFieldOfTheSameName(
@@ -457,7 +457,7 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         );
     }
 
-    // #165752: a bare grouping that is named like an aliased grouping reads an input field, whichever of the two comes last. ES|QL keeps
+    // A bare grouping that is named like an aliased grouping reads an input field, whichever of the two comes last. ES|QL keeps
     // the last one of the groupings with a name, and with a mapped field both orders are valid.
     public void testLoadModeBareGroupingNamedLikeAnAliasedGrouping() {
         for (String groupings : List.of(
@@ -471,7 +471,7 @@ public class AnalyzerUnmappedTests extends AnalyzerUnmappedTestBase {
         }
     }
 
-    // #165752: only what an Aggregate exports for its own aliases is not a field to load. A reference of another node that has the name
+    // Only what an Aggregate exports for its own aliases is not a field to load. A reference of another node that has the name
     // of such an alias is, as in a subquery whose STATS names an alias like an unmapped field that the outer query reads.
     public void testLoadModeReferenceOutsideAnAggregateNamedLikeItsGroupingAlias() {
         assertLoadsUnmappedField(

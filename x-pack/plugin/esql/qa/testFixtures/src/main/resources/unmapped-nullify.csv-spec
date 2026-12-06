@@ -2039,7 +2039,7 @@ FROM partial_mapping_sample_data
 2024-10-23T13:53:55.832Z | Connection error?
 ;
 
-// #165752: a grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
+// A grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
 nullifyStatsGroupingAliasOfTheUnmappedFieldItReads
 required_capability: optional_fields_nullify_tech_preview
 required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
@@ -2053,7 +2053,7 @@ c:long | unmapped_message:keyword
 7      | null
 ;
 
-// #165752: a bare grouping named like an aliased grouping reads an input field, which is nullified.
+// A bare grouping named like an aliased grouping reads an input field, which is nullified.
 nullifyStatsBareGroupingNamedLikeAnAliasedGrouping
 required_capability: optional_fields_nullify_tech_preview
 required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field

@@ -4862,7 +4862,7 @@ FROM unmapped_compound_outputs
 id:keyword | tag:keyword
 ;
 
-// #165752: a grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
+// A grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
 loadStatsGroupingAliasOfTheUnmappedFieldItReads
 required_capability: optional_fields_v5
 required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
@@ -4881,7 +4881,7 @@ c:long | unmapped_message:keyword
 3      | DISCONNECTION ERROR
 ;
 
-// #165752: a bare grouping named like an aliased grouping reads an input field. The last of the groupings with a name is the one that
+// A bare grouping named like an aliased grouping reads an input field. The last of the groupings with a name is the one that
 // groups, so here it is the field, and its values are not changed.
 loadStatsBareGroupingNamedLikeAnAliasedGrouping
 required_capability: optional_fields_v5
@@ -4922,7 +4922,7 @@ c:long | unmapped_message:keyword
 3      | CONNECTION ERROR?
 ;
 
-// #165752: only what an aggregation exports for its aliases is not a field to load. A subquery that names an alias like the field that the
+// Only what an aggregation exports for its aliases is not a field to load. A subquery that names an alias like the field that the
 // outer query reads does not stop the outer query from loading it.
 loadUnmappedFieldAsInSubqueryLeftKeyNamedLikeAnAliasOfTheSubquery
 required_capability: optional_fields_load_with_fork_subqueries_and_views

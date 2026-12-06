@@ -4243,6 +4243,15 @@ public class EsqlCapabilities {
         PROMQL_SET_OPERATOR_UNION,
 
         /**
+         * PromQL {@code or} keeps one row per step and label set, the left operand's. It matched its operands on every
+         * column an operand's plan carried, not only on the step and the labels of the result: the values of the operands
+         * of a binary operator between two aggregates, as in {@code sum(a) / sum(b) or vector(0)}, or the labels a
+         * {@code topk by (...)} ranks within. No other operand has those columns, so its series stayed in the result
+         * beside the left operand's, or the query failed where two operands carried such a column in different types.
+         */
+        FIX_PROMQL_OR_MATCHES_ON_RESULT_LABELS,
+
+        /**
          * Support for PromQL {@code histogram_quantile()} over classic histograms where {@code le} is not an explicit
          * child output.
          */
@@ -4379,6 +4388,13 @@ public class EsqlCapabilities {
         FIX_PROMQL_TOPK_OVER_AGGREGATE,
 
         /**
+         * Fix PromQL {@code scalar()} of a vector reading nothing but the step, such as {@code scalar(vector(time()))}: it is
+         * that expression at every step, rather than an aggregate over the documents of the index, which answered
+         * {@code NaN} alone and failed beside a vector.
+         */
+        FIX_PROMQL_SCALAR_OF_STEP_EXPRESSION,
+
+        /**
          * Support for the PromQL {@code label_replace} and {@code label_join} metadata-manipulation functions, when the
          * derived destination label is consumed by an enclosing {@code by(...)} aggregation. The destination may be a new
          * label or may overwrite a stored label (a dimension or {@code __name__}).
@@ -4440,6 +4456,12 @@ public class EsqlCapabilities {
          * failing to plan.
          */
         FIX_PROMQL_COUNT_VALUES_ABSENT_METRIC(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * Fix PromQL {@code clamp}, {@code clamp_min} and {@code clamp_max} over a metric no index maps: like Prometheus, no
+         * element, rather than failing with {@code 'field' must not be null in clamp()}.
+         */
+        FIX_PROMQL_CLAMP_UNMAPPED_METRIC(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition

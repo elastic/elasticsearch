@@ -18,12 +18,12 @@ import { executionRows, fetchClient, itemRows, jobItemSums, taskRows, type JobSe
 // planner to turn into an assignment. Needs CI_STATS_URL and CI_STATS_API_KEY (a read-only key for the CI stats
 // cluster's gradle-tasks and gradle-tests indices).
 //
-//   node .buildkite/scripts/ci-parts/export.ts --suite check [--days 14] [--builds 197107,197162]
+//   node .buildkite/scripts/ci-parts/export.ts --suite check|bc-upgrade [--days 14] [--builds 197107,197162]
 //
 // --builds reads only those pull request builds (within --days), for when main doesn't run the part layout being
 // planned yet, for example from builds of a pull request that changes it.
 //
-// Then regenerate the assignment: ./gradlew generateCiPartAssignment
+// Then regenerate the assignment: ./gradlew generateCiPartAssignment (generateBcUpgradeTestPartAssignment).
 
 interface Suite {
   dir: string;
@@ -34,6 +34,8 @@ interface Suite {
 const SUITES: Record<string, Suite> = {
   // checkPartN in the pull request part jobs; arm, fips and windows variants run the same parts on other agents
   check: { dir: ".ci/test-parts", jobName: "part-[0-9]+", projectWork: "all" },
+  // bcUpgradeTestPartN only run upgrade tests; the home part's assemble only happens in release builds
+  "bc-upgrade": { dir: ".ci/test-parts/bc-upgrade", jobName: "pr-upgrade-part-[0-9]+", projectWork: "none" },
 };
 
 const PROJECT_ROOT = resolve(import.meta.dirname, "..", "..", "..");

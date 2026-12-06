@@ -63,6 +63,7 @@ import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
@@ -71,12 +72,15 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import org.elasticsearch.xpack.esql.optimizer.SemanticChunksRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
+import org.elasticsearch.xpack.esql.session.Configuration;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -92,10 +96,13 @@ import java.util.function.Function;
 
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
+import static org.elasticsearch.xpack.esql.SerializationTestUtils.serializeDeserialize;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
@@ -696,6 +703,38 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         assertThat(fieldType.loadedWith.get(), equalTo(relation.config().withClusterAlias("remote")));
     }
 
+    public void testSemanticChunksWarningKeepsTheCallLocationAfterTheWire() {
+        String call = "TOP_SEMANTIC_CHUNKS(body, \"dragons\")";
+        Configuration config = configuration("FROM test\n| EVAL c = " + call);
+        var field = SemanticChunksRelation.create().chunks().field();
+        SemanticChunksEsField chunksField = new SemanticChunksEsField(
+            ((SemanticChunksEsField) field).getExactField(),
+            3,
+            true,
+            0,
+            "dragons",
+            null,
+            new Source(2, 11, call)
+        );
+        FieldAttribute column = new FieldAttribute(chunksField.source(), null, null, "$$body$chunks", chunksField, true);
+
+        Attribute onDataNode = serializeDeserialize(
+            column,
+            PlanStreamOutput::writeNamedWriteable,
+            in -> in.readNamedWriteable(Attribute.class),
+            config
+        );
+        assertThat("FieldAttribute does not serialize its source", onDataNode.source(), sameInstance(Source.EMPTY));
+
+        ChunksFieldType fieldType = new ChunksFieldType("body", true);
+        fieldType.warning = "hidden";
+        var provider = chunksProvider(chunksShardContext(null, fieldType));
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        provider.extractFields(chunksExtract(null, (FieldAttribute) onDataNode)).getFirst().buildLoader().build(driverContext, 0);
+        driverContext.finish();
+        assertThat(driverContext.warnings(), equalTo(List.of("Line 2:12 [" + call + "]: hidden")));
+    }
+
     /** {@code WHERE body IS NOT NULL} says nothing about the chunk column; a pushed {@code LENGTH(message)} is still null-filtered. */
     public void testSemanticChunksColumnIsNotNullsFiltered() {
         var provider = chunksProvider(chunksShardContext(null, new ChunksFieldType("body", true)));
@@ -731,6 +770,8 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
     private static class ChunksFieldType extends NumberFieldMapper.NumberFieldType {
         private final boolean supportsChunks;
         final AtomicReference<BlockLoaderFunctionConfig> loadedWith = new AtomicReference<>();
+        /** Registered when the loader is built, as the real loader does when security hides chunks. */
+        String warning;
 
         ChunksFieldType(String name, boolean supportsChunks) {
             super(name, NumberFieldMapper.NumberType.LONG);
@@ -745,6 +786,9 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         @Override
         public BlockLoader blockLoader(BlockLoaderContext blContext) {
             loadedWith.set(blContext.blockLoaderFunctionConfig());
+            if (warning != null) {
+                blContext.warnings().registerWarning(warning);
+            }
             return ConstantNull.INSTANCE;
         }
     }

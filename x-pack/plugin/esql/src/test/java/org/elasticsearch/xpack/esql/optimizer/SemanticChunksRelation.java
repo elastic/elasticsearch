@@ -35,7 +35,7 @@ public record SemanticChunksRelation(EsRelation relation, FieldAttribute message
     public static SemanticChunksRelation create() {
         FieldAttribute message = new FieldAttribute(Source.EMPTY, null, null, "message", keyword("message"));
         FieldAttribute body = new FieldAttribute(Source.EMPTY, null, null, "body", keyword("body"));
-        SemanticChunksEsField chunksField = new SemanticChunksEsField(keyword("body"), 3, true, 0, "dragons", null);
+        SemanticChunksEsField chunksField = new SemanticChunksEsField(keyword("body"), 3, true, 0, "dragons", null, Source.EMPTY);
         FieldAttribute chunks = new FieldAttribute(Source.EMPTY, null, null, "$$body$chunks", chunksField, true);
         EsRelation relation = new EsRelation(
             Source.EMPTY,

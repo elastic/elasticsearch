@@ -146,7 +146,15 @@ public class ResolveTopSemanticChunks extends ParameterizedRule<LogicalPlan, Log
                 field.parentName(),
                 null,
                 Attribute.rawTemporaryName(field.fieldName().string(), "chunks", Integer.toString(++columns)),
-                new SemanticChunksEsField(field.field(), options.numChunks(), options.scoreOrder(), options.numWords(), queryText, null),
+                new SemanticChunksEsField(
+                    field.field(),
+                    options.numChunks(),
+                    options.scoreOrder(),
+                    options.numWords(),
+                    queryText,
+                    null,
+                    call.source()
+                ),
                 true
             );
             EsRelation relation = lineage.relation();

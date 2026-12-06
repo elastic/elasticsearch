@@ -144,7 +144,9 @@ public abstract class AbstractPageMappingOperator implements Operator {
          * Per-evaluator {@code process} nanoseconds, or {@code null} when not broken down. Only
          * {@link EvalOperator} populates this, and only for a batch of more than one evaluator, so the profile can
          * show which evaluator of a wide {@code EVAL} is slow; it is {@code null} for every other page-mapping
-         * operator and for single-evaluator {@code EVAL}s.
+         * operator and for single-evaluator {@code EVAL}s. Bounded by {@code EvalOperator.MAX_DESCRIBED_EVALUATORS}
+         * so a thousands-wide {@code EVAL} does not add thousands of longs to every status update, and its entries
+         * line up with the evaluators named in the operator description.
          */
         private final long[] processNanosPerEvaluator;
 

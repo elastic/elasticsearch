@@ -160,7 +160,13 @@ public class EvalOperator extends AbstractPageMappingOperator {
     /**
      * Per-evaluator {@code process} nanoseconds, or {@code null} for a single-evaluator operator (whose timing is
      * fully captured by the operator-wide {@code process_nanos}). Populated only for batches so the profile can show
-     * which evaluator of a wide {@code EVAL} is slow. Accumulated across pages in {@link #process(Page)}.
+     * which evaluator of a wide {@code EVAL} is slow, and accumulated across pages in {@link #process(Page)}.
+     * <p>
+     *     Capped at {@link #MAX_DESCRIBED_EVALUATORS} entries, matching the operator description: a {@code FILLNULL
+     *     <value> ON *} batch can hold thousands of evaluators, and timing every one would add thousands of longs to
+     *     every status update and PROFILE entry. The description lists only the first {@link #MAX_DESCRIBED_EVALUATORS},
+     *     so a timing beyond that index could not be matched back to an expression anyway; the entries here therefore
+     *     line up one-to-one with the evaluators named in the description.
      */
     private final long[] evaluatorNanos;
     /**
@@ -174,7 +180,7 @@ public class EvalOperator extends AbstractPageMappingOperator {
     public EvalOperator(DriverContext ctx, List<ExpressionEvaluator> evaluators) {
         this.ctx = ctx;
         this.evaluators = evaluators.toArray(ExpressionEvaluator[]::new);
-        this.evaluatorNanos = this.evaluators.length > 1 ? new long[this.evaluators.length] : null;
+        this.evaluatorNanos = this.evaluators.length > 1 ? new long[Math.min(this.evaluators.length, MAX_DESCRIBED_EVALUATORS)] : null;
         long ramBytesUsed = 0;
         for (ExpressionEvaluator evaluator : this.evaluators) {
             ramBytesUsed += evaluator.baseRamBytesUsed();
@@ -210,9 +216,14 @@ public class EvalOperator extends AbstractPageMappingOperator {
                 // evaluators if the driver was cancelled or early-terminated rather than evaluating the rest.
                 // The finally below releases any blocks already produced if this throws.
                 ctx.checkForEarlyTermination();
-                long start = System.nanoTime();
-                blocks[i] = evaluators[i].eval(page);
-                evaluatorNanos[i] += System.nanoTime() - start;
+                if (i < evaluatorNanos.length) {
+                    // Only the first MAX_DESCRIBED_EVALUATORS are timed; see evaluatorNanos for why.
+                    long start = System.nanoTime();
+                    blocks[i] = evaluators[i].eval(page);
+                    evaluatorNanos[i] += System.nanoTime() - start;
+                } else {
+                    blocks[i] = evaluators[i].eval(page);
+                }
             }
             Page result = page.appendBlocks(blocks);
             success = true;

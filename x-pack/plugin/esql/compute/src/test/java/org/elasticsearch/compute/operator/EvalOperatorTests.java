@@ -284,6 +284,28 @@ public class EvalOperatorTests extends OperatorTestCase {
         assertThat(ctx.breaker().getUsed(), equalTo(0L));
     }
 
+    /**
+     * A batch wider than {@link EvalOperator#MAX_DESCRIBED_EVALUATORS} caps its per-evaluator timings at that many
+     * entries, matching the capped operator description, so a thousands-wide {@code EVAL} does not add a timing per
+     * column to every status update. The retained entries line up with the evaluators named in the description.
+     */
+    public void testStatusCapsPerEvaluatorNanos() {
+        DriverContext ctx = driverContext();
+        int total = EvalOperator.MAX_DESCRIBED_EVALUATORS + 5;
+        List<ExpressionEvaluator> evaluators = IntStream.range(0, total)
+            .<ExpressionEvaluator>mapToObj(i -> new Addition(ctx, 0, 1))
+            .toList();
+        Page input = threeRowTwoChannelPage(ctx.blockFactory());
+        try (EvalOperator op = new EvalOperator(ctx, evaluators)) {
+            op.addInput(input);
+            op.getOutput().releaseBlocks();
+            AbstractPageMappingOperator.Status status = op.status();
+            assertThat(status.processNanosPerEvaluator(), notNullValue());
+            assertThat(status.processNanosPerEvaluator().length, equalTo(EvalOperator.MAX_DESCRIBED_EVALUATORS));
+        }
+        assertThat(ctx.breaker().getUsed(), equalTo(0L));
+    }
+
     public void testStatusHasNoPerEvaluatorNanosForSingleEvaluator() {
         DriverContext ctx = driverContext();
         Page input = threeRowTwoChannelPage(ctx.blockFactory());

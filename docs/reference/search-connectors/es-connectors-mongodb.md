@@ -117,7 +117,7 @@ To create a new MongoDB content crawler:
 
 #### Use the API [es-connectors-mongodb-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed MongoDB self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed MongoDB content crawler.
 
 For example:
 
@@ -180,7 +180,7 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-mongodb-client-usage]
 
-To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md). For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Known issues [es-connectors-mongodb-client-known-issues]
@@ -265,7 +265,7 @@ The full host in this example will look like this:
 
 #### Docker image errors out for versions 8.12.0 and 8.12.1 [es-connectors-mongodb-known-issues-docker-image-fails]
 
-A bug introduced in **8.12.0** causes the content crawlers docker image to error out if run using MongoDB as its source. The command line will output the error `cannot import name 'coroutine' from 'asyncio'`. *** This issue is fixed in versions *8.12.2** and **8.13.0**. ** This bug does not affect Elastic managed content crawlers.
+A bug introduced in **8.12.0** causes the `elastic-connectors` Docker image to error out if run using MongoDB as its source. The command line will output the error `cannot import name 'coroutine' from 'asyncio'`. *** This issue is fixed in versions *8.12.2** and **8.13.0**. ** This bug does not affect Elastic managed content crawlers.
 
 #### UUIDs are not correctly deserialized, causing problems with ingesting documents into Elasticsearch
 

@@ -40,7 +40,7 @@ To create a new Salesforce content crawler:
 
 #### Use the API [es-connectors-salesforce-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Salesforce self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Salesforce content crawler.
 
 For example:
 
@@ -424,7 +424,7 @@ $$$es-connectors-salesforce-client-sync-rules-advanced-fetch-standard-custom-fie
 ```
 % NOTCONSOLE
 
-**Example**: Fetch documents with all custom fields for content crawler object.
+**Example**: Fetch documents with all custom fields for Connector object.
 
 ```js
 [
@@ -500,7 +500,7 @@ See [content extraction](/reference/search-connectors/es-connectors-content-extr
 
 * **Only first 500 nested entities are ingested**
 
-    Some of the entities that Salesforce content crawler fetches are nested - they are ingested along the parent objects using a `JOIN` query. Examples of such entities are `EmailMessages`, `CaseComments` and `FeedComments`. When Salesforce content crawler fetches these entities it sets a limit to fetch only first 500 entities per parent object. The only possible workaround for it now is to fork the content crawlers repository and modify the code in Salesforce content crawler to increase these limits.
+    Some of the entities that Salesforce content crawler fetches are nested - they are ingested along the parent objects using a `JOIN` query. Examples of such entities are `EmailMessages`, `CaseComments` and `FeedComments`. When Salesforce content crawler fetches these entities it sets a limit to fetch only first 500 entities per parent object. The only possible workaround for it now is to fork the [`elastic/connectors`](https://github.com/elastic/connectors) repository and modify the code in Salesforce content crawler to increase these limits.
 
 Refer to [content crawler known issues](/release-notes/known-issues.md) for a list of known issues for all content crawlers.
 

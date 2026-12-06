@@ -44,7 +44,7 @@ This version-matching requirement does not apply to {{es-serverless}} projects.
 
 You must have access to Kibana and have `write` [indices privileges^](/reference/elasticsearch/security-privileges.md) for the `.elastic-connectors` index.
 
-To use connector clients in a self-managed environment, you must deploy the [content crawler service](#es-connectors-deploy-connector-service).
+To use self-managed content crawlers, you must deploy the [content crawler service](#es-connectors-deploy-connector-service).
 
 **Support and licensing requirements**
 
@@ -89,7 +89,7 @@ You can run the content crawler service from source or use Docker:
 
 ## Tutorials [es-build-connector-example]
 
-* Follow our [UI-based tutorial](/reference/search-connectors/es-postgresql-connector-client-tutorial.md) to learn how run the self-managed content crawler service and a set up a self-managed content crawler, **using the UI**.
+* Follow our [UI-based tutorial](/reference/search-connectors/es-postgresql-connector-client-tutorial.md) to learn how to run the self-managed content crawler service and set up a self-managed content crawler, **using the UI**.
 * Follow our [API-based tutorial](/reference/search-connectors/api-tutorial.md) to learn how to set up a self-managed content crawler **using the** [**connector APIs**](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector).
 
 These examples use the PostgreSQL content crawler but the basic process is the same for all self-managed content crawlers.

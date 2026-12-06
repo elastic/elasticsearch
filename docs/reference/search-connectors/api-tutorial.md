@@ -28,7 +28,7 @@ If you’re just getting started with content crawlers, you might want to start 
 
 ## Prerequisites [es-connectors-tutorial-api-prerequisites]
 
-* You should be familiar with how content crawlers, content crawlers work, to understand how the API calls relate to the overall content crawler setup.
+* You should be familiar with how content crawlers work, to understand how the API calls relate to the overall content crawler setup.
 * You need to have [Docker Desktop](https://www.docker.com/products/docker-desktop/) installed.
 * You need to have {{es}} running, and an API key to access it. Refer to the next section for details, if you don’t have an {{es}} deployment yet.
 

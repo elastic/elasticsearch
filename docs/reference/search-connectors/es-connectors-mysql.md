@@ -18,7 +18,7 @@ View the [**source code** for this content crawler](https://github.com/elastic/c
 
 ### Availability and prerequisites [es-connectors-mysql-client-prerequisites]
 
-This content crawler is available as a **self-managed managed content crawler** in Elastic versions **8.5.0 and later**. To use this content crawler as a self-managed content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
+This content crawler is available as a **self-managed content crawler** in Elastic versions **8.5.0 and later**. To use this content crawler as a self-managed content crawler, satisfy all [self-managed content crawler requirements](/reference/search-connectors/self-managed-connectors.md).
 
 This content crawler has no additional prerequisites beyond the shared requirements, linked above.
 
@@ -35,7 +35,7 @@ To create a new MySQL content crawler:
 
 #### Use the API [es-connectors-mysql-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed MySQL self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed MySQL content crawler.
 
 For example:
 
@@ -201,7 +201,7 @@ This content crawler has the following known issues:
 
 * **Upgrading from a tech preview content crawler (8.7 or earlier) to 8.8 will cause the MySQL content crawler configuration to be invalid.**
 
-    MySQL content crawlers prior to 8.8 can be missing some configuration fields that are required for the content crawler to run. If you would like to continue using your MySQL content crawler after upgrading from 8.7 or earlier, run the script below to fix your content crawler’s configuration. This will populate the configuration with the missing fields. The auxiliary information needed for the configuration will then be automatically added by by the self-managed content crawler.
+    MySQL content crawlers prior to 8.8 can be missing some configuration fields that are required for the content crawler to run. If you would like to continue using your MySQL content crawler after upgrading from 8.7 or earlier, run the script below to fix your content crawler’s configuration. This will populate the configuration with the missing fields. The auxiliary information needed for the configuration will then be automatically added by the self-managed content crawler.
 
     ```console
     POST /.elastic-connectors/_update/connector_id

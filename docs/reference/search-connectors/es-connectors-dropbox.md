@@ -38,7 +38,7 @@ To create a new Dropbox content crawler:
 
 #### Use the API [es-connectors-dropbox-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Dropbox self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Dropbox content crawler.
 
 For example:
 

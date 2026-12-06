@@ -23,7 +23,7 @@ This content crawler is available as a self-managed content crawler. To use this
 
 ### Usage [es-connectors-google-drive-client-usage]
 
-To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md). For additional usage operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### Content crawler authentication prerequisites [es-connectors-google-drive-client-connector-authentication-prerequisites]

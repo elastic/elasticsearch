@@ -14,7 +14,7 @@ mapped_pages:
 
 This document describes operations available to content crawlers using the UI.
 
-In the Kibana or Serverless UI, find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions) using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects). Here, you can view a summary of all your content crawlers and sync jobs, and to create new content crawlers.
+In the Kibana or Serverless UI, find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions) using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects). Here, you can view a summary of all your content crawlers and sync jobs, and create new content crawlers.
 
 ::::{note}
 :applies_to: serverless: ga
@@ -31,11 +31,11 @@ In 8.12 we introduced a set of [connector APIs]({{es-apis}}group/endpoint-connec
 
 ## Create and configure content crawlers [es-connectors-usage-index-create]
 
-You content crawler writes data to an {{es}} index.
+Your content crawler writes data to an {{es}} index.
 
 To create [self-managed content crawlers](/reference/search-connectors/self-managed-connectors.md):
 1. Use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
-2. On the **Elasticsearch content crawlers** page, select **New Content Crawler** (or **New Connector** in earlier versions).
+2. On the **Elasticsearch content crawlers** page (**Elasticsearch connectors** in earlier versions), select **New Content Crawler** (or **New Connector** in earlier versions).
 Once you’ve chosen the data source type you’d like to sync, you’ll be prompted to create an {{es}} index.
 
 ## Manage content crawler indices [es-connectors-usage-indices]

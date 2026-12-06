@@ -36,7 +36,7 @@ To create a new Outlook content crawler:
 
 #### Use the API [es-connectors-outlook-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Outlook self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Outlook content crawler.
 
 For example:
 
@@ -331,7 +331,7 @@ Refer to [DLS in Search Applications](/reference/search-connectors/es-dls-e2e-gu
 Advanced sync rules are not available for this content crawler in the present version.
 
 
-### Content crawler client operations [es-connectors-outlook-client-connector-client-operations]
+### Self-managed content crawler operations [es-connectors-outlook-client-connector-client-operations]
 
 
 #### End-to-end Testing [es-connectors-outlook-client-end-to-end-testing]

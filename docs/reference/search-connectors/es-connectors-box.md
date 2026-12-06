@@ -10,7 +10,7 @@ mapped_pages:
 :::
 
 
-Th Box content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
+The Box content crawler is written in Python using the [Elastic connector framework](https://github.com/elastic/connectors/tree/main).
 
 View the [source code for this content crawler](https://github.com/elastic/connectors/tree/main/app/connectors_service/connectors/sources/box) (branch *main*, compatible with Elastic *9.0*).
 
@@ -40,7 +40,7 @@ To create a new Box content crawler:
 
 #### Use the API [es-connectors-box-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Box self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Box content crawler.
 
 For example:
 

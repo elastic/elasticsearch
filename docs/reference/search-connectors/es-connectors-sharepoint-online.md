@@ -34,7 +34,7 @@ This content crawler requires a subscription. View the requirements for this fea
 
 ### Usage [es-connectors-sharepoint-online-client-usage]
 
-To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
+To use this content crawler as a **self-managed content crawler**, see [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md). For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
 
 ### SharePoint prerequisites [es-connectors-sharepoint-online-client-sharepoint-prerequisites]
@@ -216,7 +216,7 @@ Use the following configuration fields to set up the content crawler:
 :   The client id to authenticate with SharePoint Online.
 
 `auth_method`
-:   Authentication method to use to content crawler to Sharepoint Online and Rest APIs. `secret` is deprecated and `certificate` is recommended.
+:   Authentication method to use to connect to SharePoint Online and REST APIs. `secret` is deprecated and `certificate` is recommended.
 
 `secret_value`
 :   The secret value to authenticate with SharePoint Online, if auth_method: `secret` is chosen.

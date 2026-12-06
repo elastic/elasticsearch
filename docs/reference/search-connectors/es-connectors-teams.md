@@ -46,7 +46,7 @@ To create a new Microsoft Teams content crawler:
 
 #### Use the API [es-connectors-microsoft_teams-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Microsoft Teams self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed Microsoft Teams content crawler.
 
 For example:
 
@@ -109,7 +109,7 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-microsoft-teams-usage]
 
-To use this content crawler as a **self-managed content crawler**, use the **Microsoft Teams** tile from the content crawlers list **Customized content crawler** workflow.
+To use this content crawler as a **self-managed content crawler**, use the **Microsoft Teams** tile from the content crawlers list or the **Customized content crawler** workflow.
 
 For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 

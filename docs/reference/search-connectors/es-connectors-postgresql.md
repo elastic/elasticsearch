@@ -34,7 +34,7 @@ To create a new PostgreSQL content crawler:
 
 #### Use the API [es-connectors-postgresql-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed PostgreSQL self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed PostgreSQL content crawler.
 
 For example:
 
@@ -289,7 +289,7 @@ This content crawler does not currently support [incremental syncs](/reference/s
 #### Advanced sync rules [es-connectors-postgresql-client-sync-rules-advanced]
 
 ::::{note}
-A //connectors-sync-types-full, full sync is required for advanced sync rules to take effect.
+A [full sync](/reference/search-connectors/content-syncs.md#es-connectors-sync-types-full) is required for advanced sync rules to take effect.
 
 ::::
 

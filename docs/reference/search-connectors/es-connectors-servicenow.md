@@ -36,7 +36,7 @@ To create a new ServiceNow content crawler:
 
 #### Use the API [es-connectors-servicenow-client-create-use-the-api]
 
-You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed ServiceNow self-managed content crawler.
+You can use the {{es}} [Create connector API](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector) to create a new self-managed ServiceNow content crawler.
 
 For example:
 

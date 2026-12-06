@@ -2356,8 +2356,11 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             // Compute the snapshot end time. When SNAPSHOT_MONOTONIC_END_TIME_SETTING is enabled, the end time is guaranteed
             // to be strictly greater than every previously recorded snapshot end time in the repository.
             // Moreover, if the required end time is in the future, this task reschedules itself until the clock catches up.
+            // Skip this delay if the snapshot is already present in repositoryData (e.g. after a master failover), as no
+            // new repository metadata will be written.
+            final boolean alreadyInRepo = repositoryData.getSnapshotIdByUuid(snapshot.getSnapshotId().getUUID()) != null;
             final long endTimeMillis;
-            if (monotonicEndTime) {
+            if (monotonicEndTime && alreadyInRepo == false) {
                 final long prevMaxEndTime = repositoryData.getSnapshotIds()
                     .stream()
                     .map(repositoryData::getSnapshotDetails)
@@ -2806,15 +2809,34 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
             }
         }
 
-        for (var entry : SnapshotsInProgress.get(clusterState).forRepo(projectId, repository)) {
-            if (entry.state().completed()) {
-                logger.trace("finalizing next snapshot [{}]", entry.snapshot());
-                beginFinalizeSnapshot(entry, clusterState.metadata(), repositoryData);
-                return;
-            }
+        final var entries = SnapshotsInProgress.get(clusterState).forRepo(projectId, repository);
+        if (entries.stream().anyMatch(entry -> entry.state().completed())) {
+            beginFinalizeSnapshot(projectId, repository, entries, clusterState.metadata(), repositoryData);
+            return;
         }
 
         endRepositoryDataWriteTask(projectId, repository);
+    }
+
+    /**
+     * Selects the next completed snapshot entry to finalize. If any completed entry is already present in {@code repositoryData}
+     * (for instance, finalized out of order by a deposed master before failover), it is selected first so that its cluster-state
+     * completion runs and advances shard generations on earlier in-progress snapshots before those are finalized.
+     */
+    @Nullable
+    static SnapshotsInProgress.Entry selectSnapshotToFinalize(List<SnapshotsInProgress.Entry> entries, RepositoryData repositoryData) {
+        SnapshotsInProgress.Entry firstCompleted = null;
+        for (SnapshotsInProgress.Entry entry : entries) {
+            if (entry.state().completed()) {
+                if (repositoryData.getSnapshotIdByUuid(entry.snapshot().getSnapshotId().getUUID()) != null) {
+                    return entry;
+                }
+                if (firstCompleted == null) {
+                    firstCompleted = entry;
+                }
+            }
+        }
+        return firstCompleted;
     }
 
     /// @return a [RepositoryData] which is known to be safe, i.e. hasn't been overwritten by a different master while this node was busy
@@ -2837,10 +2859,13 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
         return null;
     }
 
-    private void beginFinalizeSnapshot(SnapshotsInProgress.Entry entry, Metadata metadata, @Nullable RepositoryData repositoryData) {
-        final Snapshot snapshot = entry.snapshot();
-        final ProjectId projectId = snapshot.getProjectId();
-        final String repoName = snapshot.getRepository();
+    private void beginFinalizeSnapshot(
+        ProjectId projectId,
+        String repoName,
+        List<SnapshotsInProgress.Entry> entries,
+        Metadata metadata,
+        @Nullable RepositoryData repositoryData
+    ) {
         if (repositoryData == null) {
             repositoriesService.repository(projectId, repoName)
                 .getRepositoryData(
@@ -2848,7 +2873,38 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                     new ActionListener<>() {
                         @Override
                         public void onResponse(RepositoryData loadedRepositoryData) {
-                            finalizeSnapshotEntry(snapshot, metadata, loadedRepositoryData);
+                            final ClusterState currentState = clusterService.state();
+                            final SnapshotsInProgress.Entry selected = selectSnapshotToFinalize(
+                                SnapshotsInProgress.get(currentState).forRepo(projectId, repoName),
+                                loadedRepositoryData
+                            );
+                            if (selected == null) {
+                                // The cluster state changed while loading RepositoryData; re-check on the master thread so
+                                // the write slot is released or the next task starts.
+                                submitUnbatchedTask("recheck repository write tasks for [" + repoName + "]", new ClusterStateUpdateTask() {
+                                    @Override
+                                    public ClusterState execute(ClusterState state) {
+                                        return state;
+                                    }
+
+                                    @Override
+                                    public void onFailure(Exception e) {
+                                        logger.debug(
+                                            () -> "[" + projectRepoString(projectId, repoName) + "] failed to recheck repo write tasks",
+                                            e
+                                        );
+                                        endRepositoryDataWriteTask(projectId, repoName);
+                                    }
+
+                                    @Override
+                                    public void clusterStateProcessed(ClusterState oldState, ClusterState newState) {
+                                        runNextRepositoryDataWriteTask(projectId, repoName, loadedRepositoryData);
+                                    }
+                                });
+                                return;
+                            }
+                            logger.trace("finalizing next snapshot [{}]", selected.snapshot());
+                            finalizeSnapshotEntry(selected.snapshot(), currentState.metadata(), loadedRepositoryData);
                         }
 
                         @Override
@@ -2861,7 +2917,10 @@ public final class SnapshotsService extends AbstractLifecycleComponent implement
                     }
                 );
         } else {
-            finalizeSnapshotEntry(snapshot, metadata, repositoryData);
+            final SnapshotsInProgress.Entry selected = selectSnapshotToFinalize(entries, repositoryData);
+            assert selected != null : "expected at least one completed snapshot in " + entries;
+            logger.trace("finalizing next snapshot [{}]", selected.snapshot());
+            finalizeSnapshotEntry(selected.snapshot(), metadata, repositoryData);
         }
     }
 

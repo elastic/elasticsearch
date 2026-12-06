@@ -37,6 +37,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.repositories.FinalizeSnapshotContext;
 import org.elasticsearch.repositories.IndexId;
 import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.RepositoryShardId;
@@ -1518,6 +1519,49 @@ public class SnapshotsServiceTests extends ESTestCase {
         assertNotNull(queuedShards);
         assertThat(queuedShards.get(shardId), equalTo(status));
         assertThat(queuedEntry.withShardStates(queuedShards).state(), is(SnapshotsInProgress.State.SUCCESS));
+    }
+
+    public void testSelectSnapshotToFinalizePrioritizesAlreadyFinalizedEntry() {
+        final String repoName = "test-repo";
+        final String indexName = "index-1";
+        final IndexId indexId = indexId(indexName);
+        final ClusterState stateWithIndex = stateWithUnassignedIndices(indexName);
+        final ShardId shardId = new ShardId(stateWithIndex.metadata().getProject().index(indexName).getIndex(), 0);
+        final SnapshotsInProgress.ShardSnapshotStatus completedShard = SnapshotsInProgress.ShardSnapshotStatus.success(
+            uuid(),
+            new ShardSnapshotResult(ShardGeneration.newGeneration(random()), ByteSizeValue.ofBytes(10), 1)
+        );
+
+        final Snapshot snap1 = snapshot(repoName, "snap-1");
+        final Snapshot snap2 = snapshot(repoName, "snap-2");
+        final SnapshotsInProgress.Entry entry1 = snapshotEntry(snap1, Map.of(indexName, indexId), Map.of(shardId, completedShard));
+        final SnapshotsInProgress.Entry entry2 = snapshotEntry(snap2, Map.of(indexName, indexId), Map.of(shardId, completedShard));
+        assertTrue(entry1.state().completed());
+        assertTrue(entry2.state().completed());
+
+        // When neither snapshot is in RepositoryData, select the first completed entry (entry1)
+        assertSame(entry1, SnapshotsService.selectSnapshotToFinalize(List.of(entry1, entry2), RepositoryData.EMPTY));
+
+        // When entry2 is already present in RepositoryData (e.g. out-of-order finalization before master failover),
+        // entry2 must be selected ahead of entry1 so its cluster-state update runs and updates entry1's shard generations first.
+        final RepositoryData repoDataWithSnap2 = RepositoryData.EMPTY.addSnapshot(
+            snap2.getSnapshotId(),
+            new RepositoryData.SnapshotDetails(SnapshotState.SUCCESS, IndexVersion.current(), 1L, 2L, ""),
+            FinalizeSnapshotContext.UpdatedShardGenerations.EMPTY,
+            Collections.emptyMap(),
+            Collections.emptyMap()
+        );
+        assertSame(entry2, SnapshotsService.selectSnapshotToFinalize(List.of(entry1, entry2), repoDataWithSnap2));
+
+        // Also works when entry1 is still in progress (not completed) and entry2 is completed and already in RepositoryData
+        final SnapshotsInProgress.Entry inProgressEntry1 = snapshotEntry(
+            snap1,
+            Map.of(indexName, indexId),
+            Map.of(shardId, initShardStatus(uuid()))
+        );
+        assertFalse(inProgressEntry1.state().completed());
+        assertSame(entry2, SnapshotsService.selectSnapshotToFinalize(List.of(inProgressEntry1, entry2), repoDataWithSnap2));
+        assertNull(SnapshotsService.selectSnapshotToFinalize(List.of(inProgressEntry1), repoDataWithSnap2));
     }
 
     private static IndexMetadata splitIndexMetadata(String indexName, String indexUuid, boolean resharding) {

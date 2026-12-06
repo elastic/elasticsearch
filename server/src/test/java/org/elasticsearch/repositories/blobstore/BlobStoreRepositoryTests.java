@@ -34,6 +34,7 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexReshardingMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.RepositoriesMetadata;
 import org.elasticsearch.cluster.metadata.RepositoryMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -55,6 +56,7 @@ import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot;
 import org.elasticsearch.indices.recovery.RecoverySettings;
+import org.elasticsearch.repositories.FinalizeSnapshotContext;
 import org.elasticsearch.repositories.FinalizeSnapshotContext.UpdatedShardGenerations;
 import org.elasticsearch.repositories.IndexId;
 import org.elasticsearch.repositories.RepositoriesService;
@@ -67,7 +69,10 @@ import org.elasticsearch.repositories.ShardSnapshotResult;
 import org.elasticsearch.repositories.SnapshotShardContext;
 import org.elasticsearch.repositories.fs.FsRepository;
 import org.elasticsearch.snapshots.AbstractSnapshotIntegTestCase;
+import org.elasticsearch.snapshots.Snapshot;
+import org.elasticsearch.snapshots.SnapshotException;
 import org.elasticsearch.snapshots.SnapshotId;
+import org.elasticsearch.snapshots.SnapshotInfo;
 import org.elasticsearch.snapshots.SnapshotState;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.ESSingleNodeTestCase;
@@ -462,10 +467,14 @@ public class BlobStoreRepositoryTests extends ESSingleNodeTestCase {
     }
 
     private BlobStoreRepository setupRepo() {
+        return setupRepo(Settings.EMPTY);
+    }
+
+    private BlobStoreRepository setupRepo(Settings extraSettings) {
         final Client client = client();
         final Path location = ESIntegTestCase.randomRepoPath(node().settings());
 
-        Settings.Builder repoSettings = Settings.builder().put(node().settings()).put("location", location);
+        Settings.Builder repoSettings = Settings.builder().put(node().settings()).put("location", location).put(extraSettings);
         boolean compress = randomBoolean();
         if (compress == false) {
             repoSettings.put(BlobStoreRepository.COMPRESS_SETTING.getKey(), false);
@@ -955,5 +964,166 @@ public class BlobStoreRepositoryTests extends ESSingleNodeTestCase {
         );
         assertFalse(adjustedIndexMetadataWithoutReshardingMetadata2.isEmpty());
         assertEquals(1, adjustedIndexMetadataWithoutReshardingMetadata2.get().getNumberOfShards());
+    }
+
+    public void testFinalizeAlreadyFinalizedSnapshotSkipsRepositoryWritesAndValidatesConsistency() throws Exception {
+        final BlobStoreRepository repository = setupRepo(
+            Settings.builder().put(BlobStoreRepository.MAX_SNAPSHOTS_SETTING.getKey(), 1).build()
+        );
+        final String repoName = repository.getMetadata().name();
+        final ProjectId projectId = repository.getProjectId();
+        final IndexId indexId = new IndexId("test-idx", UUIDs.randomBase64UUID());
+        final ShardGeneration shardGen = ShardGeneration.newGeneration(random());
+        final ShardGenerations shardGenerations = ShardGenerations.builder().put(indexId, 0, shardGen).build();
+        final UpdatedShardGenerations updatedShardGenerations = new UpdatedShardGenerations(shardGenerations, ShardGenerations.EMPTY);
+        final SnapshotId existingSnapId = new SnapshotId("snap-already", UUIDs.randomBase64UUID());
+        final Snapshot existingSnapshot = new Snapshot(projectId, repoName, existingSnapId);
+
+        // Seed RepositoryData with existingSnapId at generation 0 without writing snap-${UUID}.dat or meta-${UUID}.dat
+        final RepositoryData initialRepoData = RepositoryData.EMPTY.addSnapshot(
+            existingSnapId,
+            new RepositoryData.SnapshotDetails(SnapshotState.SUCCESS, IndexVersion.current(), 1L, 2L, ""),
+            updatedShardGenerations,
+            Map.of(indexId, "meta-id-1"),
+            Map.of("meta-id-1", UUIDs.randomBase64UUID())
+        );
+        writeIndexGen(repository, initialRepoData, RepositoryData.EMPTY_REPO_GEN);
+        final RepositoryData persistedRepoData = AbstractSnapshotIntegTestCase.getRepositoryData(repository);
+        assertEquals(0L, persistedRepoData.getGenId());
+
+        final IndexMetadata indexMetadata = IndexMetadata.builder(indexId.getName())
+            .settings(Settings.builder().put(SETTING_VERSION_CREATED, IndexVersion.current()))
+            .numberOfShards(1)
+            .numberOfReplicas(0)
+            .build();
+        final Metadata clusterMetadata = Metadata.builder().put(ProjectMetadata.builder(projectId).put(indexMetadata, false)).build();
+
+        // 1. Re-finalizing the already-present snapshot with matching shard generations must NOT write any repository blobs
+        // (neither snap-${UUID}.dat / meta-${UUID}.dat nor a new index-(gen+1) blob) and must invoke onDone.
+        final CountDownLatch onDoneLatch = new CountDownLatch(1);
+        final SnapshotInfo existingSnapshotInfo = new SnapshotInfo(
+            existingSnapshot,
+            List.of(indexId.getName()),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            null,
+            2L,
+            1,
+            Collections.emptyList(),
+            true,
+            Collections.emptyMap(),
+            1L,
+            Collections.emptyMap()
+        );
+        final RepositoryData afterReFinalize = safeAwait(
+            listener -> repository.threadPool()
+                .executor(ThreadPool.Names.SNAPSHOT)
+                .execute(
+                    () -> repository.finalizeSnapshot(
+                        new FinalizeSnapshotContext(
+                            false,
+                            updatedShardGenerations,
+                            persistedRepoData.getGenId(),
+                            clusterMetadata,
+                            existingSnapshotInfo,
+                            IndexVersion.current(),
+                            listener,
+                            onDoneLatch::countDown
+                        )
+                    )
+                )
+        );
+        assertTrue(onDoneLatch.await(10, TimeUnit.SECONDS));
+        assertEquals(persistedRepoData.getGenId(), afterReFinalize.getGenId());
+        assertFalse(
+            "snap-${UUID}.dat must not be written when snapshot is already finalized",
+            repository.getBlobContainer()
+                .blobExists(OperationPurpose.SNAPSHOT_METADATA, SNAPSHOT_PREFIX + existingSnapId.getUUID() + METADATA_BLOB_NAME_SUFFIX)
+        );
+        assertFalse(
+            "meta-${UUID}.dat must not be written when snapshot is already finalized",
+            repository.getBlobContainer()
+                .blobExists(OperationPurpose.SNAPSHOT_METADATA, METADATA_PREFIX + existingSnapId.getUUID() + METADATA_BLOB_NAME_SUFFIX)
+        );
+        assertFalse(
+            "no new index-N blob must be written when snapshot is already finalized",
+            repository.getBlobContainer()
+                .blobExists(
+                    OperationPurpose.SNAPSHOT_METADATA,
+                    BlobStoreRepository.getRepositoryDataBlobName(persistedRepoData.getGenId() + 1)
+                )
+        );
+
+        // 2. Re-finalizing the already-present snapshot with a mismatched shard generation must fail cleanly without writes.
+        final UpdatedShardGenerations mismatchedShardGens = new UpdatedShardGenerations(
+            ShardGenerations.builder().put(indexId, 0, ShardGeneration.newGeneration(random())).build(),
+            ShardGenerations.EMPTY
+        );
+        final Exception mismatchFailure = safeAwaitFailure(
+            RepositoryData.class,
+            listener -> repository.threadPool()
+                .executor(ThreadPool.Names.SNAPSHOT)
+                .execute(
+                    () -> repository.finalizeSnapshot(
+                        new FinalizeSnapshotContext(
+                            false,
+                            mismatchedShardGens,
+                            persistedRepoData.getGenId(),
+                            clusterMetadata,
+                            existingSnapshotInfo,
+                            IndexVersion.current(),
+                            listener,
+                            () -> {}
+                        )
+                    )
+                )
+        );
+        assertThat(mismatchFailure, instanceOf(SnapshotException.class));
+        assertThat(mismatchFailure.getCause(), instanceOf(RepositoryException.class));
+        assertThat(mismatchFailure.getCause().getMessage(), containsString("does not match"));
+
+        // 3. Finalizing a snapshot with the same name as an existing snapshot but a different UUID must fail cleanly without writes.
+        final SnapshotId collidingSnapId = new SnapshotId(existingSnapId.getName(), UUIDs.randomBase64UUID());
+        final SnapshotInfo collidingSnapshotInfo = new SnapshotInfo(
+            new Snapshot(projectId, repoName, collidingSnapId),
+            List.of(indexId.getName()),
+            Collections.emptyList(),
+            Collections.emptyList(),
+            null,
+            3L,
+            1,
+            Collections.emptyList(),
+            true,
+            Collections.emptyMap(),
+            2L,
+            Collections.emptyMap()
+        );
+        final Exception collisionFailure = safeAwaitFailure(
+            RepositoryData.class,
+            listener -> repository.threadPool()
+                .executor(ThreadPool.Names.SNAPSHOT)
+                .execute(
+                    () -> repository.finalizeSnapshot(
+                        new FinalizeSnapshotContext(
+                            false,
+                            updatedShardGenerations,
+                            persistedRepoData.getGenId(),
+                            clusterMetadata,
+                            collidingSnapshotInfo,
+                            IndexVersion.current(),
+                            listener,
+                            () -> {}
+                        )
+                    )
+                )
+        );
+        assertThat(collisionFailure, instanceOf(SnapshotException.class));
+        assertThat(collisionFailure.getCause(), instanceOf(RepositoryException.class));
+        assertThat(collisionFailure.getCause().getMessage(), containsString("different UUID"));
+        assertFalse(
+            "colliding snapshot must not write snap-${UUID}.dat",
+            repository.getBlobContainer()
+                .blobExists(OperationPurpose.SNAPSHOT_METADATA, SNAPSHOT_PREFIX + collidingSnapId.getUUID() + METADATA_BLOB_NAME_SUFFIX)
+        );
     }
 }

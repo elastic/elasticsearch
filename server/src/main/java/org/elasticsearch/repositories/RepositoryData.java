@@ -283,6 +283,27 @@ public final class RepositoryData {
     }
 
     /**
+     * Returns the {@link SnapshotId} with the given UUID if present in this repository data, or {@code null} otherwise.
+     */
+    @Nullable
+    public SnapshotId getSnapshotIdByUuid(String uuid) {
+        return snapshotIds.get(uuid);
+    }
+
+    /**
+     * Returns the {@link SnapshotId} with the given name if present in this repository data, or {@code null} otherwise.
+     */
+    @Nullable
+    public SnapshotId findSnapshotIdByName(String name) {
+        for (SnapshotId id : snapshotIds.values()) {
+            if (id.getName().equals(name)) {
+                return id;
+            }
+        }
+        return null;
+    }
+
+    /**
      * @return the number of index snapshots (i.e. the sum of the index count of each snapshot)
      */
     public long getIndexSnapshotCount() {
@@ -337,8 +358,10 @@ public final class RepositoryData {
     }
 
     /**
-     * Add a snapshot and its indices to the repository; returns a new instance.  If the snapshot
-     * already exists in the repository data, this method throws an IllegalArgumentException.
+     * Add a snapshot and its indices to the repository; returns a new instance. If a snapshot with the
+     * same UUID and name already exists in the repository data, returns {@code this}. If a snapshot with
+     * the same UUID and a different name, or the same name and a different UUID, already exists, throws
+     * an {@link IllegalArgumentException}.
      *
      * @param snapshotId       Id of the new snapshot
      * @param details          Details of the new snapshot
@@ -355,11 +378,35 @@ public final class RepositoryData {
         @Nullable final Map<IndexId, String> indexMetaBlobs,
         @Nullable final Map<String, String> newIdentifiers
     ) {
-        if (snapshotIds.containsKey(snapshotId.getUUID())) {
+        final SnapshotId existingByUuid = snapshotIds.get(snapshotId.getUUID());
+        if (existingByUuid != null) {
+            if (existingByUuid.getName().equals(snapshotId.getName()) == false) {
+                throw new IllegalArgumentException(
+                    "Snapshot UUID ["
+                        + snapshotId.getUUID()
+                        + "] already exists in repository data with name ["
+                        + existingByUuid.getName()
+                        + "] instead of ["
+                        + snapshotId.getName()
+                        + "]"
+                );
+            }
             // if the snapshot id already exists in the repository data, it means an old master
             // that is blocked from the cluster is trying to finalize a snapshot concurrently with
             // the new master, so we make the operation idempotent
             return this;
+        }
+        final SnapshotId existingByName = findSnapshotIdByName(snapshotId.getName());
+        if (existingByName != null) {
+            throw new IllegalArgumentException(
+                "Snapshot with name ["
+                    + snapshotId.getName()
+                    + "] already exists in repository data with UUID ["
+                    + existingByName.getUUID()
+                    + "] instead of ["
+                    + snapshotId.getUUID()
+                    + "]"
+            );
         }
         final var liveIndexIds = updatedShardGenerations.liveIndices().indices();
         Map<String, SnapshotId> snapshots = new HashMap<>(snapshotIds);

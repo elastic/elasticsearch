@@ -206,15 +206,15 @@ tasks.named('yamlRestTest') {
   usesDefaultDistribution("to be triaged")
 }
 
-// Runs only the CSV spec suite — used by the dedicated releaseTestCheckEsqlQa1 CI job.
+// Runs only the CSV spec suite. The ES|QL release test jobs run this and releaseTestCheckRest for this project, as
+// .ci/test-parts/esql-release/config.json lists, rather than its whole releaseTestCheck.
 tasks.register('releaseTestCheckCsvSpec') {
   group = 'Verification'
   description = 'Runs csvSpecTests against a release distribution.'
   dependsOn csvSpecTests
 }
 
-// Runs only the two REST test variants — used by the releaseTestCheckEsqlQa3 CI job.
-// csvSpecTests is excluded here; it runs in its own job via releaseTestCheckCsvSpec.
+// Runs only the two REST test variants; csvSpecTests runs through releaseTestCheckCsvSpec.
 tasks.register('releaseTestCheckRest') {
   group = 'Verification'
   description = 'Runs the REST test suites against a release distribution.'

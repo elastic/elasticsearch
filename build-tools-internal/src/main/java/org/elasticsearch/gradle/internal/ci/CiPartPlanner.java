@@ -69,6 +69,9 @@ public final class CiPartPlanner {
      * @param maxShards            the most shards the planner splits a test task into
      * @param neverSplit           test tasks the planner must not split (for example one whose items are not all run
      *                             by CI)
+     * @param roots                for a suite whose projects do not all share one root task, the projects in the suite
+     *                             and the tasks each one's home part runs ({@link CiPartAssignment#roots()}); only these
+     *                             projects are placed
      */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Config(
@@ -80,7 +83,8 @@ public final class CiPartPlanner {
         @JsonProperty("shardOverheadSeconds") int shardOverheadSeconds,
         @JsonProperty("shardTargetSeconds") int shardTargetSeconds,
         @JsonProperty("maxShards") int maxShards,
-        @JsonProperty("neverSplit") List<String> neverSplit
+        @JsonProperty("neverSplit") List<String> neverSplit,
+        @JsonProperty("roots") Map<String, List<String>> roots
     ) {
         static final int DEFAULT_MAX_SHARDS = 8;
 
@@ -96,6 +100,32 @@ public final class CiPartPlanner {
             pinnedSplits = pinnedSplits == null ? Map.of() : pinnedSplits;
             maxShards = maxShards == 0 ? DEFAULT_MAX_SHARDS : maxShards;
             neverSplit = neverSplit == null ? List.of() : neverSplit;
+            roots = roots == null ? Map.of() : roots;
+        }
+
+        public Config(
+            int parts,
+            int workers,
+            boolean parallelProjectTasks,
+            int heavyTestLimit,
+            Map<String, CiPartAssignment.Split> pinnedSplits,
+            int shardOverheadSeconds,
+            int shardTargetSeconds,
+            int maxShards,
+            List<String> neverSplit
+        ) {
+            this(
+                parts,
+                workers,
+                parallelProjectTasks,
+                heavyTestLimit,
+                pinnedSplits,
+                shardOverheadSeconds,
+                shardTargetSeconds,
+                maxShards,
+                neverSplit,
+                Map.of()
+            );
         }
 
         public Config(int parts, int workers, boolean parallelProjectTasks) {
@@ -251,7 +281,7 @@ public final class CiPartPlanner {
                 taken.add(part);
             }
         }
-        return new CiPartAssignment(config.parts(), projects, splits, shards);
+        return new CiPartAssignment(config.parts(), projects, splits, shards, config.roots());
     }
 
     /**
@@ -270,7 +300,10 @@ public final class CiPartPlanner {
         for (Map.Entry<String, Items> e : new TreeMap<>(durations.items()).entrySet()) {
             String taskPath = e.getKey();
             Double seconds = durations.tests().get(taskPath);
-            if (seconds == null || splits.containsKey(taskPath) || neverSplit.contains(taskPath)) {
+            if (seconds == null
+                || splits.containsKey(taskPath)
+                || neverSplit.contains(taskPath)
+                || inSuite(config, projectOf(taskPath)) == false) {
                 continue;
             }
             int count = shardCount(taskPath, seconds, e.getValue(), config, durations);
@@ -375,13 +408,23 @@ public final class CiPartPlanner {
     }
 
     private static List<Unit> units(Map<String, CiPartAssignment.Split> splits, Config config, Durations durations) {
-        Map<String, Double> projectSeconds = new TreeMap<>(durations.projects());
+        Map<String, Double> projectSeconds = new TreeMap<>();
+        durations.projects().forEach((project, seconds) -> {
+            if (inSuite(config, project)) {
+                projectSeconds.put(project, seconds);
+            }
+        });
+        // a project in the suite still has a home part, even without durations
+        config.roots().keySet().forEach(project -> projectSeconds.putIfAbsent(project, 0.0));
         Map<String, Double> longestTest = new TreeMap<>();
         Map<String, Double> heavySeconds = new TreeMap<>();
         List<Unit> units = new ArrayList<>();
         for (Map.Entry<String, Double> e : new TreeMap<>(durations.tests()).entrySet()) {
             String taskPath = e.getKey();
             String project = projectOf(taskPath);
+            if (inSuite(config, project) == false) {
+                continue;
+            }
             CiPartAssignment.Split split = splits.get(taskPath);
             boolean heavy = CiHeavyTestThrottle.isHeavy(taskPath.substring(taskPath.lastIndexOf(':') + 1));
             if (split == null) {
@@ -419,6 +462,11 @@ public final class CiPartPlanner {
             )
         );
         return units;
+    }
+
+    /** Whether {@code project} is placed: every project, unless the suite lists its projects in {@link Config#roots()}. */
+    private static boolean inSuite(Config config, String project) {
+        return config.roots().isEmpty() || config.roots().containsKey(project);
     }
 
     private static int bestPart(Unit unit, Parts parts, Set<Integer> taken) {

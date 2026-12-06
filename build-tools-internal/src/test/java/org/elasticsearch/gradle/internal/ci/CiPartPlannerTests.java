@@ -325,6 +325,35 @@ public class CiPartPlannerTests {
     }
 
     @Test
+    public void testRootsLimitTheSuiteToItsProjects() {
+        Map<String, List<String>> roots = Map.of(":a", List.of("releaseTestCheck"), ":new", List.of("releaseTestCheck"));
+        CiPartPlanner.Config config = new CiPartPlanner.Config(2, 8, true, 0, Map.of(), 0, 0, 0, List.of(), roots);
+        // the suite's jobs also run :other's tasks, which its parts do not own
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(Map.of(":a:test", 100.0, ":other:test", 900.0), Map.of());
+
+        CiPartAssignment assignment = CiPartPlanner.plan(config, durations);
+
+        // a project in the suite without durations is placed too
+        assertThat(assignment.projects().keySet(), equalTo(Set.of(":a", ":new")));
+        assertThat(assignment.roots(), equalTo(roots));
+        assertThat(Arrays.stream(CiPartPlanner.estimatedMinutes(assignment, config, durations)).max().orElse(0), closeTo(100.0 / 60, 1e-9));
+    }
+
+    @Test
+    public void testRootsKeepTasksOfOtherProjectsFromBeingSplit() {
+        Map<String, List<String>> roots = Map.of(":a", List.of("releaseTestCheck"));
+        CiPartPlanner.Config config = new CiPartPlanner.Config(2, 8, true, 0, Map.of(), 0, 600, 8, List.of(), roots);
+        CiPartPlanner.Durations durations = new CiPartPlanner.Durations(
+            Map.of(":a:test", 2000.0, ":other:test", 2000.0),
+            Map.of(),
+            Map.of(),
+            Map.of(":a:test", classes(2, 1000.0, 1000.0), ":other:test", classes(2, 1000.0, 1000.0))
+        );
+
+        assertThat(CiPartPlanner.plan(config, durations).splits().keySet(), equalTo(Set.of(":a:test")));
+    }
+
+    @Test
     public void testProjectOf() {
         assertThat(CiPartPlanner.projectOf(":server:test"), equalTo(":server"));
         assertThat(CiPartPlanner.projectOf(":test"), equalTo(":"));

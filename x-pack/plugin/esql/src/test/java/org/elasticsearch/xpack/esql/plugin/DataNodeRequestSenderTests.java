@@ -31,6 +31,7 @@ import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -56,6 +57,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
 import static java.util.stream.Collectors.toMap;
@@ -560,6 +562,36 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         assertThat(attempt.get(), equalTo(1));
     }
 
+    /**
+     * Without partial results, the first failure of a cancelled query is reported at once, and the failure of a second node request
+     * arrives afterwards. The shard of the first request has no copy left, but it is not failed again as if it never had one: that
+     * failure would win over the cancellation, and the query would fail with "no shard copies found".
+     */
+    public void testCancelledQueryFailsWithTheCancellationAfterItsFirstFailureIsReported() {
+        var secondRequest = new AtomicReference<NodeListener>();
+        var firstFailureReported = new AtomicBoolean();
+        var future = sendRequests(false, -1, List.of(targetShard(shard1, node1), targetShard(shard2, node2)), shardIds -> {
+            throw new AssertionError("No shard resolution is expected here");
+        }, (node, shardIds, aliasFilters, listener) -> {
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onFailure(new TaskCancelledException("cancelled before node-1 ran"), true));
+            } else {
+                secondRequest.set(listener);
+            }
+        }, () -> {
+            // called for each reported failure: the first one lets the second request fail, in a later pass
+            if (firstFailureReported.compareAndSet(false, true) == false) {
+                return;
+            }
+            NodeListener second = secondRequest.get();
+            assertNotNull("both requests are sent in the first pass", second);
+            runWithDelay(() -> second.onFailure(new TaskCancelledException("cancelled before node-2 ran"), true));
+        });
+        Exception e = expectThrows(Exception.class, future::actionGet);
+        assertNotNull(e.toString(), ExceptionsHelper.unwrap(e, TaskCancelledException.class));
+        assertNull(e.toString(), ExceptionsHelper.unwrap(e, NoShardAvailableActionException.class));
+    }
+
     static DataNodeRequestSender.TargetShard targetShard(ShardId shardId, DiscoveryNode... nodes) {
         return new DataNodeRequestSender.TargetShard(shardId, new ArrayList<>(Arrays.asList(nodes)), null);
     }
@@ -598,6 +630,17 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         List<DataNodeRequestSender.TargetShard> shards,
         Resolver resolver,
         Sender sender
+    ) {
+        return sendRequests(allowPartialResults, concurrentRequests, shards, resolver, sender, () -> {});
+    }
+
+    PlainActionFuture<ComputeResponse> sendRequests(
+        boolean allowPartialResults,
+        int concurrentRequests,
+        List<DataNodeRequestSender.TargetShard> shards,
+        Resolver resolver,
+        Sender sender,
+        Runnable runOnTaskFailure
     ) {
         PlainActionFuture<ComputeResponse> future = new PlainActionFuture<>();
         TransportService transportService = MockTransportService.createNewService(
@@ -650,7 +693,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
                 sender.sendRequestToOneNode(node, shardIds, aliasFilters, listener);
             }
         };
-        requestSender.startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {}, future);
+        requestSender.startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), runOnTaskFailure, future);
         return future;
     }
 

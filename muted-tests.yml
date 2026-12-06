@@ -635,3 +635,8 @@ tests:
   - :server:internalClusterTest
   method: testSimpleStats
   issue: https://github.com/elastic/elasticsearch/issues/168905
+- class: org.elasticsearch.xpack.stateless.recovery.IndexingShardRelocationIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testPreferredNodeIdsAreUsedDuringRelocation
+  issue: https://github.com/elastic/elasticsearch/issues/168942

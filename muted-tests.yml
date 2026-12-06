@@ -706,6 +706,7 @@ tests:
   issue: https://github.com/elastic/elasticsearch/issues/168861
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
+  - :qa:mixed-cluster:v9.5.8#yamlRestTest
   - :qa:mixed-cluster:v9.6.0#yamlRestTest
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
@@ -737,3 +738,23 @@ tests:
   - :server:test
   method: testHKmeans
   issue: https://github.com/elastic/elasticsearch/issues/168917
+- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
+  tasks:
+  - :x-pack:plugin:esql:test
+  method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
+  issue: https://github.com/elastic/elasticsearch/issues/168952
+- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testStopWhileParkedOnRefill
+  issue: https://github.com/elastic/elasticsearch/issues/168954
+- class: org.elasticsearch.xpack.stateless.StatelessHollowIndexShardsIT
+  tasks:
+  - :x-pack:plugin:stateless:internalClusterTest
+  method: testStressWithRelocationFailures
+  issue: https://github.com/elastic/elasticsearch/issues/168956
+- class: org.elasticsearch.index.SliceRoutingRequiredIT
+  tasks:
+  - :server:internalClusterTest
+  method: testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting
+  issue: https://github.com/elastic/elasticsearch/issues/168962

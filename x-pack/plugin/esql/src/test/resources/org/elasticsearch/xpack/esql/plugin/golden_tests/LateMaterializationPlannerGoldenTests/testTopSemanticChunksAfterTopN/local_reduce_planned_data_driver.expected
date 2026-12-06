@@ -1,0 +1,5 @@
+ExchangeSinkExec[[_doc{f}#0, title{f}#1],false]
+\_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[_doc{f}#0, title{f}#1]]
+\_TopN[[Order[title{f}#1,ASC,LAST]],10[INTEGER],false]
+  \_EsRelation[semantic_chunks][_doc{f}#0, body{f}#2, body_dense{f}#3, summary{f}#4, title{f}#1, $$body$chunks$0{f$}#5]<>]]

@@ -28,7 +28,6 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Max;
-import org.elasticsearch.xpack.esql.expression.function.aggregate.Present;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
@@ -753,55 +752,6 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             }
         });
         assertThat(presentOverTime.toString(), falseAsNull, hasSize(2));
-    }
-
-    /**
-     * Fused with another operand's aggregate, an operand's {@code absent_over_time} reads true for every series its
-     * matchers reject. True stays only for a series the operand selects: one with a row passing its matchers in the window.
-     */
-    public void testFusedAbsentOverTimeStaysOnlyForSelectedSeries() {
-        LogicalPlan plan = planPromql(
-            "PROMQL index=k8s step=1m result=(max by (cluster) (absent_over_time(network.bytes_in[5m])) "
-                + "- max by (cluster) (absent_over_time(network.cost{pod=\"one\"}[5m])))"
-        );
-        List<Present> selected = timestampPresence(plan);
-        assertThat(plan.toString(), selected, hasSize(2));
-        List<Expression> selectedFilters = selected.stream().filter(Present::hasFilter).map(Present::filter).toList();
-        assertThat(plan.toString(), selectedFilters, hasSize(1));
-        assertEquals(List.of("pod"), selectedFilters.getFirst().references().stream().map(Attribute::name).toList());
-    }
-
-    /**
-     * A series a metric selector selects has a sample of the metric, so a metric's {@code absent_over_time} never has an
-     * element, fused or not: no row-presence check of the series is planned for it.
-     */
-    public void testFusedAbsentOverTimeOfMetricsChecksNoRowPresence() {
-        LogicalPlan plan = planPromql(
-            "PROMQL index=k8s step=1m result=(max by (cluster) (absent_over_time(network.eth0.tx[5m])) "
-                + "- max by (cluster) (absent_over_time(network.eth0.rx{pod=\"one\"}[5m])))"
-        );
-        assertThat(plan.toString(), timestampPresence(plan), hasSize(0));
-    }
-
-    /**
-     * A counter is a metric too: the series a counter selector selects have a sample of it, so its {@code absent_over_time}
-     * plans no row-presence check of the series.
-     */
-    public void testAbsentOverTimeOfCounterChecksNoRowPresence() {
-        // network.total_bytes_in is mapped as a counter (k8s-mappings.json)
-        LogicalPlan plan = planPromql("PROMQL index=k8s step=1m result=(absent_over_time(network.total_bytes_in[5m]))");
-        assertThat(plan.toString(), timestampPresence(plan), hasSize(0));
-    }
-
-    /** The {@code present(@timestamp)} checks of whether an operand reads a row of the series in the window. */
-    private static List<Present> timestampPresence(LogicalPlan plan) {
-        List<Present> presence = new ArrayList<>();
-        plan.forEachExpressionDown(Present.class, p -> {
-            if (p.field() instanceof Attribute field && field.name().equals("@timestamp")) {
-                presence.add(p);
-            }
-        });
-        return presence;
     }
 
     /**

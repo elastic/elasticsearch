@@ -1,0 +1,6 @@
+area: PromQL
+issues:
+ - 168191
+pr: 160395
+summary: Return 1 from PromQL `absent_over_time` at the steps where no selected series has a sample, with the labels of the equality matchers
+type: bug

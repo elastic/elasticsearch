@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.AbsentOverTime;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlBuiltinFunctionDefinitions;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
@@ -189,7 +190,9 @@ public class ResolvePromqlFunctions extends ParameterizedAnalyzerRule<PromqlComm
                     ? new ValueTransformationFunction(unresolved.source(), child, metadata, extraParams, enableTsMetaFunctions)
                     : classicHistogramHandler.build(unresolved.source(), child, metadata, extraParams);
             }
-            case WITHIN_SERIES_AGGREGATION -> new WithinSeriesAggregate(unresolved.source(), child, metadata, extraParams);
+            case WITHIN_SERIES_AGGREGATION -> metadata == AbsentOverTime.PROMQL_DEFINITION
+                ? new AbsentFunction(unresolved.source(), child, metadata, extraParams)
+                : new WithinSeriesAggregate(unresolved.source(), child, metadata, extraParams);
             case VALUE_TRANSFORMATION -> new ValueTransformationFunction(
                 unresolved.source(),
                 child,

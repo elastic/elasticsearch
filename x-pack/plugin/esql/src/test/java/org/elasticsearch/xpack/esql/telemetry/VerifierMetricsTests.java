@@ -13,6 +13,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.watcher.common.stats.Counters;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.FillNullLimitFailure;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.LetResolver;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
@@ -489,19 +490,23 @@ public class VerifierMetricsTests extends ESTestCase {
         assertEquals(0L, c.get(FEATURES_PREFIX + FeatureMetric.FILLNULL));
     }
 
-    public void testFillNullRejectedByFieldCountCap() {
+    public void testFillNullFieldCountCapIsMarkedAndNotCountedByTheVerifier() {
         Metrics metrics = new Metrics(TEST_FUNCTION_REGISTRY, true, true);
         Verifier verifier = new Verifier(metrics, new XPackLicenseState(() -> 0L));
         var analyzer = analyzer().flags(EsqlFlags.withMaxFillNullFields(2)).addEmployees().buildAnalyzer(verifier);
         // A string fills these keyword columns, so all three count against the cap; an int fill would apply to none and never overflow.
         var parsed = TEST_PARSER.createStatement("from employees | fillnull \"x\" ON first_name, last_name, gender").plan();
-        expectThrows(VerificationException.class, () -> analyzer.analyze(parsed));
+        var e = expectThrows(VerificationException.class, () -> analyzer.analyze(parsed));
+        assertTrue(
+            "the failure marks the query as one the cap rejected",
+            e.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)
+        );
 
-        Counters c = metrics.stats();
-        // The cap rejection is counted, and nothing else: a rejected query records no usage detail and not even the coarse feature,
-        // since both are gathered only on a plan that verifies.
-        assertFillNull(c, FillNullMetric.REJECTED);
-        assertEquals(0L, c.get(FEATURES_PREFIX + FeatureMetric.FILLNULL));
+        // The verifier runs once for each analysis attempt of a query, so the session counts the rejection as the query fails for good,
+        // see AnalyzeRetryRequestFilterIT. Here nothing is counted, and a rejected query records no usage detail and not even the coarse
+        // feature, since both are gathered only on a plan that verifies.
+        assertFillNull(metrics.stats());
+        assertEquals(0L, metrics.stats().get(FEATURES_PREFIX + FeatureMetric.FILLNULL));
     }
 
     /** Asserts that exactly the given {@link FillNullMetric} counters are {@code 1} and every other is {@code 0}. */

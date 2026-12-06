@@ -202,10 +202,7 @@ public class Verifier {
         checkHighlightSupported(plan, failures, context.minimumVersion());
         checkHighlightAnalyzersAgree(plan, failures, context.minimumVersion());
         checkDenseVectorSupported(plan, failures, context.minimumVersion());
-        if (checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields()) && metrics != null) {
-            // Count the rejected query once, however many of its FILLNULL commands - or its subqueries' - crossed the cap.
-            metrics.incFillNull(FillNullMetric.REJECTED);
-        }
+        checkFillNullFieldCount(plan, failures, context.flags().maxFillNullFields());
 
         // collect plan checkers
         QueryPragmas pragmas = context.configuration() == null ? QueryPragmas.EMPTY : context.configuration().pragmas();
@@ -250,18 +247,17 @@ public class Verifier {
 
     /**
      * Rejects a query whose {@code FILLNULL} commands fill more columns than {@link EsqlFlags#ESQL_MAX_FILLNULL_FIELDS} allows. It must run
-     * before optimization rewrites each FILLNULL into a Project over an Eval. Columns a command cannot fill do not count.
-     *
-     * @return whether this query is rejected - because this plan or one of its independent subqueries crossed the cap - so the caller
-     *         can count the rejection once for the whole query.
+     * before optimization rewrites each FILLNULL into a Project over an Eval. Columns a command cannot fill do not count. The failure is a
+     * {@link FillNullLimitFailure}, which is how the query is counted as rejected once it fails for good, see
+     * {@code EsqlSession#analyzeWithRetry}: this check runs for every analysis attempt of a query.
      */
-    private boolean checkFillNullFieldCount(LogicalPlan plan, Failures failures, int maxFields) {
+    private void checkFillNullFieldCount(LogicalPlan plan, Failures failures, int maxFields) {
         Holder<Long> total = new Holder<>(0L);
         Holder<FillNull> overflowing = new Holder<>();
-        boolean subqueryOverflowed = countFillNullFields(plan, failures, maxFields, total, overflowing);
+        countFillNullFields(plan, failures, maxFields, total, overflowing);
         if (overflowing.get() != null) {
             failures.add(
-                fail(
+                new FillNullLimitFailure(
                     overflowing.get(),
                     "FILLNULL would fill {} columns in this query, counting each FORK branch and view reference that runs one, exceeding"
                         + " the limit of {} set by the [{}] cluster setting. Name only the columns that need filling instead of matching"
@@ -272,27 +268,18 @@ public class Verifier {
                 )
             );
         }
-        return overflowing.get() != null || subqueryOverflowed;
     }
 
     // Children first, so the failure points at the first-written command that crosses the cap. An IN subquery runs as a query of its
-    // own, so it gets a cap of its own, as UnionAll#checkNestedSubqueryLimits does for branches. Returns whether an independent subquery
-    // crossed its own cap, which the caller propagates so the query is counted as rejected once.
-    private boolean countFillNullFields(
-        LogicalPlan plan,
-        Failures failures,
-        int maxFields,
-        Holder<Long> total,
-        Holder<FillNull> overflowing
-    ) {
-        boolean subqueryOverflowed = false;
+    // own, so it gets a cap of its own, as UnionAll#checkNestedSubqueryLimits does for branches.
+    private void countFillNullFields(LogicalPlan plan, Failures failures, int maxFields, Holder<Long> total, Holder<FillNull> overflowing) {
         if (plan instanceof IndependentSubqueryJoin subqueryJoin) {
-            subqueryOverflowed |= countFillNullFields(subqueryJoin.left(), failures, maxFields, total, overflowing);
-            subqueryOverflowed |= checkFillNullFieldCount(subqueryJoin.right(), failures, maxFields);
-            return subqueryOverflowed;
+            countFillNullFields(subqueryJoin.left(), failures, maxFields, total, overflowing);
+            checkFillNullFieldCount(subqueryJoin.right(), failures, maxFields);
+            return;
         }
         for (LogicalPlan child : plan.children()) {
-            subqueryOverflowed |= countFillNullFields(child, failures, maxFields, total, overflowing);
+            countFillNullFields(child, failures, maxFields, total, overflowing);
         }
         if (plan instanceof FillNull fillNull) {
             total.set(total.get() + fillNull.fillAliases().size());
@@ -300,7 +287,6 @@ public class Verifier {
                 overflowing.setIfAbsent(fillNull);
             }
         }
-        return subqueryOverflowed;
     }
 
     /**

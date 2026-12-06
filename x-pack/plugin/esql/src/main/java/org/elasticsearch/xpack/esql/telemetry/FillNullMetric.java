@@ -53,8 +53,8 @@ public enum FillNullMetric {
     /**
      * The target-form and fill-value buckets a single {@link FillNull} command falls into, read from its pre-analysis node.
      * A command can fall into several target buckets at once, e.g. {@code ON *, a*, b} yields all three. Always contributes
-     * exactly one value bucket. {@link #REJECTED} is never returned here: it is counted at the cap check, on queries that
-     * fail verification rather than record usage.
+     * exactly one value bucket. {@link #REJECTED} is never returned here: it is counted where a query that the cap rejected
+     * finally fails, not as usage.
      */
     public static Set<FillNullMetric> usageOf(FillNull fillNull) {
         Set<FillNullMetric> metrics = EnumSet.noneOf(FillNullMetric.class);

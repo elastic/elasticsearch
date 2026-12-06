@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.join;
 
+import org.elasticsearch.compute.aggregation.table.RowInTableLookup;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -72,13 +73,14 @@ public class HashJoinTests extends ESTestCase {
     }
 
     /**
-     * Only the ES|QL join repeats keys, and its kind survives replacing the right side with its materialized result.
+     * Only the ES|QL join matches a repeated key, a PromQL one fails the probe rows of its step, and the kind survives
+     * replacing the right side with its materialized result.
      */
     public void testRepeatedKeys() {
         FieldAttribute rightKey = getFieldAttribute("k", DataType.LONG);
         FieldAttribute value = getFieldAttribute("v", DataType.LONG);
         HashJoin plain = hashJoin(getFieldAttribute("k", DataType.LONG), rightKey, value, HashJoin.Kind.PROMQL_MANY_TO_ONE);
-        assertThat(plain.repeatedKeys(), is(false));
+        assertThat(plain.repeatedKeys(), is(RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP));
 
         HashJoin repeated = new HashJoin(
             Source.EMPTY,
@@ -94,7 +96,7 @@ public class HashJoinTests extends ESTestCase {
         HashJoin.LogicalPlanTuple tuple = HashJoin.firstSubPlan(repeated, new HashSet<>());
         HashJoin rebuilt = as(HashJoin.newMainPlan(repeated, tuple, localRelation(List.of(rightKey, value))), HashJoin.class);
         assertThat(rebuilt.kind(), is(HashJoin.Kind.ESQL_LEFT_OUTER_JOIN));
-        assertThat(rebuilt.repeatedKeys(), is(true));
+        assertThat(rebuilt.repeatedKeys(), is(RowInTableLookup.RepeatedKeys.MATCH));
     }
 
     public void testFirstSubPlanFindsHashJoinRight() {

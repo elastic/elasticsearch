@@ -212,7 +212,7 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
             var factory = new RowInTableLookupOperator.Factory(
                 new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
                 new int[] { 0 },
-                true,
+                RowInTableLookup.RepeatedKeys.MATCH,
                 new TestWarningsSource("join")
             );
             long before = breaker.getUsed();
@@ -272,7 +272,7 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
         BlockFactory probeFactory = trackingBlockFactory(probeBreaker);
         try (
             BytesRefBlock key = bytes(blockFactory, "a", "b", "a");
-            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, new Block[] { key }, true);
+            RowInTableLookup lookup = RowInTableLookup.build(blockFactory, new Block[] { key }, RowInTableLookup.RepeatedKeys.MATCH);
             BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(positions)
         ) {
             builder.beginPositionEntry().appendBytesRef(new BytesRef("a")).appendBytesRef(new BytesRef("a")).endPositionEntry();
@@ -307,7 +307,11 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
         try (
             IntBlock key = blockFactory.newConstantIntBlockWith(7, 2);
-            RowInTableLookup lookup = RowInTableLookup.build(trackingBlockFactory(breaker), new Block[] { key }, true)
+            RowInTableLookup lookup = RowInTableLookup.build(
+                trackingBlockFactory(breaker),
+                new Block[] { key },
+                RowInTableLookup.RepeatedKeys.MATCH
+            )
         ) {
             // A buffer of DEFAULT_MAX_BLOCK_PRIMITIVE_ARRAY_SIZE ints would retain over 2mb.
             assertThat(breaker.getUsed(), lessThan(ByteSizeValue.ofKb(64).getBytes()));
@@ -325,7 +329,7 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
             var factory = new RowInTableLookupOperator.Factory(
                 new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
                 new int[] { 0 },
-                true,
+                RowInTableLookup.RepeatedKeys.MATCH,
                 new TestWarningsSource("join")
             );
             try (Operator operator = factory.get(context)) {
@@ -365,7 +369,7 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
                 var factory = new RowInTableLookupOperator.Factory(
                     new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
                     new int[] { 0 },
-                    true,
+                    RowInTableLookup.RepeatedKeys.MATCH,
                     new TestWarningsSource("join")
                 );
                 try (Operator operator = factory.get(context)) {
@@ -402,7 +406,7 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
                 }
             }
             TrackingCircuitBreaker breaker = new TrackingCircuitBreaker();
-            RowInTableLookup.build(trackingBlockFactory(breaker), keys, true).close();
+            RowInTableLookup.build(trackingBlockFactory(breaker), keys, RowInTableLookup.RepeatedKeys.MATCH).close();
             // Expanding the combinations would reserve tens of megabytes: each key packs four longs.
             assertThat(breaker.peak(), lessThan(ByteSizeValue.ofMb(1).getBytes()));
             assertThat(breaker.getUsed(), equalTo(0L));
@@ -454,7 +458,7 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
         RowInTableLookupOperator.buildLookup(
             trackingBlockFactory(viaOperator),
             new RowInTableLookupOperator.Key[] { new RowInTableLookupOperator.Key("foo", key) },
-            false
+            RowInTableLookup.RepeatedKeys.FAIL
         ).close();
         assertThat(viaOperator.peak(), equalTo(direct.peak()));
         assertThat(viaOperator.getUsed(), equalTo(0L));
@@ -483,7 +487,7 @@ public class RowInTableLookupOperatorTests extends OperatorTestCase {
                 try {
                     barrier.await();
                     for (int i = 0; i < 100; i++) {
-                        RowInTableLookupOperator.buildLookup(parent, keys, false).close();
+                        RowInTableLookupOperator.buildLookup(parent, keys, RowInTableLookup.RepeatedKeys.FAIL).close();
                     }
                 } catch (Exception e) {
                     failure.compareAndSet(null, e);

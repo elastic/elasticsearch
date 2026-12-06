@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.planner.mapper;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.compute.aggregation.table.RowInTableLookup;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.test.ESTestCase;
@@ -108,18 +109,18 @@ public class HashJoinMapperTests extends ESTestCase {
         Attribute marker = as(isNotNull.field(), Attribute.class);
         assertThat(marker.name(), startsWith(JOIN_MARKER_PREFIX));
         assertThat(join.addedFields(), hasItem(sameInstance(marker)));
-        assertThat(join.repeatedKeys(), equalTo(true));
+        assertThat(join.repeatedKeys(), equalTo(RowInTableLookup.RepeatedKeys.MATCH));
     }
 
     public void testMapsRepeatedKeysToHashJoinExec() {
         HashJoin template = hashJoin(HashJoin.Kind.PROMQL_MANY_TO_ONE, new long[] { 10, 10 }, new long[] { 100, 200 });
         // An INNER PromQL join filters out the probe rows that matched nothing.
         FilterExec matched = as(as(map(template), ProjectExec.class).child(), FilterExec.class);
-        assertThat(as(matched.child(), HashJoinExec.class).repeatedKeys(), equalTo(false));
+        assertThat(as(matched.child(), HashJoinExec.class).repeatedKeys(), equalTo(RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP));
 
         HashJoin hashJoin = withLeft(template, template.left(), template.leftFields());
         HashJoinExec join = as(as(map(hashJoin), ProjectExec.class).child(), HashJoinExec.class);
-        assertThat(join.repeatedKeys(), equalTo(true));
+        assertThat(join.repeatedKeys(), equalTo(RowInTableLookup.RepeatedKeys.MATCH));
         // Local data on the left needs no exchange.
         as(join.left(), LocalSourceExec.class);
     }
@@ -171,7 +172,7 @@ public class HashJoinMapperTests extends ESTestCase {
         // No projection to the join's output, which would make the data node load every column of the index.
         FilterExec matched = as(LocalMapper.INSTANCE.map(hashJoin), FilterExec.class);
         HashJoinExec join = as(matched.child(), HashJoinExec.class);
-        assertThat(join.repeatedKeys(), equalTo(true));
+        assertThat(join.repeatedKeys(), equalTo(RowInTableLookup.RepeatedKeys.MATCH));
         as(join.left(), EsSourceExec.class);
         assertThat(as(join.joinData(), LocalSourceExec.class).output(), equalTo(template.right().output()));
     }

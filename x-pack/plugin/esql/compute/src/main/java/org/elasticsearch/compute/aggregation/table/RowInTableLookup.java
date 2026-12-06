@@ -41,18 +41,37 @@ public abstract sealed class RowInTableLookup implements Releasable permits Empt
     @Override
     public abstract String toString();
 
+    /**
+     * What a table does with a key that several of its rows hold.
+     */
+    public enum RepeatedKeys {
+        /**
+         * Building the table fails.
+         */
+        FAIL,
+        /**
+         * Looking up a row fails where the row shares its first key with a row that repeats a key, and building the table
+         * does not. The first key splits such a table into parts that answer on their own: a repeated key fails the rows
+         * looked up in its part, wherever they would have matched, and nothing while no row is looked up there. The first
+         * key is the first block of the page looked up.
+         */
+        FAIL_ON_LOOKUP,
+        /**
+         * Every row that holds the key matches. A row with a null or multivalued key matches nothing, as in
+         * {@code LOOKUP JOIN}, and warning about multivalued build keys is up to the caller.
+         */
+        MATCH
+    }
+
     public static RowInTableLookup build(BlockFactory blockFactory, Block[] keys) {
-        return build(blockFactory, keys, false);
+        return build(blockFactory, keys, RepeatedKeys.FAIL);
     }
 
     /**
-     * Allow repeated build keys for callers that need every match, without relaxing the unique-key contract for other callers.
-     * <p>
-     *     In a repeated-key build, a row with a null or multivalued key matches nothing, as in {@code LOOKUP JOIN}. Warning
-     *     about multivalued build keys is up to the caller. Other builds reject multivalued keys.
-     * </p>
+     * Builds a table that treats a repeated key as {@code repeatedKeys} says, without relaxing the unique-key contract for
+     * other callers. Only a {@link RepeatedKeys#MATCH} build takes multivalued keys.
      */
-    public static RowInTableLookup build(BlockFactory blockFactory, Block[] keys, boolean repeatedKeys) {
+    public static RowInTableLookup build(BlockFactory blockFactory, Block[] keys, RepeatedKeys repeatedKeys) {
         if (keys.length < 1) {
             throw new IllegalArgumentException("expected [keys] to be non-empty");
         }
@@ -64,14 +83,14 @@ public abstract sealed class RowInTableLookup implements Releasable permits Empt
                     "keys must have the same number of positions but [" + positions + "] != [" + keys[k].getPositionCount() + "]"
                 );
             }
-            if (repeatedKeys == false && keys[k].doesHaveMultivaluedFields()) {
+            if (repeatedKeys != RepeatedKeys.MATCH && keys[k].doesHaveMultivaluedFields()) {
                 throw new IllegalArgumentException("only single valued keys are supported");
             }
         }
         if (positions == 0) {
             return new EmptyRowInTableLookup();
         }
-        if (repeatedKeys) {
+        if (repeatedKeys == RepeatedKeys.MATCH) {
             return new RepeatedKeyBlockHashRowInTableLookup(blockFactory, keys);
         }
         if (keys.length == 1) {
@@ -80,7 +99,7 @@ public abstract sealed class RowInTableLookup implements Releasable permits Empt
                 return lookup;
             }
         }
-        return new BlockHashRowInTableLookup(blockFactory, keys);
+        return new BlockHashRowInTableLookup(blockFactory, keys, repeatedKeys == RepeatedKeys.FAIL_ON_LOOKUP);
     }
 
     /**

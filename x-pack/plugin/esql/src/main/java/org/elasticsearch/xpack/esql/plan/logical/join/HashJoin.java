@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.compute.aggregation.table.RowInTableLookup;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
@@ -103,11 +104,15 @@ public class HashJoin extends Join implements SortPreserving {
         /**
          * A PromQL one-to-one vector match: the build keys are unique, and a build row may match only one probe row. A repeated
          * build key or a second match of a build row fails.
+         * <p>
+         * The first key of a PromQL match is its step, and a repeated build key fails as Prometheus fails two series of one
+         * match group on the "one" side: only at a step the probe side has a row for, whichever group that row is in. Where
+         * the other vector is empty Prometheus looks at neither, and the step has no result.
          */
         PROMQL_ONE_TO_ONE(JoinTypes.INNER),
         /**
          * A PromQL many-to-one or one-to-many vector match ({@code group_left}, {@code group_right}): the build keys are unique and
-         * the probe keys may repeat. A repeated build key fails.
+         * the probe keys may repeat. A repeated build key fails as it does for {@link #PROMQL_ONE_TO_ONE}.
          */
         PROMQL_MANY_TO_ONE(JoinTypes.INNER),
         /**
@@ -232,12 +237,13 @@ public class HashJoin extends Join implements SortPreserving {
     }
 
     /**
-     * Whether the build side may repeat a key. Without it, building the lookup table fails on a repeated key.
+     * What the lookup table does with a key the build side repeats: a PromQL vector match fails the probe rows of the
+     * repeated key's step, and an ES|QL join matches every build row that holds the key.
      */
-    public boolean repeatedKeys() {
+    public RowInTableLookup.RepeatedKeys repeatedKeys() {
         return switch (kind) {
-            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> false;
-            case ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> true;
+            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> RowInTableLookup.RepeatedKeys.FAIL_ON_LOOKUP;
+            case ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> RowInTableLookup.RepeatedKeys.MATCH;
         };
     }
 

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.planner;
 
+import org.elasticsearch.compute.aggregation.table.RowInTableLookup;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -252,7 +253,15 @@ public class PlannerUtilsTests extends ESTestCase {
         List<Attribute> output = List.of(field("a"));
         MergeExec first = new MergeExec(Source.EMPTY, List.of(localSource(output), localSource(output)), output, MergeExec.Kind.UNION);
         MergeExec second = new MergeExec(Source.EMPTY, List.of(localSource(output), localSource(output)), output, MergeExec.Kind.UNION);
-        HashJoinExec siblingContainer = new HashJoinExec(Source.EMPTY, first, second, List.of(), List.of(), List.of(), false);
+        HashJoinExec siblingContainer = new HashJoinExec(
+            Source.EMPTY,
+            first,
+            second,
+            List.of(),
+            List.of(),
+            List.of(),
+            RowInTableLookup.RepeatedKeys.FAIL
+        );
 
         var exception = expectThrows(EsqlIllegalArgumentException.class, () -> PlannerUtils.buildSubPlan(siblingContainer));
         assertThat(exception.getMessage(), containsString("expected a single topmost MergeExec"));

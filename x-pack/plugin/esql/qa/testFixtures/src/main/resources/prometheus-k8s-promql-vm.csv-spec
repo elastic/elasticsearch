@@ -1325,3 +1325,54 @@ PROMQL index=prometheus-k8s step=10m result=(sum by (cluster) (network.eth0.tx) 
 
 result:double | step:datetime | cluster:keyword
 ;
+
+// A match fails on two series of one match group on its "one" side only at a step where the other side has a series, as
+// Prometheus does: where the other side has none the step has no result. No series has cluster "nope", and every cluster
+// has three pods on the one side. Prometheus answers nothing too.
+duplicate_one_side_beside_empty_many_side
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: fix_promql_match_beside_empty_operand
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx{cluster="nope"}[5m])) / on (cluster) max by (cluster, pod) (last_over_time(network.eth0.rx[5m])))
+| KEEP result;
+
+result:double
+;
+
+// The same with group_left.
+duplicate_one_side_beside_empty_many_side_group_left
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: fix_promql_match_beside_empty_operand
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster) (last_over_time(network.eth0.tx{cluster="nope"}[5m])) / on (cluster) group_left () max by (cluster, pod) (last_over_time(network.eth0.rx[5m])))
+| KEEP result;
+
+result:double
+;
+
+// The same with group_right, where the left operand is the one side.
+duplicate_one_side_beside_empty_many_side_group_right
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: fix_promql_match_beside_empty_operand
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max by (cluster, pod) (last_over_time(network.eth0.rx[5m])) / on (cluster) group_right () max by (cluster) (last_over_time(network.eth0.tx{cluster="nope"}[5m])))
+| KEEP result;
+
+result:double
+;
+
+// A row without a value is no series: at 00:10 no series has a sample in the last second, so the count of every cluster
+// is no element there, and the one side's three pods of a cluster fail nothing. Prometheus answers nothing too.
+duplicate_one_side_beside_many_side_without_a_value
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: fix_promql_match_beside_empty_operand
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:10:00Z" result=(sum by (cluster) (count_over_time(network.eth0.tx[1s])) * on (cluster) sum by (cluster, pod) (last_over_time(network.eth0.rx[5m])))
+| KEEP result;
+
+result:double
+;

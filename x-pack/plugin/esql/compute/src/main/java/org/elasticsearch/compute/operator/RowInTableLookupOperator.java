@@ -118,7 +118,7 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
     public static final class Factory implements Operator.OperatorFactory {
         private final Key[] keys;
         private final int[] blockMapping;
-        private final boolean repeatedKeys;
+        private final RowInTableLookup.RepeatedKeys repeatedKeys;
         private final WarningSourceLocation warningSource;
         /**
          * Whether a repeated-key table has a multivalued build key. The table skips such rows, and every operator warns
@@ -136,29 +136,38 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
         private SharedLookup shared;
 
         public Factory(Key[] keys, int[] blockMapping) {
-            this(keys, blockMapping, false, null);
+            this(keys, blockMapping, RowInTableLookup.RepeatedKeys.FAIL, null);
         }
 
         /**
-         * Opt in to returning all build-side matches and reporting multivalued keys, on either side, at the join's source.
+         * Opt in to what the table does with a repeated build key. With {@link RowInTableLookup.RepeatedKeys#MATCH} the
+         * operator returns all build-side matches and reports multivalued keys, on either side, at the join's source.
          */
-        public Factory(Key[] keys, int[] blockMapping, boolean repeatedKeys, @Nullable WarningSourceLocation warningSource) {
+        public Factory(
+            Key[] keys,
+            int[] blockMapping,
+            RowInTableLookup.RepeatedKeys repeatedKeys,
+            @Nullable WarningSourceLocation warningSource
+        ) {
             if (keys.length < 1) {
                 throw new IllegalArgumentException("expected [keys] to be non-empty");
             }
-            if (repeatedKeys && warningSource == null) {
-                throw new IllegalArgumentException("expected [warningSource] when [repeatedKeys] is true");
+            boolean matchRepeatedKeys = repeatedKeys == RowInTableLookup.RepeatedKeys.MATCH;
+            if (matchRepeatedKeys && warningSource == null) {
+                throw new IllegalArgumentException("expected [warningSource] when [repeatedKeys] is [MATCH]");
             }
             this.keys = keys;
             this.blockMapping = blockMapping;
             this.repeatedKeys = repeatedKeys;
             this.warningSource = warningSource;
-            this.multivaluedBuildKeys = repeatedKeys && Arrays.stream(keys).anyMatch(key -> key.block.doesHaveMultivaluedFields());
+            this.multivaluedBuildKeys = matchRepeatedKeys && Arrays.stream(keys).anyMatch(key -> key.block.doesHaveMultivaluedFields());
         }
 
         @Override
         public Operator get(DriverContext driverContext) {
-            Warnings warnings = repeatedKeys ? driverContext.createWarnings(warningSource) : Warnings.NOOP_WARNINGS;
+            Warnings warnings = repeatedKeys == RowInTableLookup.RepeatedKeys.MATCH
+                ? driverContext.createWarnings(warningSource)
+                : Warnings.NOOP_WARNINGS;
             if (multivaluedBuildKeys) {
                 warnings.registerException(IllegalArgumentException.class, MULTIVALUED_KEY_WARNING);
             }
@@ -223,7 +232,7 @@ public class RowInTableLookupOperator extends AbstractPageMappingToIteratorOpera
      * concurrently planned plans can share these blocks. Whoever publishes a key page into a plan must call
      * {@link Block#allowPassingToDifferentDriver} on it first so those ref counts are thread-safe.
      */
-    static RowInTableLookup buildLookup(BlockFactory blockFactory, Key[] keys, boolean repeatedKeys) {
+    static RowInTableLookup buildLookup(BlockFactory blockFactory, Key[] keys, RowInTableLookup.RepeatedKeys repeatedKeys) {
         Block[] blocks = new Block[keys.length];
         for (int k = 0; k < keys.length; k++) {
             blocks[k] = keys[k].block;

@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168851
+summary: Fail a PromQL many-to-many match only where both sides have series
+type: bug

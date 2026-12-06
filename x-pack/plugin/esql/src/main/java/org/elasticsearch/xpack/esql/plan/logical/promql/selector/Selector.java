@@ -130,7 +130,7 @@ public abstract sealed class Selector extends UnaryPlan implements PromqlPlan pe
                 List.of(context.cmd().valueAttribute(), context.cmd().stepAttribute()),
                 EmptyLocalSupplier.EMPTY
             );
-            return new IntermediateResult(empty, TranslationSchema.EMPTY, Literal.NULL, context.cmd().stepAttribute(), null, Kind.CONSTANT);
+            return new IntermediateResult(empty, TranslationSchema.EMPTY, Literal.NULL, context.cmd().stepAttribute(), null, Kind.EMPTY);
         }
 
         List<Attribute> dimensions = input.output()

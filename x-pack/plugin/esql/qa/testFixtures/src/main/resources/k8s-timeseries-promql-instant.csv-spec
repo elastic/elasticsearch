@@ -609,3 +609,170 @@ PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(sort(absent(no_such_met
 result:double | step:datetime
 1.0           | 2024-05-10T00:10:00.000Z
 ;
+
+// A k beyond the int range keeps the one series of a constant vector, as any k of at least one does. Rows from Prometheus.
+topk_of_constant_with_k_beyond_int
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(topk(9999999999, vector(1)));
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:10:00.000Z
+;
+
+bottomk_of_constant_with_k_above_int
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(bottomk(2147483648, vector(1)));
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:10:00.000Z
+;
+
+limitk_of_constant_with_k_beyond_int
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(limitk(9999999999, vector(1)));
+
+result:double | step:datetime
+1.0           | 2024-05-10T00:10:00.000Z
+;
+
+// A k below one keeps no series, however far below. Rows from Prometheus.
+topk_of_constant_with_k_below_int
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(topk(-9999999999, vector(1)));
+
+result:double | step:datetime
+;
+
+bottomk_of_constant_with_zero_k
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(bottomk(0, vector(1)));
+
+result:double | step:datetime
+;
+
+limitk_of_constant_with_zero_k
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(limitk(0, vector(1)));
+
+result:double | step:datetime
+;
+
+// A constant vector has no le label, so a classic histogram function has no bucket to read. Rows from Prometheus.
+histogram_quantile_of_constant
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(histogram_quantile(0.5, vector(1)));
+warningRegex:.*histogram_quantile: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;
+
+histogram_fraction_of_constant
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(histogram_fraction(0, 1, vector(1)));
+warningRegex:.*histogram_fraction: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;
+
+histogram_quantile_of_step_expression
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(histogram_quantile(0.5, vector(time())));
+warningRegex:.*histogram_quantile: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;
+
+// With an le label the constant is one bucket; without a +Inf bucket the quantile is NaN. Rows from Prometheus.
+histogram_quantile_of_constant_with_le
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(histogram_quantile(0.5, sum by (le) (label_replace(vector(1), "le", "1", "", ""))));
+
+result:double | step:datetime
+NaN           | 2024-05-10T00:10:00.000Z
+;
+
+// An absent() that is empty as the first operand of or leaves the other operand's series. Rows from Prometheus.
+absent_of_constant_or_vector
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_absent
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent(vector(1)) or vector(2));
+
+result:double | step:datetime
+2.0           | 2024-05-10T00:10:00.000Z
+;
+
+absent_of_constant_or_max_by
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_absent
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent(vector(1)) or max by (cluster) (network.eth0.tx))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+472.0         | 2024-05-10T00:10:00.000Z | staging
+;
+
+absent_of_present_metric_or_vector
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_absent
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent(network.eth0.tx) or vector(0));
+
+result:double | step:datetime
+0.0           | 2024-05-10T00:10:00.000Z
+;
+
+absent_with_label_or_vector
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_absent
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(absent(nosuch{cluster="x"}) or vector(0))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.0           | 2024-05-10T00:10:00.000Z | x
+0.0           | 2024-05-10T00:10:00.000Z | null
+;
+
+// An empty operand in the middle of a union adds no series. Rows from Prometheus.
+union_with_empty_middle_operand
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_absent
+required_capability: fix_promql_constant_vector_one_series
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(max by (cluster) (network.eth0.tx) or absent(vector(1)) or vector(0))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+472.0         | 2024-05-10T00:10:00.000Z | staging
+0.0           | 2024-05-10T00:10:00.000Z | null
+;

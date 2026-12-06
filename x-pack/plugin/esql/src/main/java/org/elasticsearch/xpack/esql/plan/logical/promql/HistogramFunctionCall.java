@@ -22,6 +22,7 @@ import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDef
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 
 import java.util.List;
 
@@ -91,8 +92,10 @@ public abstract sealed class HistogramFunctionCall extends PromqlFunctionCall pe
         // bucket bound off the `le` column itself, so the child must also expose it by name.
         List<String> le = List.of(HistogramFunctionCall.LE_LABEL);
         TranslationSchema childRequired = union(union(subtract(context.required(), le), open(le)), finite(le));
-        IntermediateResult result = context.withRequired(childRequired).translate(child());
-        if (result.kind().constant) {
+        // A constant vector is one series at every step: without an `le` it has no bucket, and with one it is a bucket like
+        // any other, so it takes the paths below. Only a vector without series is handed on as it is.
+        IntermediateResult result = context.inline(context.withRequired(childRequired).translate(child()));
+        if (result.kind() == Kind.EMPTY) {
             return result;
         }
 

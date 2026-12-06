@@ -185,8 +185,8 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
     public IntermediateResult translate(TranslationContext context) {
         // The child must expose the labels the derivation reads, on top of whatever the enclosing translation requires.
         TranslationSchema childRequired = union(context.required(), finite(sourceLabels()));
-        IntermediateResult child = context.withRequired(childRequired).translate(child());
-        if (child.kind().constant) {
+        IntermediateResult child = context.inline(context.withRequired(childRequired).translate(child()));
+        if (child.kind() == Kind.EMPTY) {
             return child;
         }
 
@@ -221,7 +221,8 @@ public final class MetadataManipulationFunction extends PromqlFunctionCall {
             aggregated.value(),
             aggregated.step(),
             aggregated.pendingFilter(),
-            Kind.AFTER_INITIAL_AGGREGATE
+            // a relabeled constant stays one on its own relation, which a reduction above takes as it is
+            aggregated.kind() == Kind.CONSTANT ? Kind.CONSTANT : Kind.AFTER_INITIAL_AGGREGATE
         );
     }
 

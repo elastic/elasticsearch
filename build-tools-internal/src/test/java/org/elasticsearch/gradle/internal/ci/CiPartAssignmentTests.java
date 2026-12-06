@@ -12,13 +12,19 @@ package org.elasticsearch.gradle.internal.ci;
 import org.junit.Test;
 
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 
 public class CiPartAssignmentTests {
 
-    private final CiPartAssignment assignment = new CiPartAssignment(4, Map.of(":server", 3, ":x", 1));
+    private final CiPartAssignment assignment = new CiPartAssignment(
+        4,
+        Map.of(":server", 3, ":x", 1),
+        Map.of(":x:yamlRestTest", new CiPartAssignment.Split(3, CiPartAssignment.SplitBy.YAML_FILE)),
+        Map.of(":x:yamlRestTest#0", 1, ":x:yamlRestTest#1", 4, ":x:yamlRestTest#2", 1)
+    );
 
     @Test
     public void testListedProjectsWin() {
@@ -31,6 +37,37 @@ public class CiPartAssignmentTests {
     public void testUnknownProjectsFallBackToTheHash() {
         assertThat(assignment.places(":new"), equalTo(false));
         assertThat(assignment.homePart(":new"), equalTo(1 + CiShards.bucket(":new", 4)));
+    }
+
+    @Test
+    public void testShardsRunInTheirListedParts() {
+        assertThat(assignment.partOfShard(":x:yamlRestTest", 1), equalTo(4));
+        assertThat(assignment.shardsInParts(":x:yamlRestTest", Set.of(1)), equalTo(Set.of(0, 2)));
+        assertThat(assignment.shardsInParts(":x:yamlRestTest", Set.of(2, 3)), equalTo(Set.of()));
+        assertThat(assignment.shardsInParts(":x:yamlRestTest", Set.of(1, 4)), equalTo(Set.of(0, 1, 2)));
+        // a task that is not split has no shards
+        assertThat(assignment.shardsInParts(":server:test", Set.of(1, 2, 3, 4)), equalTo(Set.of()));
+    }
+
+    @Test
+    public void testUnlistedShardsFallBackToTheHash() {
+        CiPartAssignment unlisted = new CiPartAssignment(
+            4,
+            Map.of(),
+            Map.of(":x:test", new CiPartAssignment.Split(2, CiPartAssignment.SplitBy.CLASS)),
+            Map.of()
+        );
+        assertThat(unlisted.partOfShard(":x:test", 1), equalTo(1 + CiShards.bucket(":x:test#1", 4)));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testRejectsShardsOutOfRange() {
+        new CiPartAssignment(2, Map.of(), Map.of(), Map.of(":x:test#0", 3));
+    }
+
+    @Test(expected = IllegalArgumentException.class)
+    public void testRejectsASplitIntoOneShard() {
+        new CiPartAssignment.Split(1, CiPartAssignment.SplitBy.CLASS);
     }
 
     @Test

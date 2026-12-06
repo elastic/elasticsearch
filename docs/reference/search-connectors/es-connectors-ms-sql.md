@@ -28,7 +28,7 @@ This content crawler is available as a self-managed content crawler. To use this
 
 To create a new Microsoft SQL content crawler:
 
-1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions) using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler** (or **New Connector** in earlier versions).
 2. Follow the instructions to create a new  **Microsoft SQL** self-managed content crawler.
 
 
@@ -226,7 +226,7 @@ connectors:
   -
     connector_id: <CONNECTOR_ID_FROM_KIBANA>
     service_type: mssql
-    api_key: <CONNECTOR_API_KEY_FROM_KIBANA> # Optional. If not provided, the connector will use the elasticsearch.api_key instead
+    api_key: <CONNECTOR_API_KEY_FROM_KIBANA> # Optional. If not provided, the content crawler will use the elasticsearch.api_key instead
 ```
 
 Using the `elasticsearch.api_key` is the recommended authentication method. However, you can also use `elasticsearch.username` and `elasticsearch.password` to authenticate with your Elasticsearch instance.

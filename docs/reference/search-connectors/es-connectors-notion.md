@@ -32,7 +32,7 @@ This content crawler is in **beta** and is subject to change. The design and cod
 
 ### Usage [es-connectors-notion-client-connector-usage]
 
-To use this content crawler in the UI, select the **Notion** tile when creating a new content crawler using the global search field.
+To use this content crawler in the UI, select the **Notion** tile when creating a new content crawler on the **{{content-crawlers-app}}** page.
 
 For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/search-connectors/connectors-ui-in-kibana.md).
 
@@ -44,7 +44,7 @@ For additional operations, see [*Content crawlers UI in {{kib}}*](/reference/sea
 
 To create a new Notion content crawler:
 
-1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions) using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler** (or **New Connector** in earlier versions).
 2. Follow the instructions to create a new  **Notion** self-managed content crawler.
 
 
@@ -154,7 +154,7 @@ connectors:
   -
     connector_id: <CONNECTOR_ID_FROM_KIBANA>
     service_type: notion
-    api_key: <CONNECTOR_API_KEY_FROM_KIBANA> # Optional. If not provided, the connector will use the elasticsearch.api_key instead
+    api_key: <CONNECTOR_API_KEY_FROM_KIBANA> # Optional. If not provided, the content crawler will use the elasticsearch.api_key instead
 ```
 
 Using the `elasticsearch.api_key` is the recommended authentication method. However, you can also use `elasticsearch.username` and `elasticsearch.password` to authenticate with your Elasticsearch instance.

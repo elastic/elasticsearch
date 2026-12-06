@@ -31,7 +31,7 @@ This content crawler is in **technical preview** and is subject to change. The d
 
 ## Usage [es-connectors-graphql-connector-usage]
 
-To set up this content crawler in the UI, select the **GraphQL** tile when creating a new content crawler using the global search field.
+To set up this content crawler in the UI, select the **GraphQL** tile when creating a new content crawler on the **{{content-crawlers-app}}** page.
 
 If you’re already familiar with how content crawlers work, you can also use the [Connector APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector).
 
@@ -73,7 +73,7 @@ connectors:
   -
     connector_id: <CONNECTOR_ID_FROM_KIBANA>
     service_type: graphql
-    api_key: <CONNECTOR_API_KEY_FROM_KIBANA> # Optional. If not provided, the connector will use the elasticsearch.api_key instead
+    api_key: <CONNECTOR_API_KEY_FROM_KIBANA> # Optional. If not provided, the content crawler will use the elasticsearch.api_key instead
 ```
 
 Using the `elasticsearch.api_key` is the recommended authentication method. However, you can also use `elasticsearch.username` and `elasticsearch.password` to authenticate with your Elasticsearch instance.

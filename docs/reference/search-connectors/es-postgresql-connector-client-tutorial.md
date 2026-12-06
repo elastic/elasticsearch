@@ -56,7 +56,7 @@ Follow the index creation workflow then optionally define field mappings.
 For example, to add semantic search capabilities, you could add an extra field that stores your vectors for semantic search.
 ::::
 ::::{step} Create the content crawler
-Navigate to **{{content-crawlers-app}}** or use the global search field.
+Navigate to **{{content-crawlers-app}}** (or **Content connectors** in earlier versions) or use the global search field.
 Follow the content crawler creation process in the UI. For example:
 
 1. Select **PostgreSQL** from the list of content crawlers.
@@ -91,7 +91,7 @@ For this example, we’ll use the latter method:
     connectors:
       -
         connector_id: "<YOUR-CONNECTOR-ID>"
-        api_key: "<YOUR-API-KEY>" # Your scoped connector index API key (optional). If not provided, the top-level API key is used.
+        api_key: "<YOUR-API-KEY>" # Your scoped content crawler index API key (optional). If not provided, the top-level API key is used.
         service_type: "postgresql"
 
     sources:

@@ -28,7 +28,7 @@ Next, complete these steps:
     # ...
     connectors:
       - connector_id: <CONNECTOR-ID>
-        api_key: <API-KEY> # Scoped API key for this connector (optional). If not specified, the top-level `elasticsearch.api_key` value is used.
+        api_key: <API-KEY> # Scoped API key for this content crawler (optional). If not specified, the top-level `elasticsearch.api_key` value is used.
         service_type: gmail # example
     ```
 
@@ -56,11 +56,11 @@ Follow these steps:
                     # Any connectors without a specific `api_key` value will default to using this key
     connectors:
       - connector_id: 1234
-        api_key: <key2> # Used to write data to the `search-*` index associated with connector 1234
+        api_key: <key2> # Used to write data to the `search-*` index associated with content crawler 1234
                         # You may have multiple connectors in your config file!
       - connector_id: 5678
-        api_key: <key3> # Used to write data to the `search-*` index associated with connector 5678
-      - connector_id: abcd # No explicit api key specified, so this connector will use <key1>
+        api_key: <key3> # Used to write data to the `search-*` index associated with content crawler 5678
+      - connector_id: abcd # No explicit api key specified, so this content crawler will use <key1>
     ```
 
     ::::{note}

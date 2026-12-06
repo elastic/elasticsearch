@@ -34,15 +34,15 @@ In 8.12 we introduced a set of [connector APIs]({{es-apis}}group/endpoint-connec
 You content crawler writes data to an {{es}} index.
 
 To create [self-managed content crawlers](/reference/search-connectors/self-managed-connectors.md):
-1. Use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
-2. On the **Elasticsearch content crawlers** page, select **New Content Crawler**.
+1. Use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
+2. On the **Elasticsearch content crawlers** page, select **New Content Crawler** (or **New Connector** in earlier versions).
 Once you’ve chosen the data source type you’d like to sync, you’ll be prompted to create an {{es}} index.
 
 ## Manage content crawler indices [es-connectors-usage-indices]
 
 View and manage all Elasticsearch indices managed by content crawlers.
 
-In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
+In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
 Here, you can view a list of content crawler indices and their attributes, including content crawler type health and ingestion status.
 
 Within this interface, you can choose to view the details for each existing index or delete an index. Or, you can [create a new content crawler index](#es-connectors-usage-index-create).
@@ -99,7 +99,7 @@ The workflow for these updates is as follows:
 
 After creating an index to be managed by a content crawler, you can configure automatic, recurring syncs.
 
-In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
+In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
 Choose the content crawler and then the **Scheduling** tab.
 
 Within this interface, you can enable or disable scheduled:
@@ -121,7 +121,7 @@ After you enable recurring syncs or sync once, the first sync will begin. (There
 
 After creating the index to be managed by a content crawler, you can request a single sync at any time.
 
-In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
+In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
 Then choose the content crawler to sync.
 
 Regardless of which tab is active, the **Sync** button is always visible in the top right. Choose this button to reveal sync options:
@@ -139,7 +139,7 @@ This operation requires access to Kibana and the `write` [indices privilege^](/r
 
 After a sync has started, you can cancel the sync before it completes.
 
-In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
+In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
 Then choose the content crawler with the running sync.
 
 Regardless of which tab is active, the **Sync** button is always visible in the top right. Choose this button to reveal sync options, and choose **Cancel Syncs** to cancel active syncs. This will cancel the running job, and marks all *pending* and *suspended* jobs as canceled as well. (There may be a short delay before the content crawler service cancels the syncs.)
@@ -151,7 +151,7 @@ This operation requires access to Kibana and the `write` [indices privilege^](/r
 
 View the index details to see a variety of information that communicate the status of the index and content crawler.
 
-In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
+In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
 Then choose the content crawler to view.
 
 The **Overview** tab presents a variety of information, including:
@@ -197,7 +197,7 @@ This operation requires access to Kibana and the `read` [indices privilege^](/re
 
 View the documents the content crawler has synced from the data. Additionally, view the index mappings to determine the current document schema.
 
-In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
+In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
 Select the content crawler then the **Documents** tab to view the synced documents. Choose the **Mappings** tab to view the index mappings that were created by the content crawler.
 
 When setting up a new content crawler, ensure you are getting the documents and fields you were expecting from the data source. If not, see [Troubleshooting](/reference/search-connectors/es-connectors-troubleshooting.md) for help.
@@ -214,7 +214,7 @@ Use [sync rules](/reference/search-connectors/es-sync-rules.md) to limit which d
 ::::{applies-switch}
 
 :::{applies-item} stack: ga
-In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
+In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
 Then choose the index to manage and choose the **Sync rules** tab.
 :::
 
@@ -229,5 +229,5 @@ Use the [update connector filtering API]({{es-apis}}operation/operation-connecto
 
 Use [ingest pipelines](docs-content://solutions/search/ingest-for-search.md) to transform fetched data before it is stored in Elastic.
 
-In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}**, then select it from the results.
+In the {{kib}} UI, use the [global search field](docs-content:///explore-analyze/find-and-organize/find-apps-and-objects.md) to find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions), then select it from the results.
 Then choose the content crawler and view its **Pipelines** tab.

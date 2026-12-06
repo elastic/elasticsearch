@@ -34,7 +34,7 @@ This content crawler is in **technical preview** and is subject to change. The d
 
 To create a new Zoom content crawler:
 
-1. In the {{kib}} UI, find **{{content-crawlers-app}}** using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler**.
+1. In the {{kib}} UI, find **{{content-crawlers-app}}** (or **Content connectors** in earlier versions) using the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects), then select **New Content Crawler** (or **New Connector** in earlier versions).
 2. Follow the instructions to create a new  **Zoom** self-managed content crawler.
 
 
@@ -103,7 +103,7 @@ Refer to the [{{es}} API documentation](https://www.elastic.co/docs/api/doc/elas
 
 ### Usage [es-connectors-zoom-client-connector-usage]
 
-To use this content crawler in the UI, select the **Zoom** tile when creating a new content crawler using the global search field.
+To use this content crawler in the UI, select the **Zoom** tile when creating a new content crawler on the **{{content-crawlers-app}}** page.
 
 If you’re already familiar with how content crawlers work, you can also use the [Connector APIs](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-connector).
 
@@ -209,7 +209,7 @@ connectors:
   -
     connector_id: <CONNECTOR_ID_FROM_KIBANA>
     service_type: zoom
-    api_key: <CONNECTOR_API_KEY_FROM_KIBANA> # Optional. If not provided, the connector will use the elasticsearch.api_key instead
+    api_key: <CONNECTOR_API_KEY_FROM_KIBANA> # Optional. If not provided, the content crawler will use the elasticsearch.api_key instead
 ```
 
 Using the `elasticsearch.api_key` is the recommended authentication method. However, you can also use `elasticsearch.username` and `elasticsearch.password` to authenticate with your Elasticsearch instance.

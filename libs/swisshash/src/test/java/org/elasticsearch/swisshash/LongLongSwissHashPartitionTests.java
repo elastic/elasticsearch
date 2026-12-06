@@ -27,9 +27,14 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
 
-    private static void addInput(LongLongSwissHash hash, SumAgg agg, long[] key1s, long[] key2s, int[] values) {
+    private static void addInput(LongLongSwissHash hash, SumAgg agg, long[] key1s, long[] key2s, int[] values, boolean append) {
         final int[] ids = new int[key1s.length];
-        if (hash.supportBulkAdd() && randomBoolean()) {
+        if (append) {
+            hash.ensureCapacityForKeysOnly(key1s.length);
+            for (int i = 0; i < key1s.length; i++) {
+                ids[i] = hash.appendAcceptDuplicates(key1s[i], key2s[i]);
+            }
+        } else if (hash.supportBulkAdd() && randomBoolean()) {
             hash.bulkAdd(key1s, key2s, ids, ids.length);
         } else {
             for (int i = 0; i < key1s.length; i++) {
@@ -54,6 +59,8 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
         SumAgg agg2 = new SumAgg(breaker);
         List<PartitionedKeyAndAggs> gens = new ArrayList<>();
         try {
+            // a generation either looks every key up or appends them all, duplicates included
+            boolean append = randomBoolean();
             int numBlocks = between(1, 1000);
             for (int i = 0; i < numBlocks; i++) {
                 final int positions = between(1, 2048);
@@ -70,13 +77,14 @@ public class LongLongSwissHashPartitionTests extends PartitionedHashTestCase {
                 for (int v = 0; v < positions; v++) {
                     values[v] = randomIntBetween(-1000, 1000);
                 }
-                addInput(hash1, agg1, keys1, keys2, values);
-                addInput(hash2, agg2, keys1, keys2, values);
+                addInput(hash1, agg1, keys1, keys2, values, false);
+                addInput(hash2, agg2, keys1, keys2, values, append);
 
                 if (hash2.size() >= partitionSize) {
                     gens.add(partition(breaker, hash2, hash2.size, agg2));
                     hash2.clear();
                     agg2.clear();
+                    append = randomBoolean();
                 }
             }
             if (hash2.size > 0) {

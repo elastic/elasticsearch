@@ -38,6 +38,13 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     private final int emitBatchSize;
     private final boolean reverseOutput;
     final LongLongHashTable hash;
+    private LongLongSwissHash appendOnly;
+    /**
+     * How many generations are appended after one that was looked up and had few repeats: 4, then 8, then 16 for as
+     * long as the looked-up generation in between still has few repeats; back to 0 once one of them doesn't.
+     */
+    private int appendGenerations;
+    private int appendGenerationsLeft;
 
     private final long batchUsedBytes;
     private final long[] batchKeys1;
@@ -96,7 +103,9 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     }
 
     void addVector(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
-        if (hash.supportBulkAdd()) {
+        if (appendOnly != null) {
+            appendVectors(longVector, intVector, addInput);
+        } else if (hash.supportBulkAdd()) {
             addBatch(longVector, intVector, addInput);
         } else {
             addVectorOneAtTime(longVector, intVector, addInput);
@@ -123,7 +132,6 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     private void addVectorOneAtTime(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
         int position = longVector.getPositionCount();
         int offset = 0;
-
         while (offset < position) {
             final int batchSize = Math.min(batchIds.length, position - offset);
             try (var groupIdsBuilder = blockFactory.newIntVectorFixedBuilder(batchSize, true)) {
@@ -132,6 +140,26 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
                     long intValue = intVector.getInt(offset + i) & WIDEN;
                     long ord = hashOrdToGroup(hash.add(longKey, intValue));
                     groupIdsBuilder.appendInt(i, Math.toIntExact(ord));
+                }
+                try (var groupIds = groupIdsBuilder.build()) {
+                    addInput.add(offset, groupIds);
+                }
+            }
+            offset += batchSize;
+        }
+    }
+
+    private void appendVectors(LongVector longVector, IntVector intVector, GroupingAggregatorFunction.AddInput addInput) {
+        int position = longVector.getPositionCount();
+        appendOnly.ensureCapacityForKeysOnly(position);
+        int offset = 0;
+        while (offset < position) {
+            final int batchSize = Math.min(batchIds.length, position - offset);
+            try (var groupIdsBuilder = blockFactory.newIntVectorFixedBuilder(batchSize, true)) {
+                for (int i = 0; i < batchSize; i++) {
+                    long longKey = longVector.getLong(offset + i);
+                    long intValue = intVector.getInt(offset + i) & WIDEN;
+                    groupIdsBuilder.appendInt(i, appendOnly.appendAcceptDuplicates(longKey, intValue));
                 }
                 try (var groupIds = groupIdsBuilder.build()) {
                     addInput.add(offset, groupIds);
@@ -161,6 +189,15 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             this.intBlock = intBlock;
         }
 
+        int addOrAppendLongKeys(long key1, long key2) {
+            if (appendOnly != null) {
+                appendOnly.ensureCapacityForKeysOnly(1);
+                return appendOnly.appendAcceptDuplicates(key1, key2);
+            } else {
+                return Math.toIntExact(hashOrdToGroup(hash.add(key1, key2)));
+            }
+        }
+
         void add() {
             final int positionCount = longBlock.getPositionCount();
             for (int p = 0; p < positionCount; p++) {
@@ -179,17 +216,17 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
         void addEmptyLong(int p, int intCount) {
             switch (intCount) {
-                case 0 -> appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(0, LONG_NULL_MASK | INT_NULL_MASK))));
+                case 0 -> appendOrdSv(p, addOrAppendLongKeys(0, LONG_NULL_MASK | INT_NULL_MASK));
                 case 1 -> {
                     final long intValue = intBlock.getInt(intBlock.getFirstValueIndex(p)) & WIDEN;
-                    appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(0, intValue | LONG_NULL_MASK))));
+                    appendOrdSv(p, addOrAppendLongKeys(0, intValue | LONG_NULL_MASK));
                 }
                 default -> {
                     int start = intBlock.getFirstValueIndex(p);
                     int end = start + intCount;
                     for (int v = start; v < end; v++) {
                         final long intValue = intBlock.getInt(v) & WIDEN;
-                        appendOrdInMv(p, Math.toIntExact(hashOrdToGroup(hash.add(0, intValue | LONG_NULL_MASK))));
+                        appendOrdInMv(p, addOrAppendLongKeys(0, intValue | LONG_NULL_MASK));
                     }
                     finishMv();
                 }
@@ -198,17 +235,17 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
         void addEmptyInt(int p, int longCount) {
             switch (longCount) {
-                case 0 -> appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(0, LONG_NULL_MASK | INT_NULL_MASK))));
+                case 0 -> appendOrdSv(p, addOrAppendLongKeys(0, LONG_NULL_MASK | INT_NULL_MASK));
                 case 1 -> {
                     final long longValue = longBlock.getLong(longBlock.getFirstValueIndex(p));
-                    appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, INT_NULL_MASK))));
+                    appendOrdSv(p, addOrAppendLongKeys(longValue, INT_NULL_MASK));
                 }
                 default -> {
                     int start = longBlock.getFirstValueIndex(p);
                     int end = start + longCount;
                     for (int v = start; v < end; v++) {
                         final long longValue = longBlock.getLong(v);
-                        appendOrdInMv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, INT_NULL_MASK))));
+                        appendOrdInMv(p, addOrAppendLongKeys(longValue, INT_NULL_MASK));
                     }
                     finishMv();
                 }
@@ -221,7 +258,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
             if (longCount == 1 && intCount == 1) {
                 final long longValue = longBlock.getLong(longStart);
                 final long intValue = intBlock.getInt(intStart) & WIDEN;
-                appendOrdSv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, intValue))));
+                appendOrdSv(p, addOrAppendLongKeys(longValue, intValue));
                 return;
             }
             final int longEnd = longStart + longCount;
@@ -230,7 +267,7 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
                 final long longValue = longBlock.getLong(l);
                 for (int i = intStart; i < intEnd; i++) {
                     final long intValue = intBlock.getInt(i) & WIDEN;
-                    appendOrdInMv(p, Math.toIntExact(hashOrdToGroup(hash.add(longValue, intValue))));
+                    appendOrdInMv(p, addOrAppendLongKeys(longValue, intValue));
                 }
             }
             finishMv();
@@ -239,6 +276,9 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public ReleasableIterator<IntBlock> lookup(Page page, ByteSizeValue targetBlockSize) {
+        if (appendOnly != null) {
+            throw new IllegalStateException("Append-only mode doesn't support lookup");
+        }
         LongBlock longBlock = page.getBlock(longChannel);
         IntBlock intBlock = page.getBlock(intChannel);
         return lookup(longBlock, intBlock, targetBlockSize);
@@ -522,6 +562,9 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public Block[] getKeys(IntVector selected) {
+        if (appendOnly != null) {
+            throw new IllegalStateException("Append-only doesn't support get keys");
+        }
         Block[] blocks = new Block[2];
         boolean success = false;
         try {
@@ -600,6 +643,19 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
     @Override
     public PartitionedHashKeys splitPartition(CircuitBreaker breaker, PartitionSplitter partitionSplitter) {
         if (hash instanceof LongLongSwissHash swiss) {
+            if (appendOnly == null) {
+                final double totalKeys = swiss.size();
+                final double found = swiss.found();
+                if (totalKeys >= 16 * 1024L && (found / totalKeys) < 0.01) {
+                    appendGenerations = appendGenerations == 0 ? 4 : Math.min(appendGenerations * 2, 16);
+                    appendGenerationsLeft = appendGenerations;
+                    appendOnly = swiss;
+                } else {
+                    appendGenerations = 0;
+                }
+            } else if (--appendGenerationsLeft == 0) {
+                appendOnly = null;
+            }
             return new PartitionedHashKeysWithSeenBlocks(swiss.splitPartition(breaker, partitionSplitter), seenBlocks);
         }
         throw new UnsupportedOperationException(getClass().getSimpleName() + " doesn't support partitioning");
@@ -607,6 +663,9 @@ public final class LongIntBlockHash extends PartitionedBlockHash {
 
     @Override
     public boolean combinePartition(PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
+        if (appendOnly != null) {
+            throw new IllegalStateException("Append-only doesn't support combine partitions");
+        }
         if (hash instanceof LongLongSwissHash swiss) {
             PartitionedHashKeysWithSeenBlocks withSeenBlocks = (PartitionedHashKeysWithSeenBlocks) keys;
             seenBlocks |= withSeenBlocks.seenBlocks;

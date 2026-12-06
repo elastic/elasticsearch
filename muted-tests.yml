@@ -546,11 +546,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testSplitCopyOutlivingSourceRelocationAwayAndBack
   issue: https://github.com/elastic/elasticsearch/issues/167505
-- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
-  tasks:
-  - :server:internalClusterTest
-  method: testDocumentFromTranslogWithoutRoomInBreakerFailsAlone
-  issue: https://github.com/elastic/elasticsearch/issues/167560
 - class: org.elasticsearch.datastreams.TSDBPassthroughIndexingIT
   tasks:
   - :modules:data-streams:internalClusterTest
@@ -753,3 +748,8 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/168956
+- class: org.elasticsearch.index.SliceRoutingRequiredIT
+  tasks:
+  - :server:internalClusterTest
+  method: testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting
+  issue: https://github.com/elastic/elasticsearch/issues/168962

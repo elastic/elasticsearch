@@ -671,7 +671,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeLookupJoinIndexScopeWhereInSubquery() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // LOOKUP JOIN inside IN subquery on a local index
@@ -728,7 +727,6 @@ public class EsqlSessionTests extends ESTestCase {
      * a sibling FROM-union branch nor to an IN subquery used only as a row filter.
      */
     public void testComputeLookupJoinIndexScopeMixedSubqueries() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // FROM subquery has a WHERE IN subquery, the LOOKUP JOIN sits AFTER that WHERE inside the same FROM subquery.
@@ -929,7 +927,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testComputeEnrichScopeWhereInSubquery() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // ENRICH inside IN subquery on a local index
@@ -997,7 +994,6 @@ public class EsqlSessionTests extends ESTestCase {
      * only as a row filter.
      */
     public void testComputeEnrichScopeMixedSubqueries() {
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         {
             // FROM subquery has a WHERE IN subquery, the ENRICH sits AFTER that WHERE inside the same FROM subquery. It reads
@@ -1045,7 +1041,6 @@ public class EsqlSessionTests extends ESTestCase {
 
     public void testComputeLookupJoinIndexScopeEqlSource() {
         assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
         for (String eqlPattern : List.of("events", "remote:events")) {
@@ -1096,7 +1091,6 @@ public class EsqlSessionTests extends ESTestCase {
 
     public void testComputeEnrichScopeEqlSource() {
         assumeTrue("Requires EQL in subqueries", EsqlCapabilities.Cap.EQL_IN_SUBQUERY.isEnabled());
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
 
         String local = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
         for (String eqlPattern : List.of("events", "remote:events")) {
@@ -1677,7 +1671,6 @@ public class EsqlSessionTests extends ESTestCase {
     }
 
     public void testEqlPatternConflictsWithATimeSeriesSourceOnItsPatternEvenUnderARequestFilterOrATimeRange() {
-        assumeTrue("Requires subquery with TS source support", EsqlCapabilities.Cap.SUBQUERY_WITH_TS.isEnabled());
         assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         LogicalPlan plan = TEST_PARSER.parseQuery(
             randomFrom("FROM (TS p), (EQL p \"any where true\")", "FROM (EQL p \"any where true\"), (TS p)")

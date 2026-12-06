@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.SubTokenTy
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.SubstringToIntegerMap;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.parser.TokenType;
 import org.elasticsearch.xpack.logsdb.patternedtext.charparser.schema.Schema;
+import org.elasticsearch.xpack.logsdb.patternedtext.charparser.schema.Severity;
 
 /**
  * Holds the compiled form of the schema.yaml file contents for the parser. See {@link Schema} for more details.
@@ -164,6 +165,12 @@ public final class CompiledSchema {
      */
     public final BitmaskRegistry<MultiTokenType> multiTokenBitmaskRegistry;
 
+    /**
+     * The schema's severity section, or {@code null} when the schema has none. It is not used by the parser: severity is detected
+     * once per template (see {@code TemplateSeverity}), so it never affects parsing.
+     */
+    public final Severity severity;
+
     public CompiledSchema(
         int[] charToSubTokenBitmask,
         byte[] charToCharType,
@@ -186,7 +193,8 @@ public final class CompiledSchema {
         int[] delimiterPartsTotalLengthToMultiTokenBitmask,
         BitmaskRegistry<SubTokenType> subTokenBitmaskRegistry,
         BitmaskRegistry<TokenType> tokenBitmaskRegistry,
-        BitmaskRegistry<MultiTokenType> multiTokenBitmaskRegistry
+        BitmaskRegistry<MultiTokenType> multiTokenBitmaskRegistry,
+        Severity severity
     ) {
         this.charToSubTokenBitmask = charToSubTokenBitmask;
         this.charToCharType = charToCharType;
@@ -219,5 +227,6 @@ public final class CompiledSchema {
             throw new IllegalArgumentException("Multi-token bitmask registry must be sealed before passing to the compiled schema");
         }
         this.multiTokenBitmaskRegistry = multiTokenBitmaskRegistry;
+        this.severity = severity;
     }
 }

@@ -71,7 +71,40 @@ special_characters:
   # characters that may be found in the boundaries of tokens, but are not considered part of them (e.g., brackets and quotes)
   # these characters are not considered part of the token if it is identified as a template argument
   token_boundary_characters: |-
-    {}[]();,'%"
+    {}[]()<>;,'%"
+
+# Severity (log level) detection. Severity is not a token type and the parser does not use this section, so it does not affect
+# templates or template ids. Severity is detected once per template, from the template text (with its %X placeholders), by the
+# regular expression rules below. The rules are joined in order into one alternation, the leftmost match wins (ties go to the
+# earlier rule), and the capture group of the match is the level: a single character is looked up in "letters" (case-sensitive),
+# anything else in "words" (lower-cased). No match, or a capture that is in neither: no severity.
+severity:
+  # none: no detection; first: run the rules below on the template
+  detect: first
+  # one lower-case entry per word (up to 16 ASCII letters), valued as its OpenTelemetry SeverityNumber (1-24)
+  words: { trace: 1, debug: 5, info: 9, information: 9, informational: 9, notice: 10, warn: 13, warning: 13, error: 17, err: 17,
+           severe: 17, crit: 18, critical: 18, alert: 19, fatal: 21, emerg: 21, emergency: 21, panic: 21 }
+  # [OPTIONAL] single-letter levels, as in Android logcat ("... 1234 D WindowManager: ..."): one upper-case ASCII letter each, valued
+  # as its SeverityNumber. Only the template's first word can be one, and only with a space right before and after it.
+  # V (verbose) is TRACE, A (assert) is FATAL.
+  letters: { V: 1, D: 5, I: 9, W: 13, E: 17, F: 21, A: 21 }
+  # The rules: regular expressions, each with exactly one capture group that captures the level word or letter. Shorthands:
+  # {word} is the keys of "words" (longest first), {WORD} the same in upper case, {letter} a character class of the keys of "letters".
+  # Only the syntax common to java.util.regex and Go regexp is allowed: literals, the escapes \t \\ \[ \] \( \) \. \| \- \^ \$ \* \+ \?
+  # \{ \}, character classes, (...), (?:...), (?i:...), alternation, greedy ? * + {n} {n,} {n,m}, and ^ $ (the whole template).
+  rules:
+    # upper-case level word
+    - '(?:^|[^A-Za-z0-9._=])({WORD})(?:[^A-Za-z0-9._=]|$)'
+    # bracketed: [error] <warn>
+    - '(?:^|[ \t|])[\[<]((?i:{word}))[\]>][:,]?(?:[ \t|]|$)'
+    # after a placeholder or punctuation-only token
+    - '(?:^|[ \t|])(?:[^ \t|]*%[A-Z4][^ \tA-Za-z0-9|%]*|[^ \tA-Za-z|]+)[ \t|]+[\[<("'']*((?i:{word}))[\]>)"'':,;]*(?:[ \t|]|$)'
+    # prefix: word:
+    - ':[ \t|]+((?i:{word})):'
+    # key=value
+    - '(?:^|[ \t|,;{(\[])(?i:level|lvl|severity|loglevel|log_level)=((?i:{word}))(?:[ \t|,;]|$)'
+    # Android letter after a number or time
+    - '(?:^|[ \t|])(?:%[ILT])+[ \t|]+({letter})(?:[ \t|]|$)'
 
 # The schema rules are built hierarchically, with each level building upon previous definitions.
 # Rules defined earlier can be referenced by rules defined later.

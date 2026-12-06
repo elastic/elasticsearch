@@ -19,6 +19,7 @@ import org.junit.BeforeClass;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeSet;
 
 /**
@@ -85,6 +86,35 @@ public class CompiledSchemaExporterTests extends ESTestCase {
             .map(CompiledSchemaExporterTests::asMap)
             .anyMatch(type -> "LOCAL_TIME".equals(type.get("encodingType")) && type.get("timestampFormat") != null);
         assertTrue("time-of-day tokens must be exported with their format", hasLocalTime);
+    }
+
+    public void testSeverityIsExported() {
+        Map<String, Object> severity = asMap(exported.get("severity"));
+        assertEquals(Set.of("detect", "words", "letters", "rules", "pattern"), severity.keySet());
+        List<Object> letters = asList(severity.get("letters"));
+        assertEquals(7, letters.size());
+        assertEquals(Map.of("letter", "A", "number", 21), asMap(letters.getFirst()));
+        assertEquals(Map.of("letter", "W", "number", 13), asMap(letters.getLast()));
+        assertEquals("first", severity.get("detect"));
+        // the words, sorted, with their SeverityNumber
+        List<Object> words = asList(severity.get("words"));
+        assertEquals(18, words.size());
+        assertEquals(Map.of("word", "alert", "number", 19), asMap(words.getFirst()));
+        assertEquals(Map.of("word", "warning", "number", 13), asMap(words.getLast()));
+        // the raw rules and their expansion
+        List<Object> rules = asList(severity.get("rules"));
+        assertEquals(compiledSchema.severity.rules(), rules);
+        assertEquals(6, rules.size());
+        assertEquals(compiledSchema.severity.pattern(), severity.get("pattern"));
+        String pattern = (String) severity.get("pattern");
+        assertTrue(pattern, pattern.startsWith("(?:(?:^|[^A-Za-z0-9._=])(INFORMATIONAL|"));
+        assertTrue(pattern, pattern.contains("([ADEFIVW])"));
+        String previous = "";
+        for (Object word : words) {
+            String w = (String) asMap(word).get("word");
+            assertTrue(w, w.compareTo(previous) > 0);
+            previous = w;
+        }
     }
 
     public void testGeneratorsEvaluateLikeTheCompiledOnes() {

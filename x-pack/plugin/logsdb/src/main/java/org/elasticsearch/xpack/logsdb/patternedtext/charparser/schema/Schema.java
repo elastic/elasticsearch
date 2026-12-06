@@ -40,6 +40,7 @@ public class Schema {
     private final ArrayList<SubTokenType> subTokenTypes;
     private final ArrayList<TokenType> tokenTypes;
     private final ArrayList<MultiTokenType> multiTokenTypes;
+    private final Severity severity;
 
     public static Schema getInstance() {
         if (instance == null) {
@@ -52,9 +53,33 @@ public class Schema {
         return instance;
     }
 
-    private Schema() {
+    /**
+     * Loads a schema other than the default one, for example a test schema. The default schema is {@link #getInstance()}.
+     *
+     * @param yaml the schema YAML, in the format of the default {@code schema.yaml}; the caller remains responsible for closing it
+     */
+    public static Schema load(InputStream yaml) {
         try {
-            Map<String, Object> yamlMap = readYamlFileToMap();
+            return new Schema(readYamlToMap(yaml));
+        } catch (IOException e) {
+            throw new RuntimeException("Error loading schema", e);
+        }
+    }
+
+    private Schema() {
+        this(readDefaultSchemaYaml());
+    }
+
+    private static Map<String, Object> readDefaultSchemaYaml() {
+        try (InputStream schemaFileIS = Schema.class.getResourceAsStream(SCHEMA_PATH)) {
+            return readYamlToMap(schemaFileIS);
+        } catch (IOException e) {
+            throw new RuntimeException("Error loading schema", e);
+        }
+    }
+
+    private Schema(Map<String, Object> yamlMap) {
+        try {
 
             // Parse special characters
             Map<String, Object> specialCharsMap = (Map<String, Object>) yamlMap.get("special_characters");
@@ -62,6 +87,9 @@ public class Schema {
             tokenDelimiters = ((String) specialCharsMap.get("token_delimiters")).toCharArray();
             subTokenDelimiters = getConfigValue(specialCharsMap, "sub_token_delimiters").toCharArray();
             tokenBoundaryCharacters = getConfigValue(specialCharsMap, "token_boundary_characters").toCharArray();
+
+            Map<String, Object> severityMap = (Map<String, Object>) yamlMap.get("severity");
+            severity = severityMap == null ? null : Severity.parse(severityMap);
 
             Map<String, Object> schemaMap = (Map<String, Object>) yamlMap.get("schema");
             subTokenBaseTypes = parseSubTokenBaseTypes((List<Object>) schemaMap.get("sub_token_base_types"));
@@ -193,6 +221,11 @@ public class Schema {
             boundaryChars.add(c);
         }
         return boundaryChars;
+    }
+
+    /** The severity section, or {@code null} when the schema has none. */
+    public Severity getSeverity() {
+        return severity;
     }
 
     public char[] getTokenDelimiters() {
@@ -394,11 +427,9 @@ public class Schema {
         return ret == null ? null : ret.trim();
     }
 
-    private static Map<String, Object> readYamlFileToMap() throws IOException {
+    private static Map<String, Object> readYamlToMap(InputStream yaml) throws IOException {
         try (
-            InputStream schemaFileIS = Schema.class.getResourceAsStream(SCHEMA_PATH);
-            XContentParser yamlParser = XContentFactory.xContent(XContentType.YAML)
-                .createParser(XContentParserConfiguration.EMPTY, schemaFileIS)
+            XContentParser yamlParser = XContentFactory.xContent(XContentType.YAML).createParser(XContentParserConfiguration.EMPTY, yaml)
         ) {
             return yamlParser.map();
         }

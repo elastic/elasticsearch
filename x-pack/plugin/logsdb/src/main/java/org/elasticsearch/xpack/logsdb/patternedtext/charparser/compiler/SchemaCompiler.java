@@ -676,7 +676,8 @@ public class SchemaCompiler {
             delimiterLengthToMultiTokenBitmask,
             subTokenBitmaskRegistry,
             tokenBitmaskRegistry,
-            multiTokenBitmaskRegistry
+            multiTokenBitmaskRegistry,
+            schema.getSeverity()
         );
     }
 

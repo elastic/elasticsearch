@@ -34,6 +34,26 @@ public class AbstractPageMappingOperatorStatusTests extends AbstractWireSerializ
         assertThat(Strings.toString(simple(), true, true), equalTo(simpleToJson()));
     }
 
+    /**
+     * {@link EvalOperator} populates {@code process_nanos_per_evaluator} to break a batched {@code EVAL}'s timing down
+     * per evaluator; verify that array renders in the profile.
+     */
+    public void testToXContentWithPerEvaluatorNanos() {
+        var status = new AbstractPageMappingOperator.Status(200012, 123, 111, 222, new long[] { 100000, 100012 });
+        assertThat(Strings.toString(status, true, true), equalTo("""
+            {
+              "process_nanos" : 200012,
+              "process_time" : "200micros",
+              "pages_processed" : 123,
+              "rows_received" : 111,
+              "rows_emitted" : 222,
+              "process_nanos_per_evaluator" : [
+                100000,
+                100012
+              ]
+            }"""));
+    }
+
     @Override
     protected Writeable.Reader<AbstractPageMappingOperator.Status> instanceReader() {
         return AbstractPageMappingOperator.Status::new;
@@ -45,8 +65,20 @@ public class AbstractPageMappingOperatorStatusTests extends AbstractWireSerializ
             randomNonNegativeLong(),
             randomNonNegativeInt(),
             randomNonNegativeLong(),
-            randomNonNegativeLong()
+            randomNonNegativeLong(),
+            randomPerEvaluatorNanos()
         );
+    }
+
+    private static long[] randomPerEvaluatorNanos() {
+        if (randomBoolean()) {
+            return null;
+        }
+        long[] perEvaluator = new long[between(2, 5)];
+        for (int i = 0; i < perEvaluator.length; i++) {
+            perEvaluator[i] = randomNonNegativeLong();
+        }
+        return perEvaluator;
     }
 
     @Override
@@ -55,13 +87,15 @@ public class AbstractPageMappingOperatorStatusTests extends AbstractWireSerializ
         int pagesProcessed = instance.pagesProcessed();
         long rowsReceived = instance.rowsReceived();
         long rowsEmitted = instance.rowsEmitted();
-        switch (between(0, 3)) {
+        long[] perEvaluator = instance.processNanosPerEvaluator();
+        switch (between(0, 4)) {
             case 0 -> processNanos = randomValueOtherThan(processNanos, ESTestCase::randomNonNegativeLong);
             case 1 -> pagesProcessed = randomValueOtherThan(pagesProcessed, ESTestCase::randomNonNegativeInt);
             case 2 -> rowsReceived = randomValueOtherThan(rowsReceived, ESTestCase::randomNonNegativeLong);
             case 3 -> rowsEmitted = randomValueOtherThan(rowsEmitted, ESTestCase::randomNonNegativeLong);
+            case 4 -> perEvaluator = perEvaluator == null ? new long[] { randomNonNegativeLong() } : null;
             default -> throw new UnsupportedOperationException();
         }
-        return new AbstractPageMappingOperator.Status(processNanos, pagesProcessed, rowsReceived, rowsEmitted);
+        return new AbstractPageMappingOperator.Status(processNanos, pagesProcessed, rowsReceived, rowsEmitted, perEvaluator);
     }
 }

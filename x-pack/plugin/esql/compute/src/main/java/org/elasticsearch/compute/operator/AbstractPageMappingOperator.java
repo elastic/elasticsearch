@@ -18,6 +18,7 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -128,18 +129,35 @@ public abstract class AbstractPageMappingOperator implements Operator {
             .required("pages_processed", ProfileSchema.integer())
             .required("rows_received", ProfileSchema.integer())
             .required("rows_emitted", ProfileSchema.integer())
+            .optional("process_nanos_per_evaluator", ProfileSchema.array(ProfileSchema.integer()))
             .build();
+
+        private static final TransportVersion ESQL_EVAL_OPERATOR_PER_EVALUATOR_NANOS = TransportVersion.fromName(
+            "esql_eval_operator_per_evaluator_nanos"
+        );
 
         private final long processNanos;
         private final int pagesProcessed;
         private final long rowsReceived;
         private final long rowsEmitted;
+        /**
+         * Per-evaluator {@code process} nanoseconds, or {@code null} when not broken down. Only
+         * {@link EvalOperator} populates this, and only for a batch of more than one evaluator, so the profile can
+         * show which evaluator of a wide {@code EVAL} is slow; it is {@code null} for every other page-mapping
+         * operator and for single-evaluator {@code EVAL}s.
+         */
+        private final long[] processNanosPerEvaluator;
 
         public Status(long processNanos, int pagesProcessed, long rowsReceived, long rowsEmitted) {
+            this(processNanos, pagesProcessed, rowsReceived, rowsEmitted, null);
+        }
+
+        public Status(long processNanos, int pagesProcessed, long rowsReceived, long rowsEmitted, long[] processNanosPerEvaluator) {
             this.processNanos = processNanos;
             this.pagesProcessed = pagesProcessed;
             this.rowsReceived = rowsReceived;
             this.rowsEmitted = rowsEmitted;
+            this.processNanosPerEvaluator = processNanosPerEvaluator;
         }
 
         public Status(StreamInput in) throws IOException {
@@ -147,6 +165,11 @@ public abstract class AbstractPageMappingOperator implements Operator {
             pagesProcessed = in.readVInt();
             rowsReceived = in.readVLong();
             rowsEmitted = in.readVLong();
+            if (in.getTransportVersion().supports(ESQL_EVAL_OPERATOR_PER_EVALUATOR_NANOS)) {
+                processNanosPerEvaluator = in.readBoolean() ? in.readVLongArray() : null;
+            } else {
+                processNanosPerEvaluator = null;
+            }
         }
 
         @Override
@@ -155,6 +178,14 @@ public abstract class AbstractPageMappingOperator implements Operator {
             out.writeVInt(pagesProcessed);
             out.writeVLong(rowsReceived);
             out.writeVLong(rowsEmitted);
+            if (out.getTransportVersion().supports(ESQL_EVAL_OPERATOR_PER_EVALUATOR_NANOS)) {
+                if (processNanosPerEvaluator == null) {
+                    out.writeBoolean(false);
+                } else {
+                    out.writeBoolean(true);
+                    out.writeVLongArray(processNanosPerEvaluator);
+                }
+            }
         }
 
         @Override
@@ -178,6 +209,14 @@ public abstract class AbstractPageMappingOperator implements Operator {
             return processNanos;
         }
 
+        /**
+         * Per-evaluator {@code process} nanoseconds, or {@code null} when this status does not break the timing
+         * down (every operator other than a multi-evaluator {@link EvalOperator}).
+         */
+        public long[] processNanosPerEvaluator() {
+            return processNanosPerEvaluator;
+        }
+
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             return PROFILE_SCHEMA.write(builder, this, params);
@@ -195,6 +234,13 @@ public abstract class AbstractPageMappingOperator implements Operator {
             builder.field("pages_processed", pagesProcessed);
             builder.field("rows_received", rowsReceived);
             builder.field("rows_emitted", rowsEmitted);
+            if (processNanosPerEvaluator != null) {
+                builder.startArray("process_nanos_per_evaluator");
+                for (long nanos : processNanosPerEvaluator) {
+                    builder.value(nanos);
+                }
+                builder.endArray();
+            }
             return builder;
         }
 
@@ -206,12 +252,13 @@ public abstract class AbstractPageMappingOperator implements Operator {
             return processNanos == status.processNanos
                 && pagesProcessed == status.pagesProcessed
                 && rowsReceived == status.rowsReceived
-                && rowsEmitted == status.rowsEmitted;
+                && rowsEmitted == status.rowsEmitted
+                && Arrays.equals(processNanosPerEvaluator, status.processNanosPerEvaluator);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(processNanos, pagesProcessed, rowsReceived, rowsEmitted);
+            return Objects.hash(processNanos, pagesProcessed, rowsReceived, rowsEmitted, Arrays.hashCode(processNanosPerEvaluator));
         }
 
         @Override

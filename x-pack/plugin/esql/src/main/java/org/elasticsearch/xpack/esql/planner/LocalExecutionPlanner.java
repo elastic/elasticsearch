@@ -64,7 +64,6 @@ import org.elasticsearch.compute.operator.LocalSourceOperator.LocalSourceFactory
 import org.elasticsearch.compute.operator.MMROperator;
 import org.elasticsearch.compute.operator.MetricFieldInfo;
 import org.elasticsearch.compute.operator.MetricsInfoOperator;
-import org.elasticsearch.compute.operator.MultiEvalOperator.MultiEvalOperatorFactory;
 import org.elasticsearch.compute.operator.MvExpandOperator;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.Operator.OperatorFactory;
@@ -1735,7 +1734,7 @@ public class LocalExecutionPlanner {
         Layout.Builder outputLayout = layout.builder();
         Set<NameId> pendingAliases = new HashSet<>();
         List<OperatorFactory> operatorFactories = new ArrayList<>();
-        // Aliases evaluated against the same input layout are mutually independent, so one MultiEvalOperator can produce
+        // Aliases evaluated against the same input layout are mutually independent, so one EvalOperator can produce
         // their blocks and append them with a single Page#appendBlocks, instead of one EvalOperator (and one whole
         // block-array copy) per column. The run accumulates until an alias references one produced earlier in the same
         // EVAL, which forces the layout to be rebuilt; that boundary ends the run.
@@ -1767,7 +1766,7 @@ public class LocalExecutionPlanner {
     }
 
     private static OperatorFactory evalFactory(List<ExpressionEvaluator.Factory> evaluators) {
-        return evaluators.size() == 1 ? new EvalOperatorFactory(evaluators.get(0)) : new MultiEvalOperatorFactory(evaluators);
+        return new EvalOperatorFactory(evaluators);
     }
 
     private static boolean refersToPendingAlias(Expression expression, Set<NameId> pendingAliases) {

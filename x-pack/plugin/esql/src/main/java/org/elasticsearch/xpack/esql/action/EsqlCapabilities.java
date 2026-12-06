@@ -5305,6 +5305,12 @@ public class EsqlCapabilities {
          */
         SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
 
+        /**
+         * A PromQL arithmetic {@code group_left (__name__)} or {@code group_right (__name__)} keeps the metric name it copies from
+         * the one side, as Prometheus does, rather than dropping it with the many side's.
+         */
+        FIX_PROMQL_GROUP_MODIFIER_COPIES_METRIC_NAME,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

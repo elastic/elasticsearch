@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168869
+summary: Keep the metric name a PromQL group modifier copies
+type: bug

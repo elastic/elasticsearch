@@ -32,6 +32,7 @@ import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.coordination.JoinHelper;
 import org.elasticsearch.cluster.metadata.MetadataDeleteIndexService;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.RepositoriesMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.OperationPurpose;
@@ -47,6 +48,7 @@ import org.elasticsearch.repositories.RepositoryData;
 import org.elasticsearch.repositories.RepositoryException;
 import org.elasticsearch.repositories.ShardGenerations;
 import org.elasticsearch.repositories.blobstore.BlobStoreRepository;
+import org.elasticsearch.repositories.blobstore.BlobStoreTestUtil;
 import org.elasticsearch.snapshots.mockstore.MockRepository;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESIntegTestCase;
@@ -2660,6 +2662,107 @@ public class ConcurrentSnapshotsIT extends AbstractSnapshotIntegTestCase {
         safeGet(deletionFuture);
         awaitNoMoreRunningOperations();
         snapshotInfoRetrievingThread.join();
+    }
+
+    public void testTakeoverDuringOutOfOrderFinalizationDoesNotResetShardGeneration() throws Exception {
+        final List<String> masterNodes = internalCluster().startMasterOnlyNodes(3);
+        final List<String> dataNodes = internalCluster().startDataOnlyNodes(2);
+        final String indexX = "index-x";
+        final String indexY = "index-y";
+        createIndexWithContent(indexX, dataNodes.get(0), dataNodes.get(1));
+        createIndexWithContent(indexY, dataNodes.get(1), dataNodes.get(0));
+
+        final String repoName = "test-repo";
+        final Path repoPath = randomRepoPath();
+        createRepository(repoName, "mock", repoPath);
+        final String masterName = internalCluster().getMasterName();
+        // an earlier snapshot so that the repository has a known generation, as the new master has to discover the root blob that the old
+        // master wrote
+        createFullSnapshot(repoName, "snap-0");
+
+        // snap-e0: the shard of index-x completes, the shard of index-y is held up
+        final String snapE0 = "snap-e0";
+        // (new data so that there is a file to upload, which is where the shard of index-y is held up)
+        indexDoc(indexY, "another_id", "foo", "baz");
+        final String yNode = blockNodeWithIndex(repoName, indexY);
+        final ActionFuture<CreateSnapshotResponse> e0Future = startFullSnapshot(repoName, snapE0);
+        waitForBlock(yNode, repoName);
+        awaitClusterState(state -> snapshotHasCompletedShard(repoName, snapE0, SnapshotsInProgress.get(state)));
+
+        // some data for snap-e to write that snap-e0 does not have
+        indexDoc(indexX, "another_id", "foo", "baz");
+
+        // snap-e: completes while snap-e0 is still running, so is finalized first, but its root blob write is held up
+        final String snapE = "snap-e";
+        blockMasterOnWriteIndexFile(repoName);
+        final ActionFuture<CreateSnapshotResponse> eFuture = clusterAdmin().prepareCreateSnapshot(TEST_REQUEST_TIMEOUT, repoName, snapE)
+            .setIndices(indexX)
+            .setWaitForCompletion(true)
+            .execute();
+        waitForBlock(masterName, repoName);
+
+        // snap-e0 completes, and the cluster state in which it has done so is published, while snap-e is being finalized
+        unblockNode(repoName, yNode);
+        awaitClusterState(state -> {
+            for (SnapshotsInProgress.Entry entry : SnapshotsInProgress.get(state).forRepo(repoName)) {
+                if (entry.snapshot().getSnapshotId().getName().equals(snapE0)) {
+                    return entry.state().completed();
+                }
+            }
+            return false;
+        });
+
+        // The repository on a master-eligible node that has been running throughout trusts the safe generation in the cluster state and
+        // so would not see the root blob that is about to be written. A node whose repository started while the pending generation was
+        // ahead of the safe generation instead lists the root blobs to find the latest, so restart the other master-eligible nodes now.
+        for (String node : masterNodes) {
+            if (node.equals(masterName) == false) {
+                internalCluster().restartNode(node);
+            }
+        }
+        ensureStableCluster(5);
+
+        // let snap-e's root blob land, but stop the master from updating the cluster state afterwards
+        final MasterServiceBlock masterServiceBlock = blockMasterServiceOnPendingGenerationAdvance(masterName, repoName);
+        masterServiceBlock.awaitBlocked();
+        final long pendingGeneration = RepositoriesMetadata.get(internalCluster().clusterService(masterName).state())
+            .repository(repoName)
+            .pendingGeneration();
+        unblockNode(repoName, masterName);
+        assertBusy(() -> assertFileExists(repoPath.resolve(getRepositoryDataBlobName(pendingGeneration))));
+
+        // depose the master, which takes the finalization of snap-e with it
+        final NetworkDisruption networkDisruption = isolateMasterDisruption(NetworkDisruption.DISCONNECT);
+        internalCluster().setDisruptionScheme(networkDisruption);
+        networkDisruption.startDisrupting();
+        final String dataNode = dataNodes.get(0);
+        ensureStableCluster(4, dataNode);
+        assertThat(internalCluster().getMasterName(dataNode), not(equalTo(masterName)));
+        masterServiceBlock.release();
+        networkDisruption.stopDisrupting();
+        ensureStableCluster(5);
+
+        awaitNoMoreRunningOperations();
+        final RepositoryData repositoryData = getRepositoryData(repoName);
+        final Set<String> snapshotNames = repositoryData.getSnapshotIds().stream().map(SnapshotId::getName).collect(Collectors.toSet());
+        assertThat(snapshotNames, containsInAnyOrder("snap-0", snapE0, snapE));
+        // the clients that started the snapshots were attached to the deposed master so their outcome is not interesting
+        logger.info("--> e0 done: {}, e done: {}", e0Future.isDone(), eFuture.isDone());
+
+        // Deleting snap-e0 rewrites the shard of index-x from that generation, which does not know that snap-e needs the files that only it
+        // holds, so they are removed and snap-e can no longer be restored.
+        assertAcked(startDeleteSnapshot(repoName, snapE0).get());
+        final RestoreSnapshotResponse restoreResponse = clusterAdmin().prepareRestoreSnapshot(TEST_REQUEST_TIMEOUT, repoName, snapE)
+            .setIndices(indexX)
+            .setRenamePattern("(.+)")
+            .setRenameReplacement("restored-$1")
+            .setWaitForCompletion(true)
+            .get();
+        assertThat(restoreResponse.getRestoreInfo().failedShards(), equalTo(0));
+        assertHitCount(prepareSearch("restored-" + indexX).setSize(0), 2);
+
+        // The root blob must not list snap-e with a shard generation that does not list it.
+        BlobStoreTestUtil.assertConsistency(getRepositoryOnMaster(repoName));
     }
 
     private void createIndexWithContent(String indexName, String nodeInclude, String nodeExclude) {

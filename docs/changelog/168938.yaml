@@ -1,0 +1,5 @@
+area: Highlighting
+issues: []
+pr: 168938
+summary: Semantic highlighter returns snippets for flat byte and bit semantic_text fields
+type: bug

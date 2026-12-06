@@ -66,6 +66,9 @@ final class DenseVectorQueryExtractor extends QueryVisitor {
             queries.add(Queries.ALL_DOCS_INSTANCE);
         } else if (query instanceof DenseVectorQuery.Floats floatsQuery) {
             queries.add(fieldType.createIndexedExactKnnQuery(VectorData.fromFloats(floatsQuery.getQuery()), similarity, null));
+        } else if (query instanceof DenseVectorQuery.Bytes bytesQuery) {
+            // Flat byte and bit fields are searched with this instead of a KnnByteVectorQuery; the bit exact query scores by Hamming.
+            queries.add(fieldType.createIndexedExactKnnQuery(VectorData.fromBytes(bytesQuery.getQuery()), similarity, null));
         } else if (query instanceof IVFKnnFloatVectorQuery ivfQuery) {
             queries.add(fieldType.createIndexedExactKnnQuery(VectorData.fromFloats(ivfQuery.getQuery()), similarity, null));
         } else if (query instanceof RescoreKnnVectorQuery rescoreQuery) {

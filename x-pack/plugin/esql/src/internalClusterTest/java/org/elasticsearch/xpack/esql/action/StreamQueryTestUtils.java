@@ -244,14 +244,29 @@ public final class StreamQueryTestUtils {
     /** What a read of a stored stream sent: the HTTP status and the lines of its body. */
     record StoredRead(int status, List<String> lines) {}
 
+    /** The metadata of a stored stream, as a {@link SystemIndexStreamReader} reads it now. */
+    static StreamMetadata readStreamMetadata(Client client, String streamId) {
+        SystemIndexStreamReader reader = new SystemIndexStreamReader(
+            EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, ProjectId.DEFAULT)
+        );
+        PlainActionFuture<StreamMetadata> metadataFuture = new PlainActionFuture<>();
+        reader.getStreamMetadata(streamId, metadataFuture);
+        return ESTestCase.safeGet(metadataFuture);
+    }
+
     /**
      * Reads a stored stream with a {@link StoredStreamPageProducer}, the way the stream GET does but without the REST route and the
-     * owner check, which are the job of the transport action: the metadata is read from the index with a
-     * {@link SystemIndexStreamReader}, and the response is written by an {@link EsqlStreamResponseListener} to a fake channel.
+     * owner check, which are the job of the transport action. The response is written by an {@link EsqlStreamResponseListener} to a
+     * fake channel.
+     *
+     * @param metadata the metadata the stream was found with, see {@link #readStreamMetadata}. A test that reads it first and changes
+     *                 the stream before the read gets the producer to start from metadata that is no longer current, as it does when
+     *                 a stream ends while it is read.
      */
     static StoredRead readStoredStream(
         Client client,
         BlockFactory blockFactory,
+        StreamMetadata metadata,
         String streamId,
         long offset,
         long maxRows,
@@ -261,9 +276,6 @@ public final class StreamQueryTestUtils {
         SystemIndexStreamReader reader = new SystemIndexStreamReader(
             EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, ProjectId.DEFAULT)
         );
-        PlainActionFuture<StreamMetadata> metadataFuture = new PlainActionFuture<>();
-        reader.getStreamMetadata(streamId, metadataFuture);
-        StreamMetadata metadata = ESTestCase.safeGet(metadataFuture);
 
         PlainActionFuture<RestResponse> responseFuture = new PlainActionFuture<>();
         var channel = new AbstractRestChannel(new FakeRestRequest(), true) {

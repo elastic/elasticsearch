@@ -29,6 +29,7 @@ import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -107,6 +108,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
     private BlockFactory pageFactory;
     private String readNode;
     private static final String SOURCE_INDEX = "stream_get_source";
+    private static final long NO_LIMIT = GetStreamResultRequest.NO_LIMIT;
     private final List<Writer> writers = new ArrayList<>();
     private final List<Exception> writerFailures = Collections.synchronizedList(new ArrayList<>());
     private final Map<String, StreamId> streamIds = new HashMap<>();
@@ -345,8 +347,6 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat(read.last(), hasKey("error"));
     }
 
-    // ---- errors and streams that are not found
-
     // ---- reads that fail
 
     public void testAnOffsetPastTheEndOfTheResultIsRejected() throws Exception {
@@ -364,15 +364,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         createStream("cancelled").append(5).complete();
         awaitStored();
 
-        StoredRead read = StreamQueryTestUtils.readStoredStream(
-            client(),
-            internalCluster().getInstance(BlockFactoryProvider.class, readNode).blockFactory(),
-            id("cancelled"),
-            0,
-            GetStreamResultRequest.NO_LIMIT,
-            GetStreamResultRequest.NO_LIMIT,
-            true
-        );
+        StoredRead read = readStored(readNode, id("cancelled"), null, 0, NO_LIMIT, NO_LIMIT, true);
 
         assertThat(read.status(), equalTo(400));
         assertThat(String.join("\n", read.lines()), containsString("cancelled"));
@@ -441,17 +433,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertBusy(() -> assertTrue(client().prepareGet(INDEX, id + "_1").setRouting(id).get().isExists()));
         rewriteMetadata(id, source -> source.put(STREAM_STATUS, "FAILED"), false);
 
-        Read read = read(
-            StreamQueryTestUtils.readStoredStream(
-                internalCluster().client(readNode),
-                internalCluster().getInstance(BlockFactoryProvider.class, readNode).blockFactory(),
-                id,
-                0,
-                GetStreamResultRequest.NO_LIMIT,
-                GetStreamResultRequest.NO_LIMIT,
-                false
-            )
-        );
+        Read read = read(readStored(readNode, id, null, 0, NO_LIMIT, NO_LIMIT, false));
 
         assertThat("the rows that a search sees", read.values(), equalTo(range(0, 4)));
         assertThat(
@@ -488,6 +470,56 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat("the read itself worked", atTheEnd.httpStatus(), equalTo(200));
         assertThat(atTheEnd.last().get("status"), equalTo(500));
         assertThat(((Map<?, ?>) atTheEnd.last().get("error")).get("reason"), equalTo("boom"));
+    }
+
+    // ---- a row limit that ends exactly at the last stored row
+
+    public void testARowLimitThatEndsAtTheLastRowOfAFailedStreamReportsTheFailure() throws Exception {
+        createStream("failed-at-limit").append(2).append(2).fail(new IllegalStateException("boom"));
+
+        Read truncated = get("failed-at-limit", "max_rows", "3");
+        assertThat(truncated.values(), equalTo(range(0, 3)));
+        assertThat("a row is left, so the failure is not reported yet", truncated.last(), not(hasKey("error")));
+
+        Read read = get("failed-at-limit", "max_rows", "4");
+        assertThat(read.values(), equalTo(range(0, 4)));
+        assertFailure(read, 500, 4, "boom");
+    }
+
+    public void testAStreamThatCompletesAfterItWasFoundIsReportedAsComplete() throws Exception {
+        Writer writer = createStream("ends").append(2).append(2);
+        awaitStored();
+        String id = id("ends");
+        StreamMetadata foundRunning = StreamQueryTestUtils.readStreamMetadata(internalCluster().client(readNode), id);
+        assertThat(foundRunning.status(), equalTo(StreamMetadata.Status.RUNNING));
+        writer.complete();
+        awaitStored();
+
+        Read all = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, false));
+        assertThat(all.values(), equalTo(range(0, 4)));
+        assertThat("without a limit: " + all.last(), all.last().get("complete"), equalTo(true));
+
+        Read limited = read(readStored(readNode, id, foundRunning, 0, 4, NO_LIMIT, false));
+        assertThat(limited.values(), equalTo(range(0, 4)));
+        assertThat("with a limit that ends at the last row: " + limited.last(), limited.last().get("complete"), equalTo(true));
+        assertThat(limited.last().get("next_offset"), equalTo(4));
+    }
+
+    // ---- warnings
+
+    /** A read cut short by max_rows or max_bytes must not drop the stored warnings. */
+    public void testStoredWarningsAreReportedWhenALimitEndsTheRead() throws Exception {
+        createStream("warn", Instant.now().plusSeconds(3600), List.of("stored warning")).append(4).append(4).complete();
+
+        assertThat("a full read", get("warn").last().get("warnings"), equalTo(List.of("stored warning")));
+        Read byRows = get("warn", "max_rows", "1");
+        assertThat(byRows.values(), equalTo(range(0, 1)));
+        assertThat("cut short by max_rows: " + byRows.last(), byRows.last().get("warnings"), equalTo(List.of("stored warning")));
+        int firstLine = get("warn", "max_rows", "0").firstLineBytes();
+        Read byBytes = get("warn", "max_bytes", (firstLine + 5) + "b");
+        assertThat(byBytes.values(), equalTo(range(0, 2)));
+        assertThat("cut short by max_bytes: " + byBytes.last(), byBytes.last().get("warnings"), equalTo(List.of("stored warning")));
+        assertThat("status only", get("warn", "max_rows", "0").last().get("warnings"), equalTo(List.of("stored warning")));
     }
 
     // ---- helpers
@@ -630,8 +662,8 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
     private StoredRead getRaw(String node, String streamId, String... params) throws Exception {
         awaitStored();
         long offset = 0;
-        long maxRows = GetStreamResultRequest.NO_LIMIT;
-        long maxBytes = GetStreamResultRequest.NO_LIMIT;
+        long maxRows = NO_LIMIT;
+        long maxBytes = NO_LIMIT;
         for (int i = 0; i < params.length; i += 2) {
             switch (params[i]) {
                 case "offset" -> offset = Long.parseLong(params[i + 1]);
@@ -640,14 +672,33 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                 default -> throw new IllegalArgumentException("unknown parameter [" + params[i] + "]");
             }
         }
+        return readStored(node, streamId, null, offset, maxRows, maxBytes, false);
+    }
+
+    /**
+     * Reads a stored stream on {@code node} as it is now, without waiting for what the writers of the test stored.
+     *
+     * @param metadata the metadata the producer starts from, or {@code null} to read it now
+     */
+    private StoredRead readStored(
+        String node,
+        String streamId,
+        @Nullable StreamMetadata metadata,
+        long offset,
+        long maxRows,
+        long maxBytes,
+        boolean cancelBefore
+    ) throws IOException {
+        Client client = internalCluster().client(node);
         return StreamQueryTestUtils.readStoredStream(
-            internalCluster().client(node),
+            client,
             internalCluster().getInstance(BlockFactoryProvider.class, node).blockFactory(),
+            metadata == null ? StreamQueryTestUtils.readStreamMetadata(client, streamId) : metadata,
             streamId,
             offset,
             maxRows,
             maxBytes,
-            false
+            cancelBefore
         );
     }
 
@@ -662,10 +713,6 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
     private record Stored(String streamId, Map<String, Object> header) {}
 
     private Stored storeQueryResult(int docCount) throws Exception {
-        return storeQueryResult(docCount, new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT), true);
-    }
-
-    private Stored storeQueryResult(int docCount, StreamOptions options, boolean awaitReadable) throws Exception {
         assertAcked(prepareCreate(SOURCE_INDEX).setMapping("value", "type=integer"));
         List<IndexRequestBuilder> docs = new ArrayList<>(docCount);
         for (int i = 0; i < docCount; i++) {
@@ -680,15 +727,13 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
             internalCluster().getInstance(EscfBulkService.class, postNode),
             internalCluster().getInstance(CircuitBreakerService.class, postNode).getBreaker(CircuitBreaker.REQUEST),
             EsqlQueryRequest.syncEsqlQueryRequest("FROM " + SOURCE_INDEX + " | SORT value | KEEP value | LIMIT " + docCount),
-            options
+            new StreamOptions(StreamOptions.Store.ALL, StreamOptions.NO_LIMIT, StreamOptions.NO_LIMIT)
         );
         Map<String, Object> header = parse(lines.getFirst());
         String streamId = (String) header.get("stream_id");
         assertNotNull("the first line must carry the stream id", streamId);
         awaitMetadataStatus(streamId, "COMPLETE");
-        if (awaitReadable) {
-            awaitReadable(streamId);
-        }
+        awaitReadable(streamId);
         return new Stored(streamId, header);
     }
 

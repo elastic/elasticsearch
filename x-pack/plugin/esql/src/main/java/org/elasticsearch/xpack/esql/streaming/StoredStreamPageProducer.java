@@ -78,6 +78,8 @@ public class StoredStreamPageProducer {
     private int nextSeq = -1;
     /** How many rows may still be read before {@code max_rows} is reached. */
     private long rowsLeft;
+    /** Whether {@code max_rows} was reached before the last row of the pages of the last read, so rows of that read were not returned. */
+    private boolean limitLeftRows;
 
     /**
      * @param metadata the metadata of the stream, already checked: the stream exists, has not expired and belongs to the caller
@@ -207,7 +209,9 @@ public class StoredStreamPageProducer {
             failRequest(e);
             return;
         }
-        if (hasPages && rowsLeft <= 0) {
+        if (hasPages && rowsLeft <= 0 && (limitLeftRows || resultEnded == false)) {
+            // max_rows stopped the reads, and rows are left or may be. A limit that ends exactly at the last row of a result that has
+            // ended is not this case: nothing is left, so the response ends like one of a read with no limit.
             finish(false, false);
         } else if (resultEnded) {
             finishEndedResult();
@@ -225,8 +229,10 @@ public class StoredStreamPageProducer {
      * @return false if the subscriber is gone and the page was not taken
      */
     private boolean addPages(List<TransportReadStreamPagesAction.PageDocument> documents) throws IOException {
+        limitLeftRows = false;
         for (TransportReadStreamPagesAction.PageDocument document : documents) {
             if (rowsLeft <= 0) {
+                limitLeftRows = true;
                 break;
             }
             if (document.offset() > nextRow) {
@@ -241,6 +247,7 @@ public class StoredStreamPageProducer {
                 // only the first page of a read from a row starts before it
                 int from = (int) Math.min(positions, Math.max(0, nextRow - document.offset()));
                 int to = (int) Math.min(positions, from + rowsLeft);
+                limitLeftRows = to < positions;
                 if (from > 0 || to < positions) {
                     Page slice = page.slice(from, to);
                     page.releaseBlocks();

@@ -123,6 +123,15 @@ abstract class ColumnarTsidAccumulator {
     }
 
     /**
+     * Whether {@code row} contributes to the result: always true without a row-subset, otherwise true for the rows of the subset.
+     * A scan that validates values as it decodes them uses this to leave the rows outside the subset alone, so that a value that
+     * is rejected in one of them cannot fail the rows that remain.
+     */
+    final boolean includes(int row) {
+        return rowToSlot == null || rowToSlot[row] >= 0;
+    }
+
+    /**
      * Folds one dimension value into {@code row}. When a row-subset was specified at creation, rows
      * outside the subset are silently ignored.
      *

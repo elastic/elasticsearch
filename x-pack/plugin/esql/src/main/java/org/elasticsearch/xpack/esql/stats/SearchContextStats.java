@@ -23,9 +23,11 @@ import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.lucene.DocValuesSkippers;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
+import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.ConstantFieldType;
 import org.elasticsearch.index.mapper.DocCountFieldMapper.DocCountFieldType;
@@ -248,6 +250,21 @@ public class SearchContextStats implements SearchStats {
     @Override
     public boolean hasDocValues(FieldName field) {
         return cache.computeIfAbsent(field.string(), this::makeFieldStats).config.hasDocValues;
+    }
+
+    @Override
+    public boolean hasDocValuesOrBKD(FieldName field) {
+        boolean mapped = false;
+        for (SearchExecutionContext context : contexts) {
+            if (context.isMappedField(field.string())) {
+                MappedFieldType type = context.getFieldType(field.string());
+                if (type.hasDocValues() == false && type.indexType().hasPoints() == false) {
+                    return false;
+                }
+                mapped = true;
+            }
+        }
+        return mapped;
     }
 
     @Override
@@ -616,7 +633,7 @@ public class SearchContextStats implements SearchStats {
                     return null;
                 }
                 var indexType = type.indexType();
-                if (indexType.hasDocValuesSkipper() == false && indexType.hasPoints() == false) {
+                if (indexType.hasSkipIndex() == false && indexType.hasPoints() == false) {
                     return null;
                 }
                 if (dataType == null) {
@@ -631,7 +648,7 @@ public class SearchContextStats implements SearchStats {
                         return null;
                     }
                     // the segments hold the field under its own name, which differs from the one asked for when that is an alias
-                    long[] leafBounds = leafBounds(indexType.hasDocValuesSkipper(), reader, type.name());
+                    long[] leafBounds = leafBounds(indexType.hasSkipIndex(), reader, type.name());
                     if (leafBounds == null) {
                         return null;
                     }
@@ -675,7 +692,7 @@ public class SearchContextStats implements SearchStats {
     private static long[] leafBounds(boolean skipper, LeafReader reader, String name) throws IOException {
         final long[] noValues = new long[0];
         if (skipper) {
-            DocValuesSkipper docValuesSkipper = reader.getDocValuesSkipper(name);
+            DocValuesSkipper docValuesSkipper = DocValuesSkippers.get(reader, name);
             if (docValuesSkipper == null) {
                 return reader.getFieldInfos().fieldInfo(name) == null ? noValues : null;
             }
@@ -769,9 +786,10 @@ public class SearchContextStats implements SearchStats {
                 final PointValues values = reader.getPointValues(name);
                 return values == null || values.size() == values.getDocCount();
             }
-            if (fieldType.indexType().hasDocValuesSkipper()) {
-                final DocValuesSkipper skipper = reader.getDocValuesSkipper(name);
-                return skipper == null || skipper.maxValueCount() == 1;
+            if (fieldType.indexType().hasSkipIndex()) {
+                final DocValuesSkipper skipper = DocValuesSkippers.get(reader, name);
+                // Without a skipper, the segment is only known to have no values if it doesn't have the field
+                return skipper == null ? reader.getFieldInfos().fieldInfo(name) == null : skipper.maxValueCount() == 1;
             }
             return false;
         }
@@ -892,6 +910,23 @@ public class SearchContextStats implements SearchStats {
     @Override
     public MappedFieldType fieldType(FieldName field) {
         return cache.computeIfAbsent(field.string(), this::makeFieldStats).config.fieldType;
+    }
+
+    /**
+     * Returns true if any shard supports reconstruction, since each shard's block loader falls back to loading from
+     * source when its own doc-values cannot reconstruct the geometry, for example in indices created before the V2
+     * doc-values format.
+     */
+    @Override
+    public boolean supportsGeometryDocValueReconstruction(FieldName field) {
+        for (SearchExecutionContext context : contexts) {
+            if (isExtractableMappedField(context, field.string())
+                && context.getFieldType(field.string()) instanceof AbstractGeometryFieldMapper.AbstractGeometryFieldType<?> geoFieldType
+                && geoFieldType.supportsGeometryDocValueReconstruction()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     //

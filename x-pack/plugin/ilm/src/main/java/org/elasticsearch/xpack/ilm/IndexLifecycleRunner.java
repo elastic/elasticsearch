@@ -326,7 +326,7 @@ class IndexLifecycleRunner {
         }
 
         if (IndexMetadata.LIFECYCLE_SKIP_SETTING.get(indexMetadata.getSettings())) {
-            logger.info("[{}] skipping policy [{}] because [{}] is true", index, policy, IndexMetadata.LIFECYCLE_SKIP);
+            logger.debug("[{}] skipping policy [{}] because [{}] is true", index, policy, IndexMetadata.LIFECYCLE_SKIP);
             return;
         }
         if (IndexSettings.MODE.get(indexMetadata.getSettings()) == IndexMode.LOOKUP) {
@@ -414,7 +414,7 @@ class IndexLifecycleRunner {
     void runPolicyAfterStateChange(ProjectId projectId, String policy, IndexMetadata indexMetadata) {
         String index = indexMetadata.getIndex().getName();
         if (IndexMetadata.LIFECYCLE_SKIP_SETTING.get(indexMetadata.getSettings())) {
-            logger.info("[{}] skipping policy [{}] because [{}] is true", index, policy, IndexMetadata.LIFECYCLE_SKIP);
+            logger.debug("[{}] skipping policy [{}] because [{}] is true", index, policy, IndexMetadata.LIFECYCLE_SKIP);
             return;
         }
         if (IndexSettings.MODE.get(indexMetadata.getSettings()) == IndexMode.LOOKUP) {

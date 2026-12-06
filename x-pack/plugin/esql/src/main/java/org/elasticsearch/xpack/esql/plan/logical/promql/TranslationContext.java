@@ -540,7 +540,8 @@ public record TranslationContext(
                 plan = collapsed.plan();
                 value = collapsed.value();
             }
-            if (branch instanceof VectorBinaryComparison comparison && comparison.filterMode()) {
+            // With the label container functions the comparison filters in place, see VectorBinaryOperator#translateFilter.
+            if (enableTsMetaFunctions() == false && branch instanceof VectorBinaryComparison comparison && comparison.filterMode()) {
                 VectorMatch match = comparison.match();
                 if ((match.filter() != VectorMatch.Filter.NONE || match.grouping() != Joining.NONE) == false) {
                     // Filter-mode comparison (metric > x): keep the left operand's value, filter rows by the comparison.

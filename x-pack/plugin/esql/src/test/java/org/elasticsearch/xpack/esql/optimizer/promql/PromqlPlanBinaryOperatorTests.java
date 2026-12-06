@@ -77,6 +77,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.notANumber;
 
 public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTests {
 
@@ -816,6 +817,140 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         Aggregate acrossSeries = plan.collect(Aggregate.class).getFirst();
         Max max = as(Alias.unwrap(acrossSeries.aggregates().getFirst()), Max.class);
         assertThat(as(max.field(), ReferenceAttribute.class).sourceText(), equalTo("network.eth0.rx"));
+    }
+
+    /**
+     * A filter comparison drops series after its own aggregate, so an operator over it cannot fold its operands into one
+     * aggregate: each operand keeps its filter and the two pair on their labels.
+     */
+    public void testFilterComparisonOperandsJoin() {
+        assumeTrue("comparisons below the top level require the label container functions", containerFunctions());
+        for (var query : Map.of(
+            "(sum by (cluster) (network.eth0.tx) > 1) + (sum by (cluster) (network.cost) > 2)",
+            2,
+            "sum by (cluster) (network.eth0.tx) + (sum by (cluster) (network.cost) > 2)",
+            1,
+            "sum by (cluster) (network.eth0.tx) + sum by (cluster) (network.cost > 2)",
+            1,
+            "count(network.eth0.tx > 1) / count(network.eth0.tx)",
+            1,
+            "(network.eth0.tx > 1) + network.eth0.tx",
+            1,
+            "abs(network.eth0.tx > 1) - max_over_time(network.eth0.tx[5m])",
+            1,
+            "(sum by (cluster) (network.eth0.tx) > 1) > bool (sum by (cluster) (network.cost) > 2)",
+            2
+        ).entrySet()) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query.getKey() + ")");
+            assertThat(query.getKey(), plan.collect(HashJoin.class), hasSize(1));
+            long filters = plan.collect(Filter.class).stream().mapToLong(f -> f.condition().collect(GreaterThan.class).size()).sum();
+            assertEquals(query.getKey(), (long) query.getValue(), filters);
+        }
+    }
+
+    /**
+     * A vector that reads no source stays an expression of the step under a filter comparison too, so the query folds into
+     * the step relation and has an element at every step, whether the index holds a sample there or not.
+     */
+    public void testFilterComparisonOfConstantVectorDoesNotTouchIndex() {
+        for (String query : List.of("vector(1) > 0", "0 < vector(1)", "vector(time()) >= time() - 1")) {
+            if (query.endsWith("> 0") == false && containerFunctions() == false) {
+                // a scalar on the left, or a computed one, compares only with the label container functions
+                continue;
+            }
+            var plan = planPromql(
+                "PROMQL index=k8s start=\"2025-01-01T00:00:00Z\" end=\"2025-01-01T00:02:00Z\" step=1m result=(" + query + ")",
+                false,
+                false
+            );
+            Row row = plan.collect(Row.class).getFirst();
+            assertThat(
+                query,
+                ((Literal) row.fields().getFirst().child()).value(),
+                equalTo(List.of(1735689600000L, 1735689660000L, 1735689720000L))
+            );
+            assertThat(query, plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step")));
+            assertNoIndexBackedPromqlPlan(plan);
+        }
+    }
+
+    /** scalar() of a constant vector that has no element, where its filter comparison fails, is NaN, as in Prometheus. */
+    public void testScalarOfFailedConstantComparisonIsNaN() {
+        assumeTrue("comparisons below the top level need the label container functions", containerFunctions());
+        assertConstantResult("scalar(vector(1) > 2)", notANumber());
+        assertConstantResult("scalar(vector(3) > 2)", equalTo(3.0));
+    }
+
+    /** Without a range to fold the steps of, the comparison of a constant vector folds to the value it keeps. */
+    public void testFilterComparisonOfConstantVectorFolds() {
+        assertConstantResult("vector(3) > 2", equalTo(3.0));
+        if (containerFunctions()) {
+            assertConstantResult("2 < vector(3)", equalTo(3.0));
+        }
+    }
+
+    /**
+     * A filter comparison of a constant vector against a {@code scalar()} read from the source filters on the joined scalar
+     * alone. The filter stays above the join: copied into the join's build side it would be copied again on every pass of
+     * the optimizer.
+     */
+    public void testFilterComparisonOfConstantVectorAgainstJoinedScalarPlans() {
+        assumeTrue("comparisons against scalar() require the label container functions", containerFunctions());
+        for (String query : List.of(
+            "vector(5) < scalar(sum(network.eth0.tx))",
+            "vector(5) > scalar(sum(network.eth0.tx))",
+            "scalar(sum(network.eth0.tx)) >= vector(5)",
+            "abs(vector(5)) == scalar(sum(network.eth0.tx))",
+            "sum(vector(5) < scalar(sum(network.eth0.tx)))"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+        }
+    }
+
+    /**
+     * A {@code scalar()} over an aggregate is a table of its own: a filter over the vector's plan has no column of it to
+     * read, so the comparison joins it on the step, in a range and in an instant query, the scalar on either side.
+     */
+    public void testFilterComparisonAgainstScalarTableJoins() {
+        assumeTrue("comparisons against scalar() require the label container functions", containerFunctions());
+        for (String query : List.of(
+            "network.eth0.tx > scalar(max(vector(500)))",
+            "scalar(max(vector(500))) < network.eth0.tx",
+            "sum(network.eth0.tx) > scalar(sum(vector(500)))",
+            "sum by (cluster) (network.eth0.tx) > scalar(sum(vector(500))) * 2",
+            "sum by (cluster) (network.eth0.tx > scalar(max(vector(500))))",
+            "vector(5) > scalar(max(vector(500)))"
+        )) {
+            for (String time : List.of("step=5m", "time=\"2024-05-10T00:10:00Z\"")) {
+                LogicalPlan plan = planPromql("PROMQL index=k8s " + time + " result=(" + query + ")");
+                assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+            }
+        }
+    }
+
+    /**
+     * A {@code scalar()} of a vector that reads no source and is no literal either, alone or filtered, plans under a
+     * comparison whichever way it translates: read in place where it is an expression of the step, joined where it is a
+     * table of its own.
+     */
+    public void testFilterComparisonAgainstScalarOfConstantVectorPlans() {
+        assumeTrue("comparisons against scalar() require the label container functions", containerFunctions());
+        for (String query : List.of(
+            "network.eth0.tx < scalar(vector(time()))",
+            "scalar(vector(time())) > network.eth0.tx",
+            "sum(network.eth0.tx) < scalar(vector(time()))",
+            "sum by (cluster) (network.eth0.tx) < scalar(hour(vector(time()))) + 400",
+            "network.eth0.tx != scalar(hour(vector(time())) > 30)",
+            "count(network.eth0.tx < scalar(vector(time())))",
+            "network.eth0.tx < scalar(vector(time())) or network.cost",
+            "vector(time()) > scalar(vector(time())) - 1"
+        )) {
+            for (String time : List.of("step=5m", "time=\"2024-05-10T00:10:00Z\"")) {
+                LogicalPlan plan = planPromql("PROMQL index=k8s " + time + " result=(" + query + ")");
+                assertThat(query, plan.output().getFirst().name(), equalTo("result"));
+            }
+        }
     }
 
     private static void assertInstantConstFolded(LogicalPlan plan, List<Long> expectedSteps) {
@@ -1568,10 +1703,6 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
                         "binary operations between different metrics require aggregating both operands by the labels to match on"
                     )
                 );
-            } else if (promql.contains(" > bool ")) {
-                // TODO: Compare vectors below the top level and beside a selector once comparisons support it.
-                VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(promql));
-                assertThat(promql, e.getMessage(), containsString("comparison operators with non-literal right-hand side"));
             } else {
                 // The operands join on their labels without __name__, as Prometheus' signatures do. An aggregate without
                 // grouping has no labels, the name included, so its signature leaves nothing out.

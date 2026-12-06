@@ -60,11 +60,18 @@ public final class PromqlFunctionDefinition {
     }
 
     /**
-     * Builds the specialized logical plan node used to evaluate classic histogram.
+     * Builds the specialized logical plan node used to evaluate classic histogram. {@code enableTsMetaFunctions} says whether
+     * the plan uses the label container functions, with which the node drops the metric name.
      */
     @FunctionalInterface
     public interface ClassicHistogramHandler {
-        HistogramFunctionCall build(Source source, LogicalPlan child, PromqlFunctionDefinition definition, List<Expression> extraParams);
+        HistogramFunctionCall build(
+            Source source,
+            LogicalPlan child,
+            PromqlFunctionDefinition definition,
+            List<Expression> extraParams,
+            boolean enableTsMetaFunctions
+        );
     }
 
     /**

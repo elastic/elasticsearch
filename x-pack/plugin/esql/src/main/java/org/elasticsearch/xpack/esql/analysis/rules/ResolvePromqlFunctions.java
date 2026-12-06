@@ -187,7 +187,7 @@ public class ResolvePromqlFunctions extends ParameterizedAnalyzerRule<PromqlComm
                 var classicHistogramHandler = metadata.classicHistogramHandler();
                 yield classicHistogramHandler == null
                     ? new ValueTransformationFunction(unresolved.source(), child, metadata, extraParams, enableTsMetaFunctions)
-                    : classicHistogramHandler.build(unresolved.source(), child, metadata, extraParams);
+                    : classicHistogramHandler.build(unresolved.source(), child, metadata, extraParams, enableTsMetaFunctions);
             }
             case WITHIN_SERIES_AGGREGATION -> new WithinSeriesAggregate(unresolved.source(), child, metadata, extraParams);
             case VALUE_TRANSFORMATION -> new ValueTransformationFunction(

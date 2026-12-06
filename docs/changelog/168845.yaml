@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168845
+summary: Histogram functions drop the metric name
+type: bug

@@ -1366,6 +1366,12 @@
         },
         "rows_emitted" : {
           "type" : "integer"
+        },
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
         }
       },
       "required" : [

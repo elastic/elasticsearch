@@ -466,3 +466,8 @@ tests:
   - :x-pack:plugin:ml:test
   method: testPutDatafeed_WithProjectRouting_SucceedsWhenMlFlagOff
   issue: https://github.com/elastic/elasticsearch/issues/168948
+- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlCurrentCoordinatorSpecChangePointIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#csvSpecTestsCurrentCoordinator
+  method: test {csv-spec:change_point.null keys}
+  issue: https://github.com/elastic/elasticsearch/issues/168950

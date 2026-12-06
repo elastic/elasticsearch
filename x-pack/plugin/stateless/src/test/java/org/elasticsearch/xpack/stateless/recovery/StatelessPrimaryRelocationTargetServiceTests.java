@@ -17,8 +17,8 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.shard.IndexShard;
-import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.IndexShardTestCase;
+import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.xpack.stateless.IndexShardCacheWarmer;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
@@ -63,7 +63,7 @@ public class StatelessPrimaryRelocationTargetServiceTests extends IndexShardTest
             );
             final var request = new Request(indexShard.shardId(), staleAllocationId, bccBlob, randomBoolean());
 
-            safeAwaitFailure(IndexShardClosedException.class, Void.class, l -> targetService.handlePrewarmRelocation(request, l));
+            safeAwaitFailure(ShardNotFoundException.class, Void.class, l -> targetService.handlePrewarmRelocation(request, l));
             verifyNoInteractions(cacheWarmer);
         } finally {
             closeShards(indexShard);

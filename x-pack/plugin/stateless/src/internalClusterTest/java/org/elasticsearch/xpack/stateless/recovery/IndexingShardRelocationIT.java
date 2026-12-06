@@ -57,9 +57,9 @@ import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.shard.IllegalIndexShardStateException;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
-import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.index.store.PluggableDirectoryMetricsHolder;
 import org.elasticsearch.index.store.SelfAccountingIndexInput;
 import org.elasticsearch.index.store.StoreMetrics;
@@ -411,7 +411,7 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
 
             releasePrewarm.countDown();
             final Exception failure = safeGet(stalePrewarmFailure);
-            assertThat(failure, instanceOf(IndexShardClosedException.class));
+            assertThat(failure, instanceOf(ShardNotFoundException.class));
         } finally {
             targetTransportService.clearAllRules();
             releaseExistingStoreRecovery.onResponse(null);

@@ -115,6 +115,17 @@ public class OrdinalDistinctByOperatorTests extends OperatorTestCase {
         return (DistinctByOperator) new DistinctByOperator.OrdinalIntKeyFactory(keyChannel).get(driverContext());
     }
 
+    /** A caller that names what a repeated key means fails with its own message. */
+    public void testDuplicateThrowsTheCallersMessage() {
+        BlockFactory blockFactory = driverContext().blockFactory();
+        var factory = new DistinctByOperator.OrdinalIntKeyFactory(0, true, "two probe rows match one series");
+        try (DistinctByOperator op = (DistinctByOperator) factory.get(driverContext())) {
+            op.addInput(new Page(blockFactory.newIntArrayVector(new int[] { 3, 3 }, 2).asBlock()));
+            var e = expectThrows(IllegalArgumentException.class, op::getOutput);
+            assertThat(e.getMessage(), equalTo("two probe rows match one series"));
+        }
+    }
+
     private DistinctByOperator ordinal(int keyChannel, boolean failOnDuplicate) {
         return (DistinctByOperator) new DistinctByOperator.OrdinalIntKeyFactory(keyChannel, failOnDuplicate).get(driverContext());
     }

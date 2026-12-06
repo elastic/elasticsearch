@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
 import org.elasticsearch.xpack.esql.plan.logical.Dissect;
+import org.elasticsearch.xpack.esql.plan.logical.DistinctBy;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
 import org.elasticsearch.xpack.esql.plan.logical.EqlRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -167,6 +168,10 @@ public class MapperUtils {
 
         if (p instanceof UnpackDims unpack) {
             return new UnpackDimsExec(unpack.source(), child, unpack.packed(), unpack.dims());
+        }
+
+        if (p instanceof DistinctBy distinct) {
+            return new DistinctByExec(distinct.source(), child, distinct.key(), distinct.failOnDuplicate(), distinct.duplicateMessage());
         }
 
         if (p instanceof InsertEmptyBuckets insertEmptyBuckets) {
@@ -471,7 +476,7 @@ public class MapperUtils {
         }
         if (hashJoin.unique()) {
             // `UNIQUE` tells operator to throw on duplicate matches
-            join = new DistinctByExec(hashJoin.source(), join, marker, true);
+            join = new DistinctByExec(hashJoin.source(), join, marker, true, HashJoin.REPEATED_PROBE_KEY);
         }
         return join;
     }

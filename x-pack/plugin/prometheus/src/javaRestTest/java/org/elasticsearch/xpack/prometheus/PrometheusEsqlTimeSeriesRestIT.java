@@ -116,11 +116,42 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
     }
 
     /**
-     * Remote write maps {@code labels.__name__} dynamically, so only the real template shows the verifier detects it as a
-     * dimension: an unmatched binary operator between bare selectors of different metrics must fail rather than return no
-     * rows. The aggregated workaround is covered by {@code PrometheusQueryRangeRestIT}.
+     * An unmatched binary operator between bare selectors of different metrics matches series on every label but the
+     * metric name, as in Prometheus. Remote write maps {@code labels.__name__} dynamically, so only the real template
+     * shows each operand reads its label container without the name.
+     */
+    public void testBinaryOperatorBetweenDifferentMetricsMatchesOnOtherLabels() throws Exception {
+        assumeTrue("requires PromQL matching on label containers", matchesOnLabelContainers());
+        long timestamp = System.currentTimeMillis();
+        for (String instance : List.of("a:9100", "b:9100")) {
+            Map<String, String> labels = Map.of("instance", instance, "job", "node");
+            sendRemoteWrite("node_memory_MemAvailable_bytes", labels, 4.0, timestamp);
+            sendRemoteWrite("node_memory_MemTotal_bytes", labels, 8.0, timestamp);
+        }
+        ObjectPath response = rangeQuery("node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes", timestamp);
+        List<Map<String, Object>> result = response.evaluate("data.result");
+        assertThat(
+            result.stream().map(seriesResult -> seriesResult.get("metric")).toList(),
+            containsInAnyOrder(Map.of("instance", "a:9100", "job", "node"), Map.of("instance", "b:9100", "job", "node"))
+        );
+        for (Map<String, Object> seriesResult : result) {
+            @SuppressWarnings("unchecked")
+            List<List<Object>> values = (List<List<Object>>) seriesResult.get("values");
+            assertThat(values.isEmpty(), equalTo(false));
+            for (List<Object> value : values) {
+                assertThat(value.get(1), equalTo("0.5"));
+            }
+        }
+    }
+
+    /**
+     * Without the label container functions, as in a release build, an unmatched binary operator between bare selectors of
+     * different metrics must fail rather than return no rows. Remote write maps {@code labels.__name__} dynamically, so only
+     * the real template shows the verifier detects it as a dimension. The aggregated workaround is covered by
+     * {@code PrometheusQueryRangeRestIT}.
      */
     public void testBinaryOperatorBetweenDifferentMetricsRequiresAggregation() throws Exception {
+        assumeFalse("PromQL matches on label containers", matchesOnLabelContainers());
         long timestamp = System.currentTimeMillis();
         for (String instance : List.of("a:9100", "b:9100")) {
             Map<String, String> labels = Map.of("instance", instance, "job", "node");
@@ -269,6 +300,11 @@ public class PrometheusEsqlTimeSeriesRestIT extends AbstractPrometheusRestIT {
 
     private static Map<String, String> series(String cluster, String pod, String region) {
         return Map.of("job", "test_job", "instance", "localhost:9090", "cluster", cluster, "pod", pod, "region", region);
+    }
+
+    /** Whether the cluster matches raw operands on their label containers, which a release build does not. */
+    private static boolean matchesOnLabelContainers() throws IOException {
+        return clusterHasCapability("POST", "/_query", List.of(), List.of("promql_binary_opaque_signature_match")).orElse(false);
     }
 
     private ObjectPath rangeQuery(String query, long centerTimestamp) throws IOException {

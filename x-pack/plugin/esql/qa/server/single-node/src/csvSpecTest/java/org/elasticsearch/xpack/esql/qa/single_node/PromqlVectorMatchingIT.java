@@ -102,6 +102,29 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
         );
     }
 
+    /**
+     * A filter comparison with {@code group_left} or {@code group_right} between aggregates keeps the many side's series
+     * that pass, with the left operand's value. The rows are Prometheus' own.
+     */
+    public void testComparisonWithGroupModifierBetweenAggregates() throws IOException {
+        String range = "PROMQL index=k8s step=10m start=\"2024-05-10T00:00:00Z\" end=\"2024-05-10T00:20:00Z\" result=(";
+        String qaAtTenPast = ") | WHERE cluster == \"qa\" AND step == \"2024-05-10T00:10:00.000Z\" | KEEP result, cluster, pod | SORT pod";
+        assertRows(
+            range
+                + "max by (cluster, pod) (last_over_time(network.eth0.tx[5m])) < on (cluster) group_left () "
+                + "max by (cluster) (last_over_time(network.eth0.rx[5m]))"
+                + qaAtTenPast,
+            List.of(List.of(506.0, "qa", "one"), List.of(500.0, "qa", "three"))
+        );
+        assertRows(
+            range
+                + "max by (cluster) (last_over_time(network.eth0.rx[5m])) > on (cluster) group_right () "
+                + "max by (cluster, pod) (last_over_time(network.eth0.tx[5m]))"
+                + qaAtTenPast,
+            List.of(List.of(818.0, "qa", "one"), List.of(818.0, "qa", "three"))
+        );
+    }
+
     public void testGroupModifierHappyPaths() throws IOException {
         assertRows(
             "PROMQL index=k8s step=10m result=(sum by (cluster) (network.eth0.tx) / on (cluster) group_left (pod) "
@@ -126,7 +149,7 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
         assertRows(
             "PROMQL index=k8s step=10m result=(sum by (cluster) (network.eth0.tx) / on (cluster, pod) group_left () "
                 + "sum by (cluster, pod) (network.eth0.rx)) "
-                + "| KEEP result, cluster, pod, step",
+                + "| KEEP result, cluster, step",
             List.of()
         );
     }
@@ -139,6 +162,75 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
         );
     }
 
+    /**
+     * Several series sharing a match key on a "one" side fail the query, as in Prometheus: two on the right of a
+     * one-to-one match or of {@code group_left}, and two on the left matching one right series one-to-one. The failure is
+     * the client's, under an aggregation over the match too.
+     */
+    public void testManyToManyMatchingFails() throws IOException {
+        assumeTrue(
+            "PromQL label container functions are required",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
+        );
+        assertPromqlError("PROMQL index=k8s step=10m result=(network.eth0.tx * on (cluster) network.eth0.rx)", "found a duplicate row");
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(sum without (pod) (network.eth0.tx * on (cluster) network.eth0.rx))",
+            "found a duplicate row"
+        );
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(sum by (cluster) (network.eth0.tx * on (cluster) network.eth0.rx))",
+            "found a duplicate row"
+        );
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(network.eth0.tx / on (cluster) group_left network.eth0.rx)",
+            "found a duplicate row"
+        );
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(network.eth0.tx * on (cluster) sum by (cluster) (network.eth0.rx))",
+            "multiple matches for labels: many-to-one matching must be explicit (group_left/group_right)"
+        );
+    }
+
+    /**
+     * {@code group_left} copies the one side's labels over the many side's: two many side series left with one label set
+     * fail the query before it compares, as in Prometheus, between aggregates too.
+     */
+    public void testGroupLeftLabelCollisionBetweenAggregatesFails() throws IOException {
+        assumeTrue(
+            "PromQL label container functions are required",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
+        );
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(sum by (cluster, pod) (network.eth0.tx) > on (cluster) group_left (pod) "
+                + "sum by (cluster, pod) (network.eth0.rx{pod=\"one\"}) * 100)",
+            "multiple matches for labels: grouping labels must ensure unique matches"
+        );
+    }
+
+    /**
+     * Fuzz repro: an opaque selector + {@code ignoring} a labelless {@code sum} is the empty vector (the empty Prometheus
+     * signature never matches), not a 400 duplicate-row / 500 IndexOOB from asymmetric join keys. The other way round
+     * the opaque side is the "one" side, and its series sharing a signature fail the query, as in Prometheus.
+     */
+    public void testIgnoringLabellessVsOpaque() throws IOException {
+        assumeTrue(
+            "PromQL label container functions are required",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
+        );
+        assumeTrue(
+            "opaque operands match on their label containers",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_BINARY_OPAQUE_SIGNATURE_MATCH.capabilityName()))
+        );
+        assertRows(
+            "PROMQL index=k8s step=10m result=(network.eth0.tx + ignoring (pod) sum(network.eth0.tx)) | KEEP result, step",
+            List.of()
+        );
+        assertPromqlError(
+            "PROMQL index=k8s step=10m result=(sum(network.eth0.tx) + ignoring (pod) network.eth0.tx)",
+            "found a duplicate row"
+        );
+    }
+
     private void requirePromqlUnion() {
         assumeTrue(
             "PromQL union set operator capability is required",
@@ -148,13 +240,18 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
 
     private void assertPromqlError(String query, String expectedMessage) throws IOException {
         ResponseException error = expectThrows(ResponseException.class, () -> runEsqlSync(requestObjectBuilder().query(query)));
+        assertThat(error.getResponse().getStatusLine().getStatusCode(), equalTo(400));
         assertThat(EntityUtils.toString(error.getResponse().getEntity()), containsString(expectedMessage));
     }
 
     private void assertRows(String query, List<List<Object>> expectedRows) throws IOException {
+        assertThat(values(query), equalTo(expectedRows));
+    }
+
+    private List<List<Object>> values(String query) throws IOException {
         Map<String, Object> response = runEsqlSync(requestObjectBuilder().query(query));
         @SuppressWarnings("unchecked")
         List<List<Object>> values = (List<List<Object>>) response.get("values");
-        assertThat(values, equalTo(expectedRows));
+        return values;
     }
 }

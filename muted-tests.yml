@@ -136,6 +136,11 @@ tests:
   - :x-pack:plugin:searchable-snapshots:qa:s3:javaRestTest
   method: testReloadCredentialsFromMetadata
   issue: https://github.com/elastic/elasticsearch/issues/168940
+- class: org.elasticsearch.xpack.security.audit.AuditIT
+  tasks:
+  - :x-pack:plugin:security:qa:audit:javaRestTest
+  method: testAuditAuthenticationSuccessForStreamingRequest
+  issue: https://github.com/elastic/elasticsearch/issues/168958
 
 # Examples:
 #

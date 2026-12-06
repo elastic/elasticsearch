@@ -609,3 +609,43 @@ PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(sort(absent(no_such_met
 result:double | step:datetime
 1.0           | 2024-05-10T00:10:00.000Z
 ;
+
+// A zero offset is no offset, as in Prometheus. Rows from Prometheus.
+zero_offset_selector
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_zero_offset
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(max by (cluster) (network.eth0.tx offset 0h))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+472.0         | 2024-05-10T00:10:00.000Z | staging
+;
+
+zero_offset_range_function
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_zero_offset
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(max by (cluster) (max_over_time(network.eth0.tx[10m] offset 0m)))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+472.0         | 2024-05-10T00:10:00.000Z | staging
+;
+
+negative_zero_offset_beside_no_offset
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_zero_offset
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(max by (cluster) (network.eth0.tx offset -0s) - max by (cluster) (network.eth0.tx))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+0.0           | 2024-05-10T00:10:00.000Z | prod
+0.0           | 2024-05-10T00:10:00.000Z | qa
+0.0           | 2024-05-10T00:10:00.000Z | staging
+;

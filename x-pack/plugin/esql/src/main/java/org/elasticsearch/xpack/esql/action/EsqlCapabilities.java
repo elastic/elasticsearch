@@ -4442,6 +4442,12 @@ public class EsqlCapabilities {
         FIX_PROMQL_COUNT_VALUES_ABSENT_METRIC(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Fix PromQL {@code offset 0s}, {@code offset 0m} and the like: like Prometheus, a zero offset is no offset, rather than
+         * being rejected as a zero duration. A range or a subquery resolution of zero is still rejected.
+         */
+        FIX_PROMQL_ZERO_OFFSET(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
          * by every label of a series but the listed ones and the metric name. It takes the label container functions, so it is
          * on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.

@@ -12,11 +12,13 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -29,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSe
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
+import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
@@ -36,12 +39,16 @@ import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
+import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesReduction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.CountValuesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlDataType;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlLabels;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlPlan;
+import org.elasticsearch.xpack.esql.plan.logical.promql.ScalarConversionFunction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
@@ -149,16 +156,24 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return output;
     }
 
+    /**
+     * Whether the operand is a scalar. With the label container functions a {@code scalar()} of a metric no index maps is one
+     * too: it stays unresolved until the analyzer nulls the metric, after the translation, and is a scalar by its type alone.
+     */
+    private boolean returnsScalar(LogicalPlan operand) {
+        return enableTsMetaFunctions ? getType(operand) == SCALAR : PromqlPlan.returnsScalar(operand);
+    }
+
     private List<Attribute> computeOutputAttributes() {
         // Between an instant vector and a scalar,
         // the operator is applied to the value of every data sample in the vector.
         // Therefore, we're returning any grouping attributes (like those created for by (...) and _timeseries) from the vector.
         // If both the left and right are a scalar, this works, too
         // as both outputs will be empty (scalars don't have any grouping attributes).
-        if (PromqlPlan.returnsScalar(left())) {
+        if (returnsScalar(left())) {
             return dropMetricName && enableTsMetaFunctions ? PromqlLabels.withoutMetricName(right().output()) : right().output();
         }
-        if (PromqlPlan.returnsScalar(right())) {
+        if (returnsScalar(right())) {
             return dropMetricName && enableTsMetaFunctions ? PromqlLabels.withoutMetricName(left().output()) : left().output();
         }
         Set<String> outputLabels;
@@ -238,7 +253,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * translate as a join, which yields the empty vector unless the differing labels are null on both sides.
      */
     public boolean hasMismatchedLabelSets() {
-        if (match != VectorMatch.NONE || PromqlPlan.returnsScalar(left()) || PromqlPlan.returnsScalar(right())) {
+        if (match != VectorMatch.NONE || returnsScalar(left()) || returnsScalar(right())) {
             return false;
         }
         List<Attribute> leftAttrs = left().output();
@@ -339,14 +354,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     public IntermediateResult translate(TranslationContext context) {
         boolean containerFunctions = context.enableTsMetaFunctions();
         if (match().filter() == VectorMatch.Filter.NONE && match().grouping() == Joining.NONE) {
-            boolean scalarOperand = left().resolved() && getType(left()) == SCALAR || right().resolved() && getType(right()) == SCALAR;
+            boolean scalarOperand = returnsScalar(left()) || returnsScalar(right());
             boolean nestedMatch = anyMatchVectorBinaryOperator(left()) || anyMatchVectorBinaryOperator(right());
             // Operands over one label set fold into a shared aggregate. Different concrete label sets match like
             // Prometheus does, pair by pair on the actual labels, which only the join expresses. A count_values operand
             // aggregates twice, so it cannot share a single aggregate with the other operand either.
             boolean countValues = CountValuesAggregate.usesCountValues(left()) || CountValuesAggregate.usesCountValues(right());
             if (scalarOperand || (nestedMatch == false && countValues == false && hasMismatchedLabelSets() == false)) {
-                if (containerFunctions && requiresIndependentPipelines(context)) {
+                if (containerFunctions && (requiresIndependentPipelines(context) || context.joins(this))) {
                     return translateContainerJoin(context);
                 }
                 return translateAggregate(context);
@@ -422,13 +437,62 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * Whether the operands cannot fold into one shared aggregate: operands reading different metrics stored as separate
-     * series, which never share a series.
+     * Whether the operands cannot fold into one shared aggregate: a source-backed scalar beside a vector with labels, which
+     * it broadcasts to on the step; a vector reading no source beside a vector with labels, which it matches on its labels;
+     * operands disagreeing on {@code offset}, as one aggregate has one evaluation time, or in an instant query on the
+     * window they read, as it has one bucket; an operand aggregated across series beside a raw one, or nested
+     * aggregations, which no single aggregate computes; a {@code topk}-like reduction, which ranks after its own
+     * aggregate; and operands reading different metrics stored as separate series, which never share a series. Without
+     * the label container functions the verifier rejects most of these and the others fold.
+     * <p>
+     * Other operands keep sharing an aggregate: there a {@code scalar()} of a vector without an element at a step is
+     * {@code NaN} as long as the other operand has samples, as it is in the join, which keeps the other operand's rows.
      */
     private boolean requiresIndependentPipelines(TranslationContext context) {
-        return context.cmd().storesMetricName()
+        if (broadcasts(left(), right()) || broadcasts(right(), left())) {
+            return true;
+        }
+        // Different metrics stored as separate series never share a series, so no shared per-series aggregate pairs them.
+        if (context.cmd().storesMetricName()
             && readsDifferentMetrics()
-            && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()));
+            && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()))) {
+            return true;
+        }
+        if (hasSourceBackedExpression(left()) == false || hasSourceBackedExpression(right()) == false) {
+            // An operand reading no source folds into the other's aggregate as one value for every series, which is what a
+            // scalar is, and a vector without labels beside another. Beside labels such a vector matches like any other.
+            return returnsScalar(left()) == false && returnsScalar(right()) == false && (hasLabels(left()) || hasLabels(right()));
+        }
+        return PromqlCommand.collectAllOffsetsForBranch(left()).equals(PromqlCommand.collectAllOffsetsForBranch(right())) == false
+            || readsDifferentWindows(context.cmd())
+            || aggregatesAcrossSeries(left()) != aggregatesAcrossSeries(right())
+            || nestsAggregations(left())
+            || nestsAggregations(right())
+            || left().anyMatch(AcrossSeriesReduction.class::isInstance)
+            || right().anyMatch(AcrossSeriesReduction.class::isInstance);
+    }
+
+    private static boolean hasSourceBackedExpression(LogicalPlan plan) {
+        return plan.anyMatch(p -> p instanceof Selector && (p instanceof LiteralSelector) == false);
+    }
+
+    /** Whether {@code scalar} is a scalar read from the source and {@code vector} a vector whose series carry labels. */
+    private boolean broadcasts(LogicalPlan scalar, LogicalPlan vector) {
+        return returnsScalar(scalar) && hasSourceBackedExpression(scalar) && hasLabels(vector);
+    }
+
+    /** Whether a vector's series carry labels: named label columns or a {@code _timeseries}. */
+    private boolean hasLabels(LogicalPlan plan) {
+        return returnsScalar(plan) == false && plan.output().isEmpty() == false;
+    }
+
+    /**
+     * Whether the operands of an instant query read different windows. The bucket of an instant query is the window its
+     * selectors read, the lookback of an instant selector or the range of a range selector, so operands sharing an aggregate
+     * would share one window; a range query buckets by its step whatever the windows.
+     */
+    private boolean readsDifferentWindows(PromqlCommand cmd) {
+        return cmd.isInstantQuery() && cmd.resolveInstantQueryWindow(left()).equals(cmd.resolveInstantQueryWindow(right())) == false;
     }
 
     /** Whether the operands select different metrics, each its own set. */
@@ -448,6 +512,20 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return names;
     }
 
+    private static boolean isAcrossSeries(LogicalPlan plan) {
+        return plan instanceof AcrossSeriesAggregate || plan instanceof AcrossSeriesReduction || plan instanceof ScalarConversionFunction;
+    }
+
+    private static boolean aggregatesAcrossSeries(LogicalPlan plan) {
+        return plan.anyMatch(VectorBinaryOperator::isAcrossSeries);
+    }
+
+    private static boolean nestsAggregations(LogicalPlan plan) {
+        return plan.anyMatch(
+            p -> isAcrossSeries(p) && p instanceof UnaryPlan unary && unary.child().anyMatch(VectorBinaryOperator::isAcrossSeries)
+        );
+    }
+
     /** The one side's labels, under a name of their own since the join merges its output by name. */
     private static final String ONE_LABELS = "$prom_one";
     /** The build side's labels, from which its signature and the one side's labels read. */
@@ -463,13 +541,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * operand whose labels stay packed in {@code _timeseries} matches like any other. Two series match on Prometheus'
      * signature, the {@code on(...)} labels or every label but the {@code ignoring(...)} ones and the metric name, and the
      * result labels are the many side's, as Prometheus' {@code resultMetric} computes them; the columns the enclosing
-     * translation requires read out of them.
+     * translation requires read out of them. A scalar operand joins on the step alone.
      */
     private IntermediateResult translateContainerJoin(TranslationContext context) {
         return finish(context, joinOnLabels(context));
     }
 
-    /** A finished table of the operator's result. */
+    /** A finished table of the operator's result, its labels {@code null} for a scalar. */
     private record LabeledTable(LogicalPlan plan, Attribute value, Attribute step, Attribute labels) {}
 
     /**
@@ -478,6 +556,16 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * to pack: like a {@code by} its table is its label columns, whatever packing the enclosing translation asks for.
      */
     private IntermediateResult finish(TranslationContext context, LabeledTable table) {
+        if (table.labels() == null) {
+            return new IntermediateResult(
+                table.plan(),
+                TranslationSchema.EMPTY,
+                table.value(),
+                table.step(),
+                null,
+                Kind.AFTER_INITIAL_AGGREGATE
+            );
+        }
         var declared = new TreeSet<String>();
         for (Attribute attribute : output()) {
             if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name()) == false) {
@@ -501,11 +589,17 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         TranslationContext operands = context.withRequired(open());
         IntermediateResult left = operands.translateIntermediate(left(), new NameId(), new NameId());
         IntermediateResult right = operands.translateIntermediate(right(), new NameId(), new NameId());
+        boolean leftScalar = returnsScalar(left());
+        boolean rightScalar = returnsScalar(right());
+        if (leftScalar && rightScalar && cmd.start().value() != null) {
+            // A command without a time range lists no steps: there the right scalar probes, as a vector would.
+            return joinOnSteps(context, left, right);
+        }
         // Orientation: the many side probes and keeps its identities; the one side builds and is re-identified, so a
-        // self-join of structurally identical operands has distinct attributes on each side.
-        boolean probeRight = match.grouping() == Joining.RIGHT;
+        // self-join of structurally identical operands has distinct attributes on each side. A scalar always builds.
+        boolean probeRight = leftScalar || match.grouping() == Joining.RIGHT;
         IntermediateResult probe = probeRight ? right : left;
-        IntermediateResult build = reidentify(cmd, probeRight ? left : right);
+        IntermediateResult build = reidentify(context, probeRight ? left : right);
         // The probe side carries exactly what the join reads, its value, step and labels: a join below can leave a column in
         // its pages that its output no longer names, which the join would misplace (#158164).
         Alias probeValue = new Alias(
@@ -513,11 +607,18 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             TemporaryNameGenerator.locallyUniqueTemporaryName(cmd.valueColumnName()),
             new ToDouble(cmd.source(), probe.valueColumn())
         );
-        Alias labelsColumn = new Alias(cmd.source(), PROBE_LABELS, context.labels(probe));
-        List<Alias> pinned = List.of(probeValue, labelsColumn);
-        Attribute probeLabels = labelsColumn.toAttribute();
+        var pinned = new ArrayList<Alias>(List.of(probeValue));
+        Attribute probeLabels = null;
+        if (leftScalar == false || rightScalar == false) {
+            Alias labelsColumn = new Alias(cmd.source(), PROBE_LABELS, context.labels(probe));
+            pinned.add(labelsColumn);
+            probeLabels = labelsColumn.toAttribute();
+        }
         Attribute probeValueColumn = TranslationContext.pinned(probeValue);
-        List<NamedExpression> pinnedColumns = List.of(probeValueColumn, probe.step(), probeLabels);
+        var pinnedColumns = new ArrayList<NamedExpression>(List.of(probeValueColumn, probe.step()));
+        if (probeLabels != null) {
+            pinnedColumns.add(probeLabels);
+        }
         // A series without a sample at a step is no element of the vector there, so it neither matches nor repeats a signature.
         LogicalPlan probeSampled = new Filter(
             cmd.source(),
@@ -526,14 +627,91 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         );
         LogicalPlan probePinned = new Project(cmd.source(), probeSampled, pinnedColumns);
         probe = new IntermediateResult(probePinned, probe.schema(), probeValueColumn, probe.step(), null, probe.kind());
-        // The build side's value is a double column under a name of its own too, which the join adds to the probe's rows.
+        build = sampled(cmd, build);
+        Expression buildRead = build.value();
+        if (leftScalar || rightScalar) {
+            buildRead = scalarRead(cmd, buildRead);
+        }
+        Expression leftValue = probeRight ? buildRead : probe.value();
+        Expression rightValue = probeRight ? probe.value() : buildRead;
+
+        LogicalPlan join;
+        Expression labels;
+        if (leftScalar || rightScalar) {
+            // A scalar has one row per step, which every series of the vector shares.
+            join = joinScalar(cmd, probe.plan(), probe.step(), build);
+            labels = probeLabels == null ? null : resultLabels(context, probeLabels, null, probeRight ? left() : right());
+        } else {
+            LogicalPlan probeOperand = probeRight ? right() : left();
+            LogicalPlan buildOperand = probeRight ? left() : right();
+            Alias probeSignature = new Alias(
+                cmd.source(),
+                TranslationContext.SIGNATURE,
+                signature(context, matchedLabels(context, probeLabels, probeOperand))
+            );
+            LogicalPlan probePlan = new Eval(cmd.source(), probe.plan(), List.of(probeSignature));
+            // The build side's labels once, as a column: the signature and the one side's labels both read them.
+            Alias buildLabelsColumn = new Alias(cmd.source(), BUILD_LABELS, context.labels(build));
+            Attribute buildLabels = buildLabelsColumn.toAttribute();
+            Alias buildSignature = new Alias(
+                cmd.source(),
+                TranslationContext.SIGNATURE,
+                signature(context, matchedLabels(context, buildLabels, buildOperand))
+            );
+            var buildColumns = new ArrayList<Alias>(List.of(buildSignature));
+            List<Attribute> added = new ArrayList<>(List.of(build.valueColumn()));
+            Attribute oneLabels = null;
+            if (match.groupingLabels().isEmpty() == false) {
+                Alias one = new Alias(cmd.source(), ONE_LABELS, buildLabels);
+                buildColumns.add(one);
+                oneLabels = one.toAttribute();
+                added.add(oneLabels);
+            }
+            LogicalPlan buildPlan = new Eval(cmd.source(), new Eval(cmd.source(), build.plan(), List.of(buildLabelsColumn)), buildColumns);
+            List<Attribute> buildFields = List.of(build.step(), buildSignature.toAttribute());
+            var projection = new ArrayList<NamedExpression>(buildFields);
+            projection.addAll(added);
+            buildPlan = new Project(cmd.source(), buildPlan, projection);
+            join = new HashJoin(
+                cmd.source(),
+                probePlan,
+                buildPlan,
+                List.of(probe.step(), probeSignature.toAttribute()),
+                buildFields,
+                added,
+                match.grouping() == Joining.NONE ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE
+            );
+            labels = resultLabels(context, probeLabels, oneLabels, buildOperand);
+        }
+        return emitResult(context, join, leftValue, rightValue, probe.step(), labels);
+    }
+
+    /**
+     * Two scalars joined on the steps of the command. A scalar has a value at every step, {@code NaN} where its vector has
+     * no single element, so neither operand's rows are the steps of the result: probing one operand would drop a step where
+     * it has no row, or keep it, depending on the side the operand stands on. The command's steps probe instead, and each
+     * operand joins them as a build side.
+     */
+    private LabeledTable joinOnSteps(TranslationContext context, IntermediateResult left, IntermediateResult right) {
+        PromqlCommand cmd = context.cmd();
+        LogicalPlan plan = PromqlLogicalPlanBuilder.buildLocalRelation(cmd);
+        Attribute step = plan.output().getFirst();
+        IntermediateResult leftBuild = sampled(cmd, reidentify(context, left));
+        plan = joinScalar(cmd, plan, step, leftBuild);
+        IntermediateResult rightBuild = sampled(cmd, reidentify(context, right));
+        plan = joinScalar(cmd, plan, step, rightBuild);
+        return emitResult(context, plan, scalarRead(cmd, leftBuild.value()), scalarRead(cmd, rightBuild.value()), step, null);
+    }
+
+    /** The build side's value as a double column under a name of its own, which the join adds to the probe's rows. */
+    private static IntermediateResult sampled(PromqlCommand cmd, IntermediateResult build) {
         Alias buildValue = new Alias(
             cmd.source(),
             TemporaryNameGenerator.locallyUniqueTemporaryName(cmd.valueColumnName()),
             new ToDouble(cmd.source(), build.valueColumn())
         );
         Attribute buildValueColumn = TranslationContext.pinned(buildValue);
-        build = new IntermediateResult(
+        return new IntermediateResult(
             new Filter(
                 cmd.source(),
                 new Eval(cmd.source(), build.plan(), List.of(buildValue)),
@@ -545,50 +723,43 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             null,
             build.kind()
         );
-        Expression leftValue = probeRight ? build.value() : probe.value();
-        Expression rightValue = probeRight ? probe.value() : build.value();
+    }
 
-        LogicalPlan probeOperand = probeRight ? right() : left();
-        LogicalPlan buildOperand = probeRight ? left() : right();
-        Alias probeSignature = new Alias(
+    /**
+     * A scalar's value where it joins: {@code scalar()} is {@code NaN} where its vector has no single element. Where it has
+     * none at all the scalar has no row, and the join leaves its value null on the rows of the probe side.
+     */
+    private static Expression scalarRead(PromqlCommand cmd, Expression value) {
+        return new Coalesce(cmd.source(), value, List.of(new Literal(cmd.source(), Double.NaN, DataType.DOUBLE)));
+    }
+
+    /** The outer join of {@code probe} with the scalar {@code build} on the step alone: every probe row stays. */
+    private static LogicalPlan joinScalar(PromqlCommand cmd, LogicalPlan probe, Attribute probeStep, IntermediateResult build) {
+        LogicalPlan buildPlan = new Project(cmd.source(), build.plan(), List.of(build.step(), build.valueColumn()));
+        return new HashJoin(
             cmd.source(),
-            TranslationContext.SIGNATURE,
-            signature(context, matchedLabels(context, probeLabels, probeOperand))
-        );
-        LogicalPlan probePlan = new Eval(cmd.source(), probe.plan(), List.of(probeSignature));
-        // The build side's labels once, as a column: the signature and the one side's labels both read them.
-        Alias buildLabelsColumn = new Alias(cmd.source(), BUILD_LABELS, context.labels(build));
-        Attribute buildLabels = buildLabelsColumn.toAttribute();
-        Alias buildSignature = new Alias(
-            cmd.source(),
-            TranslationContext.SIGNATURE,
-            signature(context, matchedLabels(context, buildLabels, buildOperand))
-        );
-        var buildColumns = new ArrayList<Alias>(List.of(buildSignature));
-        List<Attribute> added = new ArrayList<>(List.of(build.valueColumn()));
-        Attribute oneLabels = null;
-        if (match.groupingLabels().isEmpty() == false) {
-            Alias one = new Alias(cmd.source(), ONE_LABELS, buildLabels);
-            buildColumns.add(one);
-            oneLabels = one.toAttribute();
-            added.add(oneLabels);
-        }
-        LogicalPlan buildPlan = new Eval(cmd.source(), new Eval(cmd.source(), build.plan(), List.of(buildLabelsColumn)), buildColumns);
-        List<Attribute> buildFields = List.of(build.step(), buildSignature.toAttribute());
-        var projection = new ArrayList<NamedExpression>(buildFields);
-        projection.addAll(added);
-        buildPlan = new Project(cmd.source(), buildPlan, projection);
-        LogicalPlan join = new HashJoin(
-            cmd.source(),
-            probePlan,
+            probe,
             buildPlan,
-            List.of(probe.step(), probeSignature.toAttribute()),
-            buildFields,
-            added,
-            match.grouping() == Joining.NONE ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE
+            List.of(probeStep),
+            List.of(build.step()),
+            List.of(build.valueColumn()),
+            HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER
         );
-        Expression labels = resultLabels(context, probeLabels, oneLabels, buildOperand);
+    }
 
+    /**
+     * The operator's value computed on the joined rows, with its step and result labels, and nothing else: {@code labels} is
+     * {@code null} for a scalar.
+     */
+    private LabeledTable emitResult(
+        TranslationContext context,
+        LogicalPlan join,
+        Expression leftValue,
+        Expression rightValue,
+        Attribute step,
+        Expression labels
+    ) {
+        PromqlCommand cmd = context.cmd();
         Expression lhsExpr = new ToDouble(leftValue.source(), leftValue);
         Expression rhsExpr = new ToDouble(rightValue.source(), rightValue);
         Expression value = binaryOp().asFunction().create(source(), lhsExpr, rhsExpr, context.configuration());
@@ -599,28 +770,39 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
         // Expose the step under the enclosing frame's step identity so enclosing translations (union branches, parent
         // aggregates) resolve it by id, not just by name.
-        Attribute step = probe.step();
         Alias stepAlias = new Alias(step.source(), step.name(), step, context.stepAttr().id());
         Alias valueAlias = new Alias(source(), cmd.valueColumnName(), value, new NameId());
-        Alias labelsAlias = new Alias(source(), RESULT_LABELS, labels, new NameId());
-        LogicalPlan plan = new Eval(cmd.source(), join, List.of(labelsAlias));
-        if (match.grouping() != Joining.NONE) {
-            // Prometheus fails a group_left/group_right match before it compares values: copying the one side's labels
-            // over the many side's can leave two many side series with the same labels.
-            plan = TranslationContext.uniqueSeries(
-                cmd.source(),
-                plan,
-                step,
-                List.of(labelsAlias.toAttribute()),
-                TranslationContext.DUPLICATE_MATCH
-            );
+        Alias labelsAlias = labels == null ? null : new Alias(source(), RESULT_LABELS, labels, new NameId());
+        LogicalPlan plan = join;
+        if (labelsAlias != null) {
+            plan = new Eval(cmd.source(), plan, List.of(labelsAlias));
+            if (match.grouping() != Joining.NONE) {
+                // Prometheus fails a group_left/group_right match before it compares values: copying the one side's labels
+                // over the many side's can leave two many side series with the same labels.
+                plan = TranslationContext.uniqueSeries(
+                    cmd.source(),
+                    plan,
+                    step,
+                    List.of(labelsAlias.toAttribute()),
+                    TranslationContext.DUPLICATE_MATCH
+                );
+            }
         }
         plan = new Eval(cmd.source(), plan, List.of(valueAlias, stepAlias));
         if (filter != null) {
             plan = new Filter(source(), plan, filter);
         }
-        plan = new Project(cmd.source(), plan, List.of(valueAlias.toAttribute(), stepAlias.toAttribute(), labelsAlias.toAttribute()));
-        return new LabeledTable(plan, valueAlias.toAttribute(), stepAlias.toAttribute(), labelsAlias.toAttribute());
+        List<NamedExpression> projected = new ArrayList<>(List.of(valueAlias.toAttribute(), stepAlias.toAttribute()));
+        if (labelsAlias != null) {
+            projected.add(labelsAlias.toAttribute());
+        }
+        plan = new Project(cmd.source(), plan, projected);
+        return new LabeledTable(
+            plan,
+            valueAlias.toAttribute(),
+            stepAlias.toAttribute(),
+            labelsAlias == null ? null : labelsAlias.toAttribute()
+        );
     }
 
     /** The labels two series match on: Prometheus' signature. */
@@ -722,16 +904,18 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         LogicalPlan plan;
         Expression filter;
         if (left.kind().afterInitialAggregation && right.kind().afterInitialAggregation) {
-            if (outer.enableTsMetaFunctions()
-                && sharesGrouping(left, right) == false
-                && PromqlPlan.returnsScalar(left()) == false
-                && PromqlPlan.returnsScalar(right()) == false) {
-                // Aggregates over different groupings, or grouping by a label container as a without does, pair like any
-                // match. A scalar has no labels to match on.
+            if (outer.enableTsMetaFunctions() && (sharesGrouping(left, right) == false || combines(left) || combines(right))) {
+                // Aggregates over different groupings, or grouping by a label container as a without does, or a join of
+                // operands of its own, pair like any match.
+                outer.joining(this);
                 return translateContainerJoin(outer);
             }
             plan = emitBinaryOperatorAggregateExpression(left, right);
             filter = null;
+        } else if (outer.enableTsMetaFunctions() && joinsBesideSeries(left, right)) {
+            // A join of operands of its own shares no aggregate with an operand that still reads its series either.
+            outer.joining(this);
+            return translateContainerJoin(outer);
         } else {
             plan = left.kind().afterInitialAggregation ? left.plan() : right.plan();
             filter = combineAndNullable(Arrays.asList(left.pendingFilter(), right.pendingFilter()));
@@ -742,6 +926,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             : Kind.BEFORE_INITIAL_AGGREGATE;
         IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
         return dropMetricName ? context.withoutMetricName(result) : result;
+    }
+
+    /** Whether an operand joins operands of its own while both operands read the source. */
+    private boolean joinsBesideSeries(IntermediateResult left, IntermediateResult right) {
+        return (combines(left) || combines(right)) && hasSourceBackedExpression(left()) && hasSourceBackedExpression(right());
     }
 
     /**
@@ -785,7 +974,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         // structurally identical operands has distinct attributes on each side.
         boolean probeRight = match.grouping() == Joining.RIGHT;
         IntermediateResult probe = probeRight ? right : left;
-        IntermediateResult build = reidentify(context.cmd(), probeRight ? left : right);
+        IntermediateResult build = reidentify(context, probeRight ? left : right);
         Expression leftValue = probeRight ? build.value() : probe.value();
         Expression rightValue = probeRight ? probe.value() : build.value();
 
@@ -870,14 +1059,31 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * {@code NamedExpressions#mergeOutputAttributes}), so a build-side column still called {@code value} would shadow
      * the probe side's value column that the operator's expression references.
      */
-    private static IntermediateResult reidentify(PromqlCommand cmd, IntermediateResult input) {
+    private static IntermediateResult reidentify(TranslationContext context, IntermediateResult input) {
+        PromqlCommand cmd = context.cmd();
         Map<NameId, NameId> ids = new HashMap<>();
         String valueName = TemporaryNameGenerator.locallyUniqueTemporaryName(cmd.valueColumnName());
+        if (context.enableTsMetaFunctions() && (holdsUnboundAttribute(input) || input.plan().collect(Aggregate.class).size() > 1)) {
+            // Renaming in place rebuilds every attribute of the plan, and the analyzer takes a rebuilt unresolved attribute for
+            // one it already failed to bind: the value of a nested aggregate, or whatever reads a metric no index maps, would
+            // stay unbound. Only the value moves under a name of its own, pinned as the join holds it among its added fields,
+            // which the analyzer does not bind either.
+            Alias renamed = new Alias(input.valueColumn().source(), valueName, input.valueColumn(), new NameId());
+            LogicalPlan plan = new Eval(cmd.source(), input.plan(), List.of(renamed));
+            Attribute value = TranslationContext.pinned(renamed);
+            return new IntermediateResult(plan, input.schema(), value, input.step(), input.pendingFilter(), input.kind());
+        }
         LogicalPlan plan = input.plan()
             .transformExpressionsDown(Expression.class, e -> reidExpr(renamed(e, cmd.valueColumnName(), valueName), ids));
         Expression value = reidExpr(renamed(input.valueColumn(), cmd.valueColumnName(), valueName), ids);
         Attribute step = (Attribute) reidExpr(input.step(), ids);
         return new IntermediateResult(plan, input.schema(), value, step, input.pendingFilter(), input.kind());
+    }
+
+    /** Whether the value of {@code input} or anything its plan reads is an attribute the analyzer has not bound yet. */
+    private static boolean holdsUnboundAttribute(IntermediateResult input) {
+        return input.valueColumn() instanceof UnresolvedAttribute
+            || input.plan().anyMatch(p -> Expressions.anyMatch(p.expressions(), UnresolvedAttribute.class::isInstance));
     }
 
     /** The inner join of the two operands on step plus the packed match key. */
@@ -1005,6 +1211,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             return a.withId(ids.computeIfAbsent(a.id(), k -> new NameId()));
         }
         return e;
+    }
+
+    /** Whether an operand joins pipelines of its own rather than computing one aggregate. */
+    private static boolean combines(IntermediateResult operand) {
+        return operand.plan().anyMatch(HashJoin.class::isInstance);
     }
 
     /**

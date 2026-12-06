@@ -454,11 +454,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             failures.add(fail(p, "range vector results are not supported at this time [{}]", p.sourceText()));
         }
 
-        // With the label container functions binary operators match on their operands' label containers, which lifts the
-        // limits below on operands that keep their labels in one. A query that reads a metric no index maps or holds a
-        // constant vector is not translated that way yet, and keeps those limits.
-        boolean matchesOnContainers = containerFunctions && readsUnmappedMetric(p) == false && holdsConstantVector(p) == false;
-
         // Validate entire plan
         // UNION set operators that form a contiguous chain from the root (e.g. `(a or b) or c`) are all
         // considered "top-level": they are flattened into a single UnionAll during translation.
@@ -614,7 +609,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                             && (containsVectorMatch(binaryOperator.left()) || containsVectorMatch(binaryOperator.right()));
                         if (binaryOperator.match() != VectorMatch.NONE && scalarOperand) {
                             failures.add(fail(lp, "vector matching only allowed between instant vectors [{}]", lp.sourceText()));
-                        } else if (matchesOnContainers) {
+                        } else if (containerFunctions) {
                             // Operands match on their label containers, opaque or not.
                         } else if ((binaryOperator.match() != VectorMatch.NONE || joinComposed)
                             && (hasConcreteLabels(binaryOperator.left()) == false || hasConcreteLabels(binaryOperator.right()) == false)) {
@@ -659,15 +654,19 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     }
                     boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
                     if (labelMatched == false
-                        && matchesOnContainers == false
+                        && containerFunctions == false
                         && (usesWithoutGrouping(binaryOperator.left()) || usesWithoutGrouping(binaryOperator.right()))) {
                         // TODO: Support WITHOUT-grouped operands in binary expressions.
                         // https://github.com/elastic/elasticsearch/issues/145308
                         failures.add(fail(lp, "binary expressions with WITHOUT are not supported at this time [{}]", lp.sourceText()));
                     }
-                    if (hasSourceBackedExpression(binaryOperator.left()) && hasSourceBackedExpression(binaryOperator.right())) {
+                    // With the label container functions operands that cannot share one aggregate join as independent pipelines.
+                    if (containerFunctions == false
+                        && hasSourceBackedExpression(binaryOperator.left())
+                        && hasSourceBackedExpression(binaryOperator.right())) {
                         verifySourceBackedOperands(failures, binaryOperator);
-                    } else if (binaryOperator instanceof VectorBinarySet == false
+                    } else if (containerFunctions == false
+                        && binaryOperator instanceof VectorBinarySet == false
                         && binaryOperator.match() == VectorMatch.NONE
                         && (pairsCountValuesWithRawOperand(binaryOperator.left(), binaryOperator.right())
                             || pairsCountValuesWithRawOperand(binaryOperator.right(), binaryOperator.left()))) {
@@ -684,6 +683,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     // different offsets. `or` (UNION) translates to independent branches, so per-branch offsets
                     // are fine and excluded here.
                     if (binaryOperator instanceof VectorBinarySet == false
+                        && containerFunctions == false
                         && hasSourceBackedExpression(binaryOperator.left())
                         && hasSourceBackedExpression(binaryOperator.right())
                         && collectAllOffsetsForBranch(binaryOperator).size() > 1) {
@@ -849,7 +849,8 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
 
     /**
      * Whether {@code countValues} contains a {@code count_values} aggregation and {@code other} is a vector without a
-     * concrete label set. Such an operator translates as a join, which matches operands on their label columns.
+     * concrete label set. Without the label container functions such an operator translates as a join, which matches
+     * operands on their label columns; with them it matches on the operands' label containers.
      */
     private static boolean pairsCountValuesWithRawOperand(LogicalPlan countValues, LogicalPlan other) {
         return CountValuesAggregate.usesCountValues(countValues)
@@ -1103,24 +1104,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
-     * Whether {@code plan} reads a metric no index maps. Its selector stays unresolved, and so does whatever reads it: a join
-     * renames its build side in place, which rebuilds those attributes as ones the analyzer no longer binds.
-     */
-    private static boolean readsUnmappedMetric(LogicalPlan plan) {
-        return plan.anyMatch(
-            node -> node instanceof Selector selector && selector.series() != null && selector.series().resolved() == false
-        );
-    }
-
-    /**
-     * Whether {@code plan} holds a constant vector, as {@code vector(1)}: one element without labels, which matches a vector
-     * with labels on nothing. Beside one it folds into that operand's aggregate as a scalar does and answers every series.
-     */
-    private static boolean holdsConstantVector(LogicalPlan plan) {
-        return plan.anyMatch(VectorConversionFunction.class::isInstance);
-    }
-
-    /**
      * Whether an opaque operand pairs different metrics on a source mapping {@code __name__} as a dimension, as Prometheus
      * remote write does. Every metric then has series of its own, so folding both into one shared frame yields no rows.
      */
@@ -1155,7 +1138,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * carry no data window and are excluded. More than one distinct value within a merged binary operator is
      * unsupported (see the verifier guard).
      */
-    private static Set<Duration> collectAllOffsetsForBranch(LogicalPlan plan) {
+    public static Set<Duration> collectAllOffsetsForBranch(LogicalPlan plan) {
         Set<Duration> offsets = new HashSet<>();
         for (Selector selector : plan.collect(Selector.class)) {
             if (selector instanceof LiteralSelector == false && selector.evaluation() != null) {
@@ -1186,7 +1169,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * Instant queries extend that window to at least the Prometheus lookback delta.
      */
     public Duration sourceFilterWindow() {
-        Duration window = maxRangeSelectorWindow();
+        return sourceFilterWindow(promqlPlan());
+    }
+
+    /** Returns the source-side timestamp lookback window of one {@code branch}, see {@link #sourceFilterWindow()}. */
+    public Duration sourceFilterWindow(LogicalPlan branch) {
+        Duration window = maxRangeSelectorWindow(branch);
         if (isInstantQuery() && DEFAULT_LOOKBACK.compareTo(window) > 0) {
             window = DEFAULT_LOOKBACK;
         }
@@ -1221,7 +1209,12 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * DEFAULT_LOOKBACK.
      */
     public Duration resolveInstantQueryWindow() {
-        Duration window = maxRangeSelectorWindow();
+        return resolveInstantQueryWindow(promqlPlan());
+    }
+
+    /** Returns the TSTEP bucket step of one {@code branch} of an instant query, see {@link #resolveInstantQueryWindow()}. */
+    public Duration resolveInstantQueryWindow(LogicalPlan branch) {
+        Duration window = maxRangeSelectorWindow(branch);
         return window.isZero() ? DEFAULT_LOOKBACK : window;
     }
 
@@ -1250,9 +1243,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         return Literal.timeDuration(source(), DEFAULT_LOOKBACK);
     }
 
-    private Duration maxRangeSelectorWindow() {
+    private Duration maxRangeSelectorWindow(LogicalPlan plan) {
         Duration window = Duration.ZERO;
-        for (var selector : promqlPlan().collect(RangeSelector.class)) {
+        for (var selector : plan.collect(RangeSelector.class)) {
             var r = selector.range();
             Duration local;
             if (isImplicitRangePlaceholder(r)) {

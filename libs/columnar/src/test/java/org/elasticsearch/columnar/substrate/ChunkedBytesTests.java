@@ -751,6 +751,49 @@ public class ChunkedBytesTests extends ESTestCase {
         }
     }
 
+    public void testHowAppendsSplitTheBytesDoesNotMoveAChunk() throws IOException {
+        final byte[] all = bytes(randomAlphaOfLength(between(5_000, 50_000)));
+        for (ChunkCodec codec : codecs()) {
+            for (int target : new int[] { 64, 1024, 16 * 1024 }) {
+                try (Directory dir = newDirectory()) {
+                    appendInPieces(dir, "whole", codec, target, all, all.length);
+                    appendInPieces(dir, "pieces", codec, target, all, 3 * target);
+                    for (String extension : new String[] { ".bin", ".nav" }) {
+                        assertArrayEquals(
+                            "codec=" + codec + " target=" + target + " " + extension,
+                            readFile(dir, "whole" + extension),
+                            readFile(dir, "pieces" + extension)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    private void appendInPieces(Directory dir, String name, ChunkCodec codec, int target, byte[] all, int maxPiece) throws IOException {
+        try (
+            IndexOutput out = dir.createOutput(name + ".bin", IOContext.DEFAULT);
+            IndexOutput nav = dir.createOutput(name + ".nav", IOContext.DEFAULT)
+        ) {
+            final ChunkedBytesWriter writer = new ChunkedBytesWriter(codec, ChunkBounds.ofBytes(target), out, nav);
+            int at = 0;
+            while (at < all.length) {
+                final int piece = Math.min(between(1, maxPiece), all.length - at);
+                writer.append(all, at, piece);
+                at += piece;
+            }
+            writer.finish();
+        }
+    }
+
+    private static byte[] readFile(Directory dir, String name) throws IOException {
+        try (IndexInput in = dir.openInput(name, IOContext.DEFAULT)) {
+            final byte[] bytes = new byte[(int) in.length()];
+            in.readBytes(bytes, 0, bytes.length);
+            return bytes;
+        }
+    }
+
     private void assertRoundTrip(ChunkCodec codec, int target, List<byte[]> values) throws IOException {
         final String label = "codec=" + codec + " chunkTarget=" + target + " values=" + values.size();
         try (Directory dir = newDirectory()) {

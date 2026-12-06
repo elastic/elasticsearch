@@ -11,6 +11,8 @@ package org.elasticsearch.action.search;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
@@ -38,6 +40,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.injection.guice.Inject;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
 import org.elasticsearch.search.SearchPhaseResult;
 import org.elasticsearch.search.SearchService;
@@ -232,7 +235,20 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
                 if (localResolvedIndexExpressions != null) { // this should never be null in CPS
                     collectedIndices.addAll(localResolvedIndexExpressions.getLocalIndicesList());
                 }
-                request.indices(collectedIndices.toArray(String[]::new));
+                List<String> pitIndices = new ArrayList<>(collectedIndices);
+                // Unlike _search, a project that failed to resolve is kept only with partial results, where opening the PIT can skip it
+                // instead of failing. A plain privilege denial still leaves the project out, as if it had no matching indices.
+                if (request.allowPartialSearchResults()) {
+                    for (Map.Entry<String, Exception> remoteExceptionEntry : remoteExceptions.entrySet()) {
+                        if (isPlainPrivilegeDenial(remoteExceptionEntry.getValue()) == false) {
+                            String remoteAlias = remoteExceptionEntry.getKey();
+                            for (String index : indicesPerCluster.get(remoteAlias).indices()) {
+                                pitIndices.add(buildRemoteIndexName(remoteAlias, index));
+                            }
+                        }
+                    }
+                }
+                request.indices(pitIndices.toArray(String[]::new));
                 executeOpenPit(task, request, listener);
             });
         ActionListener<Map.Entry<String, SearchPlanningPhaseResolutionResult>> groupedListener = new GroupedActionListener<>(
@@ -275,6 +291,12 @@ public class TransportOpenPointInTimeAction extends HandledTransportAction<OpenP
 
             remoteClusterService.maybeEnsureConnectedAndGetConnection(clusterAlias, true, connectionListener);
         }
+    }
+
+    static boolean isPlainPrivilegeDenial(Exception failure) {
+        return ExceptionsHelper.unwrapCause(failure) instanceof ElasticsearchSecurityException denied
+            && denied.status() == RestStatus.FORBIDDEN
+            && denied.getCause() == null;
     }
 
     private void executeOpenPit(SearchTask task, OpenPointInTimeRequest request, ActionListener<OpenPointInTimeResponse> listener) {

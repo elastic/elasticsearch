@@ -14,6 +14,9 @@ import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -28,6 +31,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -127,6 +131,64 @@ public class RewriteableTests extends ESTestCase {
         TestRewriteable rewriteable = new TestRewriteable(randomIntBetween(0, Rewriteable.MAX_REWRITE_ROUNDS));
         expectThrows(StackOverflowError.class, () -> Rewriteable.rewriteAndFetch(rewriteable, context, listener));
         assertFalse("the listener must not be completed a second time", failureNotified.get());
+    }
+
+    /**
+     * What the lookups of a rewrite reserve stays charged from one round to the next, and is released before the listener is notified.
+     */
+    public void testRewriteAndFetchHoldsTheLookupReservation() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        context.setLookupReservation(new LookupReservation(breaker));
+        int rounds = between(1, Rewriteable.MAX_REWRITE_ROUNDS);
+        long bytesPerRound = randomLongBetween(1, 1000);
+
+        AtomicLong chargedWhenNotified = new AtomicLong(-1);
+        PlainActionFuture<ReservingTestRewriteable> future = new PlainActionFuture<>();
+        Rewriteable.rewriteAndFetch(
+            new ReservingTestRewriteable(rounds, bytesPerRound, breaker),
+            context,
+            ActionListener.runBefore(future, () -> chargedWhenNotified.set(breaker.getUsed()))
+        );
+        assertEquals(0, safeGet(future).roundsLeft);
+        assertEquals(0L, chargedWhenNotified.get());
+    }
+
+    public void testRewriteAndFetchReleasesTheLookupReservationOnFailure() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        context.setLookupReservation(new LookupReservation(breaker));
+
+        AtomicLong chargedWhenNotified = new AtomicLong(-1);
+        PlainActionFuture<ReservingTestRewriteable> future = new PlainActionFuture<>();
+        // more rounds than a rewrite may take, so that it fails once its lookups have reserved
+        Rewriteable.rewriteAndFetch(
+            new ReservingTestRewriteable(Rewriteable.MAX_REWRITE_ROUNDS + 1, randomLongBetween(1, 1000), breaker),
+            context,
+            ActionListener.runBefore(future, () -> chargedWhenNotified.set(breaker.getUsed()))
+        );
+        expectThrows(IllegalStateException.class, future::actionGet);
+        assertEquals(0L, chargedWhenNotified.get());
+    }
+
+    /**
+     * A caller that keeps the rewritten query holds the reservation itself, which keeps the charge after the rewrite has completed.
+     */
+    public void testLookupReservationOutlivesTheRewriteWhileHeld() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        LookupReservation reservation = new LookupReservation(breaker);
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        context.setLookupReservation(reservation);
+        int rounds = between(1, Rewriteable.MAX_REWRITE_ROUNDS);
+        long bytesPerRound = randomLongBetween(1, 1000);
+
+        try (Releasable ignored = reservation.hold()) {
+            PlainActionFuture<ReservingTestRewriteable> future = new PlainActionFuture<>();
+            Rewriteable.rewriteAndFetch(new ReservingTestRewriteable(rounds, bytesPerRound, breaker), context, future);
+            safeGet(future);
+            assertEquals(rounds * bytesPerRound, breaker.getUsed());
+        }
+        assertEquals(0L, breaker.getUsed());
     }
 
     public void testRewriteList() throws IOException {
@@ -330,6 +392,58 @@ public class RewriteableTests extends ESTestCase {
                 return new TestRewriteable(numRewrites - 1, fetch, setOnce::get);
             }
             return new TestRewriteable(numRewrites - 1, fetch, null);
+        }
+    }
+
+    /**
+     * Resolves a lookup in each of its rounds, which reserves the bytes of its values on the reservation of the rewrite.
+     */
+    private static class ReservingTestRewriteable implements Rewriteable<ReservingTestRewriteable> {
+
+        final int roundsLeft;
+        final long bytesPerRound;
+        final CircuitBreaker breaker;
+        final long reservedBefore;
+        final Supplier<Boolean> resolved;
+
+        ReservingTestRewriteable(int rounds, long bytesPerRound, CircuitBreaker breaker) {
+            this(rounds, bytesPerRound, breaker, 0, () -> true);
+        }
+
+        private ReservingTestRewriteable(
+            int roundsLeft,
+            long bytesPerRound,
+            CircuitBreaker breaker,
+            long reservedBefore,
+            Supplier<Boolean> resolved
+        ) {
+            this.roundsLeft = roundsLeft;
+            this.bytesPerRound = bytesPerRound;
+            this.breaker = breaker;
+            this.reservedBefore = reservedBefore;
+            this.resolved = resolved;
+        }
+
+        @Override
+        public ReservingTestRewriteable rewrite(QueryRewriteContext ctx) {
+            if (roundsLeft == 0 || resolved.get() == null) {
+                return this;
+            }
+            SetOnce<Boolean> lookup = new SetOnce<>();
+            ctx.registerAsyncAction((client, listener) -> {
+                Runnable resolve = () -> {
+                    assertEquals("the earlier rounds are still charged", reservedBefore, breaker.getUsed());
+                    ctx.lookupReservation().reserve(bytesPerRound);
+                    lookup.set(Boolean.TRUE);
+                    listener.onResponse(null);
+                };
+                if (randomBoolean()) {
+                    new Thread(resolve).start();
+                } else {
+                    resolve.run();
+                }
+            });
+            return new ReservingTestRewriteable(roundsLeft - 1, bytesPerRound, breaker, reservedBefore + bytesPerRound, lookup::get);
         }
     }
 

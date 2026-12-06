@@ -1,0 +1,5 @@
+pr: 168774
+summary: Introduce a memory guard for terms lookups
+area: Search
+type: bug
+issues: []

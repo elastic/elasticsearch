@@ -24,6 +24,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.CountDown;
+import org.elasticsearch.common.util.concurrent.ThrottledIterator;
 import org.elasticsearch.common.xcontent.ParsedContentReservation;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Predicates;
@@ -111,6 +112,8 @@ public class QueryRewriteContext {
     @Nullable
     private TaskId parentTaskId;
     private Runnable cancellationCheck = () -> {};
+    @Nullable
+    private LookupReservation lookupReservation;
 
     public QueryRewriteContext(
         final XContentParserConfiguration parserConfiguration,
@@ -562,6 +565,22 @@ public class QueryRewriteContext {
     }
 
     /**
+     * Sets the reservation that charges the values that the lookups of this rewrite keep in the rewritten query.
+     */
+    public void setLookupReservation(LookupReservation lookupReservation) {
+        this.lookupReservation = Objects.requireNonNull(lookupReservation);
+    }
+
+    /**
+     * The reservation that charges the values that the lookups of this rewrite keep in the rewritten query, or {@code null} if this
+     * context does not charge them.
+     */
+    @Nullable
+    public LookupReservation lookupReservation() {
+        return lookupReservation;
+    }
+
+    /**
      * Records failures of search phases that ran as part of this rewrite, for example a reranker that failed in a search run by a
      * compound retriever. They did not fail the search, and are added to the final search response by the coordinating node.
      */
@@ -592,6 +611,12 @@ public class QueryRewriteContext {
     /**
      * Executes all registered async actions and notifies the listener once it's done. The value that is passed to the listener is always
      * <code>null</code>. The list of registered actions is cleared once this method returns.
+     *
+     * <p>The actions run all at once, except those that {@linkplain QueryRewriteAsyncAction#fetchesDocument() fetch a document}, which
+     * run one after the other. A fetched document is on the heap from when it is read from its shard until the action has taken what
+     * it needs from it, and nothing bounds how many documents wait at that point: on a node that holds the shards, the get thread pool
+     * reads the documents of every fetch it has queued before it hands the first of them back. Fetching one document at a time keeps a
+     * single one on the heap, however many a request fetches.
      */
     public void executeAsyncActions(ActionListener<Void> listener) {
         if (hasAsyncActions() == false) {
@@ -626,9 +651,27 @@ public class QueryRewriteContext {
 
             var copyUniqueAsyncActions = new HashMap<>(uniqueAsyncActions);
             uniqueAsyncActions.clear();
+            final List<QueryRewriteAsyncAction<?, ?>> documentFetches = new ArrayList<>();
             for (var entry : copyUniqueAsyncActions.keySet()) {
-                entry.execute(actionClient, internalListener, copyUniqueAsyncActions.get(entry));
+                if (entry.fetchesDocument()) {
+                    documentFetches.add(entry);
+                } else {
+                    entry.execute(actionClient, internalListener, copyUniqueAsyncActions.get(entry));
+                }
             }
+            // One document on the heap at a time, however many a request fetches.
+            final int oneFetchAtATime = 1;
+            ThrottledIterator.run(documentFetches.iterator(), (releasable, fetch) -> {
+                if (countDown.isCountedDown()) {
+                    // an action has already failed the round, so nothing would use the document
+                    releasable.close();
+                } else {
+                    ActionListener.run(ActionListener.releaseAfter(internalListener, releasable), l -> {
+                        cancellationCheck.run();
+                        fetch.execute(actionClient, l, copyUniqueAsyncActions.get(fetch));
+                    });
+                }
+            }, oneFetchAtATime, () -> {});
         }
     }
 

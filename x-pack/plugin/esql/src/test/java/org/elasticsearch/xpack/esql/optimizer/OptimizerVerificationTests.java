@@ -263,7 +263,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * even asked.
      */
     public void testRuntimeTextSearchAfterUnionAllReachesTheBranches() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(fullTextAnalyzer().query("""
             FROM (FROM test | WHERE category == 1 | SORT id | LIMIT 5),
                  (FROM test | WHERE category == 2 | SORT id | LIMIT 5)
@@ -278,7 +277,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * runtime search on a merged column - so the query succeeds.
      */
     public void testRuntimeTextSearchAfterUnionAllWithoutBreakerReachesTheBranches() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var plan = optimize(fullTextAnalyzer().query("""
             FROM (FROM test | WHERE category == 1),
                  (FROM test | WHERE category == 2)
@@ -309,7 +307,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllOnMappedTextField() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(fullTextAnalyzer().query(unionThenTopN("", "") + "| WHERE match(title, \"data\")"));
         assertThat(err, containsString("[MATCH] function cannot search column [title] after subqueries in FROM"));
         // unlike after FORK, declaring an analyzer doesn't work here - TO_TEXT above the subqueries is pushed into them,
@@ -319,7 +316,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllWithConflictingAnalyzers() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var err = error(
             fullTextAnalyzer().query(
                 unionThenTopN(
@@ -342,7 +338,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllOfMappedAndDeclaredColumn() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // the merged column loses the mapping either way, so the mapped rows are analyzed with standard
         String declared = "| EVAL title = to_text(concat(title, \"\"), {\"analyzer\": \"whitespace\"})";
         for (var branches : List.of(List.of("", declared), List.of(declared, ""))) {
@@ -355,7 +350,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllOfForksOnMappedTextField() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // each subquery's column is merged again by its own FORK, so the mapped field sits one merge further down
         String fork = "| FORK (WHERE id > 0) (WHERE id <= 0)";
         var err = error(fullTextAnalyzer().query(unionThenTopN(fork, fork) + "| WHERE match(title, \"data\")"));
@@ -364,7 +358,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterNestedUnionAllWithConflictingAnalyzers() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // the nested merge disagrees with itself, while its first branch agrees with the outer one's other branch
         var err = error(fullTextAnalyzer().query("""
             FROM (FROM (FROM test | WHERE category == 1 | EVAL t = to_text(concat(title, body), {"analyzer": "whitespace"})),
@@ -378,7 +371,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterUnionAllOfMappedAndStandardDeclaredColumn() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // declaring the standard analyzer in the other branch does not restore the mapped rows' analyzer, whichever
         // branch comes first and so lends the merged column its declaration
         String declared = "| EVAL title = to_text(concat(title, \"\"), {\"analyzer\": \"standard\"})";
@@ -390,7 +382,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchAllowedAfterUnionAllWithInlineDeclaredAnalyzer() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // the declaration is pushed into the subqueries like any conversion, and lands on a computed column, where it is allowed
         optimize(
             fullTextAnalyzer().query(
@@ -403,7 +394,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchAllowedAfterUnionAllWithAgreeingAnalyzers() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String declared = "| EVAL t = to_text(concat(title, body), {\"analyzer\": \"whitespace\"})";
         optimize(fullTextAnalyzer().query(unionThenTopN(declared, declared) + "| WHERE match(t, \"data\")"));
         // a branch that does not produce the column at all is filled with nulls, which have nothing to analyze
@@ -422,7 +412,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRuntimeTextSearchRejectedAfterForkNestedInSubqueryBranch() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // The bare FORK at the top of the subquery branch is lifted into the enclosing union by compaction, so no
         // Fork node survives for the after-FORK check; the query is still rejected, by the SORT+LIMIT (TopN) check
         // on the lifted branches instead.
@@ -470,10 +459,8 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         optimize(coordinatorEnrichAnalyzer().query(enrich + " | WHERE " + match));
         optimize(coordinatorEnrichAnalyzer().query(enrich + " | STATS c = COUNT(*) WHERE " + match));
 
-        if (EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled()) {
-            // the subquery runs on its own, its ENRICH doesn't take the rows of the main query to the coordinator
-            optimize(coordinatorEnrichAnalyzer().query("FROM test | WHERE id IN (" + enrich + " | KEEP id) | WHERE " + match));
-        }
+        // the subquery runs on its own, its ENRICH doesn't take the rows of the main query to the coordinator
+        optimize(coordinatorEnrichAnalyzer().query("FROM test | WHERE id IN (" + enrich + " | KEEP id) | WHERE " + match));
 
         String error = "[MATCH] function cannot be used in a filter that stays after ENRICH _coordinator:";
         assertThat(error(coordinatorEnrichAnalyzer().query(enrich + " | WHERE " + both)), containsString(error));
@@ -488,6 +475,44 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     private TestAnalyzer coordinatorEnrichAnalyzer() {
         return analyzer().addIndex("test", "mapping-full_text_search.json")
             .addEnrichPolicy(Enrich.Mode.COORDINATOR, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
+    }
+
+    /**
+     * The subquery is checked on its own, so a full-text filter in it after its {@code LOOKUP JOIN _coordinator:} is rejected.
+     */
+    public void testFullTextAfterCoordinatorLookupJoinInInSubquery() {
+        var err = error(fullTextAnalyzer().addLanguagesLookup().query("""
+            FROM test
+            | WHERE id IN (FROM test | EVAL language_code = id | LOOKUP JOIN _coordinator:languages_lookup ON language_code
+              | WHERE match(title, "Meditation") OR language_name == "English" | KEEP id)
+            """));
+        assertThat(err, containsString("references both data-side and lookup-side fields after LOOKUP JOIN _coordinator:"));
+    }
+
+    /**
+     * A {@code UnionAll} in the subquery makes the analyzer leave the check of the commands before the filter to this pass, on the
+     * plan the filter has been pushed down in, and the filter can't move past the LIMIT.
+     */
+    public void testFullTextAfterLimitWithUnionAllInInSubquery() {
+        var err = error(fullTextAnalyzer().query("""
+            FROM test
+            | LIMIT 5
+            | WHERE id IN (FROM test, (FROM test) | KEEP id)
+            | WHERE match(title, "Meditation")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
+    public void testFullTextAfterLimitWithUnionAllInJoinSubquery() {
+        assumeTrue("requires JOIN on subqueries", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        var err = error(analyzer().addEmployees("test").addLanguages().query("""
+            FROM test
+            | LIMIT 5
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages, (FROM languages)) ON language_code
+            | WHERE MATCH(first_name, "x")
+            """));
+        assertThat(err, containsString("[MATCH] function cannot be used after LIMIT"));
     }
 
     public void testFullTextInStatsFilterAfterFork() {
@@ -519,7 +544,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      * aggregation of the main query to the coordinator, unlike the same commands in the main query.
      */
     public void testFullTextInStatsFilterWithInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         for (String ftf : List.of("match(title, \"Meditation\")", "qstr(\"title: Meditation\")")) {
             for (String subquery : List.of("(FROM test | SORT id | LIMIT 3 | KEEP id)", "(FROM test | STATS id = MAX(id))")) {
                 String in = "id IN " + subquery;
@@ -635,7 +659,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
      */
     public void testKnnIndexBackedInUnionAllSubqueryAllowedOnOlderTransportVersion() {
         assumeKnnRuntimeEnabled();
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         var plan = optimizeBelowKnnRuntimeVersion(subqueryAnalyzer(), """
             FROM colors, (FROM languages)
             | WHERE KNN(rgb_vector, "007800")
@@ -689,7 +712,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testIndexBackedInUnionAllSubqueryMatchWithOptionsAllowedOnOlderTransportVersion() {
-        assumeTrue("requires subquery_in_from_command", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         // title is a runtime search on the merged column at analysis time, and only becomes index-backed once the
         // filter is pushed into the branches
         var plan = optimizeBelowSearchFunctionOptionsVersion(fullTextAnalyzer(), """
@@ -1351,7 +1373,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRemoteEnrichAllowedAfterCoordinatorOnlyPlanInWhereInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         var testAnalyzer = analyzer().addDefaultIndex()
             .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
         optimize(testAnalyzer.query("""
@@ -1363,7 +1384,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRemoteEnrichRejectedAfterEqlFilteredByWhereInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         String err = error(eqlAnalyzer().addDefaultIndex().query("""
             EQL eql_test "process where true"
             | EVAL languages = TO_INT(pid / 100)
@@ -1381,7 +1401,6 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
     }
 
     public void testRemoteEnrichRejectedAfterCoordinatorOnlyPlanFilteredByWhereInSubquery() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         var testAnalyzer = analyzer().addDefaultIndex()
             .addEnrichPolicy(Enrich.Mode.REMOTE, MATCH_TYPE, "languages", "language_code", "languages_idx", "mapping-languages.json");
         String err = error(testAnalyzer.query("""
@@ -1394,18 +1413,25 @@ public class OptimizerVerificationTests extends AbstractLogicalPlanOptimizerTest
         assertThat(err, containsString("5:3: ENRICH with remote policy can't be executed after [STATS c = COUNT(*) BY languages]@2:3"));
     }
 
-    public void testLookupJoinAfterEqlIsRemoteWhenWhereInSubqueryReadsRemoteIndices() {
-        assumeTrue("requires WHERE IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
-        String err = error(eqlAnalyzer().addIndex("test,remote:test", "mapping-default.json").query("""
-            EQL eql_test "process where true"
-            | EVAL language_code = TO_INT(pid / 100)
-            | WHERE language_code IN (FROM test,remote:test | KEEP languages)
+    /**
+     * A remote index in the query a LOOKUP JOIN reads its rows from makes the join remote, in an IN subquery as in the main query,
+     * so the join can't follow STATS.
+     */
+    public void testRemoteLookupJoinAfterStatsWithWhereInSubquery() {
+        var testAnalyzer = analyzer().addDefaultIndex().addIndex("test,remote:test", "mapping-default.json").addLanguagesLookup();
+        String expected = "LOOKUP JOIN with remote indices can't be executed after [STATS c = COUNT(*) BY languages]";
+        assertThat(error(testAnalyzer.query("""
+            FROM test
+            | WHERE languages IN (FROM test,remote:test | STATS c = COUNT(*) BY languages | EVAL language_code = languages
+              | LOOKUP JOIN languages_lookup ON language_code | KEEP languages)
+            """)), containsString(expected));
+        assertThat(error(testAnalyzer.query("""
+            FROM test,remote:test
+            | WHERE languages IN (FROM test | KEEP languages)
+            | STATS c = COUNT(*) BY languages
+            | EVAL language_code = languages
             | LOOKUP JOIN languages_lookup ON language_code
-            """));
-        assertThat(
-            err,
-            containsString("4:3: LOOKUP JOIN with remote indices can't be executed after [EQL eql_test \"process where true\"]@1:1")
-        );
+            """)), containsString(expected));
     }
 
     private TestAnalyzer eqlAnalyzer() {

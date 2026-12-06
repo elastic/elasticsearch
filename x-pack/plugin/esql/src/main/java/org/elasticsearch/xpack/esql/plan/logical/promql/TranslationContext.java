@@ -1069,11 +1069,15 @@ public record TranslationContext(
         return new Alias(attribute.source(), attribute.name(), nullLiteral, attribute.id());
     }
 
-    /** Finds a canonical label, preferring its backing field to a same-named bare reference. */
+    /**
+     * Finds a canonical label, preferring its backing field to a same-named bare reference. A metric field is not a label,
+     * as a grouping by one drops it: where a metric takes a label's bare name, which the passthrough mapping of Prometheus
+     * remote write lets it, the label is its dimension, and without one no series carries it.
+     */
     public static Attribute find(List<Attribute> attributes, String label) {
         Attribute bareMatch = null;
         for (Attribute attribute : attributes) {
-            if (mapFinite(attribute).equals(label)) {
+            if (mapFinite(attribute).equals(label) && (attribute instanceof FieldAttribute field && field.isMetric()) == false) {
                 if (attribute.name().equals(label) == false) {
                     return attribute;
                 }

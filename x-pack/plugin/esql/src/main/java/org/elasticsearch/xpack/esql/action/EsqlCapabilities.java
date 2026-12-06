@@ -4755,6 +4755,16 @@ public class EsqlCapabilities {
         STATS_SHADOWED_GROUPING_RESOLVES_TO_THE_LAST_WITH_UNMAPPED_FIELDS,
 
         /**
+         * Under {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, a {@code STATS} grouping alias whose definition
+         * reads an unmapped field of the same name, as in {@code BY tag = TO_UPPER(tag)}, loads or nullifies that field instead of
+         * failing with "Unknown column". So does a bare grouping with the name of an aliased grouping, as in
+         * {@code BY tag = TO_UPPER(x), tag}, and a reference outside the {@code STATS}, as in a subquery or a {@code FORK} branch, that has
+         * the name of an alias that a {@code STATS} defines.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/165752">#165752</a>.
+         */
+        OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
+
+        /**
          * The type conflict error reports the right number of indices for each type when {@code unmapped_fields="load"} is set and the
          * field is missing from some indices, as it does without that setting.
          * <p>

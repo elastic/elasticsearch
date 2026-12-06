@@ -2395,6 +2395,26 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
         return true;
     }
 
+    /**
+     * Renews a point in time reader as a search on it does, and rejects a reader that isn't on {@code shardId} the same way.
+     * Scroll readers are left alone, since this doesn't check their owner.
+     *
+     * @return whether it was renewed, which it isn't if it's gone or relocating
+     */
+    public boolean renewPointInTimeReader(ShardId shardId, ShardSearchContextId contextId, TimeValue keepAlive) {
+        checkKeepAliveLimit(keepAlive.millis());
+        if (activeReaders.get(contextId) instanceof PitReaderContext reader) {
+            ensureReaderContextMatchesShard(contextId, reader, shardId);
+            try (Releasable ignored = reader.markAsUsed(keepAlive.millis())) {
+                return reader.isRelocating() == false;
+            } catch (SearchContextMissingException e) {
+                // freed since the lookup
+                return false;
+            }
+        }
+        return false;
+    }
+
     private boolean freeReaderContext(ShardSearchContextId contextId, String reason) {
         try (ReaderContext context = removeReaderContext(contextId, reason)) {
             return context != null;

@@ -48,7 +48,9 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -457,7 +459,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         // Validate entire plan
         // UNION set operators that form a contiguous chain from the root (e.g. `(a or b) or c`) are all
         // considered "top-level": they are flattened into a single UnionAll during translation.
-        Set<VectorBinarySet> topLevelUnions = collectTopLevelUnionChain(p);
+        Set<VectorBinarySet> topLevelUnions = flattensUnion(containerFunctions)
+            ? collectTopLevelUnionChain(p, containerFunctions)
+            : Set.of();
         if (topLevelUnions.isEmpty() == false) {
             // A connected chain of U union nodes has U+1 leaf operands (branches), which the translator combines
             // into a single UnionAll. Reject chains exceeding the UnionAll branch limit with a clear message here
@@ -470,6 +474,22 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                         "PromQL set operator [or] supports up to [{}] operands, got [{}], exceeding the limit set by the {}",
                         maxBranches,
                         branchCount,
+                        limitSource
+                    )
+                );
+            }
+        }
+        if (containerFunctions) {
+            // An or outside the top-level chain reads its left operand twice: as itself and as what its right operand is
+            // matched against. Nested on the left, the copies multiply, so they are capped like the branches of a chain.
+            long copies = operandCopies(p, topLevelUnions);
+            if (copies > maxBranches) {
+                failures.add(
+                    fail(
+                        p,
+                        "PromQL set operator [or] reads an operand up to [{}] times, got [{}], exceeding the limit set by the {}",
+                        maxBranches,
+                        copies,
                         limitSource
                     )
                 );
@@ -653,7 +673,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                         }
                     }
                     if (binaryOperator instanceof VectorBinarySet setOp) {
-                        verifySetOperator(failures, setOp, topLevelUnions.contains(setOp));
+                        verifySetOperator(failures, setOp, topLevelUnions.contains(setOp), containerFunctions);
                     }
                     boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
                     if (labelMatched == false
@@ -827,6 +847,45 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         for (Attribute grouping : agg.groupings()) {
             checkBuiltInColumnCollision(agg, PromqlLabels.labelName(grouping), failures);
         }
+        if (containerFunctions
+            && storesMetricName() == false
+            && agg.grouping() == AcrossSeriesAggregate.Grouping.BY
+            && agg.groupings().stream().anyMatch(grouping -> LabelMatcher.NAME.equals(PromqlLabels.labelName(grouping)))
+            && holdsUnionOfMetrics(agg.child())) {
+            // The branches give their series the names of their metrics, but where no index maps __name__ the grouping is
+            // nullified before translation: the groups would split under one label set, {}, which no Prometheus vector holds.
+            failures.add(
+                fail(
+                    agg,
+                    "grouping by __name__ over an or of different metrics is not supported where no index maps __name__ "
+                        + "at this time [{}]",
+                    agg.sourceText()
+                )
+            );
+        }
+    }
+
+    /**
+     * Whether the series of {@code operand} carry the names of an {@code or} of operands with different metric names, where
+     * they carry none that {@link PromqlLabels#metricName} can tell. Each such {@code or} stands in as one of its named
+     * operands: where that name reaches {@code operand}, the branches' names do too; a node that drops the name, as an
+     * aggregate or {@code abs} does, keeps them from it.
+     */
+    private static boolean holdsUnionOfMetrics(LogicalPlan operand) {
+        return PromqlLabels.metricName(operand) == null
+            && PromqlLabels.metricName(operand.transformUp(VectorBinarySet.class, PromqlCommand::namedOperand)) != null;
+    }
+
+    /** An {@code or} of operands with different metric names as one of its operands with a name, any other set operator as is. */
+    private static LogicalPlan namedOperand(VectorBinarySet set) {
+        if (set.op() != VectorBinarySet.SetOp.UNION) {
+            return set;
+        }
+        String left = PromqlLabels.metricName(set.left());
+        if (Objects.equals(left, PromqlLabels.metricName(set.right()))) {
+            return set;
+        }
+        return left != null ? set.left() : set.right();
     }
 
     /**
@@ -949,15 +1008,20 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      *       implementation limitations, flagged with "at this time".</li>
      * </ul>
      */
-    private static void verifySetOperator(Failures failures, VectorBinarySet setOp, boolean isTopLevelUnion) {
-        if (PromqlPlan.returnsScalar(setOp.left()) || PromqlPlan.returnsScalar(setOp.right())) {
+    private static void verifySetOperator(Failures failures, VectorBinarySet setOp, boolean isTopLevelUnion, boolean containerFunctions) {
+        if (returnsScalar(setOp.left(), containerFunctions) || returnsScalar(setOp.right(), containerFunctions)) {
             failures.add(fail(setOp, "set operator \"{}\" not allowed in binary scalar expression", setOp.op().keyword()));
             return;
         }
         if (setOp.op() != VectorBinarySet.SetOp.UNION) {
-            // TODO: Support and/unless set operators.
-            // https://github.com/elastic/elasticsearch/issues/158179
-            failures.add(fail(setOp, "set operator [{}] is not supported at this time [{}]", setOp.op().keyword(), setOp.sourceText()));
+            // and/unless match on the operands' label containers.
+            if (containerFunctions == false) {
+                failures.add(fail(setOp, "set operator [{}] is not supported at this time [{}]", setOp.op().keyword(), setOp.sourceText()));
+            }
+            return;
+        }
+        if (containerFunctions) {
+            // or keeps the right series no left one matches: a union of the left operand and the right unless the left.
             return;
         }
         if (setOp.match() != VectorMatch.NONE) {
@@ -972,23 +1036,55 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
+     * Whether the operand of a set operator is a scalar. With the label container functions its type alone tells, as it does
+     * for Prometheus, which rejects the operand when it parses the query: an operand over a metric no index maps stays
+     * unresolved until the analyzer nulls the metric, and is a scalar all the same. Without them only a resolved operand
+     * counts, as it did before them.
+     */
+    private static boolean returnsScalar(LogicalPlan operand, boolean containerFunctions) {
+        return containerFunctions ? PromqlPlan.getType(operand) == PromqlDataType.SCALAR : PromqlPlan.returnsScalar(operand);
+    }
+
+    /**
      * Collects the {@link VectorBinarySet} UNION nodes that form a contiguous chain starting at the plan root.
      * PromQL {@code or} is left-associative, so {@code a or b or c} parses to {@code (a or b) or c}; explicit
      * parentheses can also produce right-nested chains. All such union nodes are flattened into a single
-     * {@code UnionAll} during translation, so the verifier treats them all as top-level.
+     * {@code UnionAll} during translation, so the verifier treats them all as top-level. With the label container functions
+     * an {@code or} with matching modifiers is a branch of its own and ends the chain. Without them it is rejected where it
+     * stands and the chain goes on through it, as it did before they existed: the nodes below it are no problem of their own.
      */
-    private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p) {
-        Set<VectorBinarySet> chain = new HashSet<>();
-        collectTopLevelUnionChain(p, chain);
+    private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p, boolean containerFunctions) {
+        // By identity: an or equal to one of the chain, below a function, is no part of it and is not flattened.
+        Set<VectorBinarySet> chain = Collections.newSetFromMap(new IdentityHashMap<>());
+        collectTopLevelUnionChain(p, containerFunctions, chain);
         return chain;
     }
 
-    private static void collectTopLevelUnionChain(LogicalPlan p, Set<VectorBinarySet> chain) {
-        if (p instanceof VectorBinarySet setOp && setOp.op() == VectorBinarySet.SetOp.UNION) {
+    private static void collectTopLevelUnionChain(LogicalPlan p, boolean containerFunctions, Set<VectorBinarySet> chain) {
+        if (p instanceof VectorBinarySet setOp
+            && setOp.op() == VectorBinarySet.SetOp.UNION
+            && (containerFunctions == false || setOp.match() == VectorMatch.NONE)) {
             chain.add(setOp);
-            collectTopLevelUnionChain(setOp.left(), chain);
-            collectTopLevelUnionChain(setOp.right(), chain);
+            collectTopLevelUnionChain(setOp.left(), containerFunctions, chain);
+            collectTopLevelUnionChain(setOp.right(), containerFunctions, chain);
         }
+    }
+
+    /**
+     * The most times the translation reads one operand of {@code plan}: twice the left operand of an {@code or} outside the
+     * flattened top-level chain, once any other.
+     */
+    private static long operandCopies(LogicalPlan plan, Set<VectorBinarySet> flattened) {
+        if (plan instanceof VectorBinarySet setOp && setOp.op() == VectorBinarySet.SetOp.UNION && flattened.contains(setOp) == false) {
+            // saturates far below overflow, which a deep enough nesting would otherwise reach
+            long left = Math.min(2 * operandCopies(setOp.left(), flattened), 1L << 32);
+            return Math.max(left, operandCopies(setOp.right(), flattened));
+        }
+        long copies = 1;
+        for (LogicalPlan child : plan.children()) {
+            copies = Math.max(copies, operandCopies(child, flattened));
+        }
+        return copies;
     }
 
     private static boolean hasSourceBackedExpression(LogicalPlan plan) {
@@ -1117,6 +1213,18 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         Set<String> left = metricNames(op.left());
         Set<String> right = metricNames(op.right());
         return left.isEmpty() == false && right.isEmpty() == false && left.equals(right) == false && storesMetricName();
+    }
+
+    /**
+     * Whether the {@code or} chain at the top of the query flattens into one union that keeps one series per label set. With
+     * the label container functions the union matches without the metric name, as Prometheus' or does, so a chain with an
+     * operand outputting {@code __name__}, as {@code by (__name__)} or {@code count_values("__name__", ...)} does, is not
+     * flattened: such an operand may hold several series of one label set, all of which Prometheus keeps. Each {@code or} of
+     * the chain then matches on its own, like one below the top level.
+     */
+    public boolean flattensUnion(boolean containerFunctions) {
+        return containerFunctions == false
+            || promqlPlan().output().stream().noneMatch(label -> LabelMatcher.NAME.equals(PromqlLabels.labelName(label)));
     }
 
     /** Whether the source stores the metric name as a {@code __name__} dimension, as Prometheus remote write does. */

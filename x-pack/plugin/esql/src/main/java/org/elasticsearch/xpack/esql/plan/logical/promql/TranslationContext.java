@@ -130,6 +130,9 @@ public record TranslationContext(
      */
     public static final String SIGNATURE = RESERVED + "sig";
 
+    /** The name of the label container of all the labels of a series, under which the branches of a union line up. */
+    private static final String LABELS = RESERVED + "labels";
+
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
         this(
@@ -146,10 +149,11 @@ public record TranslationContext(
     /**
      * The translation of a child whose result drops the metric name, as most Prometheus functions and operators do: every
      * packing the enclosing translation requires leaves {@code __name__} out, and a {@code __name__} it requires by name reads
-     * as absent. See {@link #dropsMetricName()}.
+     * as absent. With the label container functions on every source: where it stores no name the branches of an {@code or}
+     * write the one they read where it is required, as Prometheus' series carry it.
      */
     public TranslationContext withoutMetricName() {
-        if (dropsMetricName() == false) {
+        if (enableTsMetaFunctions() == false) {
             return this;
         }
         return withRequired(TranslationSchema.subtract(required, List.of(LabelMatcher.NAME)));
@@ -161,7 +165,7 @@ public record TranslationContext(
      * the full series identity. The upward counterpart of {@link #withoutMetricName()}.
      */
     public IntermediateResult withoutMetricName(IntermediateResult result) {
-        if (dropsMetricName() == false) {
+        if (enableTsMetaFunctions() == false) {
             return result;
         }
         TranslationSchema schema = intersect(result.schema(), List.of(LabelMatcher.NAME));
@@ -246,11 +250,12 @@ public record TranslationContext(
 
     /**
      * The labels a {@code without (labels)} over {@code child} leaves out: the listed ones and the metric name, which
-     * Prometheus drops from every {@code without} grouping, where the child can hold one: the source stores it, or the child
-     * outputs a label of that name.
+     * Prometheus drops from every {@code without} grouping, where the child can hold one: the source stores it, the child
+     * outputs a label of that name, or, with the label container functions, the branches of an {@code or} below write it.
      */
     public List<String> withoutLabels(List<String> labels, LogicalPlan child) {
         boolean holdsMetricName = cmd.storesMetricName()
+            || enableTsMetaFunctions()
             || child.output().stream().anyMatch(attribute -> LabelMatcher.NAME.equals(mapFinite(attribute)));
         if (holdsMetricName == false || labels.contains(LabelMatcher.NAME)) {
             return labels;
@@ -307,29 +312,19 @@ public record TranslationContext(
         // cannot compose as a single-value sub-expression.
         // PromQL `or` is left-associative, so flatten the top-level chain into independent branches.
         var branches = new ArrayList<LogicalPlan>();
-        flattenUnion(cmd.promqlPlan(), branches);
+        if (cmd.flattensUnion(enableTsMetaFunctions())) {
+            flattenUnion(cmd.promqlPlan(), branches);
+        }
 
-        if (branches.size() == 1) {
+        if (branches.size() <= 1) {
             IntermediateResult intermediateResult = translateIntermediate(cmd.promqlPlan(), cmd.stepId(), cmd.valueId());
             // A fresh id: the command projection binds the declared _timeseries to it by name.
             LogicalPlan plan = emitTimeSeriesAlias(intermediateResult, new NameId());
             return doTranslateFinal(plan, intermediateResult.kind().constant);
         }
-        if (dropsMetricName()) {
-            for (LogicalPlan branch : branches) {
-                // An or matches its operands without the name, keeping one series per label set: an operand outputting __name__,
-                // as by (__name__) or count_values("__name__", ...) does, may hold several, all of which Prometheus keeps.
-                if (branch.output().stream().anyMatch(attribute -> LabelMatcher.NAME.equals(mapFinite(attribute)))) {
-                    throw new VerificationException(
-                        "set operator [or] over an operand with a [{}] label is not supported at this time [{}]",
-                        LabelMatcher.NAME,
-                        branch.sourceText()
-                    );
-                }
-            }
-        }
         // Compile every branch as its own module (own step/value ids, own shifted evaluation timestamp), then link.
         var intermediateResultPlan = doTranslateUnion(
+            branches,
             branches.stream().map(b -> translateIntermediate(b, new NameId(), new NameId())).toList()
         );
         return doTranslateFinal(intermediateResultPlan, false);
@@ -385,7 +380,7 @@ public record TranslationContext(
         if (enableTsMetaFunctions()) {
             // A label the table outputs as a column of its own is left out of _timeseries, so each label shows once; a
             // sort_by_label key is a column only to sort by. A label the command outputs that the table holds in its packing
-            // alone stays there: a union fills its column with null in this branch.
+            // alone stays there.
             var sortKeys = new HashSet<String>();
             for (SortByLabelFunction sort : cmd.promqlPlan().collect(SortByLabelFunction.class)) {
                 sort.usableSortLabels().forEach(label -> sortKeys.add(mapFinite(label)));
@@ -417,7 +412,7 @@ public record TranslationContext(
      * {@link UnionAll} aligns columns by name and null-fills the missing ones, then
      * {@link TopNBy} keeps single row per {@code (step, labelset)} group ordered by incoming IR order.
      */
-    private LogicalPlan doTranslateUnion(List<IntermediateResult> intermediateResults) {
+    private LogicalPlan doTranslateUnion(List<LogicalPlan> branches, List<IntermediateResult> intermediateResults) {
         // Already validated against max_branch_count_per_merge by PromqlCommand.verify.
         int maxBranches = analyzer.maxBranchCountPerMerge();
         assert intermediateResults.size() <= maxBranches
@@ -427,12 +422,16 @@ public record TranslationContext(
                 + maxBranches
                 + "]";
 
+        if (enableTsMetaFunctions() && intermediateResults.stream().anyMatch(branch -> branch.schema().isOpen())) {
+            return doTranslateContainerUnion(branches, intermediateResults);
+        }
         var source = cmd.source();
         var branchPlans = new ArrayList<LogicalPlan>(intermediateResults.size());
         var columnNamesByLabel = new HashMap<String, String>();
         // The packings a branch derives from its _timeseries, which already keys the series. Named by its schema, not by the
         // name prefix: a label may be named like one, as count_values("_timeseries$bucket", ...) outputs.
         var packings = new HashSet<String>();
+        boolean someHoldSeries = branches.stream().anyMatch(branch -> holdsNoSeries(branch) == false);
         for (int i = 0; i < intermediateResults.size(); i++) {
             // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
             var ir = intermediateResults.get(i);
@@ -440,6 +439,16 @@ public record TranslationContext(
                 if (skip.isEmpty() == false && enableTsMetaFunctions() == false) {
                     packings.add(mapOpen(skip));
                 }
+            }
+            if (enableTsMetaFunctions() && someHoldSeries && holdsNoSeries(branches.get(i))) {
+                // A branch without series adds none: it leaves the union, as in the union of label containers below.
+                continue;
+            }
+            if (enableTsMetaFunctions()) {
+                // No branch carries a label container here: each matches on the container of its label columns, where an
+                // empty label is an absent one, without the metric name, as Prometheus' or leaves it out.
+                Alias signature = new Alias(source, SIGNATURE, unset(labels(ir), Stream.of(LabelMatcher.NAME)));
+                ir = ir.with(new Eval(source, ir.plan(), List.of(signature)), ir.schema(), ir.value());
             }
             LogicalPlan branchPlan = emitNullsFilter(source, emitTimeSeriesAlias(ir, new NameId()), ir.valueColumn());
             branchPlan = alignLabelColumnNames(branchPlan, columnNamesByLabel);
@@ -457,27 +466,83 @@ public record TranslationContext(
         List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
         var union = new UnionAll(source, branchPlans, unionOutput);
 
-        // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. Where
-        // results drop the metric name a series' labels group without it, which Prometheus' or leaves out: translateFinal
-        // rejects an operand outputting it, so each holds one series per label set.
+        // Left-preferring dedup: group by every column except the value and the branch tag, keep the lowest branch. With the
+        // label container functions a series groups by its step and its signature, which holds every label it has, without
+        // the metric name where results drop it, as Prometheus' or leaves it out: translateFinal flattens no operand
+        // outputting it, so each holds one series per label set.
         var groupings = new ArrayList<Expression>();
         Attribute branchAttr = null;
-        LogicalPlan plan = union;
         for (Attribute attr : unionOutput) {
-            if (attr.name().equals(cmd.branchColumnName())) {
+            String name = attr.name();
+            if (name.equals(cmd.branchColumnName())) {
                 branchAttr = attr;
-            } else if (packings.contains(attr.name())) {
-                continue;
-            } else if (attr.name().equals(MetadataAttribute.TIMESERIES) && dropsMetricName()) {
-                Alias signature = new Alias(source, SIGNATURE, unset(attr, Stream.of(LabelMatcher.NAME)));
-                plan = new Eval(source, plan, List.of(signature));
-                groupings.add(signature.toAttribute());
-            } else if (attr.name().equals(cmd.valueColumnName()) == false) {
+            } else if (enableTsMetaFunctions()) {
+                if (name.equals(SIGNATURE) || name.equals(cmd.stepColumnName())) {
+                    groupings.add(attr);
+                }
+            } else if (packings.contains(name) == false && name.equals(cmd.valueColumnName()) == false) {
                 groupings.add(attr);
             }
         }
         var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
-        return new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+        return new TopNBy(source, union, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+    }
+
+    /**
+     * The union of branches of which one carries labels in a label container, with the label container functions. Its branches
+     * carry the labels of one series in different ways: an aggregate by labels as columns, a selector in its container, a
+     * {@code vector(...)} in neither. Lined up as they are, the same series would be two rows that differ in their columns,
+     * and over a range two series, one for the steps each branch feeds. So every branch lines up as its value, its step and one
+     * container of all its labels, and the result reads the labels the command declares out of that container and leaves the
+     * others in {@code _timeseries}, as a join does: a series has the same columns whichever branch it comes from.
+     */
+    private LogicalPlan doTranslateContainerUnion(List<LogicalPlan> branches, List<IntermediateResult> intermediateResults) {
+        var source = cmd.source();
+        var branchPlans = new ArrayList<LogicalPlan>(intermediateResults.size());
+        boolean someHoldSeries = branches.stream().anyMatch(branch -> holdsNoSeries(branch) == false);
+        for (int i = 0; i < intermediateResults.size(); i++) {
+            var ir = intermediateResults.get(i);
+            if (someHoldSeries && holdsNoSeries(branches.get(i))) {
+                // A branch without series, as absent of a constant, adds none: it leaves the union, which lines up the columns
+                // of the branches it holds.
+                continue;
+            }
+            Alias labels = new Alias(source, LABELS, withMetricName(labels(ir), branches.get(i)));
+            Alias branchTag = new Alias(source, cmd.branchColumnName(), new Literal(source, i, DataType.INTEGER));
+            // Drop null-valued rows per branch so an absent left side does not shadow a present right side.
+            LogicalPlan plan = new Eval(source, emitNullsFilter(source, ir.plan(), ir.valueColumn()), List.of(labels, branchTag));
+            // An explicit projection pins the page layout to the branch output (see #158164).
+            branchPlans.add(new Project(source, plan, List.of(ir.valueColumn(), ir.step(), labels.toAttribute(), branchTag.toAttribute())));
+        }
+        List<Attribute> unionOutput = VectorBinarySet.unionOutputByName(branchPlans);
+        Attribute value = unionOutput.get(0);
+        Attribute step = unionOutput.get(1);
+        Attribute labels = unionOutput.get(2);
+        Attribute branchAttr = unionOutput.get(3);
+        // Left-preferring dedup: a series groups by its step and its signature, every label it has without the metric name, and
+        // the lowest branch stays.
+        Alias signature = new Alias(source, SIGNATURE, unset(labels, Stream.of(LabelMatcher.NAME)));
+        LogicalPlan plan = new Eval(source, new UnionAll(source, branchPlans, unionOutput), List.of(signature));
+        var order = new Order(source, branchAttr, Order.OrderDirection.ASC, Order.NullsPosition.LAST);
+        List<Expression> groupings = List.of(step, signature.toAttribute());
+        plan = new TopNBy(source, plan, List.of(order), new Literal(source, 1, DataType.INTEGER), groupings);
+        plan = new Project(source, plan, List.of(value, step, labels));
+        var declared = new TreeSet<String>();
+        for (Attribute attribute : cmd.promqlPlan().output()) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name()) == false) {
+                declared.add(mapFinite(attribute));
+            }
+        }
+        TranslationSchema wanted = new TranslationSchema(declared, required.skips());
+        return emitTimeSeriesAlias(fromLabels(plan, labels, wanted, declared, value, step), new NameId());
+    }
+
+    /**
+     * Whether {@code branch} has no series at any step, as {@code absent} of a constant has none. Its translation still lines
+     * up as a column layout of its own, under the command's value and step, which would become the union's.
+     */
+    private static boolean holdsNoSeries(LogicalPlan branch) {
+        return branch instanceof AbsentFunction absent && absent.holdsNoSeries();
     }
 
     /**
@@ -663,10 +728,15 @@ public record TranslationContext(
                 assert skip.containsAll(finest) : "invariant: packing " + skip + " must leave out the labels of " + finest;
                 continue;
             }
-            List<Expression> excluded = skip.stream().<Expression>map(label -> {
-                Attribute resolved = find(plan.output(), label);
-                return resolved != null ? resolved : mapToRef(label);
-            }).toList();
+            // A node dropping the metric name leaves it out of the packings it requires, which a relation mapping no __name__
+            // holds for no series: the container keeps its identity there.
+            List<Expression> excluded = skip.stream()
+                .filter(label -> LabelMatcher.NAME.equals(label) == false || find(plan.output(), label) != null)
+                .<Expression>map(label -> {
+                    Attribute resolved = find(plan.output(), label);
+                    return resolved != null ? resolved : mapToRef(label);
+                })
+                .toList();
             Alias packing = new Alias(source, packingName(skip), new TimeSeriesWithout(source, excluded));
             groupKeys.add(packing);
             outKeys.add(packing.toAttribute());
@@ -750,7 +820,7 @@ public record TranslationContext(
      * leaves {@code __name__} in the plan below - the relation still holds it - but not in its schema; it reads as absent.
      */
     private Attribute carrier(IntermediateResult input, String label) {
-        if (LabelMatcher.NAME.equals(label) && dropsMetricName() && input.schema().holds(label) == false) {
+        if (LabelMatcher.NAME.equals(label) && enableTsMetaFunctions() && input.schema().holds(label) == false) {
             return null;
         }
         return input.label(label);
@@ -773,6 +843,17 @@ public record TranslationContext(
             labels = new TimeSeriesMetadataSet(source, labels, Literal.keyword(source, labelName(label)), value, labelPath(label), roots);
         }
         return labels;
+    }
+
+    /**
+     * {@code labels} of the series of {@code branch}, an operand of an {@code or}, with the metric name they carry in Prometheus,
+     * where the enclosing translation requires it: the operands of one {@code or} carry different ones, which a source storing
+     * none, as where the metric is a field, does not hold. Unchanged where the name is not required, or not known, as where
+     * the branch drops it or its own labels hold one.
+     */
+    public Expression withMetricName(Expression labels, LogicalPlan branch) {
+        String name = required.holds(LabelMatcher.NAME) ? PromqlLabels.metricName(branch) : null;
+        return name == null ? labels : VectorBinaryOperator.withMetricName(this, labels, name);
     }
 
     /**
@@ -1132,9 +1213,12 @@ public record TranslationContext(
         return aggregates;
     }
 
-    /** Flattens a left-associative top-level {@code or} chain into branches; branch 0 has the highest precedence. */
+    /**
+     * Flattens a left-associative top-level {@code or} chain into branches; branch 0 has the highest precedence. An {@code or}
+     * with matching modifiers matches on its own labels, so it is a branch of its own.
+     */
     private static void flattenUnion(LogicalPlan node, List<LogicalPlan> branches) {
-        if (node instanceof VectorBinarySet setOp && setOp.op() == VectorBinarySet.SetOp.UNION) {
+        if (node instanceof VectorBinarySet setOp && setOp.op() == VectorBinarySet.SetOp.UNION && setOp.match() == VectorMatch.NONE) {
             flattenUnion(setOp.left(), branches);
             flattenUnion(setOp.right(), branches);
         } else {

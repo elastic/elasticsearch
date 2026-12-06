@@ -893,15 +893,14 @@ public interface BlockLoader {
      */
     interface SingletonBytesRefBuilder extends Builder {
         /**
-         * Append multiple BytesRef. Offsets contains offsets of each BytesRef in the byte array.
-         * The length of the offsets array is one more than the number of BytesRefs.
+         * The array of offsets, with at least one more entry than the number of values.
          */
-        SingletonBytesRefBuilder appendBytesRefs(byte[] bytes, int[] offsets) throws IOException;
+        int[] offsets();
 
         /**
-         * Append multiple BytesRefs, all with the same length.
+         * The array of bytes, with room for at least {@code size} bytes.
          */
-        SingletonBytesRefBuilder appendBytesRefs(byte[] bytes, int bytesRefLengths) throws IOException;
+        byte[] bytes(int size);
     }
 
     interface FloatBuilder extends Builder {

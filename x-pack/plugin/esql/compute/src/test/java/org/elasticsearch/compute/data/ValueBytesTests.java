@@ -91,7 +91,7 @@ public class ValueBytesTests extends ESTestCase {
 
     public void testAColumnReadIntoOneArrayIsMeasuredByItsOffsets() {
         final byte[] bytes = "onetwothree".getBytes(StandardCharsets.UTF_8);
-        try (BytesRefBlock block = blockFactory.newDirectBytesRefVector(bytes, new int[] { 0, 3, 6, 11 }, 3).asBlock()) {
+        try (BytesRefBlock block = blockFactory.newDirectBytesRefVector(bytes, new int[] { 0, 3, 6, 11 }, 3, 0L).asBlock()) {
             assertEquals(bytes.length, ValueBytes.of(block));
         }
     }

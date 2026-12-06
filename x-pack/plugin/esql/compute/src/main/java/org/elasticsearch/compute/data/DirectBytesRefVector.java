@@ -25,6 +25,23 @@ public final class DirectBytesRefVector extends AbstractVector implements BytesR
 
     private final byte[] bytes;
     private final int[] startOffsets;
+    private boolean pooled;
+
+    @Override
+    public void enablePooling() {
+        pooled = true;
+    }
+
+    @Override
+    protected void closeInternal() {
+        if (pooled && blockFactory().hasLocalPool()) {
+            blockFactory().adjustBreaker(-(ramBytesUsed() - usedBytes(bytes, startOffsets)));
+            blockFactory().recycleBytes(bytes);
+            blockFactory().recycleInts(startOffsets);
+        } else {
+            super.closeInternal();
+        }
+    }
 
     DirectBytesRefVector(byte[] bytes, int[] startOffsets, int positionCount, BlockFactory blockFactory) {
         super(positionCount, blockFactory);
@@ -159,5 +176,9 @@ public final class DirectBytesRefVector extends AbstractVector implements BytesR
     @Override
     public String toString() {
         return getClass().getSimpleName() + "[positions=" + getPositionCount() + ']';
+    }
+
+    public static long usedBytes(byte[] bytes, int[] startOffsets) {
+        return bytes.length + LocalArrayPool.usedBytesForInts(startOffsets.length);
     }
 }

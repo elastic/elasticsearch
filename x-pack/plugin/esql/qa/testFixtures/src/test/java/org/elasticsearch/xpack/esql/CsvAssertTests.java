@@ -39,6 +39,21 @@ public class CsvAssertTests extends ESTestCase {
         CsvAssert.assertData(expected, actual, true, false, null);
     }
 
+    /**
+     * Two columns where either range accepts either number, so the second column - the group key, as in the {@code _timeseries} spec -
+     * decides which rows pair up. The range column must not sort the rows ahead of that key, or {@code (1..5, a)} pairs with {@code (2, b)}.
+     */
+    public void testIgnoreOrderPairsByGroupKeyNotByRange() {
+        TestResults expected = new TestResults(
+            List.of("v", "k"),
+            List.of(Type.DOUBLE, Type.KEYWORD),
+            new ArrayList<>(List.of(List.of(new Range(1.0, 5.0), "a"), List.of(new Range(1.0, 5.0), "b")))
+        );
+        List<List<Object>> actual = new ArrayList<>(List.of(List.of(4.0, "a"), List.of(2.0, "b")));
+
+        CsvAssert.assertData(expected, actual, true, false, null);
+    }
+
     public void testIgnoreOrderStillFindsAValueOutsideTheRange() {
         TestResults expected = results(new Range(0.166579, 0.166583), 0.0);
         List<List<Object>> actual = rows(0.0, 0.2);

@@ -347,8 +347,12 @@ public final class CsvAssert {
         BiFunction<Type, Object, Object> valueTransformer
     ) {
         if (ignoreOrder) {
-            expected.values().sort(resultRowComparator(expected.columnTypes()));
-            actualValues.sort(resultRowComparator(expected.columnTypes()));
+            Comparator<List<Object>> comparator = resultRowComparator(
+                expected.columnTypes(),
+                rangeColumns(expected.values(), expected.columnTypes().size())
+            );
+            expected.values().sort(comparator);
+            actualValues.sort(comparator);
         }
         var expectedValues = expected.values();
         List<DataFailure> dataFailures = new ArrayList<>();
@@ -549,9 +553,31 @@ public final class CsvAssert {
         }).collect(Collectors.joining(System.lineSeparator()));
     }
 
-    private static Comparator<List<Object>> resultRowComparator(List<Type> types) {
+    /**
+     * Orders rows for an {@code ignoreOrder:true} comparison. Columns that hold no {@link CsvTestUtils.Range} - the group keys of a
+     * spec, as the {@code data} column in a {@code _timeseries} spec - are compared before those that do, so that rows pair up by their
+     * concrete columns and a range only breaks ties between rows those columns leave equal. Were a range column compared first, its
+     * {@link #sortKey(Object) lower-bound sort key} could order the expected rows differently from the actual values that fall in the
+     * range and pair the wrong rows, e.g. {@code [(1..5, a), (1..5, b)]} against {@code [(4, a), (2, b)]}: the first sorts by the group
+     * key to {@code [a, b]} while the second sorts by the number to {@code [2, 4]}, i.e. {@code [b, a]}.
+     */
+    private static Comparator<List<Object>> resultRowComparator(List<Type> types, boolean[] rangeColumns) {
+        List<Integer> fieldOrder = new ArrayList<>(types.size());
+        for (int field = 0; field < types.size(); field++) {
+            if (rangeColumns[field] == false) {
+                fieldOrder.add(field);
+            }
+        }
+        for (int field = 0; field < types.size(); field++) {
+            if (rangeColumns[field]) {
+                fieldOrder.add(field);
+            }
+        }
         return (x, y) -> {
-            for (int field = 0; field < x.size(); field++) {
+            for (int field : fieldOrder) {
+                if (field >= x.size() || field >= y.size()) {
+                    continue;
+                }
                 Object left = x.get(field);
                 Object right = y.get(field);
                 if (left == null && right == null) {
@@ -590,6 +616,34 @@ public final class CsvAssert {
      */
     private static Object sortKey(Object value) {
         return value instanceof CsvTestUtils.Range range ? range.lowerBound() : value;
+    }
+
+    /** Flags every column that holds a {@link CsvTestUtils.Range} in any expected row; these columns sort after the concrete ones. */
+    private static boolean[] rangeColumns(List<List<Object>> expectedRows, int columns) {
+        boolean[] rangeColumns = new boolean[columns];
+        for (List<Object> row : expectedRows) {
+            for (int column = 0; column < row.size() && column < columns; column++) {
+                if (holdsRange(row.get(column))) {
+                    rangeColumns[column] = true;
+                }
+            }
+        }
+        return rangeColumns;
+    }
+
+    /** A cell holds a range if it is one, or is a multivalue that contains one. */
+    private static boolean holdsRange(Object value) {
+        if (value instanceof CsvTestUtils.Range) {
+            return true;
+        }
+        if (value instanceof List<?> list) {
+            for (Object element : list) {
+                if (element instanceof CsvTestUtils.Range) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static Object convertExpectedValue(Type expectedType, Object expectedValue) {

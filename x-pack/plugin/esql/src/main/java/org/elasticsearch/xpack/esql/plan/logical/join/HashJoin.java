@@ -245,7 +245,7 @@ public class HashJoin extends Join implements SortPreserving {
      * The ES|QL command this join runs, which names it in the errors of its checks, or {@code null} for a PromQL vector match,
      * whose command checks it.
      */
-    private String esqlCommand() {
+    public String esqlCommand() {
         return switch (kind) {
             case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> null;
             case ESQL_LEFT_OUTER_JOIN -> "LEFT OUTER JOIN";

@@ -1356,9 +1356,23 @@ public abstract class AbstractFunctionTestCase extends ESTestCase {
         }
     }
 
+    /**
+     * A registered function without examples cannot render docs: the Kibana definition requires one. Its test class opts out by
+     * declaring {@code public static boolean skipDocs()} that returns {@code true} until the examples exist.
+     */
+    private static boolean skipDocs(Class<?> testClass) {
+        try {
+            return (boolean) testClass.getMethod("skipDocs").invoke(null);
+        } catch (NoSuchMethodException e) {
+            return false;
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    }
+
     @AfterClass
     public static void renderDocs() throws Exception {
-        if (System.getProperty("generateDocs") == null) {
+        if (System.getProperty("generateDocs") == null || skipDocs(getTestClass())) {
             return;
         }
         DocsV3Support.renderDocs(functionName(), getTestClass());

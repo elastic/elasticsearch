@@ -347,6 +347,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             0,
             0,
             0,
+            0,
             cpuNanos,
             0,
             SearchLoadMetrics.EMPTY,

@@ -149,6 +149,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * metering independently of the scan counters, so an external-source query that ends up scanning nothing is still metered.
      */
     private transient volatile boolean externalSource;
+    // The data source of each dataset the query resolved, for the query log. Coordinator-only, not serialized.
+    private final transient Map<String, String> dataSourceByDataset = new ConcurrentHashMap<>();
     // What the computes that failed did: a failure carries no DriverCompletionInfo, unlike a compute that succeeds. Created when
     // the first one is added, which is never for most queries.
     private final transient AtomicReference<DriverCompletionInfo.AtomicAccumulator> failedWork = new AtomicReference<>();
@@ -159,6 +161,8 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
      * serialized.
      */
     private final transient Map<String, List<String>> indexExpressionsByCluster = new ConcurrentHashMap<>();
+
+    private final transient Set<String> clustersWithSearchTook = ConcurrentHashMap.newKeySet();
 
     private final EsqlQueryProfile queryProfile;
 
@@ -296,6 +300,21 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         return externalSource;
     }
 
+    /** Records a dataset the query resolved, and its data source. */
+    public void addDataset(String dataset, String dataSource) {
+        dataSourceByDataset.put(dataset, dataSource);
+    }
+
+    /** @return the datasets the query resolved */
+    public Set<String> datasets() {
+        return Set.copyOf(dataSourceByDataset.keySet());
+    }
+
+    /** @return the data sources of the datasets the query resolved */
+    public Set<String> dataSources() {
+        return Set.copyOf(dataSourceByDataset.values());
+    }
+
     /**
      * Adds what a compute that failed did before it failed. A failure carries no {@link DriverCompletionInfo}, so this is where the
      * work of a query that failed or was cancelled is kept, to be reported with it. Each compute that fails adds its own work
@@ -307,6 +326,7 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             work.valuesLoaded(),
             work.rowsEmitted(),
             work.bytesRead(),
+            work.externalBytesRead(),
             work.readNanos(),
             work.readCpuNanos(),
             work.cpuNanos(),
@@ -426,6 +446,14 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
         });
     }
 
+    public void markClusterSearchTook(String clusterAlias) {
+        clustersWithSearchTook.add(clusterAlias);
+    }
+
+    public boolean clusterReportsSearchTook(String clusterAlias) {
+        return clustersWithSearchTook.contains(clusterAlias);
+    }
+
     /**
      * The index expressions registered for the cluster through {@link #initCluster}, one per source pattern, or the cluster's
      * joined {@link Cluster#getIndexExpression()} when none were registered on this instance (for example after deserialization).
@@ -466,6 +494,37 @@ public class EsqlExecutionInfo implements ChunkedToXContentObject, Writeable {
             }
             return newCluster;
         });
+    }
+
+    /**
+     * Adds {@code incoming} shard counts onto {@code existing} when {@code accumulate} is true (FORK / UNION ALL / FROM-subquery branches
+     * sharing one {@link EsqlExecutionInfo}); otherwise replaces them. Merge branches must add so the query-wide
+     * {@link org.elasticsearch.xpack.esql.plugin.ComputeService#failIfAllShardsFailed} sees every branch's targets, not the last writer.
+     */
+    public static void applyShardCounts(
+        Cluster.Builder builder,
+        Cluster existing,
+        int totalShards,
+        int successfulShards,
+        int skippedShards,
+        int failedShards,
+        boolean accumulate
+    ) {
+        if (accumulate) {
+            builder.setTotalShards(zeroIfNull(existing.getTotalShards()) + totalShards)
+                .setSuccessfulShards(zeroIfNull(existing.getSuccessfulShards()) + successfulShards)
+                .setSkippedShards(zeroIfNull(existing.getSkippedShards()) + skippedShards)
+                .setFailedShards(zeroIfNull(existing.getFailedShards()) + failedShards);
+        } else {
+            builder.setTotalShards(totalShards)
+                .setSuccessfulShards(successfulShards)
+                .setSkippedShards(skippedShards)
+                .setFailedShards(failedShards);
+        }
+    }
+
+    private static int zeroIfNull(Integer value) {
+        return value == null ? 0 : value;
     }
 
     @Override

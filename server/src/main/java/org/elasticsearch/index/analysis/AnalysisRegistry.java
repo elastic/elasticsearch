@@ -28,6 +28,7 @@ import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.indices.analysis.AnalysisModule;
 import org.elasticsearch.indices.analysis.AnalysisModule.AnalysisProvider;
 import org.elasticsearch.indices.analysis.PreBuiltAnalyzers;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 
@@ -490,12 +491,15 @@ public final class AnalysisRegistry implements Closeable {
      * and {@link IndexCreationContext}.
      */
     public IndexAnalyzers build(IndexCreationContext context, IndexSettings indexSettings) throws IOException {
+        final long factoriesStartNanos = System.nanoTime();
         final Map<String, CharFilterFactory> charFilterFactories = buildCharFilterFactories(indexSettings);
         final Map<String, TokenizerFactory> tokenizerFactories = buildTokenizerFactories(indexSettings);
         final Map<String, TokenFilterFactory> tokenFilterFactories = buildTokenFilterFactories(indexSettings);
         final Map<String, AnalyzerProvider<?>> analyzerFactories = buildAnalyzerFactories(indexSettings);
         final Map<String, AnalyzerProvider<?>> normalizerFactories = buildNormalizerFactories(indexSettings);
-        return build(
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.ANALYSIS_FACTORIES, indexSettings.getIndex(), factoriesStartNanos);
+        final long analyzersStartNanos = System.nanoTime();
+        final IndexAnalyzers indexAnalyzers = build(
             context,
             indexSettings,
             analyzerFactories,
@@ -504,6 +508,8 @@ public final class AnalysisRegistry implements Closeable {
             charFilterFactories,
             tokenFilterFactories
         );
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.ANALYSIS_ANALYZERS, indexSettings.getIndex(), analyzersStartNanos);
+        return indexAnalyzers;
     }
 
     /**
@@ -971,6 +977,7 @@ public final class AnalysisRegistry implements Closeable {
                     }
                 );
             }
+            final long normalizersStartNanos = System.nanoTime();
             for (Map.Entry<String, AnalyzerProvider<?>> entry : normalizerProviders.entrySet()) {
                 processNormalizerFactory(
                     entry.getKey(),
@@ -1001,6 +1008,7 @@ public final class AnalysisRegistry implements Closeable {
             for (Analyzer analyzer : normalizers.values()) {
                 analyzer.normalize("", ""); // check for deprecations
             }
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.ANALYSIS_NORMALIZERS, indexSettings.getIndex(), normalizersStartNanos);
 
             if (analyzers.containsKey(DEFAULT_ANALYZER_NAME) == false) {
                 analyzers.put(
@@ -1074,17 +1082,29 @@ public final class AnalysisRegistry implements Closeable {
         // For inline _analyze calls (indexSettings == null), or when sharing is inactive (feature
         // flag or escape-hatch setting off), we bypass the cache and build a fresh per-index analyzer.
         if (indexSettings != null && sharingActive()) {
+            final long cacheKeyStartNanos = System.nanoTime();
             AnalyzerKey key = computeAnalyzerKey(analyzerFactory, analyzerSettings, tokenizers, charFilters, tokenFilters);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.ANALYSIS_ANALYZER_CACHE_KEY, indexSettings.getIndex(), cacheKeyStartNanos);
             if (key == null) {
                 // Reloadable chain with a component whose key does not survive an in-place reload.
-                return buildNamedAnalyzer(context, name, analyzerFactory, tokenFilters, charFilters, tokenizers);
+                final long uncachedStartNanos = System.nanoTime();
+                final NamedAnalyzer uncached = buildNamedAnalyzer(context, name, analyzerFactory, tokenFilters, charFilters, tokenizers);
+                ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.ANALYSIS_ANALYZER_UNCACHED, indexSettings.getIndex(), uncachedStartNanos);
+                return uncached;
             }
+            final long cacheLookupStartNanos = System.nanoTime();
             CacheEntry cached = analyzerCache.get(key);
             if (cached != null) {
                 InternedAnalyzer acquired = acquireIfLive(key, cached, analyzerCache);
                 if (acquired != null) {
                     cacheHits.increment();
-                    return handOff(name, acquired, releasableSink);
+                    final NamedAnalyzer hit = handOff(name, acquired, releasableSink);
+                    ICSSApplyStats.recordIfApplying(
+                        ICSSApplyStats.Op.ANALYSIS_ANALYZER_CACHE_HIT,
+                        indexSettings.getIndex(),
+                        cacheLookupStartNanos
+                    );
+                    return hit;
                 }
                 // Entry was concurrently retired; fall through to single-flight build.
             }
@@ -1092,14 +1112,24 @@ public final class AnalysisRegistry implements Closeable {
             // OUTSIDE the bin lock so concurrent callers can join the same future instead of
             // each re-reading the synonyms file / .synonyms index. The hit/miss counters are
             // updated inside lookupOrIntern based on whether we built or coalesced.
+            final long cacheMissStartNanos = System.nanoTime();
             InternedAnalyzer interned = lookupOrIntern(
                 key,
                 () -> buildNamedAnalyzer(context, name, analyzerFactory, tokenFilters, charFilters, tokenizers),
                 analyzerCache
             );
-            return handOff(name, interned, releasableSink);
+            final NamedAnalyzer built = handOff(name, interned, releasableSink);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.ANALYSIS_ANALYZER_CACHE_MISS, indexSettings.getIndex(), cacheMissStartNanos);
+            return built;
         }
-        return buildNamedAnalyzer(context, name, analyzerFactory, tokenFilters, charFilters, tokenizers);
+        final long uncachedStartNanos = System.nanoTime();
+        final NamedAnalyzer uncached = buildNamedAnalyzer(context, name, analyzerFactory, tokenFilters, charFilters, tokenizers);
+        ICSSApplyStats.recordIfApplying(
+            ICSSApplyStats.Op.ANALYSIS_ANALYZER_UNCACHED,
+            indexSettings == null ? name : indexSettings.getIndex(),
+            uncachedStartNanos
+        );
+        return uncached;
     }
 
     /**

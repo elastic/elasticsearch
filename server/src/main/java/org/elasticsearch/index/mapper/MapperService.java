@@ -38,6 +38,7 @@ import org.elasticsearch.index.analysis.ReloadToken;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.similarity.SimilarityService;
 import org.elasticsearch.indices.IndicesModule;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.script.ScriptCompiler;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentParser;
@@ -433,12 +434,18 @@ public class MapperService extends AbstractIndexComponent implements Closeable {
              * - Cluster feature checks. These need to read the cluster state, which can't be done here because this runs on the
              *   cluster applier thread.
              */
+            final long parseStartNanos = System.nanoTime();
             MappingBuilder incomingBuilder = mappingParser.parseToBuilder(type, MergeReason.MAPPING_RECOVERY, incomingMappingSource);
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.MAPPING_PARSE, index(), parseStartNanos);
             DocumentMapper previousMapper;
             synchronized (this) {
                 previousMapper = this.mapper;
+                final long buildStartNanos = System.nanoTime();
                 Mapping incomingMapping = buildMapping(incomingBuilder, MergeReason.MAPPING_RECOVERY).mapping();
+                ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.MAPPING_BUILD, index(), buildStartNanos);
+                final long newDocumentMapperStartNanos = System.nanoTime();
                 this.mapper = newDocumentMapper(incomingMapping, MergeReason.MAPPING_RECOVERY, incomingMappingSource);
+                ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.MAPPING_NEW_DOCUMENT_MAPPER, index(), newDocumentMapperStartNanos);
                 this.mappingVersion = newIndexMetadata.getMappingVersion();
             }
             String op = previousMapper != null ? "updated" : "added";

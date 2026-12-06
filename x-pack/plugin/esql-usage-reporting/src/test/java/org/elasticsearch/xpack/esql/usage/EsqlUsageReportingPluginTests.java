@@ -15,27 +15,65 @@ import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
+import org.elasticsearch.telemetry.TelemetryProvider;
+import org.elasticsearch.telemetry.metric.LongCounter;
+import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.core.ssl.SslProfile;
 
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
+import static org.hamcrest.Matchers.hasItems;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.sameInstance;
+import static org.hamcrest.Matchers.startsWith;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class EsqlUsageReportingPluginTests extends ESTestCase {
+
+    /** The node's recording registry, to see what the plugin registers; a real class, only its registry is replaced. */
+    private final RecordingMeterRegistry meters = new RecordingMeterRegistry();
+    private final TelemetryProvider telemetryProvider = new TelemetryProvider.NoopTelemetryProvider() {
+        @Override
+        public MeterRegistry getMeterRegistry() {
+            return registryUnderTest;
+        }
+    };
+    /** The registry the node hands out; a test replaces it with one that refuses instruments. */
+    private MeterRegistry registryUnderTest = meters;
+
+    private List<String> registeredMetrics() {
+        List<String> names = new ArrayList<>();
+        for (InstrumentType type : InstrumentType.values()) {
+            names.addAll(meters.getRecorder().getRegisteredMetrics(type));
+        }
+        return names;
+    }
+
+    private List<String> registeredAsyncMetrics() {
+        List<String> names = new ArrayList<>(meters.getRecorder().getRegisteredMetrics(InstrumentType.LONG_ASYNC_GAUGE));
+        names.addAll(meters.getRecorder().getRegisteredMetrics(InstrumentType.LONG_ASYNC_COUNTER));
+        return names;
+    }
 
     private static Settings.Builder complete() {
         return Settings.builder()
@@ -58,7 +96,7 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
 
         /** There is no SSL profile here, and these tests are not about sending: the real publisher needs a profile. */
         @Override
-        UsagePublisher buildPublisher(UsageReportingSettings settings) {
+        UsagePublisher buildPublisher(UsageReportingSettings settings, UsageReportingMetrics metrics) {
             return NoopUsagePublisher.INSTANCE;
         }
     }
@@ -81,6 +119,7 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
             when(services.clusterService()).thenReturn(clusterService);
             when(services.nodeEnvironment()).thenReturn(nodeEnvironment);
             when(services.threadPool()).thenReturn(threadPool);
+            when(services.telemetryProvider()).thenReturn(telemetryProvider);
             return plugin.createComponents(services);
         } finally {
             terminate(threadPool);
@@ -105,7 +144,7 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
         }
 
         @Override
-        UsagePublisher buildPublisher(UsageReportingSettings settings) {
+        UsagePublisher buildPublisher(UsageReportingSettings settings, UsageReportingMetrics metrics) {
             return new UsagePublisher() {
                 @Override
                 public PublishResult publish(List<UsageRecord> records) {
@@ -125,7 +164,8 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
             UsageAccumulator accumulator,
             UsagePublisher publisher,
             SourceIdentity identity,
-            PluginServices services
+            PluginServices services,
+            UsageReportingMetrics metrics
         ) {
             if (buildError) {
                 throw new AssertionError("build error");
@@ -196,6 +236,71 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
         }
     }
 
+    public void testADisabledPluginRegistersNoMetric() throws Exception {
+        assertThat(createComponents(new TestPlugin(), Settings.EMPTY), empty());
+        assertThat(registeredMetrics(), empty());
+    }
+
+    public void testAnIncompletePluginRegistersNoMetric() throws Exception {
+        assertThat(
+            createComponents(new TestPlugin(), Settings.builder().put(UsageReportingSettings.ENABLED.getKey(), true).build()),
+            empty()
+        );
+        assertThat(registeredMetrics(), empty());
+    }
+
+    public void testAnEnabledPluginRegistersItsMetricsAndTheNodeUnregistersTheAsynchronousOnesWhenItCloses() throws Exception {
+        EsqlUsageReportingPlugin plugin = new TestPlugin();
+        LifecycleComponent component = lifecycleOf(createComponents(plugin, complete().build()));
+
+        assertThat(
+            registeredMetrics(),
+            hasItems(
+                UsageReportingMetrics.REQUESTS_TOTAL,
+                UsageReportingMetrics.ERRORS_TOTAL,
+                UsageReportingMetrics.REQUEST_DURATION,
+                UsageReportingMetrics.REQUEST_SIZE,
+                UsageReportingMetrics.CYCLES_TOTAL,
+                UsageReportingMetrics.RECORDS_SENT_TOTAL,
+                UsageReportingMetrics.USAGE_SENT_MILLIS_TOTAL,
+                UsageReportingMetrics.RECORDS_DROPPED_TOTAL,
+                UsageReportingMetrics.RECORDS_PENDING,
+                UsageReportingMetrics.RECORDS_PENDING_OLDEST_AGE,
+                UsageReportingMetrics.CPU_NANOS_TOTAL
+            )
+        );
+        assertThat(registeredMetrics(), everyItem(startsWith("es.esql.usage_reporting.")));
+
+        // Not started: the thread pool of this test is gone once the components are built. The close is what unregisters.
+        assertThat(registeredAsyncMetrics(), not(empty()));
+        component.close();
+        assertThat(registeredAsyncMetrics(), empty());
+    }
+
+    public void testTheQueryThreadFeedsTheCpuCounterThatTheNodeReads() throws Exception {
+        EsqlUsageReportingPlugin plugin = new TestPlugin();
+        LifecycleComponent component = lifecycleOf(createComponents(plugin, complete().build()));
+        plugin.accumulator().record(QueryMetricsListener.Outcome.SUCCESS, Map.of(QueryMetricsListener.CPU_NANOS, 42L));
+
+        meters.getRecorder().collect();
+        List<Measurement> measurements = meters.getRecorder()
+            .getMeasurements(InstrumentType.LONG_ASYNC_COUNTER, UsageReportingMetrics.CPU_NANOS_TOTAL);
+        assertThat(
+            measurements.stream()
+                .filter(m -> m.attributes().equals(Map.of(UsageReportingMetrics.OUTCOME_ATTRIBUTE, "success")))
+                .mapToLong(Measurement::getLong)
+                .sum(),
+            equalTo(42L)
+        );
+        component.close();
+    }
+
+    public void testFailureToBuildTheReporterUnregistersTheMetrics() throws Exception {
+        RecordingPlugin plugin = new RecordingPlugin(true, false);
+        assertThat(createComponents(plugin, complete().build()), empty());
+        assertThat(registeredAsyncMetrics(), empty());
+    }
+
     public void testFailureToBuildLogsOneErrorAndStaysInactive() throws Exception {
         try (MockLog mockLog = MockLog.capture(EsqlUsageReportingPlugin.class)) {
             mockLog.addExpectation(
@@ -203,7 +308,8 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
                     "failed to start",
                     EsqlUsageReportingPlugin.class.getCanonicalName(),
                     Level.ERROR,
-                    "usage reporting failed to start: it stays inactive and nothing is reported"
+                    "usage-reporting inactive: deployment=\"d\" reason=\"startup_failure\" detail=\""
+                        + "usage reporting failed to start and nothing is reported: java.lang.IllegalStateException: boom\""
                 )
             );
             EsqlUsageReportingPlugin plugin = new TestPlugin() {
@@ -253,7 +359,8 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
                     "failed to start",
                     UsageReportingLifecycle.class.getCanonicalName(),
                     Level.ERROR,
-                    "usage reporting failed to start: it stays inactive and nothing is reported"
+                    "usage-reporting inactive: deployment=\"*\" reason=\"startup_failure\" detail=\"usage reporting failed to "
+                        + "start and nothing is reported: *\""
                 )
             );
             RecordingPlugin plugin = new RecordingPlugin(false, true);
@@ -334,8 +441,9 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
                     "missing settings",
                     EsqlUsageReportingPlugin.class.getCanonicalName(),
                     Level.ERROR,
-                    "usage reporting is enabled but its configuration is incomplete or invalid: "
-                        + "[xpack.esql.usage_reporting.url, xpack.esql.usage_reporting.region]; it stays inactive"
+                    "usage-reporting inactive: deployment=\"d\" reason=\"configuration\" detail=\"usage reporting is enabled but its "
+                        + "configuration is incomplete or invalid, nothing is reported: *xpack.esql.usage_reporting.url*"
+                        + "xpack.esql.usage_reporting.region*\""
                 )
             );
             EsqlUsageReportingPlugin plugin = new TestPlugin();
@@ -348,5 +456,20 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
             assertThat(plugin.reportExempt(), is(false));
             mockLog.assertAllExpectationsMatched();
         }
+    }
+
+    /** A registry that refuses an instrument must not turn off the reporting: telemetry is best effort, billing is not. */
+    public void testAMeterRegistryThatRefusesInstrumentsDoesNotKeepTheUsageFromBeingReported() throws Exception {
+        registryUnderTest = new RecordingMeterRegistry() {
+            @Override
+            public LongCounter registerLongCounter(String name, String description, String unit) {
+                throw new IllegalArgumentException("refused [" + name + "]");
+            }
+        };
+        RecordingPlugin plugin = new RecordingPlugin(false, false);
+        Collection<?> components = createComponents(plugin, complete().build());
+        assertThat(components, hasSize(1));
+        assertThat(plugin.accumulator(), not(sameInstance(NoopUsageAccumulator.INSTANCE)));
+        lifecycleOf(components).close();
     }
 }

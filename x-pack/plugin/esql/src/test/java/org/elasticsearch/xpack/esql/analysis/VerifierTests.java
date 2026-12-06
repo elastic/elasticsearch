@@ -2312,7 +2312,6 @@ public class VerifierTests extends AnalyzerTestCase {
     }
 
     public void testToTextAnalyzerOptionOnFieldAcrossSubqueries() throws Exception {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         Map<String, EsField> mapping = Map.of(
             "message",
             new TextEsField("message", Map.of(), false, false, EsField.TimeSeriesFieldType.NONE),
@@ -4121,7 +4120,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testFillNullFieldLimitCapsInSubqueryOnItsOwn() {
         assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        assumeTrue("requires IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
         String query = "FROM test | WHERE emp_no IN (FROM test | FILLNULL 0 ON emp_no, salary | KEEP emp_no) | FILLNULL 0 ON languages";
         defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(2)).query(query);
         defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(1)).error(query, containsString("1:42: " + fillNullLimitError(2, 1)));
@@ -4129,7 +4127,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testFillNullFieldLimitCapsNestedInSubqueriesOnTheirOwn() {
         assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        assumeTrue("requires IN subqueries", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY_WITHOUT_VIEW.isEnabled());
         String query = "FROM test | WHERE emp_no IN (FROM test | WHERE salary IN (FROM test | FILLNULL 0 ON emp_no, salary, languages"
             + " | KEEP salary) | FILLNULL 0 ON emp_no, salary | KEEP emp_no) | FILLNULL 0 ON languages";
         defaultAnalyzer().flags(EsqlFlags.withMaxFillNullFields(3)).query(query);
@@ -4146,7 +4143,6 @@ public class VerifierTests extends AnalyzerTestCase {
 
     public void testFillNullFieldLimitCountsEveryViewReference() {
         assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String query = "FROM (FROM v | WHERE emp_no > 1), (FROM v | WHERE emp_no < 1)";
         TestAnalyzer analyzer = defaultAnalyzer().addView("v", "FROM test | FILLNULL 0 ON emp_no, salary");
         analyzer.flags(EsqlFlags.withMaxFillNullFields(4)).query(query);
@@ -4706,13 +4702,11 @@ public class VerifierTests extends AnalyzerTestCase {
             )
         );
 
-        if (EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled()) {
-            defaultAnalyzer().error("""
-                FROM (FROM test METADATA _index, _id, _score | EVAL label = "query1"),
-                     (FROM test METADATA _index, _id, _score | EVAL label = "query2" | LIMIT 10)
-                | FUSE GROUP BY label
-                """, containsString("FUSE can only be used on a limited number of rows. Consider adding a LIMIT before FUSE."));
-        }
+        defaultAnalyzer().error("""
+            FROM (FROM test METADATA _index, _id, _score | EVAL label = "query1"),
+                 (FROM test METADATA _index, _id, _score | EVAL label = "query2" | LIMIT 10)
+            | FUSE GROUP BY label
+            """, containsString("FUSE can only be used on a limited number of rows. Consider adding a LIMIT before FUSE."));
     }
 
     public void testNoMetricInStatsByClause() {
@@ -5266,7 +5260,6 @@ public class VerifierTests extends AnalyzerTestCase {
      * If there is explicit casting on fields with mix data types between subquery and main index {@code VerificationException} is thrown.
      */
     public void testMixedDataTypesInSubquery() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         defaultAnalyzer().addDefaultIncompatible()
             .error(
                 """
@@ -5285,7 +5278,6 @@ public class VerifierTests extends AnalyzerTestCase {
     // LookupJoin on FTF after subquery is not supported, as join is not pushed down into subquery yet
     // FTF on the join(after subquery) on condition is not visible inside subquery yet. FTF after Fork fails with a similar error.
     public void testSubqueryInFromWithLookupJoinOnFullTextFunction() {
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assumeTrue(
             "requires LOOKUP JOIN ON boolean expression capability",
             EsqlCapabilities.Cap.LOOKUP_JOIN_WITH_FULL_TEXT_FUNCTION.isEnabled()
@@ -5676,13 +5668,23 @@ public class VerifierTests extends AnalyzerTestCase {
             | MMR ON dense_embedding LIMIT 10
             """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
 
-        if (EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled()) {
-            defaultAnalyzer().error("""
-                FROM (FROM test METADATA _index, _id, _score | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector),
-                     (FROM test METADATA _index, _id, _score | LIMIT 10)
-                | MMR ON dense_embedding LIMIT 10
-                """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
-        }
+        defaultAnalyzer().error("""
+            FROM (FROM test METADATA _index, _id, _score | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector),
+                 (FROM test METADATA _index, _id, _score | LIMIT 10)
+            | MMR ON dense_embedding LIMIT 10
+            """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
+    }
+
+    /**
+     * The rows come from the left side of an IN subquery: a {@code LIMIT} in the subquery limits only the subquery.
+     */
+    public void testMMRLimitedInputWithInSubquery() {
+        defaultAnalyzer().error("""
+            FROM test
+            | WHERE emp_no IN (FROM test | LIMIT 10 | KEEP emp_no)
+            | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector
+            | MMR ON dense_embedding LIMIT 10
+            """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
     }
 
     public void testTopSnippetsQueryFoldableAfterOptimization() {

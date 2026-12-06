@@ -29,6 +29,8 @@ import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperBuilderContext;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.mapper.blockloader.Warnings;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.lucene.spatial.BinaryShapeDocValuesField;
@@ -225,7 +227,30 @@ public class ShapeFieldMapper extends AbstractShapeGeometryFieldMapper<Geometry>
         }
 
         @Override
+        public boolean supportsBlockLoaderConfig(BlockLoaderFunctionConfig config, FieldExtractPreference preference) {
+            // Geometry transforms need doc values that can reconstruct the original geometry
+            return hasDocValues()
+                && config instanceof BlockLoaderFunctionConfig.GeometryTransform
+                && supportsGeometryDocValueReconstruction();
+        }
+
+        @Override
         public BlockLoader blockLoader(BlockLoaderContext blContext) {
+            BlockLoaderFunctionConfig config = blContext.blockLoaderFunctionConfig();
+            if (config != null) {
+                // supportsBlockLoaderConfig gates which configs are accepted, so anything else here is a programming error
+                if (hasDocValues() == false) {
+                    throw new UnsupportedOperationException("function fusing only supported for doc values");
+                }
+                return switch (config.function()) {
+                    case ST_SIMPLIFY, ST_SIMPLIFYPRESERVETOPOLOGY, ST_BUFFER -> new CartesianGeometryBlockLoader(
+                        name(),
+                        (BlockLoaderFunctionConfig.GeometryTransform) config,
+                        blContext.warnings()
+                    );
+                    default -> throw new UnsupportedOperationException("unknown fusion config [" + config.function() + "]");
+                };
+            }
             if (blContext.fieldExtractPreference() == FieldExtractPreference.EXTRACT_SPATIAL_BOUNDS) {
                 return new CartesianBoundsBlockLoader(name(), docValueFormat());
             }
@@ -239,6 +264,11 @@ public class ShapeFieldMapper extends AbstractShapeGeometryFieldMapper<Geometry>
                 // Columnar: read the geometry value (WKB) straight from the field-owned doc value. Multi fields are
                 // excluded: they keep no doc value and load their value from the parent.
                 return new GeometrySourceBlockLoader(GeometrySourceDocValuesField.fieldName(name()));
+            }
+            if (blContext.fieldExtractPreference() == FieldExtractPreference.DOC_VALUES
+                && hasDocValues()
+                && supportsGeometryDocValueReconstruction()) {
+                return new CartesianGeometryBlockLoader(name());
             }
 
             // Multi fields don't have fallback synthetic source.
@@ -283,6 +313,16 @@ public class ShapeFieldMapper extends AbstractShapeGeometryFieldMapper<Geometry>
                 builder.appendDouble(Math.max(extent.negRight, extent.posRight));
                 builder.appendDouble(extent.top);
                 builder.appendDouble(extent.bottom);
+            }
+        }
+
+        static class CartesianGeometryBlockLoader extends GeometryBlockLoader {
+            CartesianGeometryBlockLoader(String fieldName) {
+                super(fieldName, CoordinateEncoder.CARTESIAN);
+            }
+
+            CartesianGeometryBlockLoader(String fieldName, BlockLoaderFunctionConfig.GeometryTransform transform, Warnings warnings) {
+                super(fieldName, CoordinateEncoder.CARTESIAN, transform, warnings);
             }
         }
     }

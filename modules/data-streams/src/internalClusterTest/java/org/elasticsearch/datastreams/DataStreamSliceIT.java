@@ -71,9 +71,7 @@ public class DataStreamSliceIT extends ESIntegTestCase {
     private static final String TEMPLATE = "slice-template";
 
     @Before
-    public void requireSliceFeatureFlag() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-    }
+    public void requireSliceFeatureFlag() {}
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {

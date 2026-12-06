@@ -476,14 +476,15 @@ public class MetadataRolloverService {
     ) {
         final ComposableIndexTemplate rolloverTemplate = DataStream.templateForNextBackingIndex(metadata, dataStream, template);
         if (rolloverTemplate != template) {
-            final String key = IndexSettings.SLICE_ENABLED.getKey();
             logger.info(
                 "rolling over data stream [{}]: keeping [{}] at [{}] instead of [{}] from the index template, to match the current "
                     + "write index. Create a new data stream to use the template values",
                 dataStream.getName(),
-                key,
-                MetadataIndexTemplateService.resolveSettings(rolloverTemplate, metadata.componentTemplates()).getAsBoolean(key, false),
-                MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates()).getAsBoolean(key, false)
+                IndexSettings.SLICE_ENABLED.getKey(),
+                IndexSettings.SLICE_ENABLED.get(
+                    MetadataIndexTemplateService.resolveSettings(rolloverTemplate, metadata.componentTemplates())
+                ),
+                IndexSettings.SLICE_ENABLED.get(MetadataIndexTemplateService.resolveSettings(template, metadata.componentTemplates()))
             );
         }
         return rolloverTemplate;

@@ -183,7 +183,6 @@ public class EsqlIndexSortParserTests extends ESTestCase {
 
     /** Slice-enabled indices sort on the slice key first, before the keys of the expression. */
     public void testSliceKeyComesFirst() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         Settings settings = Settings.builder()
             .put(IndexSettings.SLICE_ENABLED.getKey(), true)
             .put("index.sort", "DATE_TRUNC(1 hour, @timestamp) DESC, count")
@@ -199,7 +198,6 @@ public class EsqlIndexSortParserTests extends ESTestCase {
     }
 
     public void testSliceEnabledRejectsReservedFields() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         String field = randomFrom(
             RoutingFieldMapper.NAME,
             SliceIndexing.FIELD_NAME,

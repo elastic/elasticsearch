@@ -9,8 +9,12 @@
 
 package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
+import org.apache.lucene.codecs.KnnVectorsReader;
+import org.apache.lucene.codecs.perfield.PerFieldKnnVectorsFormat;
+import org.apache.lucene.index.CodecReader;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.KnnVectorValues;
+import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.VectorEncoding;
 import org.apache.lucene.index.VectorSimilarityFunction;
@@ -41,6 +45,7 @@ import org.elasticsearch.search.vectors.QueryTransformCache;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -255,6 +260,26 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
     AshProjectionMatrix getProjectionMatrix(FieldInfo fieldInfo) throws IOException {
         IndexInput slice = projectionMatrixSliceIfPresent(fieldInfo);
         return slice == null ? null : AshProjectionMatrix.read(slice);
+    }
+
+    /**
+     * Returns the id of the ASH projection matrix the given segment uses for {@code field}, or {@code null} if the field is
+     * not ASH-encoded in that segment. For diagnostics, such as counting how many distinct projection matrices a shard's
+     * segments use, which is how many projections a search of the shard computes for its query.
+     */
+    public static UUID projectionMatrixId(LeafReader leafReader, String field) throws IOException {
+        if (leafReader instanceof CodecReader codecReader) {
+            KnnVectorsReader vectorsReader = codecReader.getVectorReader();
+            if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader fieldsReader) {
+                vectorsReader = fieldsReader.getFieldReader(field);
+            }
+            FieldInfo fieldInfo = leafReader.getFieldInfos().fieldInfo(field);
+            if (vectorsReader instanceof ESNextDiskASHVectorsReader ashReader && fieldInfo != null) {
+                AshProjectionMatrix.Header header = ashReader.getProjectionMatrixHeader(fieldInfo);
+                return header == null ? null : header.id();
+            }
+        }
+        return null;
     }
 
     /**

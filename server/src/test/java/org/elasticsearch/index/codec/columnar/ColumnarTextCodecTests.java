@@ -18,8 +18,10 @@ import org.elasticsearch.columnar.ColumnarFormat;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.indices.IndicesService;
@@ -92,24 +94,31 @@ public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
     }
 
     /**
-     * The codec stores a document's values separately and puts them back together on the way out, so an array
-     * with an inline null has to come back through {@code _source} exactly as it went in, position and all.
+     * The codec stores a document's values separately and puts them back together on the way out, so an array has to come back
+     * through {@code _source} as it went in, with its values in place. An inline null is dropped, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, which keeps its position.
      */
     public void testArraysAndNullsRoundTripThroughSource() throws IOException {
+        final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        final IndexVersion version = randomFrom(
+            IndexVersion.current(),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
+        );
         createIndex(
             INDEX,
-            columnarSettings(randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR), true),
+            Settings.builder().put(IndexSettings.MODE.getKey(), mode).put(IndexMetadata.SETTING_VERSION_CREATED, version).build(),
             "@timestamp",
             "type=date",
             FIELD,
             "type=text"
         );
+        final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(mode, version);
         // Each array as it goes in, beside what _source has to render it as; a lone value is not wrapped in a list.
         final List<Map.Entry<String, Object>> cases = List.of(
-            Map.entry("[\"first\", null, \"third\"]", Arrays.asList("first", null, "third")),
-            Map.entry("[null, \"only value\"]", Arrays.asList(null, "only value")),
+            Map.entry("[\"first\", null, \"third\"]", dropsNulls ? List.of("first", "third") : Arrays.asList("first", null, "third")),
+            Map.entry("[null, \"only value\"]", dropsNulls ? "only value" : Arrays.asList(null, "only value")),
             Map.entry("[\"solo\"]", "solo"),
-            Map.entry("[\"\", null, \"\"]", Arrays.asList("", null, "")),
+            Map.entry("[\"\", null, \"\"]", dropsNulls ? List.of("", "") : Arrays.asList("", null, "")),
             Map.entry("[\"same\", \"same\"]", List.of("same", "same"))
         );
         for (int i = 0; i < cases.size(); i++) {
@@ -120,7 +129,7 @@ public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
         assertEquals(ColumnarFormat.NAME, docValuesFormat());
         for (int i = 0; i < cases.size(); i++) {
             final Map<String, Object> source = client().prepareGet(INDEX, Integer.toString(i)).get().getSourceAsMap();
-            assertEquals(cases.get(i).getKey(), cases.get(i).getValue(), source.get(FIELD));
+            assertEquals(version + " " + cases.get(i).getKey(), cases.get(i).getValue(), source.get(FIELD));
         }
     }
 

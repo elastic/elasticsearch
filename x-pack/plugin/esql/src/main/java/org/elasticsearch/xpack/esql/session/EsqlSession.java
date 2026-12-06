@@ -1744,7 +1744,13 @@ public class EsqlSession {
             if (subPlans != null) {
                 AtomicReference<Page> localRelationPage = new AtomicReference<>();
                 subPlanAndCallback = new SubPlanAndCallback(subPlans.stubReplacedSubPlan(), result -> {
-                    LocalRelation resultWrapper = resultToPlan(subPlans.stubReplacedSubPlan().source(), result);
+                    // The second phase may join on the data nodes, which sends the first phase's result along with it.
+                    LocalRelation resultWrapper = resultToPlan(
+                        subPlans.stubReplacedSubPlan().source(),
+                        result,
+                        sendableBlockFactory(blockFactory),
+                        false
+                    );
                     localRelationPage.set(resultWrapper.supplier().get());
                     subPlansResults.add(resultWrapper);
                     return InlineJoin.newMainPlan(mainPlan, subPlans, resultWrapper);

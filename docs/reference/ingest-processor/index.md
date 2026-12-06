@@ -156,6 +156,9 @@ Refer to [Enrich your data](docs-content://manage-data/ingest/transform-enrich/d
 [`kv` processor](/reference/ingest-processor/kv-processor.md)
 :   Parse messages (or specific event fields) containing key-value pairs.
 
+[`leef` processor](/reference/ingest-processor/leef-processor.md)
+:   Extracts fields from a Log Event Extended Format (LEEF) message.
+
 [`lowercase` processor](/reference/ingest-processor/lowercase-processor.md) and [`uppercase` processor](/reference/ingest-processor/uppercase-processor.md)
 :   Converts a string field to lowercase or uppercase.
 

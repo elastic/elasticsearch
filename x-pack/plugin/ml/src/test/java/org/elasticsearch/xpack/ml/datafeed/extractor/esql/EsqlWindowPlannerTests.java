@@ -100,6 +100,26 @@ public class EsqlWindowPlannerTests extends ESTestCase {
         assertTrue(planner.isOverWindowLimit(1, 1));
     }
 
+    public void testRawTimeSpanBelowBucketSpanShouldCutEachBucket() {
+        long timeSpan = SPAN / 3;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 2 * SPAN, SPAN, true, timeSpan, 1);
+        List<SearchInterval> windows = drain(planner);
+        assertThat(windows.size(), equalTo(6));
+        for (int i = 0; i < 6; i++) {
+            assertThat(windows.get(i), equalTo(new SearchInterval(i * timeSpan, (i + 1) * timeSpan)));
+        }
+    }
+
+    public void testAggregatedTimeSpanBelowBucketSpanShouldRoundDownToTheMinimumWindow() {
+        long interval = SPAN / 12;
+        // 2.5 intervals round down to 2.
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, SPAN, SPAN, false, 5 * interval / 2, interval);
+        List<SearchInterval> windows = drain(planner);
+        assertThat(windows.size(), equalTo(6));
+        assertThat(windows.get(0), equalTo(new SearchInterval(0, 2 * interval)));
+        assertThat(windows.get(5), equalTo(new SearchInterval(10 * interval, SPAN)));
+    }
+
     public void testWindowsNeverCrossEnd() {
         long end = 3 * SPAN + 10;
         EsqlWindowPlanner planner = new EsqlWindowPlanner(0, end, SPAN, true, 1000 * SPAN, SPAN);

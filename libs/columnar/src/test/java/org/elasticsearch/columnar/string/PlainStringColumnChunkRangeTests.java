@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Locale;
 
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
 
@@ -96,6 +97,47 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
         }
         final StringColumnOptions options = adaptive(PlainStringColumnSkipperTests.sizes(128, 4096)).withPlainSkipIndex(true);
         withColumn(docSlots, options, (metadata, reader) -> assertEquals(SortedSeparatorsSkip.ID, skipperOf(metadata).kind()));
+    }
+
+    public void testNoColumnHoldsMoreEntriesThanTheBoundSays() throws IOException {
+        for (int round = 0; round < 30; round++) {
+            final int valuesPerBlock = randomFrom(128, 256, 512);
+            final int chunkBytes = randomFrom(64, 256, 1024, 4096);
+            final int maxValues = randomFrom(valuesPerBlock, valuesPerBlock * 2, valuesPerBlock * 3, 16384);
+            final int maxLength = randomFrom(0, 1, 8, chunkBytes / 2, chunkBytes);
+            final int shape = between(0, 3);
+            final BytesRef[][] docSlots = new BytesRef[between(1, 4000)][];
+            BytesRef previous = new BytesRef(randomAlphaOfLength(between(0, maxLength)));
+            for (int doc = 0; doc < docSlots.length; doc++) {
+                if (randomInt(9) == 0) {
+                    continue;
+                }
+                final BytesRef[] slots = new BytesRef[shape == 3 ? between(1, 4) : 1];
+                for (int slot = 0; slot < slots.length; slot++) {
+                    if (randomInt(14) == 0) {
+                        slots[slot] = null;
+                    } else if (shape == 1 && randomBoolean()) {
+                        slots[slot] = previous;
+                    } else {
+                        final int length = shape == 2 ? randomFrom(0, maxLength) : between(0, maxLength);
+                        previous = new BytesRef(randomAlphaOfLength(length));
+                        slots[slot] = previous;
+                    }
+                }
+                docSlots[doc] = slots;
+            }
+            final StringColumnOptions.Sizes sizes = PlainStringColumnSkipperTests.sizes(valuesPerBlock, chunkBytes, maxValues);
+            withColumn(docSlots, PlainStringColumnSkipperTests.plain(false, sizes), (metadata, reader) -> {
+                final StringColumnMetadata.Plain plain = (StringColumnMetadata.Plain) metadata;
+                final long bound = ChunkRangeEligibility.maxEntries(
+                    plain.numValues(),
+                    plain.maxLength(),
+                    sizes.plainChunks(),
+                    valuesPerBlock
+                );
+                assertThat((long) plain.values().chunks().numChunks(), lessThanOrEqualTo(bound));
+            });
+        }
     }
 
     private static StringColumnOptions adaptive(StringColumnOptions.Sizes sizes) {

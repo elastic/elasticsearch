@@ -212,7 +212,10 @@ public final class StringColumnWriter {
         final boolean valuesFitAChunk = totals.maxLength() <= sizes.plainChunks().targetBytes();
         final PlainWritePlan plan = PlainWritePlan.of(
             options.enablePlainSkipIndex(),
-            chunkRanges && valuesFitAChunk && inheritsRejection == false,
+            chunkRanges
+                && valuesFitAChunk
+                && inheritsRejection == false
+                && ChunkRangeEligibility.canReachVerdict(numValues, totals.maxLength(), sizes.plainChunks(), valuesPerBlock),
             skipIndex != null,
             values.streamsValues(),
             values.mayBeSorted()

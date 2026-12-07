@@ -8,6 +8,8 @@
  */
 package org.elasticsearch.columnar.string;
 
+import org.elasticsearch.columnar.substrate.ChunkBounds;
+
 import java.util.Arrays;
 
 /**
@@ -55,6 +57,36 @@ final class ChunkRangeEligibility {
             return Verdict.REJECT;
         }
         return Verdict.UNDECIDED;
+    }
+
+    /**
+     * Returns whether a column of {@code numValues} slots, none longer than {@code maxLength} bytes, can reach
+     * {@link #MIN_ENTRIES_TO_REJECT} entries. Below that, {@link #decide} returns {@link Verdict#UNDECIDED} whatever the
+     * bounds are, so capturing them is wasted work.
+     */
+    static boolean canReachVerdict(long numValues, int maxLength, ChunkBounds chunks, int valuesPerBlock) {
+        return maxEntries(numValues, maxLength, chunks, valuesPerBlock) >= MIN_ENTRIES_TO_REJECT;
+    }
+
+    /**
+     * Returns a number of entries that a column of {@code numValues} slots, none longer than {@code maxLength} bytes, never
+     * exceeds, or {@link Long#MAX_VALUE} where none is known.
+     *
+     * <p>An entry is the chunk a slot starts in, so each chunk gives at most one. A chunk is closed by bytes, and then
+     * holds {@code chunks.targetBytes()} of the at most {@code numValues * maxLength} bytes of the column, or by values,
+     * and then holds more than {@code chunks.maxValues() - valuesPerBlock} of its slots, because values are offered a
+     * block at a time. One more entry is for the chunk that neither closes: the last one, or the one that slots of no
+     * bytes after the last closed chunk name without it ever being written.
+     */
+    static long maxEntries(long numValues, int maxLength, ChunkBounds chunks, int valuesPerBlock) {
+        if (chunks.maxValues() < valuesPerBlock) {
+            return Long.MAX_VALUE;
+        }
+        final long bytes = maxLength > 0 && numValues > Long.MAX_VALUE / maxLength ? Long.MAX_VALUE : numValues * maxLength;
+        final long closedByBytes = bytes / chunks.targetBytes();
+        final long closedByValues = numValues / (chunks.maxValues() - valuesPerBlock + 1L);
+        final long closed = closedByBytes + closedByValues;
+        return closed < 0 || closed == Long.MAX_VALUE ? Long.MAX_VALUE : closed + 1;
     }
 
     /**

@@ -228,7 +228,13 @@ public class AsyncExternalSourceOperator extends SourceOperator {
         long startNanos = System.nanoTime();
         try {
             notifyPendingPagePolled();
-            final var page = buffer.pollPage();
+            // Charge outstandingEmitted before size() drops, or a producer can see an empty buffer
+            // and zero outstanding and LIST the next page before this one reaches WHERE/LIMIT.
+            final var page = buffer.pollPage(p -> {
+                if (onPagePolled != null && onPageEmitted != null && p.getPositionCount() > 0) {
+                    onPageEmitted.run();
+                }
+            });
             if (page != null) {
                 if (pagesEmitted == 0) {
                     // First page delivered: record time-to-first-row once. The record method self-guards (best-effort).
@@ -243,9 +249,6 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 }
                 if (onPagePolled != null && page.getPositionCount() > 0) {
                     pendingPagePolled = true;
-                    if (onPageEmitted != null) {
-                        onPageEmitted.run();
-                    }
                 }
                 if (onMaybeCaughtUp != null && buffer.size() == 0) {
                     onMaybeCaughtUp.run();

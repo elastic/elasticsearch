@@ -12,14 +12,13 @@ import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
 import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
-import org.elasticsearch.action.admin.cluster.node.tasks.list.ListTasksResponse;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
-import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.core.async.AsyncStopRequest;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
@@ -411,13 +410,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(q));
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
-            TaskId taskId = findEsqlTask(marker);
-            assertThat(taskId, notNullValue());
-            CancelTasksRequest cancel = new CancelTasksRequest().setTargetTaskId(taskId).setReason("test cancel");
-            cancel.setWaitForCompletion(true);
-            ActionFuture<?> cancelFuture = client().admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel);
-            CountingStorageProvider.resumeRelease().countDown();
-            cancelFuture.actionGet(60, TimeUnit.SECONDS);
+            cancelThenReleaseHold(coordinator, marker);
             Exception thrown = expectThrows(Exception.class, () -> {
                 try (var ignored = future.actionGet(60, TimeUnit.SECONDS)) {
                     fail("cancel must fail the filtered query parked on refill");
@@ -437,17 +430,16 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         warmSchemaAndPageListings(coordinator, dataset);
 
         CountingStorageProvider.holdOnResume();
+        String marker = "paged_filtered_refill_stop_" + System.nanoTime();
         String asyncId = startAsyncQueryWithPragmas(
             client(coordinator),
-            "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 100",
+            "// " + marker + "\nFROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 100",
             null,
             Map.of()
         );
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
-            AsyncStopRequest stop = new AsyncStopRequest(asyncId);
-            ActionFuture<EsqlQueryResponse> stopFuture = client().execute(EsqlAsyncStopAction.INSTANCE, stop);
-            CountingStorageProvider.resumeRelease().countDown();
+            ActionFuture<EsqlQueryResponse> stopFuture = stopThenReleaseHold(coordinator, asyncId);
             try (EsqlQueryResponse response = stopFuture.actionGet(60, TimeUnit.SECONDS)) {
                 assertThat(response.isRunning(), is(false));
                 assertThat(response.isPartial(), is(true));
@@ -479,13 +471,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(q));
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
-            TaskId taskId = findEsqlTask(marker);
-            assertThat(taskId, notNullValue());
-            CancelTasksRequest cancel = new CancelTasksRequest().setTargetTaskId(taskId).setReason("test cancel");
-            cancel.setWaitForCompletion(true);
-            ActionFuture<?> cancelFuture = client().admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel);
-            CountingStorageProvider.resumeRelease().countDown();
-            cancelFuture.actionGet(60, TimeUnit.SECONDS);
+            cancelThenReleaseHold(coordinator, marker);
             Exception thrown = expectThrows(Exception.class, () -> {
                 try (var ignored = future.actionGet(60, TimeUnit.SECONDS)) {
                     fail("cancel must fail the query parked on refill");
@@ -507,12 +493,16 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
         CountingStorageProvider.holdOnResume();
-        String asyncId = startAsyncQueryWithPragmas(client(coordinator), "FROM " + dataset + " | LIMIT 100", null, Map.of());
+        String marker = "paged_refill_stop_" + System.nanoTime();
+        String asyncId = startAsyncQueryWithPragmas(
+            client(coordinator),
+            "// " + marker + "\nFROM " + dataset + " | LIMIT 100",
+            null,
+            Map.of()
+        );
         try {
             assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
-            AsyncStopRequest stop = new AsyncStopRequest(asyncId);
-            ActionFuture<EsqlQueryResponse> stopFuture = client().execute(EsqlAsyncStopAction.INSTANCE, stop);
-            CountingStorageProvider.resumeRelease().countDown();
+            ActionFuture<EsqlQueryResponse> stopFuture = stopThenReleaseHold(coordinator, asyncId);
             try (EsqlQueryResponse response = stopFuture.actionGet(60, TimeUnit.SECONDS)) {
                 assertThat(response.isRunning(), is(false));
                 assertThat(response.isPartial(), is(true));
@@ -545,24 +535,56 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.listPageSize(2);
     }
 
-    private TaskId findEsqlTask(String marker) throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-        while (System.nanoTime() < deadline) {
-            ListTasksResponse tasks = client().admin()
-                .cluster()
-                .prepareListTasks()
-                .setActions(EsqlQueryAction.NAME)
-                .setDetailed(true)
-                .get();
-            for (TaskInfo info : tasks.getTasks()) {
-                String description = info.description();
-                if (description != null && description.contains(marker)) {
-                    return info.taskId();
-                }
-            }
-            Thread.sleep(50);
-        }
-        return null;
+    private CancellableTask cancellableTask(String coordinator, String marker) {
+        return internalCluster().getInstance(TransportService.class, coordinator)
+            .getTaskManager()
+            .getCancellableTasks()
+            .values()
+            .stream()
+            .filter(t -> t.getDescription() != null && t.getDescription().contains(marker))
+            .findFirst()
+            .orElse(null);
+    }
+
+    private EsqlQueryTask storedEsqlQueryTask(String coordinator) {
+        return internalCluster().getInstance(TransportService.class, coordinator)
+            .getTaskManager()
+            .getCancellableTasks()
+            .values()
+            .stream()
+            .filter(EsqlQueryTask.class::isInstance)
+            .map(EsqlQueryTask.class::cast)
+            .findFirst()
+            .orElse(null);
+    }
+
+    /** Cancel on the coordinator, wait until the task sees it, then release the LIST hold. */
+    private void cancelThenReleaseHold(String coordinator, String marker) throws Exception {
+        CancellableTask task = cancellableTask(coordinator, marker);
+        assertThat(task, notNullValue());
+        TaskId taskId = new TaskId(internalCluster().getInstance(TransportService.class, coordinator).getLocalNode().getId(), task.getId());
+        CancelTasksRequest cancel = new CancelTasksRequest().setTargetTaskId(taskId).setReason("test cancel");
+        cancel.setWaitForCompletion(false);
+        client(coordinator).admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel).actionGet(30, TimeUnit.SECONDS);
+        assertBusy(() -> assertTrue(task.isCancelled()));
+        CountingStorageProvider.resumeRelease().countDown();
+    }
+
+    /** STOP on the coordinator, wait until the stored query is marked stopped, then release the LIST hold. */
+    private ActionFuture<EsqlQueryResponse> stopThenReleaseHold(String coordinator, String asyncId) throws Exception {
+        EsqlQueryTask task = storedEsqlQueryTask(coordinator);
+        assertThat(task, notNullValue());
+        ActionFuture<EsqlQueryResponse> stopFuture = client(coordinator).execute(
+            EsqlAsyncStopAction.INSTANCE,
+            new AsyncStopRequest(asyncId)
+        );
+        assertBusy(() -> {
+            EsqlExecutionInfo info = task.executionInfo();
+            assertThat(info, notNullValue());
+            assertTrue(info.isStopped());
+        });
+        CountingStorageProvider.resumeRelease().countDown();
+        return stopFuture;
     }
 
     private static List<String> columnsOf(EsqlQueryResponse response) {

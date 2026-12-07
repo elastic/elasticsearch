@@ -768,7 +768,6 @@ public final class BidirectionalBatchExchangeClient extends BidirectionalBatchEx
         if (worker != null) {
             worker.pendingBatches--;
         }
-        logger.trace("Batch {} abandoned, total abandoned={}", batchId, abandonedBatchCount);
     }
 
     /**

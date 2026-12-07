@@ -12,7 +12,7 @@ package org.elasticsearch.entitlement.qa;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
-import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction;
+import org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess;
 import org.junit.ClassRule;
 
 import java.util.List;
@@ -34,16 +34,15 @@ public class EntitlementsWriteSystemPropertiesIT extends AbstractEntitlementsIT 
         )
     );
 
-    public EntitlementsWriteSystemPropertiesIT(@Name("actionName") String actionName) {
-        super(actionName, false);
+    public EntitlementsWriteSystemPropertiesIT(@Name("className") String className, @Name("methodName") String methodName) {
+        super(className, methodName, false);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return RestEntitlementsCheckAction.getSystemPropertiesCheckActionsAllowedInModulesOnly()
-            .stream()
-            .map(action -> new Object[] { action })
-            .toList();
+        return parameters(
+            action -> action.className().equals("SystemPropertiesActions") && action.expectedAccess() == ExpectedAccess.ES_MODULES_ONLY
+        );
     }
 
     @Override

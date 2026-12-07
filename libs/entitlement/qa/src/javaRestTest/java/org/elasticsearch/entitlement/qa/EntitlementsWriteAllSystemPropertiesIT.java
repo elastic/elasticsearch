@@ -12,7 +12,6 @@ package org.elasticsearch.entitlement.qa;
 import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
-import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction;
 import org.junit.ClassRule;
 
 /**
@@ -28,13 +27,13 @@ public class EntitlementsWriteAllSystemPropertiesIT extends AbstractEntitlements
         (builder, tempDir) -> builder.value("write_all_system_properties")
     );
 
-    public EntitlementsWriteAllSystemPropertiesIT(@Name("actionName") String actionName) {
-        super(actionName, true);
+    public EntitlementsWriteAllSystemPropertiesIT(@Name("className") String className, @Name("methodName") String methodName) {
+        super(className, methodName, true);
     }
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return RestEntitlementsCheckAction.getSystemPropertiesCheckActions().stream().map(action -> new Object[] { action }).toList();
+        return parameters(action -> action.className().equals("SystemPropertiesActions"));
     }
 
     @Override

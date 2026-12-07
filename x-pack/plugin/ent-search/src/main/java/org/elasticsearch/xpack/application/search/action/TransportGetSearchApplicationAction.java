@@ -64,7 +64,6 @@ public class TransportGetSearchApplicationAction extends HandledTransportAction<
             return new GetSearchApplicationAction.Response(
                 searchApplication.name(),
                 searchApplication.indices(),
-                searchApplication.analyticsCollectionName(),
                 searchApplication.updatedAtMillis(),
                 searchApplication.searchApplicationTemplateOrDefault()
             );

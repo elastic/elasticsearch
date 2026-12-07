@@ -89,8 +89,8 @@ Privileges do not grant a fixed set of operations. Each privilege is defined by 
 :   All operations related to managing autoscaling policies.
 
 
-`manage_behavioral_analytics` {applies_to}`serverless: unavailable`
-:   All operations related to managing behavioral analytics collections, including creating, listing, and deleting collections.
+`manage_behavioral_analytics` {applies_to}`serverless: unavailable` {applies_to}`stack: deprecated 9.0`
+:   All operations related to managing behavioral analytics collections, including creating, listing, and deleting collections. This privilege has no effect in 10.0 and later.
 
 `manage_connector`
 :   All operations related to managing [connectors](/reference/search-connectors/index.md) and sync jobs, including creating, reading, updating, and deleting connector configurations, managing sync jobs, and updating connector settings such as filtering, scheduling, and pipelines. Does not grant access to connector secrets.
@@ -244,8 +244,8 @@ Privileges do not grant a fixed set of operations. Each privilege is defined by 
 :   All read-only watcher operations, such as getting a watch and watcher stats.
 
 
-`post_behavioral_analytics_event` {applies_to}`serverless: unavailable`
-:   Privilege to post events to a behavioral analytics collection.
+`post_behavioral_analytics_event` {applies_to}`serverless: unavailable` {applies_to}`stack: deprecated 9.0`
+:   Privilege to post events to a behavioral analytics collection. This privilege has no effect in 10.0 and later.
 
 `read_ccr` {applies_to}`serverless: unavailable`
 :   All read-only {{ccr}} operations, such as getting information about indices and metadata for leader indices in the cluster. It also includes the authority to check whether users have the appropriate privileges to follow leader indices. This privilege is necessary only on clusters that contain leader indices.

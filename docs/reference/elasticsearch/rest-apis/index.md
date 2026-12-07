@@ -26,7 +26,7 @@ This section includes:
 ### [Behavioral analytics](https://www.elastic.co/docs/api/doc/elasticsearch/group/endpoint-analytics)
 
 ```{applies_to}
-stack: deprecated
+stack: deprecated 9.0, removed 10.0
 ```
 
 The behavioral analytics APIs enable you to create and manage analytics collections and retrieve information about analytics collections. Behavioral Analytics is an analytics event collection platform. You can use it to analyze your users' searching and clicking behavior. Leverage this information to improve the relevance of your search results and identify gaps in your content.

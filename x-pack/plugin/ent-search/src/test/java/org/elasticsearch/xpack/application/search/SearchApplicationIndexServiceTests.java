@@ -78,7 +78,6 @@ public class SearchApplicationIndexServiceTests extends ESSingleNodeTestCase {
         final SearchApplication searchApp = new SearchApplication(
             "my_search_app",
             new String[] { "index_1" },
-            null,
             System.currentTimeMillis(),
             null
         );
@@ -99,7 +98,6 @@ public class SearchApplicationIndexServiceTests extends ESSingleNodeTestCase {
         final SearchApplication searchApp2 = new SearchApplication(
             "my_search_app2",
             new String[] { "index_2" },
-            null,
             System.currentTimeMillis(),
             SearchApplicationTemplate.DEFAULT_TEMPLATE
         );
@@ -138,7 +136,6 @@ public class SearchApplicationIndexServiceTests extends ESSingleNodeTestCase {
             final SearchApplication searchApp = new SearchApplication(
                 "my_search_app",
                 new String[] { "index_1", "index_2" },
-                null,
                 System.currentTimeMillis(),
                 EnterpriseSearchModuleTestUtils.getRandomSearchApplicationTemplate()
             );
@@ -153,7 +150,6 @@ public class SearchApplicationIndexServiceTests extends ESSingleNodeTestCase {
         final SearchApplication searchApp = new SearchApplication(
             "my_search_app",
             new String[] { "index_3", "index_4" },
-            "my_search_app_analytics_collection",
             System.currentTimeMillis(),
             EnterpriseSearchModuleTestUtils.getRandomSearchApplicationTemplate()
         );
@@ -171,7 +167,6 @@ public class SearchApplicationIndexServiceTests extends ESSingleNodeTestCase {
             final SearchApplication searchApp = new SearchApplication(
                 "my_search_app_" + i,
                 new String[] { "index_" + i },
-                null,
                 System.currentTimeMillis(),
                 null
             );
@@ -213,7 +208,6 @@ public class SearchApplicationIndexServiceTests extends ESSingleNodeTestCase {
             final SearchApplication app = new SearchApplication(
                 "my_search_app_" + i,
                 new String[] { "index_" + i },
-                null,
                 System.currentTimeMillis(),
                 null
             );
@@ -239,7 +233,6 @@ public class SearchApplicationIndexServiceTests extends ESSingleNodeTestCase {
             final SearchApplication app = new SearchApplication(
                 "my_search_app_" + i,
                 new String[] { "index_" + i },
-                null,
                 System.currentTimeMillis(),
                 null
             );

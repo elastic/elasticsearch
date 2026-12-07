@@ -67,7 +67,7 @@ public class SearchApplicationIndexServiceBufferLifecycleTests extends ESTestCas
             try (ClusterService clusterService = ClusterServiceUtils.createClusterService(threadPool)) {
                 var service = new SearchApplicationIndexService(client, clusterService, new NamedWriteableRegistry(List.of()), bigArrays);
 
-                var app = new SearchApplication("test-app", new String[] { "test-index" }, null, System.currentTimeMillis(), null);
+                var app = new SearchApplication("test-app", new String[] { "test-index" }, System.currentTimeMillis(), null);
 
                 final var resultRef = new AtomicReference<DocWriteResponse>();
                 final var failureRef = new AtomicReference<Exception>();

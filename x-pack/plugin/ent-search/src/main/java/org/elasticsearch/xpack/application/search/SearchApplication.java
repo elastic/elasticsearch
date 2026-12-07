@@ -8,12 +8,14 @@
 package org.elasticsearch.xpack.application.search;
 
 import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
+import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
@@ -41,7 +43,6 @@ import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstr
  * <ul>
  *     <li>A name identifier</li>
  *     <li>A list of indices, which will be used for querying</li>
- *     <li>An {@link org.elasticsearch.xpack.application.analytics.AnalyticsCollection} identifier, where analytics will be stored</li>
  *     <li>A {@link SearchApplicationTemplate} that contains the template and default parameters used for querying
  *     the Search Application</li>
  * </ul>
@@ -52,12 +53,14 @@ public class SearchApplication implements Writeable, ToXContentObject {
         + "We recommend storing a template to avoid breaking changes.";
 
     public static final String NO_ALIAS_WARNING = "Alias is missing for the search application";
+
+    private static final TransportVersion BEHAVIORAL_ANALYTICS_REMOVED = TransportVersion.fromName("behavioral_analytics_removed");
+
     private final String name;
 
     @Nullable
     private final String[] indices;
     private final long updatedAtMillis;
-    private final String analyticsCollectionName;
     private final SearchApplicationTemplate searchApplicationTemplate;
 
     /**
@@ -65,14 +68,12 @@ public class SearchApplication implements Writeable, ToXContentObject {
      *
      * @param name                      The name of the search application.
      * @param indices                   The list of indices targeted by this search application.
-     * @param analyticsCollectionName   The name of the associated analytics collection.
      * @param updatedAtMillis           Last updated time in milliseconds for the search application.
      * @param searchApplicationTemplate The search application template to be used on search
      */
     public SearchApplication(
         String name,
         String[] indices,
-        @Nullable String analyticsCollectionName,
         long updatedAtMillis,
         @Nullable SearchApplicationTemplate searchApplicationTemplate
     ) {
@@ -85,7 +86,6 @@ public class SearchApplication implements Writeable, ToXContentObject {
         this.indices = indices.clone();
         Arrays.sort(this.indices);
 
-        this.analyticsCollectionName = analyticsCollectionName;
         this.updatedAtMillis = updatedAtMillis;
         this.searchApplicationTemplate = searchApplicationTemplate;
     }
@@ -98,7 +98,9 @@ public class SearchApplication implements Writeable, ToXContentObject {
         this.name = in.readString();
 
         this.indices = indices; // Uses the provided indices, as they are no longer serialized;
-        this.analyticsCollectionName = in.readOptionalString();
+        if (in.getTransportVersion().supports(BEHAVIORAL_ANALYTICS_REMOVED) == false) {
+            in.readOptionalString();
+        }
         this.updatedAtMillis = in.readLong();
         this.searchApplicationTemplate = in.readOptionalWriteable(SearchApplicationTemplate::new);
     }
@@ -106,7 +108,9 @@ public class SearchApplication implements Writeable, ToXContentObject {
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         out.writeString(name);
-        out.writeOptionalString(analyticsCollectionName);
+        if (out.getTransportVersion().supports(BEHAVIORAL_ANALYTICS_REMOVED) == false) {
+            out.writeOptionalString(null);
+        }
         out.writeLong(updatedAtMillis);
         out.writeOptionalWriteable(searchApplicationTemplate);
     }
@@ -126,18 +130,17 @@ public class SearchApplication implements Writeable, ToXContentObject {
             }
             @SuppressWarnings("unchecked")
             final String[] indices = (params[1] != null) ? ((List<String>) params[1]).toArray(String[]::new) : new String[0];
-            final String analyticsCollectionName = (String) params[2];
-            final Long maybeUpdatedAtMillis = (Long) params[3];
+            final Long maybeUpdatedAtMillis = (Long) params[2];
             long updatedAtMillis = (maybeUpdatedAtMillis != null ? maybeUpdatedAtMillis : System.currentTimeMillis());
-            final SearchApplicationTemplate template = (SearchApplicationTemplate) params[4];
+            final SearchApplicationTemplate template = (SearchApplicationTemplate) params[3];
 
-            return new SearchApplication(resourceName, indices, analyticsCollectionName, updatedAtMillis, template);
+            return new SearchApplication(resourceName, indices, updatedAtMillis, template);
         }
     );
 
     public static final ParseField NAME_FIELD = new ParseField("name");
     public static final ParseField INDICES_FIELD = new ParseField("indices");
-    public static final ParseField ANALYTICS_COLLECTION_NAME_FIELD = new ParseField("analytics_collection_name");
+    public static final ParseField ANALYTICS_COLLECTION_NAME_FIELD = new ParseField("analytics_collection_name").withAllDeprecated();
     public static final ParseField TEMPLATE_FIELD = new ParseField("template");
     public static final ParseField TEMPLATE_SCRIPT_FIELD = new ParseField("script");
     public static final ParseField UPDATED_AT_MILLIS_FIELD = new ParseField("updated_at_millis");
@@ -146,7 +149,7 @@ public class SearchApplication implements Writeable, ToXContentObject {
     static {
         PARSER.declareStringOrNull(optionalConstructorArg(), NAME_FIELD);
         PARSER.declareStringArray(optionalConstructorArg(), INDICES_FIELD);
-        PARSER.declareStringOrNull(optionalConstructorArg(), ANALYTICS_COLLECTION_NAME_FIELD);
+        PARSER.declareStringOrNull((searchApplication, analyticsCollectionName) -> {}, ANALYTICS_COLLECTION_NAME_FIELD);
         PARSER.declareLong(optionalConstructorArg(), UPDATED_AT_MILLIS_FIELD);
         PARSER.declareObjectOrNull(optionalConstructorArg(), (p, c) -> SearchApplicationTemplate.parse(p), null, TEMPLATE_FIELD);
     }
@@ -161,7 +164,13 @@ public class SearchApplication implements Writeable, ToXContentObject {
      * @return The parsed {@link SearchApplication}.
      */
     public static SearchApplication fromXContentBytes(String resourceName, BytesReference source, XContentType xContentType) {
-        try (XContentParser parser = XContentHelper.createParser(XContentParserConfiguration.EMPTY, source, xContentType)) {
+        try (
+            XContentParser parser = XContentHelper.createParser(
+                XContentParserConfiguration.EMPTY.withDeprecationHandler(LoggingDeprecationHandler.INSTANCE),
+                source,
+                xContentType
+            )
+        ) {
             return SearchApplication.fromXContent(resourceName, parser);
         } catch (IOException e) {
             throw new ElasticsearchParseException("Failed to parse: " + source.utf8ToString(), e);
@@ -193,9 +202,6 @@ public class SearchApplication implements Writeable, ToXContentObject {
         if (indices != null) {
             builder.field(INDICES_FIELD.getPreferredName(), indices);
         }
-        if (analyticsCollectionName != null) {
-            builder.field(ANALYTICS_COLLECTION_NAME_FIELD.getPreferredName(), analyticsCollectionName);
-        }
         builder.field(UPDATED_AT_MILLIS_FIELD.getPreferredName(), updatedAtMillis);
         builder.field(TEMPLATE_FIELD.getPreferredName(), searchApplicationTemplate);
         builder.endObject();
@@ -221,15 +227,6 @@ public class SearchApplication implements Writeable, ToXContentObject {
     }
 
     /**
-     * Returns the name of the analytics collection linked with this {@link SearchApplication}.
-     *
-     * @return The analytics collection name.
-     */
-    public @Nullable String analyticsCollectionName() {
-        return analyticsCollectionName;
-    }
-
-    /**
      * Returns the timestamp in milliseconds that this {@link SearchApplication} was last modified.
      *
      * @return The last updated timestamp in milliseconds.
@@ -252,14 +249,13 @@ public class SearchApplication implements Writeable, ToXContentObject {
         if (o == null || getClass() != o.getClass()) return false;
         SearchApplication app = (SearchApplication) o;
         return name.equals(app.name)
-            && Objects.equals(analyticsCollectionName, app.analyticsCollectionName)
             && updatedAtMillis == app.updatedAtMillis()
             && Objects.equals(searchApplicationTemplate, app.searchApplicationTemplate);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(name, analyticsCollectionName, updatedAtMillis, searchApplicationTemplate);
+        return Objects.hash(name, updatedAtMillis, searchApplicationTemplate);
     }
 
     @Override

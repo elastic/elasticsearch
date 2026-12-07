@@ -15,14 +15,12 @@ import org.elasticsearch.xpack.core.XPackFeatureUsage;
 import org.elasticsearch.xpack.core.XPackField;
 
 import java.io.IOException;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
 public class EnterpriseSearchFeatureSetUsage extends XPackFeatureUsage {
 
     public static final String SEARCH_APPLICATIONS = "search_applications";
-    public static final String ANALYTICS_COLLECTIONS = "analytics_collections";
     public static final String QUERY_RULESETS = "query_rulesets";
     public static final String COUNT = "count";
     public static final String TOTAL_COUNT = "total_count";
@@ -32,39 +30,38 @@ public class EnterpriseSearchFeatureSetUsage extends XPackFeatureUsage {
     public static final String RULE_CRITERIA_TOTAL_COUNTS = "rule_criteria_total_counts";
     public static final String RULE_TYPE_TOTAL_COUNTS = "rule_type_total_counts";
 
+    private static final TransportVersion BEHAVIORAL_ANALYTICS_REMOVED = TransportVersion.fromName("behavioral_analytics_removed");
+
     private final Map<String, Object> searchApplicationsUsage;
-    private final Map<String, Object> analyticsCollectionsUsage;
     private final Map<String, Object> queryRulesUsage;
 
     public EnterpriseSearchFeatureSetUsage(
         boolean available,
         boolean enabled,
         Map<String, Object> searchApplicationsUsage,
-        Map<String, Object> analyticsCollectionsUsage,
         Map<String, Object> queryRulesUsage
     ) {
         super(XPackField.ENTERPRISE_SEARCH, available, enabled);
         this.searchApplicationsUsage = Objects.requireNonNull(searchApplicationsUsage);
-        this.analyticsCollectionsUsage = Objects.requireNonNull(analyticsCollectionsUsage);
         this.queryRulesUsage = Objects.requireNonNull(queryRulesUsage);
     }
 
     public EnterpriseSearchFeatureSetUsage(StreamInput in) throws IOException {
         super(in);
         this.searchApplicationsUsage = in.readGenericMap();
-        Map<String, Object> analyticsCollectionsUsage = new HashMap<>();
-        Map<String, Object> queryRulesUsage = new HashMap<>();
-        analyticsCollectionsUsage = in.readGenericMap();
-        queryRulesUsage = in.readGenericMap();
-        this.analyticsCollectionsUsage = analyticsCollectionsUsage;
-        this.queryRulesUsage = queryRulesUsage;
+        if (in.getTransportVersion().supports(BEHAVIORAL_ANALYTICS_REMOVED) == false) {
+            in.readGenericMap();
+        }
+        this.queryRulesUsage = in.readGenericMap();
     }
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         super.writeTo(out);
         out.writeGenericMap(searchApplicationsUsage);
-        out.writeGenericMap(analyticsCollectionsUsage);
+        if (out.getTransportVersion().supports(BEHAVIORAL_ANALYTICS_REMOVED) == false) {
+            out.writeGenericMap(Map.of());
+        }
         out.writeGenericMap(queryRulesUsage);
     }
 
@@ -77,7 +74,6 @@ public class EnterpriseSearchFeatureSetUsage extends XPackFeatureUsage {
     protected void innerXContent(XContentBuilder builder, Params params) throws IOException {
         super.innerXContent(builder, params);
         builder.field(SEARCH_APPLICATIONS, searchApplicationsUsage);
-        builder.field(ANALYTICS_COLLECTIONS, analyticsCollectionsUsage);
         builder.field(QUERY_RULESETS, queryRulesUsage);
     }
 
@@ -87,21 +83,16 @@ public class EnterpriseSearchFeatureSetUsage extends XPackFeatureUsage {
         if (o == null || getClass() != o.getClass()) return false;
         EnterpriseSearchFeatureSetUsage that = (EnterpriseSearchFeatureSetUsage) o;
         return Objects.equals(searchApplicationsUsage, that.searchApplicationsUsage)
-            && Objects.equals(analyticsCollectionsUsage, that.analyticsCollectionsUsage)
             && Objects.equals(queryRulesUsage, that.queryRulesUsage);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(searchApplicationsUsage, analyticsCollectionsUsage, queryRulesUsage);
+        return Objects.hash(searchApplicationsUsage, queryRulesUsage);
     }
 
     public Map<String, Object> getSearchApplicationsUsage() {
         return searchApplicationsUsage;
-    }
-
-    public Map<String, Object> getAnalyticsCollectionsUsage() {
-        return analyticsCollectionsUsage;
     }
 
     public Map<String, Object> getQueryRulesUsage() {

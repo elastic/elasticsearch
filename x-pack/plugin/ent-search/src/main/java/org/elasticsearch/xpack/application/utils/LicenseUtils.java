@@ -19,7 +19,6 @@ import java.util.Locale;
 public final class LicenseUtils {
     public enum Product {
         SEARCH_APPLICATION("search application", License.OperationMode.PLATINUM),
-        BEHAVIORAL_ANALYTICS("behavioral analytics", License.OperationMode.PLATINUM),
         QUERY_RULES("query rules", License.OperationMode.ENTERPRISE),;
 
         private final String name;

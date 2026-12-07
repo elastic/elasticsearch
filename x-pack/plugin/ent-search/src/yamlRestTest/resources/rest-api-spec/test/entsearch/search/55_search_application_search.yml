@@ -31,7 +31,6 @@ setup:
         name: test-search-application
         body:
           indices: [ "test-search-index1", "test-search-index2" ]
-          analytics_collection_name: "test-analytics"
           template:
             script:
               source:
@@ -55,7 +54,6 @@ setup:
         name: test-search-application-1
         body:
           indices: [ "test-search-index1", "test-search-index2" ]
-          analytics_collection_name: "test-analytics"
           template:
             script:
               source:
@@ -116,7 +114,6 @@ setup:
         name: test-search-application-with-aggs
         body:
           indices: [ "test-search-index1", "test-search-index2" ]
-          analytics_collection_name: "test-analytics"
           template:
             script:
               source:

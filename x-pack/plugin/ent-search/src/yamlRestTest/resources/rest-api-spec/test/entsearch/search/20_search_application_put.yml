@@ -334,3 +334,32 @@ teardown:
         body:
           indices: [ "test-index1" ]
           template: {}
+
+---
+"Create Search Application - analytics_collection_name is ignored":
+  - requires:
+      test_runner_features: [ warnings ]
+
+  - do:
+      warnings:
+        - "Deprecated field [analytics_collection_name] used, this field is unused and will be removed entirely"
+      search_application.put:
+        name: test-search-application
+        body:
+          indices: [ "test-index1" ]
+          analytics_collection_name: "test-analytics"
+          template:
+            script:
+              source:
+                query:
+                  query_string:
+                    query: "{{query_string}}"
+
+  - match: { result: "created" }
+
+  - do:
+      search_application.get:
+        name: test-search-application
+
+  - match: { name: "test-search-application" }
+  - is_false: analytics_collection_name

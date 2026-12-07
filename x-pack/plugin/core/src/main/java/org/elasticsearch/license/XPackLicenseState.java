@@ -58,10 +58,7 @@ public class XPackLicenseState {
         messages.put(XPackField.DEPRECATION, new String[] { "Deprecation APIs are disabled" });
         messages.put(XPackField.UPGRADE, new String[] { "Upgrade API is disabled" });
         messages.put(XPackField.SQL, new String[] { "SQL support is disabled" });
-        messages.put(
-            XPackField.ENTERPRISE_SEARCH,
-            new String[] { "Search Applications, query rules and behavioral analytics will be disabled" }
-        );
+        messages.put(XPackField.ENTERPRISE_SEARCH, new String[] { "Search Applications and query rules will be disabled" });
         messages.put(
             XPackField.ROLLUP,
             new String[] {
@@ -235,13 +232,13 @@ public class XPackLicenseState {
                 switch (currentMode) {
                     case PLATINUM:
                         return new String[] {
-                            "Search Applications and behavioral analytics will be disabled.",
+                            "Search Applications will be disabled.",
                             "Elastic Web crawler will be disabled.",
                             "Connector clients require at least a platinum license." };
                     case TRIAL:
                     case ENTERPRISE:
                         return new String[] {
-                            "Search Applications and behavioral analytics will be disabled.",
+                            "Search Applications will be disabled.",
                             "Query rules will be disabled.",
                             "Elastic Web crawler will be disabled.",
                             "Connector clients require at least a platinum license." };

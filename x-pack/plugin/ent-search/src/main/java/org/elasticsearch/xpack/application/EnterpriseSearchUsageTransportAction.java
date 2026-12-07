@@ -25,7 +25,6 @@ import org.elasticsearch.protocol.xpack.XPackUsageRequest;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
-import org.elasticsearch.xpack.application.analytics.action.GetAnalyticsCollectionAction;
 import org.elasticsearch.xpack.application.rules.QueryRulesIndexService;
 import org.elasticsearch.xpack.application.rules.QueryRulesetListItem;
 import org.elasticsearch.xpack.application.rules.action.ListQueryRulesetsAction;
@@ -89,7 +88,6 @@ public class EnterpriseSearchUsageTransportAction extends XPackUsageFeatureTrans
                 LicenseUtils.PLATINUM_LICENSED_FEATURE.checkWithoutTracking(licenseState),
                 enabled,
                 Collections.emptyMap(),
-                Collections.emptyMap(),
                 Collections.emptyMap()
             );
             listener.onResponse(new XPackUsageFeatureResponse(usage));
@@ -97,10 +95,9 @@ public class EnterpriseSearchUsageTransportAction extends XPackUsageFeatureTrans
         }
 
         Map<String, Object> searchApplicationsUsage = new HashMap<>();
-        Map<String, Object> analyticsCollectionsUsage = new HashMap<>();
         Map<String, Object> queryRulesUsage = new HashMap<>();
 
-        // Step 3: Fetch search applications count and return usage
+        // Step 2: Fetch search applications count and return usage
         ListSearchApplicationAction.Request searchApplicationsCountRequest = new ListSearchApplicationAction.Request(
             "*",
             new PageParams(0, 0)
@@ -113,7 +110,6 @@ public class EnterpriseSearchUsageTransportAction extends XPackUsageFeatureTrans
                         LicenseUtils.PLATINUM_LICENSED_FEATURE.checkWithoutTracking(licenseState),
                         enabled,
                         searchApplicationsUsage,
-                        analyticsCollectionsUsage,
                         queryRulesUsage
                     )
                 )
@@ -125,14 +121,13 @@ public class EnterpriseSearchUsageTransportAction extends XPackUsageFeatureTrans
                         LicenseUtils.PLATINUM_LICENSED_FEATURE.checkWithoutTracking(licenseState),
                         enabled,
                         Collections.emptyMap(),
-                        analyticsCollectionsUsage,
                         queryRulesUsage
                     )
                 )
             );
         });
 
-        // Step 2: Fetch query rules stats
+        // Step 1: Fetch query rules stats
 
         ActionListener<ListQueryRulesetsAction.Response> listQueryRulesetsListener = ActionListener.wrap(response -> {
             addQueryRulesetUsage(response, queryRulesUsage);
@@ -151,48 +146,30 @@ public class EnterpriseSearchUsageTransportAction extends XPackUsageFeatureTrans
             .setDocs(true)
             .request();
 
-        // Step 1: Fetch analytics collections count
-        GetAnalyticsCollectionAction.Request analyticsCollectionsCountRequest = new GetAnalyticsCollectionAction.Request(
-            request.masterTimeout(),
-            new String[] { "*" }
-        );
-
-        ActionListener<GetAnalyticsCollectionAction.Response> analyticsCollectionsCountListener = ActionListener.wrap(response -> {
-            addAnalyticsCollectionsUsage(response, analyticsCollectionsUsage);
-            indicesAdminClient.execute(IndicesStatsAction.INSTANCE, indicesStatsRequest, new ActionListener<>() {
-                @Override
-                public void onResponse(IndicesStatsResponse indicesStatsResponse) {
-                    Map<String, IndexStats> indicesStats = indicesStatsResponse.getIndices();
-                    int queryRulesetCount = indicesStats.values()
-                        .stream()
-                        .map(indexShardStats -> indexShardStats.getPrimaries().getDocs())
-                        .filter(Objects::nonNull)
-                        .mapToInt(docsStats -> (int) docsStats.getCount())
-                        .sum();
-
-                    ListQueryRulesetsAction.Request queryRulesetsCountRequest = new ListQueryRulesetsAction.Request(
-                        new PageParams(0, queryRulesetCount)
-                    );
-                    clientWithOrigin.execute(ListQueryRulesetsAction.INSTANCE, queryRulesetsCountRequest, listQueryRulesetsListener);
-                }
-
-                @Override
-                public void onFailure(Exception e) {
-                    ListQueryRulesetsAction.Request queryRulesetsCountRequest = new ListQueryRulesetsAction.Request(new PageParams(0, 0));
-                    clientWithOrigin.execute(ListQueryRulesetsAction.INSTANCE, queryRulesetsCountRequest, listQueryRulesetsListener);
-                }
-            });
-        }, e -> {
-            ListQueryRulesetsAction.Request queryRulesetsCountRequest = new ListQueryRulesetsAction.Request(new PageParams(0, 0));
-            clientWithOrigin.execute(ListQueryRulesetsAction.INSTANCE, queryRulesetsCountRequest, listQueryRulesetsListener);
-        });
-
         // Step 0: Kick off requests
-        clientWithOrigin.execute(
-            GetAnalyticsCollectionAction.INSTANCE,
-            analyticsCollectionsCountRequest,
-            analyticsCollectionsCountListener
-        );
+        indicesAdminClient.execute(IndicesStatsAction.INSTANCE, indicesStatsRequest, new ActionListener<>() {
+            @Override
+            public void onResponse(IndicesStatsResponse indicesStatsResponse) {
+                Map<String, IndexStats> indicesStats = indicesStatsResponse.getIndices();
+                int queryRulesetCount = indicesStats.values()
+                    .stream()
+                    .map(indexShardStats -> indexShardStats.getPrimaries().getDocs())
+                    .filter(Objects::nonNull)
+                    .mapToInt(docsStats -> (int) docsStats.getCount())
+                    .sum();
+
+                ListQueryRulesetsAction.Request queryRulesetsCountRequest = new ListQueryRulesetsAction.Request(
+                    new PageParams(0, queryRulesetCount)
+                );
+                clientWithOrigin.execute(ListQueryRulesetsAction.INSTANCE, queryRulesetsCountRequest, listQueryRulesetsListener);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                ListQueryRulesetsAction.Request queryRulesetsCountRequest = new ListQueryRulesetsAction.Request(new PageParams(0, 0));
+                clientWithOrigin.execute(ListQueryRulesetsAction.INSTANCE, queryRulesetsCountRequest, listQueryRulesetsListener);
+            }
+        });
     }
 
     private static void addSearchApplicationsUsage(
@@ -201,14 +178,6 @@ public class EnterpriseSearchUsageTransportAction extends XPackUsageFeatureTrans
     ) {
         long count = response.queryPage().count();
         searchApplicationsUsage.put(EnterpriseSearchFeatureSetUsage.COUNT, count);
-    }
-
-    private static void addAnalyticsCollectionsUsage(
-        GetAnalyticsCollectionAction.Response response,
-        Map<String, Object> analyticsCollectionsUsage
-    ) {
-        long count = response.getAnalyticsCollections().size();
-        analyticsCollectionsUsage.put(EnterpriseSearchFeatureSetUsage.COUNT, count);
     }
 
     private void addQueryRulesetUsage(ListQueryRulesetsAction.Response response, Map<String, Object> queryRulesUsage) {

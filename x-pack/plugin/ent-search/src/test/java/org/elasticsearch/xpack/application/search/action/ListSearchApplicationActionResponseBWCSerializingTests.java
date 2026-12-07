@@ -27,7 +27,7 @@ public class ListSearchApplicationActionResponseBWCSerializingTests extends Abst
     private static List<SearchApplicationListItem> randomSearchApplicationList() {
         return randomList(10, () -> {
             SearchApplication app = EnterpriseSearchModuleTestUtils.randomSearchApplication();
-            return new SearchApplicationListItem(app.name(), app.analyticsCollectionName(), app.updatedAtMillis());
+            return new SearchApplicationListItem(app.name(), app.updatedAtMillis());
         });
     }
 

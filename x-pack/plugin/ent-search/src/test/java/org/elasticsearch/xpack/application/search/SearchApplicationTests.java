@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.application.search;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
@@ -31,7 +32,9 @@ import java.util.List;
 import static java.util.Collections.emptyList;
 import static org.elasticsearch.common.xcontent.XContentHelper.toXContent;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertToXContentEquivalent;
+import static org.hamcrest.CoreMatchers.containsString;
 import static org.hamcrest.CoreMatchers.equalTo;
+import static org.hamcrest.CoreMatchers.not;
 
 public class SearchApplicationTests extends ESTestCase {
     private NamedWriteableRegistry namedWriteableRegistry;
@@ -58,7 +61,6 @@ public class SearchApplicationTests extends ESTestCase {
             {
               "name": "my_search_app",
               "indices": ["my_index"],
-              "analytics_collection_name": "my_search_app_analytics",
               "template": {
                 "script": {
                   "source": {
@@ -87,7 +89,6 @@ public class SearchApplicationTests extends ESTestCase {
             {
               "name": "different_search_app_name",
               "indices": ["my_index"],
-              "analytics_collection_name": "my_search_app_analytics",
               "updated_at_millis": 0
             }""");
         expectThrows(
@@ -106,15 +107,25 @@ public class SearchApplicationTests extends ESTestCase {
         String update = """
             {
               "indices": ["my_index_2", "my_index"],
-              "analytics_collection_name": "my_search_app_analytics",
               "updated_at_millis": 12345
             }""";
         SearchApplication app = SearchApplication.fromXContentBytes("my_search_app", new BytesArray(content), XContentType.JSON);
         SearchApplication updatedApp = app.merge(new BytesArray(update), XContentType.JSON);
         assertNotSame(app, updatedApp);
         assertThat(updatedApp.indices(), equalTo(new String[] { "my_index", "my_index_2" }));
-        assertThat(updatedApp.analyticsCollectionName(), equalTo("my_search_app_analytics"));
         assertThat(updatedApp.updatedAtMillis(), equalTo(12345L));
+    }
+
+    public void testAnalyticsCollectionNameIgnored() throws IOException {
+        String content = """
+            {
+              "indices": ["my_index"],
+              "analytics_collection_name": "my_search_app_analytics",
+              "updated_at_millis": 12345
+            }""";
+        SearchApplication app = SearchApplication.fromXContentBytes("my_search_app", new BytesArray(content), XContentType.JSON);
+        assertWarnings("Deprecated field [analytics_collection_name] used, this field is unused and will be removed entirely");
+        assertThat(Strings.toString(app), not(containsString("analytics_collection_name")));
     }
 
     private SearchApplication assertXContent(SearchApplication app, boolean humanReadable) throws IOException {

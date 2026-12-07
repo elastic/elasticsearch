@@ -117,14 +117,8 @@ public class GetSearchApplicationAction {
             this.searchApp = app;
         }
 
-        public Response(
-            String name,
-            String[] indices,
-            String analyticsCollectionName,
-            long updatedAtMillis,
-            SearchApplicationTemplate template
-        ) {
-            this.searchApp = new SearchApplication(name, indices, analyticsCollectionName, updatedAtMillis, template);
+        public Response(String name, String[] indices, long updatedAtMillis, SearchApplicationTemplate template) {
+            this.searchApp = new SearchApplication(name, indices, updatedAtMillis, template);
         }
 
         public static Response fromXContent(String resourceName, XContentParser parser) throws IOException {

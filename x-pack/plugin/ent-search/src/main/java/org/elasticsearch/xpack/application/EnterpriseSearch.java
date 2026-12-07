@@ -26,20 +26,6 @@ import org.elasticsearch.plugins.SystemIndexPlugin;
 import org.elasticsearch.rest.RestHandler;
 import org.elasticsearch.search.rank.RankDoc;
 import org.elasticsearch.xcontent.ParseField;
-import org.elasticsearch.xpack.application.analytics.AnalyticsTemplateRegistry;
-import org.elasticsearch.xpack.application.analytics.action.DeleteAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.action.GetAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.action.PostAnalyticsEventAction;
-import org.elasticsearch.xpack.application.analytics.action.PutAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.action.RestDeleteAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.action.RestGetAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.action.RestPostAnalyticsEventAction;
-import org.elasticsearch.xpack.application.analytics.action.RestPutAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.action.TransportDeleteAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.action.TransportGetAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.action.TransportPostAnalyticsEventAction;
-import org.elasticsearch.xpack.application.analytics.action.TransportPutAnalyticsCollectionAction;
-import org.elasticsearch.xpack.application.analytics.ingest.AnalyticsEventIngestConfig;
 import org.elasticsearch.xpack.application.connector.ConnectorAPIFeature;
 import org.elasticsearch.xpack.application.connector.ConnectorTemplateRegistry;
 import org.elasticsearch.xpack.application.connector.ConnectorsConfig;
@@ -201,7 +187,6 @@ import org.elasticsearch.xpack.core.action.XPackInfoFeatureAction;
 import org.elasticsearch.xpack.core.action.XPackUsageFeatureAction;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -216,8 +201,6 @@ public class EnterpriseSearch extends Plugin implements ActionPlugin, SystemInde
 
     public static final String SEARCH_APPLICATION_API_ENDPOINT = APPLICATION_API_ENDPOINT + "/search_application";
 
-    public static final String BEHAVIORAL_ANALYTICS_API_ENDPOINT = APPLICATION_API_ENDPOINT + "/analytics";
-
     public static final String QUERY_RULES_API_ENDPOINT = "_query_rules";
 
     public static final String CONNECTOR_API_ENDPOINT = "_connector";
@@ -229,10 +212,6 @@ public class EnterpriseSearch extends Plugin implements ActionPlugin, SystemInde
     public static final String FEATURE_NAME = "ent_search";
 
     private final boolean enabled;
-
-    // NOTE: Behavioral Analytics is deprecated in 9.0 but not 8.x.
-    public static final String BEHAVIORAL_ANALYTICS_DEPRECATION_MESSAGE =
-        "Behavioral Analytics is deprecated and will be removed in a future release.";
 
     public EnterpriseSearch(Settings settings) {
         this.enabled = XPackSettings.ENTERPRISE_SEARCH_ENABLED.get(settings);
@@ -266,12 +245,6 @@ public class EnterpriseSearch extends Plugin implements ActionPlugin, SystemInde
 
         List<ActionHandler> actionHandlers = new ArrayList<>(
             List.of(
-                // Behavioral Analytics
-                new ActionHandler(PutAnalyticsCollectionAction.INSTANCE, TransportPutAnalyticsCollectionAction.class),
-                new ActionHandler(GetAnalyticsCollectionAction.INSTANCE, TransportGetAnalyticsCollectionAction.class),
-                new ActionHandler(DeleteAnalyticsCollectionAction.INSTANCE, TransportDeleteAnalyticsCollectionAction.class),
-                new ActionHandler(PostAnalyticsEventAction.INSTANCE, TransportPostAnalyticsEventAction.class),
-
                 // Search Applications
                 new ActionHandler(DeleteSearchApplicationAction.INSTANCE, TransportDeleteSearchApplicationAction.class),
                 new ActionHandler(GetSearchApplicationAction.INSTANCE, TransportGetSearchApplicationAction.class),
@@ -374,12 +347,6 @@ public class EnterpriseSearch extends Plugin implements ActionPlugin, SystemInde
 
         List<RestHandler> restHandlers = new ArrayList<>(
             List.of(
-                // Behavioral Analytics
-                new RestPutAnalyticsCollectionAction(getLicenseState()),
-                new RestGetAnalyticsCollectionAction(getLicenseState()),
-                new RestDeleteAnalyticsCollectionAction(getLicenseState()),
-                new RestPostAnalyticsEventAction(getLicenseState()),
-
                 // Search Applications
                 new RestDeleteSearchApplicationAction(getLicenseState()),
                 new RestGetSearchApplicationAction(getLicenseState()),
@@ -461,16 +428,6 @@ public class EnterpriseSearch extends Plugin implements ActionPlugin, SystemInde
             return Collections.emptyList();
         }
 
-        // Behavioral analytics components
-        final AnalyticsTemplateRegistry analyticsTemplateRegistry = new AnalyticsTemplateRegistry(
-            services.clusterService(),
-            services.threadPool(),
-            services.client(),
-            services.xContentRegistry(),
-            services.featureService()
-        );
-        analyticsTemplateRegistry.initialize();
-
         // Connector components
         final ConnectorTemplateRegistry connectorTemplateRegistry = new ConnectorTemplateRegistry(
             services.clusterService(),
@@ -481,7 +438,7 @@ public class EnterpriseSearch extends Plugin implements ActionPlugin, SystemInde
         );
         connectorTemplateRegistry.initialize();
 
-        return Arrays.asList(analyticsTemplateRegistry, connectorTemplateRegistry);
+        return List.of(connectorTemplateRegistry);
     }
 
     @Override
@@ -509,14 +466,7 @@ public class EnterpriseSearch extends Plugin implements ActionPlugin, SystemInde
 
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(
-            AnalyticsEventIngestConfig.MAX_NUMBER_OF_EVENTS_PER_BULK_SETTING,
-            AnalyticsEventIngestConfig.FLUSH_DELAY_SETTING,
-            AnalyticsEventIngestConfig.MAX_NUMBER_OF_RETRIES_SETTING,
-            AnalyticsEventIngestConfig.MAX_BYTES_IN_FLIGHT_SETTING,
-            QueryRulesConfig.MAX_RULE_LIMIT_SETTING,
-            ConnectorsConfig.MAX_DESCRIPTION_LENGTH_SETTING
-        );
+        return List.of(QueryRulesConfig.MAX_RULE_LIMIT_SETTING, ConnectorsConfig.MAX_DESCRIPTION_LENGTH_SETTING);
     }
 
     @Override

@@ -7,10 +7,10 @@
 
 package org.elasticsearch.xpack.application.search;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContentObject;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -25,11 +25,12 @@ import java.util.Objects;
 public class SearchApplicationListItem implements Writeable, ToXContentObject {
 
     public static final ParseField NAME_FIELD = new ParseField("name");
-    public static final ParseField ANALYTICS_COLLECTION_NAME_FIELD = new ParseField("analytics_collection_name");
 
     public static final ParseField UPDATED_AT_MILLIS_FIELD = new ParseField("updated_at_millis");
+
+    private static final TransportVersion BEHAVIORAL_ANALYTICS_REMOVED = TransportVersion.fromName("behavioral_analytics_removed");
+
     private final String name;
-    private final String analyticsCollectionName;
 
     private final long updatedAtMillis;
 
@@ -37,20 +38,20 @@ public class SearchApplicationListItem implements Writeable, ToXContentObject {
      * Constructs a SearchApplicationListItem.
      *
      * @param name                    The name of the search application
-     * @param analyticsCollectionName The analytics collection associated with this application if one exists
      * @param updatedAtMillis         The timestamp in milliseconds when this search application was last updated.
      */
-    public SearchApplicationListItem(String name, @Nullable String analyticsCollectionName, long updatedAtMillis) {
+    public SearchApplicationListItem(String name, long updatedAtMillis) {
         Objects.requireNonNull(name, "Name cannot be null on a SearchApplicationListItem");
         this.name = name;
 
-        this.analyticsCollectionName = analyticsCollectionName;
         this.updatedAtMillis = updatedAtMillis;
     }
 
     public SearchApplicationListItem(StreamInput in) throws IOException {
         this.name = in.readString();
-        this.analyticsCollectionName = in.readOptionalString();
+        if (in.getTransportVersion().supports(BEHAVIORAL_ANALYTICS_REMOVED) == false) {
+            in.readOptionalString();
+        }
         this.updatedAtMillis = in.readLong();
     }
 
@@ -58,9 +59,6 @@ public class SearchApplicationListItem implements Writeable, ToXContentObject {
     public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
         builder.startObject();
         builder.field(NAME_FIELD.getPreferredName(), name);
-        if (analyticsCollectionName != null) {
-            builder.field(ANALYTICS_COLLECTION_NAME_FIELD.getPreferredName(), analyticsCollectionName);
-        }
         builder.field(UPDATED_AT_MILLIS_FIELD.getPreferredName(), updatedAtMillis);
         builder.endObject();
         return builder;
@@ -69,7 +67,9 @@ public class SearchApplicationListItem implements Writeable, ToXContentObject {
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         out.writeString(name);
-        out.writeOptionalString(analyticsCollectionName);
+        if (out.getTransportVersion().supports(BEHAVIORAL_ANALYTICS_REMOVED) == false) {
+            out.writeOptionalString(null);
+        }
         out.writeLong(updatedAtMillis);
     }
 
@@ -80,15 +80,6 @@ public class SearchApplicationListItem implements Writeable, ToXContentObject {
      */
     public String name() {
         return name;
-    }
-
-    /**
-     * Returns the analytics collection associated with the {@link SearchApplicationListItem} if one exists.
-     *
-     * @return the analytics collection.
-     */
-    public String analyticsCollectionName() {
-        return analyticsCollectionName;
     }
 
     /**
@@ -105,13 +96,11 @@ public class SearchApplicationListItem implements Writeable, ToXContentObject {
         if (this == o) return true;
         if (o == null || getClass() != o.getClass()) return false;
         SearchApplicationListItem item = (SearchApplicationListItem) o;
-        return name.equals(item.name)
-            && Objects.equals(analyticsCollectionName, item.analyticsCollectionName)
-            && updatedAtMillis == item.updatedAtMillis;
+        return name.equals(item.name) && updatedAtMillis == item.updatedAtMillis;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(name, analyticsCollectionName, updatedAtMillis);
+        return Objects.hash(name, updatedAtMillis);
     }
 }

@@ -20,32 +20,26 @@ public class EnterpriseSearchFeatureSetUsageBWCSerializingTests extends Abstract
     @Override
     protected EnterpriseSearchFeatureSetUsage createTestInstance() {
         Map<String, Object> searchApplicationsStats = Map.of(EnterpriseSearchFeatureSetUsage.COUNT, randomLongBetween(0, 100000));
-        Map<String, Object> analyticsCollectionsStats = Map.of(EnterpriseSearchFeatureSetUsage.COUNT, randomLongBetween(0, 100000));
         Map<String, Object> queryRulesStats = Map.of(EnterpriseSearchFeatureSetUsage.COUNT, randomLongBetween(0, 100000));
-        return new EnterpriseSearchFeatureSetUsage(true, true, searchApplicationsStats, analyticsCollectionsStats, queryRulesStats);
+        return new EnterpriseSearchFeatureSetUsage(true, true, searchApplicationsStats, queryRulesStats);
     }
 
     @Override
     protected EnterpriseSearchFeatureSetUsage mutateInstance(EnterpriseSearchFeatureSetUsage instance) throws IOException {
         Map<String, Object> searchApplicationsUsage = instance.getSearchApplicationsUsage();
-        Map<String, Object> analyticsCollectionsUsage = instance.getAnalyticsCollectionsUsage();
         Map<String, Object> queryRulesUsage = instance.getQueryRulesUsage();
-        switch (between(0, 2)) {
+        switch (between(0, 1)) {
             case 0 -> searchApplicationsUsage = randomValueOtherThan(
                 searchApplicationsUsage,
                 () -> Map.of(EnterpriseSearchFeatureSetUsage.COUNT, randomLong())
             );
-            case 1 -> analyticsCollectionsUsage = randomValueOtherThan(
-                analyticsCollectionsUsage,
-                () -> Map.of(EnterpriseSearchFeatureSetUsage.COUNT, randomLong())
-            );
-            case 2 -> queryRulesUsage = randomValueOtherThan(
+            case 1 -> queryRulesUsage = randomValueOtherThan(
                 queryRulesUsage,
                 () -> Map.of(EnterpriseSearchFeatureSetUsage.COUNT, randomLong())
             );
             default -> throw new AssertionError("Illegal randomisation branch");
         }
-        return new EnterpriseSearchFeatureSetUsage(true, true, searchApplicationsUsage, analyticsCollectionsUsage, queryRulesUsage);
+        return new EnterpriseSearchFeatureSetUsage(true, true, searchApplicationsUsage, queryRulesUsage);
     }
 
     @Override

@@ -57,7 +57,6 @@ public final class EnterpriseSearchModuleTestUtils {
         return new SearchApplication(
             ESTestCase.randomAlphaOfLengthBetween(1, 10),
             generateRandomStringArray(10, 10, false, false),
-            randomFrom(new String[] { null, randomAlphaOfLengthBetween(1, 10) }),
             randomLongBetween(0, Long.MAX_VALUE),
             randomBoolean() ? getRandomSearchApplicationTemplate() : null
         );

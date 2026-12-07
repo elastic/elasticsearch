@@ -1,7 +1,6 @@
 admin:
   cluster:
     - manage_search_application
-    - manage_behavioral_analytics
     - manage
     - monitor
     - manage_connector
@@ -15,7 +14,6 @@ admin:
 
 user:
   cluster:
-    - post_behavioral_analytics_event
     - manage_api_key
     - read_connector_secrets
     - write_connector_secrets

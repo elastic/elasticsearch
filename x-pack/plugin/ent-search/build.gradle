@@ -70,8 +70,16 @@ tasks.named("yamlRestCompatTest") {
 }
 
 tasks.named("yamlRestCompatTestTransform") { task ->
-  // Behavioral Analytics is deprecated with 9.0.0.
-  task.addAllowedWarning("Behavioral Analytics is deprecated and will be removed in a future release.")
+  task.skipTestsByFilePattern("**/entsearch/analytics/*.yml", "Behavioral Analytics has been removed")
+  task.skipTestsByFilePattern("**/entsearch/20_usage.yml", "Behavioral Analytics has been removed")
+  task.skipTestsByFilePattern("**/entsearch/search/30_search_application_get.yml", "analytics_collection_name has been removed")
+  task.skipTestsByFilePattern("**/entsearch/search/50_search_application_list.yml", "analytics_collection_name has been removed")
+  task.skipTestsByFilePattern("**/entsearch/search/52_search_application_render_query.yml", "analytics_collection_name has been removed")
+  task.skipTestsByFilePattern("**/entsearch/search/55_search_application_search.yml", "analytics_collection_name has been removed")
+  task.skipTestsByFilePattern(
+    "**/entsearch/search/56_search_application_search_with_apikey.yml",
+    "Behavioral Analytics has been removed"
+  )
 }
 
 addQaCheckDependencies(project)

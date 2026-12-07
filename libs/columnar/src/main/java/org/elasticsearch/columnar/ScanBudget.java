@@ -9,6 +9,7 @@
 
 package org.elasticsearch.columnar;
 
+import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
 
 /**
@@ -27,8 +28,11 @@ import org.apache.lucene.search.IndexSearcher;
 public interface ScanBudget {
 
     /** Permits every scan, for a caller that keeps no budget. */
-    ScanBudget UNLIMITED = searcher -> {};
+    ScanBudget UNLIMITED = (searcher, leaf, field) -> {};
 
-    /** Throws when {@code searcher} has no room to read a segment of this column. */
-    void check(IndexSearcher searcher);
+    /**
+     * Throws when {@code searcher} has no room to read the segment {@code leaf} of the column {@code field}.
+     * The leaf and field let an implementation size, and reserve, what the read is about to allocate.
+     */
+    void check(IndexSearcher searcher, LeafReaderContext leaf, String field);
 }

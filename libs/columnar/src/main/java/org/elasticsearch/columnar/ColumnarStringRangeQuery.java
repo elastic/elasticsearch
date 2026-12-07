@@ -94,7 +94,7 @@ public final class ColumnarStringRangeQuery extends Query {
 
                     @Override
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
-                        budget.check(searcher);
+                        budget.check(searcher, context, field);
                         final BinaryDocValues values = reader.getBinaryDocValues(field);
                         if (values == null) {
                             return DocIdSetIterator.empty();

@@ -105,7 +105,7 @@ public final class ColumnarStringTermQuery extends Query {
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
                         // Checked here rather than where the supplier is built: everything below allocates, and
                         // the answer is not wanted until Lucene asks for the iterator.
-                        budget.check(searcher);
+                        budget.check(searcher, context, field);
                         final BinaryDocValues values = reader.getBinaryDocValues(field);
                         if (values == null) {
                             return DocIdSetIterator.empty();

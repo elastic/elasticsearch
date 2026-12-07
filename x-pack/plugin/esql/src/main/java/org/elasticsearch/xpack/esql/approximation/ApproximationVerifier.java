@@ -90,8 +90,11 @@ import java.util.Set;
  *        {@code STATS}; with {@code FORK}, either {@code FROM | FORK (...) | STATS}
  *        (one {@code STATS} after the fork, none inside branches) or
  *        {@code FROM | STATS | FORK (...)} (exactly one {@code STATS} per branch)
- *   <li> for a time-series query ({@code TS ... | STATS ...}) a single
- *        {@link TimeSeriesAggregate} before the {@code STATS} is required
+ *   <li> for a time-series query ({@code TS ... | STATS ...}), the {@code STATS} is the one on top of
+ *        the {@link TimeSeriesAggregate}, which aggregates per time series. This isn't verified here:
+ *        the translation of the {@code STATS} of a time-series query always produces a single
+ *        {@link TimeSeriesAggregate} with a {@code STATS} on top (see TranslateTimeSeriesAggregate),
+ *        and a second one would be a chained {@code STATS}, which isn't supported
  *   <li> the other processing commands are from the supported set
  *        ({@link ApproximationVerifier#SUPPORTED_COMMANDS});
  *   <li> the aggregate functions are from the supported set

@@ -31,6 +31,8 @@ let manifestUrl: string;
 let releaseUrl: string | null;
 let responses: (typeof valid | null)[];
 let requests: string[];
+let discoveryStatuses: number[];
+let discoveryAttempts: number;
 
 beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), "bc-upgrade-"));
@@ -59,6 +61,11 @@ beforeAll(async () => {
   );
   server = createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (request, response) => {
     if (request.url === "/public/future-releases.json") {
+      const status = discoveryStatuses[discoveryAttempts++] ?? 200;
+      if (status !== 200) {
+        response.writeHead(status).end("release listing unavailable");
+        return;
+      }
       response.end(
         JSON.stringify({
           releases: [
@@ -106,10 +113,12 @@ afterAll(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-function run(manifests: typeof responses, url: string | null = manifestUrl, uploadStatus = 0) {
+function run(manifests: typeof responses, url: string | null = manifestUrl, uploadStatus = 0, discovery: number[] = []) {
   releaseUrl = url;
   responses = manifests;
   requests = [];
+  discoveryStatuses = discovery;
+  discoveryAttempts = 0;
   return new Promise<{ status: number; stdout: string; stderr: string }>((done, reject) => {
     execFile(
       "bash",
@@ -186,6 +195,24 @@ test("uploads immediately when the first manifest is valid", async () => {
   expect(status).toBe(0);
   expect(stdout).toContain("agent: pipeline upload");
   expect(stderr).toBe("");
+});
+
+test("retries a transient failure fetching the release listing", async () => {
+  const { status, stdout } = await run([valid], manifestUrl, 0, [503]);
+  expect(discoveryAttempts).toBe(2);
+  expect(requests).toEqual([MANIFEST_PATH]);
+  expect(status).toBe(0);
+  expect(stdout).toContain("agent: pipeline upload");
+});
+
+test("fails without requesting a manifest when the release listing returns 404", async () => {
+  const { status, stdout, stderr } = await run([valid], manifestUrl, 0, [404]);
+  expect(discoveryAttempts).toBe(1);
+  expect(requests).toEqual([]);
+  expect(status).toBe(1);
+  expect(stderr).toContain("Infrastructure error: cannot get future-releases.json.");
+  expect(stdout).not.toContain("Skipping BC upgrade tests");
+  expect(stdout).not.toContain("agent: pipeline upload");
 });
 
 test.each(["", null])("skips when discovery returns %j as the manifest URL", async (url) => {

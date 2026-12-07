@@ -1,5 +1,0 @@
-area: Infra/Core
-issues: [164435]
-pr: 168855
-summary: Retry transient snapshot manifest fetch failures in the CI upgrade job
-type: bug

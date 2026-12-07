@@ -18,22 +18,30 @@ fi
 
 echo "Selecting the most recent build from branch [$BUILDKITE_BRANCH]."
 
+# Curl rewinds the output file on retry so a partial response cannot corrupt the next attempt.
+RELEASES_FILE="$(mktemp)"
+trap 'rm -f -- "$RELEASES_FILE"' EXIT
+if ! curl -fsS --connect-timeout 5 --max-time 10 --retry 3 --retry-max-time 30 \
+  --output "$RELEASES_FILE" https://elastic-release-api.s3.us-west-2.amazonaws.com/public/future-releases.json; then
+  echo "Infrastructure error: cannot get future-releases.json." >&2
+  exit 1
+fi
+
 # Select the most recent build from the current branch.
 # We collect snapshots, order by date, then collect BCs, order by date, and concat them; then we select the last.
 # So if we have one (or more) BC, we will always prefer to use that. Otherwise we will use the latest snapshot.
-MANIFEST_URL="$(curl -s https://elastic-release-api.s3.us-west-2.amazonaws.com/public/future-releases.json |
-  jq -r --arg branch "$BUILDKITE_BRANCH" '
+MANIFEST_URL="$(jq -r --arg branch "$BUILDKITE_BRANCH" '
     .releases[] |
     select(.branch == $branch) |
     select(.active_release == true) |
     ((.snapshots | to_entries | sort_by(.value.completed_at)) +
     (.build_candidates | to_entries | sort_by(.value.completed_at))) |
-    last | .value.manifest_url')"
+    last | .value.manifest_url' "$RELEASES_FILE")"
 
 if [[ -z "$MANIFEST_URL" ]] || [[ "$MANIFEST_URL" == "null" ]]; then
-  echo "No snapshots or build candidates for branch [$BUILDKITE_BRANCH]."
-  echo "Skipping BC upgrade tests."
-  exit 0
+   echo "No snapshots or build candidates for branch [$BUILDKITE_BRANCH]."
+   echo "Skipping BC upgrade tests."
+   exit 0
 fi
 
 fetch_manifest() {

@@ -60,8 +60,11 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
     private final boolean isRunning;
     private final boolean isPartial;
     private final List<ShardSearchFailure> shardFailures;
+    private final List<EqlClusterShards> clusterShards;
     private DirectoryMetrics directoryMetrics = DirectoryMetrics.EMPTY;
     private Map<String, List<ShardSearchFailure>> skippedClusters = Map.of();
+
+    public static final TransportVersion EQL_RESPONSE_CLUSTER_SHARDS = TransportVersion.fromName("eql_response_cluster_shards");
 
     private static final class Fields {
         static final String TOOK = "took";
@@ -92,6 +95,29 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         boolean isPartial,
         List<ShardSearchFailure> shardFailures
     ) {
+        this(hits, tookInMillis, isTimeout, asyncExecutionId, isRunning, isPartial, shardFailures, List.of());
+    }
+
+    public EqlSearchResponse(
+        Hits hits,
+        long tookInMillis,
+        boolean isTimeout,
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
+    ) {
+        this(hits, tookInMillis, isTimeout, null, false, false, shardFailures, clusterShards);
+    }
+
+    public EqlSearchResponse(
+        Hits hits,
+        long tookInMillis,
+        boolean isTimeout,
+        String asyncExecutionId,
+        boolean isRunning,
+        boolean isPartial,
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
+    ) {
         super();
         this.hits = hits == null ? Hits.EMPTY : hits;
         this.tookInMillis = tookInMillis;
@@ -100,6 +126,7 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         this.isRunning = isRunning;
         this.isPartial = isPartial;
         this.shardFailures = List.copyOf(shardFailures);
+        this.clusterShards = List.copyOf(clusterShards);
     }
 
     public EqlSearchResponse(StreamInput in) throws IOException {
@@ -115,6 +142,11 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         }
         if (in.getTransportVersion().supports(EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS)) {
             skippedClusters = in.readImmutableMap(i -> i.readCollectionAsImmutableList(ShardSearchFailure::readShardSearchFailure));
+        }
+        if (in.getTransportVersion().supports(EQL_RESPONSE_CLUSTER_SHARDS)) {
+            clusterShards = in.readCollectionAsImmutableList(EqlClusterShards::new);
+        } else {
+            clusterShards = List.of();
         }
     }
 
@@ -132,6 +164,9 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         }
         if (out.getTransportVersion().supports(EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS)) {
             out.writeMap(skippedClusters, StreamOutput::writeCollection);
+        }
+        if (out.getTransportVersion().supports(EQL_RESPONSE_CLUSTER_SHARDS)) {
+            out.writeCollection(clusterShards);
         }
     }
 
@@ -208,6 +243,10 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         return shardFailures;
     }
 
+    public List<EqlClusterShards> clusterShards() {
+        return clusterShards;
+    }
+
     @Override
     public boolean equals(Object o) {
         if (this == o) {
@@ -221,12 +260,13 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
             && tookInMillis == that.tookInMillis
             && isTimeout == that.isTimeout
             && Objects.equals(asyncExecutionId, that.asyncExecutionId)
-            && Objects.equals(shardFailures, that.shardFailures);
+            && Objects.equals(shardFailures, that.shardFailures)
+            && Objects.equals(clusterShards, that.clusterShards);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(hits, tookInMillis, isTimeout, asyncExecutionId, shardFailures);
+        return Objects.hash(hits, tookInMillis, isTimeout, asyncExecutionId, shardFailures, clusterShards);
     }
 
     @Override

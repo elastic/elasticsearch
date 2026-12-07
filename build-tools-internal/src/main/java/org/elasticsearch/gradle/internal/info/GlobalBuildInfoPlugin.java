@@ -129,9 +129,15 @@ public class GlobalBuildInfoPlugin implements Plugin<Project> {
         Version elasticsearchVersionProperty = Version.fromString(versionProperties.getProperty("elasticsearch"));
 
         RuntimeJava runtimeJavaHome = findRuntimeJavaHome();
+        AtomicReference<List<DevelopmentBranch>> branchesCache = new AtomicReference<>();
+        Provider<List<DevelopmentBranch>> developmentBranchesProvider = providers.provider(
+            () -> branchesCache.updateAndGet(val -> val == null ? getDevelopmentBranches() : val)
+        );
         AtomicReference<BwcVersions> cache = new AtomicReference<>();
         Provider<BwcVersions> bwcVersionsProvider = providers.provider(
-            () -> cache.updateAndGet(val -> val == null ? resolveBwcVersions(elasticsearchVersionProperty) : val)
+            () -> cache.updateAndGet(
+                val -> val == null ? resolveBwcVersions(elasticsearchVersionProperty, developmentBranchesProvider.get()) : val
+            )
         );
 
         BuildParameterExtension buildParams = project.getExtensions()
@@ -152,7 +158,8 @@ public class GlobalBuildInfoPlugin implements Plugin<Project> {
                 System.getenv("JENKINS_URL") != null || System.getenv("BUILDKITE_BUILD_URL") != null || System.getProperty("isCI") != null,
                 ParallelDetector.findDefaultParallel(project),
                 Util.getBooleanProperty("build.snapshot", true),
-                bwcVersionsProvider
+                bwcVersionsProvider,
+                developmentBranchesProvider
             );
 
         project.getGradle().getSharedServices().registerIfAbsent("buildParams", BuildParameterService.class, spec -> {
@@ -191,14 +198,14 @@ public class GlobalBuildInfoPlugin implements Plugin<Project> {
     /* Introspect all versions of ES that may be tested against for backwards
      * compatibility. It is *super* important that this logic is the same as the
      * logic in VersionUtils.java. */
-    private BwcVersions resolveBwcVersions(Version currentElasticsearchVersion) {
+    private BwcVersions resolveBwcVersions(Version currentElasticsearchVersion, List<DevelopmentBranch> developmentBranches) {
         String versionsFilePath = elvis(
             System.getProperty("BWC_VERSION_SOURCE"),
             new File(Util.locateElasticsearchWorkspace(project.getGradle()), DEFAULT_VERSION_JAVA_FILE_PATH).getPath()
         );
         try (var is = new FileInputStream(versionsFilePath)) {
             List<String> versionLines = IOUtils.readLines(is, "UTF-8");
-            return new BwcVersions(currentElasticsearchVersion, parseVersionLines(versionLines), getDevelopmentBranches());
+            return new BwcVersions(currentElasticsearchVersion, parseVersionLines(versionLines), developmentBranches);
         } catch (IOException e) {
             throw new IllegalStateException("Unable to resolve to resolve bwc versions from versionsFile.", e);
         }

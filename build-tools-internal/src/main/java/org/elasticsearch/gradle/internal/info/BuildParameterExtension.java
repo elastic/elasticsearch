@@ -71,6 +71,9 @@ public interface BuildParameterExtension {
 
     Provider<BwcVersions> getBwcVersionsProvider();
 
+    /** The branches still under development, as listed in branches.json on main. */
+    Provider<List<DevelopmentBranch>> getDevelopmentBranchesProvider();
+
     Provider<Random> getRandom();
 
     Boolean getGraalVmRuntime();

@@ -257,6 +257,20 @@ class AbstractTransportVersionFuncTest extends AbstractGradleFuncTest {
             }
         """
 
+        // the development branches decide which target branches never need main as a second base
+        def branchesFile = file("branches.json")
+        branchesFile.text = """
+        {
+          "branches": [
+            { "branch": "main", "version": "9.2.0" },
+            { "branch": "9.1", "version": "9.1.1" },
+            { "branch": "9.0", "version": "9.0.5" },
+            { "branch": "8.19", "version": "8.19.7" }
+          ]
+        }
+        """
+        propertiesFile << "\norg.elasticsearch.build.branches-file-location=${branchesFile.absolutePath.replace('\\', '/')}\n"
+
         setupLocalGitRepo()
         String currentBranch = execute("git branch --show-current")
         if (currentBranch.strip().equals("main") == false) {

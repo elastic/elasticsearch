@@ -15,6 +15,7 @@ import org.elasticsearch.gradle.internal.conventions.VersionPropertiesPlugin;
 import org.elasticsearch.gradle.internal.conventions.precommit.PrecommitPlugin;
 import org.elasticsearch.gradle.internal.conventions.precommit.PrecommitTaskPlugin;
 import org.elasticsearch.gradle.internal.info.BuildParameterExtension;
+import org.elasticsearch.gradle.internal.info.DevelopmentBranch;
 import org.gradle.api.GradleException;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
@@ -72,6 +73,12 @@ public class TransportVersionResourcesPlugin implements Plugin<Project> {
                 if (diffChunkSize.isPresent()) {
                     spec.getParameters().getDiffChunkSize().set(parseDiffChunkSize(diffChunkSize.get()));
                 }
+                spec.getParameters()
+                    .getDevelopmentBranches()
+                    .set(
+                        buildParams.flatMap(BuildParameterExtension::getDevelopmentBranchesProvider)
+                            .map(branches -> branches.stream().map(DevelopmentBranch::name).toList())
+                    );
             });
 
         var depsHandler = project.getDependencies();

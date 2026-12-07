@@ -18,7 +18,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Supplier;
-import java.util.regex.Pattern;
 
 /**
  * The git state which transport version resources are compared against, to decide what the current work changed.
@@ -39,9 +38,6 @@ final class TransportVersionChangeBase {
 
     static final String MAIN_BRANCH_NAME = "main";
     static final int DEFAULT_DIFF_CHUNK_SIZE = 500;
-
-    // release branches are named for their version, eg 9.1. They never sync with main, so there is no need to look at main for them.
-    private static final Pattern RELEASE_BRANCH_NAME = Pattern.compile("\\d+\\.\\d+");
 
     private static final Logger logger = Logging.getLogger(TransportVersionChangeBase.class);
 
@@ -77,7 +73,8 @@ final class TransportVersionChangeBase {
      * @param firstBase the ref of the first base
      * @param singleBaseOnly whether the first base was chosen explicitly, so a second base must not be considered
      * @param targetBranch the branch the current work will be merged into
-     * @param mainRef the ref of the main branch, only requested when the target branch is not main or a release branch
+     * @param developmentBranches the branches under development, ie main and the release branches, which never need a second base
+     * @param mainRef the ref of the main branch, only requested when the target branch is not a development branch
      * @param diffChunkSize the maximum number of paths given to one git diff command
      */
     static TransportVersionChangeBase resolve(
@@ -85,18 +82,17 @@ final class TransportVersionChangeBase {
         String firstBase,
         boolean singleBaseOnly,
         String targetBranch,
+        Set<String> developmentBranches,
         Supplier<String> mainRef,
         int diffChunkSize
     ) {
-        String second = singleBaseOnly ? null : resolveSecondBase(git, firstBase, targetBranch, mainRef);
+        // main is its own base, and release branches never sync with main, so there is no need to look at main for them
+        boolean secondBasePossible = singleBaseOnly == false && developmentBranches.contains(targetBranch) == false;
+        String second = secondBasePossible ? resolveSecondBase(git, firstBase, mainRef) : null;
         return new TransportVersionChangeBase(git, firstBase, second, diffChunkSize);
     }
 
-    private static String resolveSecondBase(Git git, String firstBase, String targetBranch, Supplier<String> mainRefSupplier) {
-        if (targetBranch.equals(MAIN_BRANCH_NAME) || RELEASE_BRANCH_NAME.matcher(targetBranch).matches()) {
-            return null;
-        }
-
+    private static String resolveSecondBase(Git git, String firstBase, Supplier<String> mainRefSupplier) {
         String mainRef = mainRefSupplier.get();
         String secondBaseSha = git.run("merge-base", mainRef, "HEAD").strip();
         // in shallow CI clones the merge-base commit may exist but its tree may not have been fetched, which fails here

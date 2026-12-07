@@ -46,6 +46,7 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
 
     // not final for testing
     private Provider<BwcVersions> bwcVersions;
+    private final Provider<List<DevelopmentBranch>> developmentBranches;
     private Provider<String> gitOrigin;
     private JavaVersion minimumRuntimeVersion;
 
@@ -63,7 +64,8 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
         boolean isCi,
         int defaultParallel,
         final boolean isSnapshotBuild,
-        Provider<BwcVersions> bwcVersions
+        Provider<BwcVersions> bwcVersions,
+        Provider<List<DevelopmentBranch>> developmentBranches
     ) {
         this.inFipsJvm = providers.systemProperty("tests.fips.enabled").map(DefaultBuildParameterExtension::parseBoolean);
         this.fipsMode = providers.systemProperty("tests.fips.mode");
@@ -82,6 +84,7 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
         this.defaultParallel = defaultParallel;
         this.snapshotBuild = isSnapshotBuild;
         this.bwcVersions = cache(providers, bwcVersions);
+        this.developmentBranches = cache(providers, developmentBranches);
         this.gitOrigin = gitOrigin;
     }
 
@@ -240,6 +243,11 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
 
     public Provider<BwcVersions> getBwcVersionsProvider() {
         return bwcVersions;
+    }
+
+    @Override
+    public Provider<List<DevelopmentBranch>> getDevelopmentBranchesProvider() {
+        return developmentBranches;
     }
 
     // for testing; not part of public api

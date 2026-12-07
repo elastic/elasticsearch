@@ -13,6 +13,7 @@ import org.gradle.api.file.DirectoryProperty;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.logging.Logging;
 import org.gradle.api.provider.Property;
+import org.gradle.api.provider.SetProperty;
 import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
 import org.gradle.api.tasks.Optional;
@@ -71,6 +72,9 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         /** The maximum number of paths passed to a single git diff command, for tests to exercise splitting large diffs. */
         @Optional
         Property<Integer> getDiffChunkSize();
+
+        /** The branches still under development, from branches.json. */
+        SetProperty<String> getDevelopmentBranches();
     }
 
     record IdAndDefinition(TransportVersionId id, TransportVersionDefinition definition) {}
@@ -88,6 +92,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     private final AtomicReference<String> baseRefName = new AtomicReference<>();
     private final boolean baseRefOverridden;
     private final int diffChunkSize;
+    private final Set<String> developmentBranches;
     private final AtomicReference<TransportVersionChangeBase> changeBase = new AtomicReference<>();
 
     @Inject
@@ -96,6 +101,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         this.rootDir = params.getRootDirectory().get().getAsFile().toPath();
         this.baseRefOverridden = params.getBaseRefOverride().isPresent();
         this.diffChunkSize = params.getDiffChunkSize().getOrElse(TransportVersionChangeBase.DEFAULT_DIFF_CHUNK_SIZE);
+        this.developmentBranches = params.getDevelopmentBranches().get();
         if (baseRefOverridden) {
             this.baseRefName.set(params.getBaseRefOverride().get());
         }
@@ -434,6 +440,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
                         getBaseRefName(),
                         baseRefOverridden || refExists("MERGE_HEAD") || refExists("CHERRY_PICK_HEAD"),
                         getTargetBranchName(),
+                        developmentBranches,
                         () -> findRemoteRef(TransportVersionChangeBase.MAIN_BRANCH_NAME),
                         diffChunkSize
                     );

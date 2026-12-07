@@ -16,6 +16,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.analysis.AbstractTokenFilterFactory;
+import org.elasticsearch.index.analysis.DefinitionValidatingFactory;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -24,31 +25,49 @@ import java.util.Map;
  * TokenFilterFactoryAdapter for {@link MinHashFilterFactory}
  *
  */
-public class MinHashTokenFilterFactory extends AbstractTokenFilterFactory {
+public class MinHashTokenFilterFactory extends AbstractTokenFilterFactory implements DefinitionValidatingFactory {
 
     /**
      * Hard upper bounds for the {@code hash_count}, {@code bucket_count}, and {@code hash_set_size}
-     * parameters. No legitimate MinHash configuration needs values anywhere near these limits (typical
-     * values are in the single digits to low hundreds). The caps exist to prevent integer overflow in
-     * the product check below and to block resource-exhaustion attacks via the {@code _analyze} API.
+     * parameters of filters defined inline in a request (e.g. {@code _analyze}). No legitimate MinHash
+     * configuration needs values anywhere near these limits (typical values are in the single digits to
+     * low hundreds). The caps prevent integer overflow in the product check and bound the memory an
+     * {@code _analyze} request can use.
      */
     static final int MAX_HASH_COUNT = 10_000;
     static final int MAX_BUCKET_COUNT = 10_000;
     static final int MAX_HASH_SET_SIZE = 10_000;
 
     private final MinHashFilterFactory minHashFilterFactory;
+    private final Settings settings;
+    private final int hashCount;
+    private final int bucketCount;
+    private final int hashSetSize;
 
     MinHashTokenFilterFactory(IndexSettings indexSettings, Environment environment, String name, Settings settings) {
         super(name, settings);
-        int hashCount = settings.getAsInt("hash_count", MinHashFilter.DEFAULT_HASH_COUNT);
-        int bucketCount = settings.getAsInt("bucket_count", MinHashFilter.DEFAULT_BUCKET_COUNT);
-        int hashSetSize = settings.getAsInt("hash_set_size", MinHashFilter.DEFAULT_HASH_SET_SIZE);
+        // Validation depends on where the filter is defined, so AnalysisRegistry runs it after construction through
+        // DefinitionValidatingFactory. Construction doesn't allocate hash buffers; MinHashFilter does that in create().
+        this.settings = settings;
+        this.hashCount = settings.getAsInt("hash_count", MinHashFilter.DEFAULT_HASH_COUNT);
+        this.bucketCount = settings.getAsInt("bucket_count", MinHashFilter.DEFAULT_BUCKET_COUNT);
+        this.hashSetSize = settings.getAsInt("hash_set_size", MinHashFilter.DEFAULT_HASH_SET_SIZE);
+        minHashFilterFactory = new MinHashFilterFactory(convertSettings(settings));
+    }
+
+    /**
+     * Checks a filter defined inline in a request, such as {@code _analyze}. These definitions are built per
+     * request, so they are bounded by the request's {@code index.analyze.max_token_count}. Filters defined in
+     * index settings are not checked, so that lowering the dynamic {@code index.analyze.max_token_count} can't
+     * stop an existing index from opening.
+     */
+    @Override
+    public void validateInlineDefinition(IndexSettings indexSettings) {
         validateParamBound("hash_count", hashCount, MAX_HASH_COUNT, settings);
         validateParamBound("bucket_count", bucketCount, MAX_BUCKET_COUNT, settings);
         validateParamBound("hash_set_size", hashSetSize, MAX_HASH_SET_SIZE, settings);
-        // Only validate when the user explicitly configured parameters; eager instantiation with
-        // default settings (empty Settings) is skipped so that an unrelated low max_token_count
-        // on an index that doesn't use min_hash does not cause index creation to fail.
+        // Only validate when the user explicitly configured parameters, so that a low max_token_count
+        // doesn't reject a min_hash filter that uses the defaults.
         if (settings.hasValue("hash_count") || settings.hasValue("bucket_count") || settings.hasValue("hash_set_size")) {
             long maxTokenCount = indexSettings.getMaxTokenCount();
             long maxOutputTokens = (long) hashCount * bucketCount * hashSetSize;
@@ -70,7 +89,6 @@ public class MinHashTokenFilterFactory extends AbstractTokenFilterFactory {
                 );
             }
         }
-        minHashFilterFactory = new MinHashFilterFactory(convertSettings(settings));
     }
 
     private static void validateParamBound(String paramName, int value, int maxValue, Settings settings) {

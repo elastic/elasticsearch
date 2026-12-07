@@ -116,6 +116,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final String hostingNodeName = randomIdentifier();
         final String node1Name = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
         final String node2Name = randomValueOtherThan(hostingNodeName, () -> randomValueOtherThan(node1Name, ESTestCase::randomIdentifier));
+        final String primaryNodeName = randomValueOtherThanMany(
+            Set.of(hostingNodeName, node1Name, node2Name)::contains,
+            ESTestCase::randomIdentifier
+        );
 
         final SearchCopyDemand node1SearchCopyDemand = randomSearchcopyDemand();
         final SearchCopyDemand node2SearchCopyDemand = randomSearchcopyDemand();
@@ -135,7 +139,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             searchCopyDemands,
             Map.of(hostingNodeName, hostingNodeSearchCapacity),
             indexMetadata,
-            buildPrimary(indexMetadata, 0, randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier)),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
             buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
             buildSearchCopy(indexMetadata, 0, node1Name, STARTED),
             buildSearchCopy(indexMetadata, 0, node2Name, STARTED)
@@ -169,6 +173,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final int numberOfReplicas = randomIntBetween(1, 6);
         final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
         final String nodeName = randomIdentifier();
+        final String primaryNodeName = randomValueOtherThan(nodeName, ESTestCase::randomIdentifier);
         final NodeSearchCapacity nodeSearchCapacity = randomNodeSearchCapacity();
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
 
@@ -177,7 +182,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             Map.of(),
             Map.of(nodeName, nodeSearchCapacity),
             indexMetadata,
-            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
             buildSearchCopy(indexMetadata, 0, nodeName, STARTED)
         );
 
@@ -201,6 +206,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final IndexMetadata indexMetadata = buildIndexMetadata(1, 0);
         final String hostingNodeName = randomIdentifier();
         final String reportingNodeName = randomValueOtherThan(hostingNodeName, ESTestCase::randomIdentifier);
+        final String primaryNodeName = randomValueOtherThanMany(
+            Set.of(hostingNodeName, reportingNodeName)::contains,
+            ESTestCase::randomIdentifier
+        );
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
 
         expectThrows(
@@ -210,7 +219,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
                 Map.of(new ClusterInfo.NodeAndShard(reportingNodeName, shardId), randomSearchcopyDemand()),
                 Map.of(hostingNodeName, randomNodeSearchCapacity()),
                 indexMetadata,
-                buildPrimary(indexMetadata, 0, randomIdentifier()),
+                buildPrimary(indexMetadata, 0, primaryNodeName),
                 buildSearchCopy(indexMetadata, 0, hostingNodeName, STARTED),
                 buildSearchCopy(indexMetadata, 0, reportingNodeName, STARTED)
             )
@@ -227,6 +236,10 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
 
         final String sourceNodeName = randomIdentifier();
         final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+        final String primaryNodeName = randomValueOtherThanMany(
+            Set.of(sourceNodeName, targetNodeName)::contains,
+            ESTestCase::randomIdentifier
+        );
 
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
         final SearchCopyDemand sourceSearchCopyDemand = randomSearchcopyDemand();
@@ -248,7 +261,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             searchCopyDemands,
             Map.of(sourceNodeName, sourceNodeSearchCapacity, targetNodeName, randomNodeSearchCapacity()),
             indexMetadata,
-            buildPrimary(indexMetadata, 0, randomIdentifier()),
+            buildPrimary(indexMetadata, 0, primaryNodeName),
             relocatingSearchCopy
         );
 
@@ -272,13 +285,14 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
         final String sourceNodeName = randomIdentifier();
         final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+        final String primaryNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
         final SearchCopyDemand measured = randomSearchcopyDemand();
         final ShardRouting sourceCopy = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED);
         final Metadata metadata = Metadata.builder().put(indexMetadata, false).build();
         final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
             new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
-                routingNodes(indexMetadata, buildPrimary(indexMetadata, 0, randomIdentifier()), sourceCopy),
+                routingNodes(indexMetadata, buildPrimary(indexMetadata, 0, primaryNodeName), sourceCopy),
                 Map.of(new ClusterInfo.NodeAndShard(sourceNodeName, shardId), measured),
                 Map.of(sourceNodeName, randomNodeSearchCapacity()),
                 metadata
@@ -307,6 +321,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
         final String sourceNodeName = randomIdentifier();
         final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+        final String primaryNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
         final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
         final SearchCopyDemand measured = randomSearchcopyDemand();
         final ShardRouting sourceCopy = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED);
@@ -319,7 +334,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
         final Map<ShardId, SearchCopyDemand> perReplicaDemands = NodeSearchLoadCalculator.perReplicaDemands(shardDemands, metadata);
         final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
             new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
-                routingNodes(indexMetadata, buildPrimary(indexMetadata, 0, randomIdentifier()), sourceCopy),
+                routingNodes(indexMetadata, buildPrimary(indexMetadata, 0, primaryNodeName), sourceCopy),
                 searchCopyDemands,
                 Map.of(sourceNodeName, randomNodeSearchCapacity()),
                 metadata,
@@ -356,9 +371,9 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
                 routingNodes(
                     indexMetadata,
-                    buildPrimary(indexMetadata, 0, randomIdentifier()),
-                    buildPrimary(indexMetadata, 1, randomIdentifier()),
-                    buildPrimary(indexMetadata, 2, randomIdentifier()),
+                    buildPrimary(indexMetadata, 0, randomValueOtherThan(nodeName, ESTestCase::randomIdentifier)),
+                    buildPrimary(indexMetadata, 1, randomValueOtherThan(nodeName, ESTestCase::randomIdentifier)),
+                    buildPrimary(indexMetadata, 2, randomValueOtherThan(nodeName, ESTestCase::randomIdentifier)),
                     firstCopy,
                     secondCopy,
                     buildSearchCopy(indexMetadata, 2, nodeName, STARTED)
@@ -415,8 +430,8 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
             searchCopyDemands,
             Map.of(searchNodeName, searchNodeSearchCapacity),
             indexMetadata,
-            buildPrimary(indexMetadata, 0, randomIdentifier()),
-            buildPrimary(indexMetadata, 1, randomIdentifier()),
+            buildPrimary(indexMetadata, 0, randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier)),
+            buildPrimary(indexMetadata, 1, randomValueOtherThan(searchNodeName, ESTestCase::randomIdentifier)),
             buildSearchCopy(indexMetadata, 0, searchNodeName, STARTED),
             buildSearchCopy(indexMetadata, 1, searchNodeName, STARTED)
         );

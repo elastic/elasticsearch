@@ -1151,9 +1151,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * by test subclasses.
      * <p>
      * The registry takes already-constructed functions rather than names, so that the facility itself never
-     * acquires anything a function needs. What this hook can hand one is bounded by its own signature, though:
-     * it takes no arguments, so an overriding plugin supplies only what it can reach itself, and a function
-     * wanting something {@code createComponents} builds gets it by widening this method to take that.
+     * acquires anything a function needs. This hook takes no arguments and never will: a function built from
+     * something {@code createComponents} makes is constructed there, by the code that owns that thing, and added
+     * beside what this returns. Widening the hook would tie every source function to one function's collaborators.
      */
     protected List<SourceFunction> sourceFunctions() {
         return List.of();

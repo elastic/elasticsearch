@@ -1,5 +1,8 @@
 ---
 navigation_title: "Attachment"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/attachment.html
 ---
@@ -11,7 +14,7 @@ The attachment processor lets Elasticsearch extract file attachments in common f
 
 The source field must be a base64 encoded binary. If you do not want to incur the overhead of converting back and forth between base64, you can use the CBOR format instead of JSON and specify the field as a bytes array instead of a string representation. The processor will skip the base64 decoding then.
 
-To limit the size of the raw source value, use the processor option `max_field_bytes` or the node setting `ingest.attachment.max_field_size`. For more details, refer to [Limit raw attachment field size](#attachment-raw-field-size-limits).
+To limit the size of the raw source value, use the [processor option `max_field_bytes`](#attachment-raw-field-size-limits). In {{stack}}, you can also set a node-wide limit with `ingest.attachment.max_field_size`.
 
 ## Using the attachment processor in a pipeline [using-attachment]
 
@@ -23,7 +26,7 @@ $$$attachment-options$$$
 | `target_field` | no | attachment | The field that will hold the attachment information |
 | `indexed_chars` | no | 100000 | The number of chars being used for extraction to prevent huge fields. Use `-1` for no limit. |
 | `indexed_chars_field` | no | `null` | Field name from which you can overwrite the number of chars being used for extraction. See `indexed_chars`. |
-| `max_field_bytes` {applies_to}`stack: ga 9.5` | no | `-1` | Maximum allowed size of the attachment `field` value in bytes: length of a string (if base64 in JSON, checked before base64 decoding) or `byte[]` length for binary (for example, CBOR). If set to `-1`, there is no per-processor limit. The node setting `ingest.attachment.max_field_size` also applies; refer to [Limit raw attachment field size](#attachment-raw-field-size-limits). |
+| `max_field_bytes` {applies_to}`stack: ga 9.5` | no | `-1` | Maximum allowed size of the attachment `field` value in bytes: length of a string (if base64 in JSON, checked before base64 decoding) or `byte[]` length for binary (for example, CBOR). If set to `-1`, there is no per-processor limit. Refer to [Limit raw attachment field size](#attachment-raw-field-size-limits). |
 | `properties` | no | all properties |  Array of properties to select to be stored. Can be `content`, `title`, `name`, `author`, `keywords`, `date`, `content_type`, `content_length`, `language` |
 | `ignore_missing` | no | `false` | If `true` and `field` does not exist, the processor quietly exits without modifying the document |
 | `remove_binary` | encouraged | `false` | If `true`, the binary `field` will be removed from the document. This option is not required, but setting it explicitly is encouraged, and omitting it will result in a warning. |
@@ -90,11 +93,14 @@ The document’s `attachment` object contains extracted properties for the file:
 stack: ga 9.5
 ```
 
-In some cases, attachment sizes can result in significant memory overhead, as can any further processing (for example, by Apache Tika). To restrict the raw size of the attachment source field, use the node setting `ingest.attachment.max_field_size` or the processor parameter `max_field_bytes`. Limits are enforced early in the process (for example, before base64 decoding) to avoid allocating or decoding oversized payloads. If a document exceeds the limit, use an `on_failure` handler to address the resulting ingest failure.
+Large attachments and processing by Apache Tika can use significant memory. Set the processor parameter `max_field_bytes` to limit the raw size of the attachment source field. It accepts only integer values and defaults to `-1`, which means no per-processor limit.
 
-The node setting defaults to `-1`, which means no node-wide limit. You can set either an absolute size using byte-size syntax (for example, `10mb`, `1gb`), or a relative value as a percentage or ratio of the JVM heap for the node (for example, `5%` or `0.05`).
+Limits apply early in processing, for example before base64 decoding. If a document exceeds the limit, use an `on_failure` handler to address the ingest failure.
 
-Unlike the node setting, `max_field_bytes` is an attachment processor parameter that accepts only integer values. The default is `-1`, meaning no per-processor limit, but the node setting still applies. 
+:::{note}
+:applies_to: serverless: unavailable
+In {{stack}}, the node setting `ingest.attachment.max_field_size` also applies. It defaults to `-1`, which means no node-wide limit. You can set an absolute size such as `10mb` or `1gb`, or a percentage or ratio of the JVM heap such as `5%` or `0.05`.
+:::
 
 
 ## Exported fields [attachment-fields]
@@ -221,7 +227,7 @@ PUT _ingest/pipeline/cbor-attachment
 }
 ```
 
-The following Python script passes CBOR data to an HTTP indexing request that includes the `cbor-attachment` pipeline. The HTTP request headers use a `content-type` of `application/cbor`.
+The following Python script sends a CBOR indexing request through the `cbor-attachment` pipeline with the `Content-Type` header set to `application/cbor`. Set `ELASTICSEARCH_URL` to your {{es}} endpoint and `ELASTICSEARCH_API_KEY` to your encoded API key before running the script.
 
 ::::{note}
 Not all {{es}} clients support custom HTTP request headers.
@@ -229,21 +235,27 @@ Not all {{es}} clients support custom HTTP request headers.
 
 
 ```python
+import os
+
 import cbor2
 import requests
 
 file = 'my-file'
-headers = {'content-type': 'application/cbor'}
+endpoint = os.environ['ELASTICSEARCH_URL'].rstrip('/')
+headers = {
+  'Content-Type': 'application/cbor',
+  'Authorization': 'ApiKey ' + os.environ['ELASTICSEARCH_API_KEY'],
+}
 
 with open(file, 'rb') as f:
   doc = {
     'data': f.read()
   }
   requests.put(
-    'http://localhost:9200/my-index-000001/_doc/my_id?pipeline=cbor-attachment',
+    f'{endpoint}/my-index-000001/_doc/my_id?pipeline=cbor-attachment',
     data=cbor2.dumps(doc),
     headers=headers
-  )
+  ).raise_for_status()
 ```
 
 

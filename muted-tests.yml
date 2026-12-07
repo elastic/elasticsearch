@@ -678,3 +678,7 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testLargeStreamIsDeletedInSeveralBulks
   issue: https://github.com/elastic/elasticsearch/issues/169087
+- class: org.elasticsearch.xpack.sql.cli.JLineTerminalTests
+  tasks:
+  - :x-pack:plugin:sql:sql-cli:test
+  issue: https://github.com/elastic/elasticsearch/issues/169142

@@ -275,7 +275,11 @@ Columnar `_source` is reconstructed from the values of mapped fields, over an [a
 :   Objects are returned as dotted leaf paths, so a document indexed as `{"host": {"name": "host-1"}}` is returned as `{"host.name": "host-1"}`. Use the dotted paths in `_source` include and exclude filters as well.
 
 **Leaf arrays keep their order and duplicates, but not their nulls**
-:   A multi-valued leaf field is returned with the original order of its values and any duplicates. {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` `null` elements are dropped, so `["a", null, "b"]` is returned as `["a", "b"]`, an array left with a single value is returned as that value, and a field with only `null` values is missing from `_source`. A field's [`null_value`](/reference/elasticsearch/mapping-reference/null-value.md) replaces each `null` in its position before anything is dropped.
+:   A multi-valued leaf field is returned with the original order of its values and any duplicates
+
+    How `null` elements are handled depends on your version: 
+    * {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` `null` elements are dropped, so `["a", null, "b"]` is returned as `["a", "b"]`, an array left with a single value is returned as that value, and a field with only `null` values is missing from `_source`. A field's [`null_value`](/reference/elasticsearch/mapping-reference/null-value.md) replaces each `null` in its position before anything is dropped.
+    * {applies_to}`stack: preview 9.5-9.6` `null` elements are preserved.
 
 **Arrays of objects lose their grouping**
 :   Auto-flattening turns an array of objects into one multi-valued leaf field per property. Which values belonged to which object is not retained and can't be recovered.
@@ -325,7 +329,7 @@ Both `logsdb` and the columnar modes default to synthetic `_source`, but they ma
 | | `logsdb` | `logsdb_columnar` |
 | --- | --- | --- |
 | Object structure | Objects as named in the mapping; dotted input is expanded into objects | Always flat, dotted leaf paths |
-| Leaf arrays | Preserved by default; order and duplicates are lost where `synthetic_source_keep` is set to `none` | Order and duplicates always preserved; `null` elements dropped |
+| Leaf arrays | Preserved by default; order and duplicates are lost where `synthetic_source_keep` is set to `none` | Order and duplicates always preserved<br><br>{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` `null` elements dropped |
 | Arrays of objects | Preserved | Flattened into one multi-valued field per property, grouping lost |
 | Nested fields | Preserved, any depth | Preserved, single level of nesting only |
 | Unmapped, `dynamic: false`, or `enabled: false` content | Retained in `_source` | Dropped |

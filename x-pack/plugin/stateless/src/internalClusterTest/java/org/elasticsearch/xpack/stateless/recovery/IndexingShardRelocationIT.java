@@ -392,6 +392,9 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
         final var sourceTransportService = MockTransportService.getInstance(sourceNode);
         sourceTransportService.addSendBehavior(targetTransportService, (connection, requestId, action, request, options) -> {
             if (PRIMARY_CONTEXT_HANDOFF_ACTION_NAME.equals(action) && handoffFailed.compareAndSet(false, true)) {
+                // Only fail the relocation once the target has received its prewarm request, so that the retried
+                // relocation's prewarm request cannot be handled first and be mistaken for the stale one.
+                safeAwait(prewarmReceived);
                 throw new ConnectTransportException(connection.getNode(), "DISCONNECT: failed " + action + " request");
             }
             connection.sendRequest(requestId, action, request, options);

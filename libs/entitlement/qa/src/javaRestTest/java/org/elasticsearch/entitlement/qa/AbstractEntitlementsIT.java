@@ -13,14 +13,19 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.entitlement.qa.EntitlementsTestRule.PolicyBuilder;
+import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction;
+import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction.ActionInfo;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.hamcrest.Description;
 import org.hamcrest.Matcher;
 import org.hamcrest.TypeSafeMatcher;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -56,17 +61,43 @@ public abstract class AbstractEntitlementsIT extends ESRestTestCase {
         );
     };
 
+    private final String className;
+    private final String methodName;
     private final String actionName;
     private final boolean expectAllowed;
 
-    AbstractEntitlementsIT(String actionName, boolean expectAllowed) {
-        this.actionName = actionName;
+    AbstractEntitlementsIT(String className, String methodName, boolean expectAllowed) {
+        this.className = className;
+        this.methodName = methodName;
+        this.actionName = className + "." + methodName;
         this.expectAllowed = expectAllowed;
+    }
+
+    /**
+     * Makes one test for each method name of each class name.
+     */
+    static Iterable<Object[]> parameters(Map<String, Set<String>> methodNamesByClass) {
+        List<Object[]> parameters = new ArrayList<>();
+        methodNamesByClass.forEach(
+            (className, methodNames) -> methodNames.forEach(methodName -> parameters.add(new Object[] { className, methodName }))
+        );
+        return parameters;
+    }
+
+    /**
+     * Makes one test for each action in the test plugin that matches.
+     */
+    static Iterable<Object[]> parameters(Predicate<ActionInfo> filter) {
+        return RestEntitlementsCheckAction.getCheckActions(filter)
+            .stream()
+            .map(action -> new Object[] { action.className(), action.methodName() })
+            .toList();
     }
 
     private Response executeCheck() throws IOException {
         var request = new Request("GET", "/_entitlement_check");
-        request.addParameter("action", actionName);
+        request.addParameter("class", className);
+        request.addParameter("method", methodName);
         return client().performRequest(request);
     }
 

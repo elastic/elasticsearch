@@ -641,6 +641,29 @@ public class CrossClusterInSubqueryIT extends AbstractCrossClusterTestCase imple
         }
     }
 
+    /**
+     * Only the IN subquery reads a remote index, so the LOOKUP JOIN in the main query joins local rows: it can follow STATS,
+     * and the lookup index resolves on the local cluster.
+     */
+    public void testLookupJoinAfterStatsWithRemoteInSubquery() {
+        populateLookupIndex(LOCAL_CLUSTER, "values_lookup", 10);
+        try (EsqlQueryResponse resp = runQuery("""
+            FROM events
+            | WHERE id IN (FROM cluster-a:events | WHERE color == "red" | KEEP id)
+            | STATS c = COUNT(*) BY id
+            | EVAL lookup_key = TO_LONG(id)
+            | LOOKUP JOIN values_lookup ON lookup_key
+            | SORT id
+            | KEEP id, c, lookup_name
+            """, randomBoolean())) {
+            assertThat(
+                getValuesList(resp),
+                equalTo(List.of(List.of(1, 1L, "lookup_1"), List.of(3, 1L, "lookup_3"), List.of(5, 1L, "lookup_5")))
+            );
+            assertCCSExecutionInfoDetailsWithShards(resp.getExecutionInfo(), Map.of(LOCAL_CLUSTER, 1, REMOTE_CLUSTER_1, 1));
+        }
+    }
+
     // ---- negative cases: LOOKUP JOIN referencing a missing index with ROW/FROM/TS IN-subquery sources ----
 
     /**

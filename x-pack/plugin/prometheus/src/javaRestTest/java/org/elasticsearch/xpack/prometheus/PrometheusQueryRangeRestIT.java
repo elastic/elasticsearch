@@ -247,6 +247,40 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
         );
     }
 
+    /**
+     * {@code absent_over_time} is one series with the labels of the selector's equality matchers, with the value 1 at the
+     * steps whose window holds no sample of any selected series: here 00:02 and 00:03, in the gap between 00:00:50 and 00:03:30.
+     */
+    public void testQueryRangeAbsentOverTimeOverAGap() throws Exception {
+        String metric = "test_gauge_absent_qr";
+        RemoteWrite.TimeSeries series = RemoteWrite.TimeSeries.newBuilder()
+            .addLabels(label("__name__", metric))
+            .addLabels(label("job", "test_job"))
+            .addLabels(label("instance", "localhost:9090"))
+            .addSamples(sample(1.0, 1767225630000L))
+            .addSamples(sample(1.0, 1767225650000L))
+            .addSamples(sample(1.0, 1767225810000L))
+            .build();
+        ingestTestData(RemoteWrite.WriteRequest.newBuilder().addTimeseries(series).build());
+
+        Request request = prometheusReadRequest(
+            "/_prometheus/api/v1/query_range",
+            new BasicNameValuePair("query", "absent_over_time(" + metric + "{job=\"test_job\", instance=~\".+\"}[1m])"),
+            new BasicNameValuePair("start", "2026-01-01T00:01:00Z"),
+            new BasicNameValuePair("end", "2026-01-01T00:04:00Z"),
+            new BasicNameValuePair("step", "60s")
+        );
+        Response response = client().performRequest(request);
+        assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
+
+        ObjectPath path = ObjectPath.createFromResponse(response);
+        assertThat(path.evaluate("status"), equalTo("success"));
+        assertThat(path.evaluate("data.resultType"), equalTo("matrix"));
+        assertThat(path.evaluate("data.result"), hasSize(1));
+        assertThat(path.evaluate("data.result.0.metric"), equalTo(Map.of("job", "test_job")));
+        assertThat(path.evaluate("data.result.0.values"), equalTo(List.of(List.of(1767225720.0, "1.0"), List.of(1767225780.0, "1.0"))));
+    }
+
     /** {@code or} aligns branches by column name, and here neither branch's labelset appears on the other. */
     public void testQueryRangeUnionOfDifferentlyShapedBranches() throws Exception {
         ingestLabelledSeries(METRIC);

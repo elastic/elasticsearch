@@ -1395,6 +1395,39 @@ public class PromqlVerifierTests extends ESTestCase {
         }
     }
 
+    /** {@code absent_over_time} enumerates the steps of the range like {@code absent}, so it takes the same restrictions. */
+    public void testAbsentOverTimeRequiresTimeRange() {
+        tsdb.error(
+            "PROMQL index=test step=5m absent_over_time(network.bytes_in[5m])",
+            containsString(
+                "[absent_over_time] requires a time range ([start] and [end], [time], or a @timestamp range filter) at this time "
+                    + "[absent_over_time(network.bytes_in[5m])]"
+            )
+        );
+        assertTrue(tsdb.query("PROMQL index=test time=\"2025-10-31T00:00:00Z\" absent_over_time(network.bytes_in[5m])").resolved());
+        assertTrue(tsdb.query(ABSENT_RANGE + "max(absent_over_time(network.bytes_in{pod=\"one\"}[5m]))").resolved());
+    }
+
+    public void testAbsentOverTimeWithSourceBackedBinaryOperandRejected() {
+        for (String expression : List.of(
+            "absent_over_time(network.bytes_in[5m]) + network.bytes_out",
+            "max(absent_over_time(network.bytes_in[5m])) - max(absent_over_time(network.bytes_out[5m]))"
+        )) {
+            tsdb.error(
+                ABSENT_RANGE + expression,
+                containsString(
+                    "[absent_over_time] as an operand of a binary operator whose other operand reads data is not supported at this time"
+                )
+            );
+        }
+        for (String expression : List.of(
+            "absent_over_time(network.bytes_in[5m]) * 2",
+            "sum(network.bytes_out) or absent_over_time(network.bytes_in[5m])"
+        )) {
+            assertTrue(expression, tsdb.query(ABSENT_RANGE + expression).resolved());
+        }
+    }
+
     public void testAbsentWithScalarOrSetOperandResolves() {
         for (String expression : List.of(
             "absent(network.bytes_in) * 2",

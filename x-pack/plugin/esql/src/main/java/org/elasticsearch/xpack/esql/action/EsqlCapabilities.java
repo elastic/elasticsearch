@@ -4452,6 +4452,13 @@ public class EsqlCapabilities {
         PROMQL_RE2_LABEL_MATCHERS(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Fix PromQL {@code absent_over_time}: like Prometheus, one series with the value {@code 1} and the labels of the
+         * selector's equality matchers at every step where no selected series has a sample in the window, rather than
+         * {@code 1} for every series of other metrics when the metric has no series, and nothing over a gap.
+         */
+        FIX_PROMQL_ABSENT_OVER_TIME_STEPS(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * Fix PromQL {@code count_values} over a metric the index does not map: like Prometheus, it gives no element rather than
          * failing to plan.
          */

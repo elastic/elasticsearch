@@ -220,7 +220,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      */
     @Override
     public boolean needsTimestampBounds() {
-        return hasTimeRange() == false && (buckets.value() != null || containsAbsent(promqlPlan()));
+        return hasTimeRange() == false && (buckets.value() != null || firstAbsent(promqlPlan()) != null);
     }
 
     @Override
@@ -562,14 +562,16 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                             );
                         }
                     });
-                    if (binaryOperator instanceof VectorBinarySet == false && combinesAbsentWithSourceData(binaryOperator)) {
+                    AbsentFunction absent = binaryOperator instanceof VectorBinarySet ? null : absentBesideSourceData(binaryOperator);
+                    if (absent != null) {
                         // Such an operator fuses both operands into one aggregate or joins them, neither of which can take an
                         // operand that is translated as an anti join.
                         failures.add(
                             fail(
                                 lp,
-                                "[absent] as an operand of a binary operator whose other operand reads data is not supported at this "
+                                "[{}] as an operand of a binary operator whose other operand reads data is not supported at this "
                                     + "time [{}]",
+                                absent.functionName(),
                                 lp.sourceText()
                             )
                         );
@@ -988,7 +990,8 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             failures.add(
                 fail(
                     absent,
-                    "[absent] requires a time range ([start] and [end], [time], or a @timestamp range filter) at this time [{}]",
+                    "[{}] requires a time range ([start] and [end], [time], or a @timestamp range filter) at this time [{}]",
+                    absent.functionName(),
                     absent.sourceText()
                 )
             );
@@ -998,13 +1001,24 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         }
     }
 
-    private static boolean combinesAbsentWithSourceData(VectorBinaryOperator binaryOperator) {
-        return (containsAbsent(binaryOperator.left()) && hasSourceBackedExpression(binaryOperator.right()))
-            || (containsAbsent(binaryOperator.right()) && hasSourceBackedExpression(binaryOperator.left()));
+    /** The {@code absent} of one operand when the other operand reads data, or null. */
+    private static AbsentFunction absentBesideSourceData(VectorBinaryOperator binaryOperator) {
+        AbsentFunction left = firstAbsent(binaryOperator.left());
+        if (left != null && hasSourceBackedExpression(binaryOperator.right())) {
+            return left;
+        }
+        AbsentFunction right = firstAbsent(binaryOperator.right());
+        return right != null && hasSourceBackedExpression(binaryOperator.left()) ? right : null;
     }
 
-    private static boolean containsAbsent(LogicalPlan plan) {
-        return plan.anyMatch(p -> p instanceof AbsentFunction);
+    private static AbsentFunction firstAbsent(LogicalPlan plan) {
+        Holder<AbsentFunction> absent = new Holder<>();
+        plan.forEachDown(AbsentFunction.class, p -> {
+            if (absent.get() == null) {
+                absent.set(p);
+            }
+        });
+        return absent.get();
     }
 
     private static boolean containsVectorMatch(LogicalPlan plan) {

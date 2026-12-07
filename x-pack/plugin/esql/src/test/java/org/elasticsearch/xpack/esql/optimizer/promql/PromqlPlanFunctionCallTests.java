@@ -65,6 +65,8 @@ import static org.hamcrest.Matchers.nullValue;
 
 public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTests {
 
+    private static final String RANGE = "start=\"2024-05-10T00:00:00.000Z\" end=\"2024-05-10T00:30:00.000Z\" step=5m";
+
     public PromqlPlanFunctionCallTests(VersionMode versionMode) {
         super(versionMode);
     }
@@ -74,8 +76,8 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
      * {@code unmapped_fields="nullify"} it must plan like any other.
      */
     public void testAbsentOverTimeOfUnmappedField() {
-        planPromql("PROMQL index=k8s step=5m result=(absent_over_time(nonexistent{pod=\"one\"}[5m]))");
-        planPromql("PROMQL index=k8s step=5m result=(max by (cluster, pod) (absent_over_time(nonexistent{pod=\"one\"}[5m])))");
+        planPromql("PROMQL index=k8s " + RANGE + " result=(absent_over_time(nonexistent{pod=\"one\"}[5m]))");
+        planPromql("PROMQL index=k8s " + RANGE + " result=(max by (cluster, pod) (absent_over_time(nonexistent{pod=\"one\"}[5m])))");
     }
 
     /** Without {@code unmapped_fields="nullify"} a missing field is a user error, not a server error. */
@@ -83,7 +85,7 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
         var analyzer = analyzerWithEnrichPolicies().addK8s();
         expectThrows(
             VerificationException.class,
-            () -> analyzer.statement("PROMQL index=k8s step=5m result=(absent_over_time(nonexistent{pod=\"one\"}[5m]))")
+            () -> analyzer.statement("PROMQL index=k8s " + RANGE + " result=(absent_over_time(nonexistent{pod=\"one\"}[5m]))")
         );
     }
 
@@ -349,7 +351,7 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
     public void testCountAndPresenceFunctionsTakeCountersAsIs() {
         // network.total_bytes_in is mapped as a counter (k8s-mappings.json)
         for (String function : List.of("present_over_time", "absent_over_time", "count_over_time")) {
-            LogicalPlan plan = planPromql("PROMQL index=k8s step=1m result=(" + function + "(network.total_bytes_in[5m]))", false);
+            LogicalPlan plan = planPromql("PROMQL index=k8s " + RANGE + " result=(" + function + "(network.total_bytes_in[5m]))", false);
 
             List<ToGauge> toGauges = new ArrayList<>();
             plan.forEachExpressionDown(ToGauge.class, toGauges::add);
@@ -366,6 +368,8 @@ public class PromqlPlanFunctionCallTests extends AbstractPromqlPlanOptimizerTest
                     aggregates.add(agg);
                 }
             });
+            // absent_over_time counts the presence of the series across series too, over an expression rather than the field
+            aggregates.removeIf(agg -> agg.fields().getFirst() instanceof FieldAttribute == false);
             assertThat(function + ": " + plan, aggregates, not(empty()));
             for (AggregateFunction aggregate : aggregates) {
                 FieldAttribute field = as(aggregate.fields().getFirst(), FieldAttribute.class);

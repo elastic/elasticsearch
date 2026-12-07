@@ -833,6 +833,28 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
     }
 
     /**
+     * Leaves shards in flight, and stops the allocator once it has made a change, because a simulation that does not start shards must see
+     * a change before it decides on another. It relies on the allocator asking {@link AllocationProgressStrategy#shouldContinue()} only
+     * after a change.
+     */
+    static final AllocationProgressStrategy STOPS_AFTER_FIRST_CHANGE = new AllocationProgressStrategy() {
+        @Override
+        public ShardRouting shardMoved(ShardRouting initializingShard) {
+            return initializingShard;
+        }
+
+        @Override
+        public boolean startsShardsInline() {
+            return false;
+        }
+
+        @Override
+        public boolean shouldContinue() {
+            return false;
+        }
+    };
+
+    /**
      * An allocator that stops at its first change, as it does when a simulation does not start the shards it initializes, so that each
      * call makes at most one assignment, move or rebalance.
      */
@@ -840,7 +862,7 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         return new ShardsAllocator() {
             @Override
             public void allocate(RoutingAllocation allocation) {
-                allocation.setAllocationProgressStrategy(AllocationProgressStrategy.stopsAfterFirstChange());
+                allocation.setAllocationProgressStrategy(STOPS_AFTER_FIRST_CHANGE);
                 delegate.allocate(allocation);
             }
 

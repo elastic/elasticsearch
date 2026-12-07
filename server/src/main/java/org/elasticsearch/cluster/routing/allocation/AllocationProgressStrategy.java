@@ -38,32 +38,6 @@ public interface AllocationProgressStrategy {
     };
 
     /**
-     * Leaves shards in flight, and stops the allocator once it has made a change, because a simulation that does not start shards must see
-     * a change before it decides on another. It relies on the allocator asking {@link #shouldContinue()} only after a change.
-     */
-    AllocationProgressStrategy STOPS_AFTER_FIRST_CHANGE = new AllocationProgressStrategy() {
-        @Override
-        public ShardRouting shardMoved(ShardRouting initializingShard) {
-            return initializingShard;
-        }
-
-        @Override
-        public boolean startsShardsInline() {
-            return false;
-        }
-
-        @Override
-        public boolean shouldContinue() {
-            return false;
-        }
-    };
-
-    /** The strategy to use when shards are not started inline, see {@link #STOPS_AFTER_FIRST_CHANGE}. */
-    static AllocationProgressStrategy stopsAfterFirstChange() {
-        return STOPS_AFTER_FIRST_CHANGE;
-    }
-
-    /**
      * Whether {@link #shardMoved} starts every shard it is told of, so that nothing is left in flight and the allocator can decide its next
      * change against the simulated result of the last. The allocator then ends each pass at its first change, so that the next pass starts
      * again with that change in place.

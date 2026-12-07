@@ -164,7 +164,7 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
         var existingPrimary = newShardRouting(new ShardId("my-index", "_na_", 0), nodeId0, true, STARTED);
         var newReplica = shardRoutingBuilder(new ShardId("my-index", "_na_", 0), nodeId1, false, INITIALIZING).withRecoverySource(
             RecoverySource.PeerRecoverySource.INSTANCE
-        ).build();
+        ).withRole(ShardRouting.Role.INDEX_ONLY).build();
 
         var initialClusterInfo = new ClusterInfoTestBuilder() //
             .withNode(nodeId0, new DiskUsageBuilder(1000, 900))
@@ -183,7 +183,9 @@ public class ClusterInfoSimulatorTests extends ESAllocationTestCase {
             .build();
         var allocation = createRoutingAllocation(state, initialClusterInfo, SnapshotShardSizeInfo.EMPTY);
         var simulator = new ClusterInfoSimulator(allocation);
+        final NodeSearchLoadCalculator.NodeSearchLoads searchLoadsBeforeStart = simulator.getClusterInfo().getNodeSearchLoads();
         simulator.simulateShardStarted(newReplica);
+        assertThat(simulator.getClusterInfo().getNodeSearchLoads(), equalTo(searchLoadsBeforeStart));
 
         assertThat(
             simulator.getClusterInfo(),

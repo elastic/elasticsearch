@@ -19,6 +19,8 @@ import org.elasticsearch.action.admin.cluster.node.stats.NodesStatsRequestParame
 import org.elasticsearch.action.admin.cluster.node.stats.NodesStatsResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadConstraintSettings;
@@ -27,6 +29,7 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.monitor.jvm.JvmStats;
 import org.elasticsearch.test.ClusterServiceUtils;
@@ -308,7 +311,29 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
 
     public void testSearchLoadMetricsCollectorSuccessAndFailure() {
         try (RefreshTestContext context = RefreshTestContext.create(baseSettings())) {
-            final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = searchCopyDemands();
+            final int numberOfReplicas = randomIntBetween(1, 6);
+            final IndexMetadata index = IndexMetadata.builder(randomIdentifier())
+                .settings(indexSettings(IndexVersion.current(), 1, numberOfReplicas))
+                .build();
+            final ShardId shardId = new ShardId(index.getIndex(), 0);
+            final String node1 = randomIdentifier();
+            final String node2 = randomValueOtherThan(node1, ESTestCase::randomIdentifier);
+            final SearchCopyDemand first = new SearchCopyDemand(randomDouble(), randomDouble());
+            final SearchCopyDemand second = new SearchCopyDemand(randomDouble(), randomDouble());
+            final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> demands = Map.of(
+                new ClusterInfo.NodeAndShard(node1, shardId),
+                first,
+                new ClusterInfo.NodeAndShard(node2, shardId),
+                second
+            );
+            SearchCopyDemand summed = null;
+            for (SearchCopyDemand demand : demands.values()) {
+                summed = summed == null ? demand : summed.addTo(demand);
+            }
+            final SearchCopyDemand perReplica = new SearchCopyDemand(
+                summed.cpuDemand() / numberOfReplicas,
+                summed.threadDemand() / numberOfReplicas
+            );
             final Map<String, NodeSearchCapacity> capacities = nodeSearchCapacities();
             final SearchLoadMetrics searchLoadMetrics = new SearchLoadMetrics(demands, capacities);
             final AtomicBoolean failSearchLoadMetrics = new AtomicBoolean();
@@ -324,20 +349,29 @@ public class InternalClusterInfoServiceRefreshTests extends ESTestCase {
             }).when(searchLoadMetricsCollector).collectSearchLoadMetrics(any(), any());
 
             final InternalClusterInfoService clusterInfoService = searchLoadClusterInfoService(context, searchLoadMetricsCollector);
+            final ClusterState current = context.clusterService().state();
+            ClusterServiceUtils.setState(
+                context.clusterService(),
+                ClusterState.builder(current).metadata(Metadata.builder(current.metadata()).put(index, false)).build()
+            );
 
-            // Success populates both ClusterInfo maps from the one snapshot.
+            // Success stores the summed shard demand and that sum divided by index.number_of_replicas.
             ClusterInfo clusterInfo = refresh(clusterInfoService);
             verify(searchLoadMetricsCollector).collectSearchLoadMetrics(any(), any());
             assertThat(clusterInfo.getSearchCopyDemands(), equalTo(demands));
             assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(capacities));
+            assertThat(clusterInfo.getShardDemands(), equalTo(Map.of(shardId, summed)));
+            assertThat(clusterInfo.getPerReplicaDemands(), equalTo(Map.of(shardId, perReplica)));
 
-            // Failure clears both maps.
+            // Failure stores empty maps.
             Mockito.clearInvocations(searchLoadMetricsCollector);
             failSearchLoadMetrics.set(true);
             clusterInfo = refresh(clusterInfoService);
             verify(searchLoadMetricsCollector).collectSearchLoadMetrics(any(), any());
             assertThat(clusterInfo.getSearchCopyDemands(), equalTo(Map.of()));
             assertThat(clusterInfo.getNodeSearchCapacities(), equalTo(Map.of()));
+            assertThat(clusterInfo.getShardDemands(), equalTo(Map.of()));
+            assertThat(clusterInfo.getPerReplicaDemands(), equalTo(Map.of()));
         }
     }
 

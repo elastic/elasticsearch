@@ -256,14 +256,13 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
-        BlockFactory crankyFactory = crankyBlockFactory();
-        var crankySink = newSink(crankyFactory.breaker());
-        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), crankyFactory, null));
+        // The writer retries once, so the usual one-in-twenty cranky breaker rarely fails two calls in a row.
+        CircuitBreaker breaker = new CrankyCircuitBreakerService.CrankyCircuitBreaker(2);
+        var crankySink = newSink(breaker);
+        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), factory, null));
         int written = 0;
         boolean tripped = false;
-        // The writer retries a trip while it holds no other rows. Cranky fails each call on its own, so the trip
-        // surfaces only when two calls in a row fail, which a thousand pages does not guarantee.
-        for (int i = 0; i < 20_000; i++) {
+        for (int i = 0; i < 1000; i++) {
             try {
                 crankyWriter.consume(page("h" + i));
             } catch (CircuitBreakingException e) {
@@ -277,7 +276,7 @@ public class IntoPageWriterTests extends ComputeTestCase {
         }
         assertTrue("cranky breaker did not trip", tripped);
         assertThat(client.bulks, empty());
-        assertThat(crankyFactory.breaker().getUsed(), equalTo(0L));
+        assertThat(breaker.getUsed(), equalTo(0L));
         assertThat(crankyWriter.stats(), equalTo(noFailures(written, written)));
     }
 

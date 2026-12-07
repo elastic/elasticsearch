@@ -511,16 +511,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/166996
-- class: org.elasticsearch.xpack.esql.action.FetchContextsIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testCancellingTheQueryFreesTheContextsOfTheRowsInTheSinks
-  issue: https://github.com/elastic/elasticsearch/issues/167058
-- class: org.elasticsearch.index.codec.vectors.es816.BinaryQuantizationTests
-  tasks:
-  - :server:test
-  method: testQuantizeForQuery
-  issue: https://github.com/elastic/elasticsearch/issues/167018
 - class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecEqlIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests

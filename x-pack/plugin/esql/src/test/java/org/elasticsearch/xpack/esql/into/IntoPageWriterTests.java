@@ -40,6 +40,7 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -247,13 +248,37 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(oneRow, greaterThan(0L));
 
         BlockFactory limited = blockFactory(ByteSizeValue.ofBytes(oneRow));
-        var limitedWriter = newSink(limited.breaker()).create(new DriverContext(mockBigArrays(), limited, null));
-        limitedWriter.consume(page("h2"));
-        client.answer(CREATED);
-        expectThrows(CircuitBreakingException.class, () -> limitedWriter.consume(page("h3", "h4")));
+        var factory = newSink(limited.breaker());
+        var limitedWriter = factory.create(new DriverContext(mockBigArrays(), limited, null));
+        expectThrows(CircuitBreakingException.class, () -> limitedWriter.consume(page("h1", "h2")));
         assertThat(client.bulks, empty());
         assertThat(limited.breaker().getUsed(), equalTo(0L));
-        assertThat(limitedWriter.stats(), equalTo(noFailures(1, 1)));
+    }
+
+    public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
+        BlockFactory crankyFactory = crankyBlockFactory();
+        var crankySink = newSink(crankyFactory.breaker());
+        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), crankyFactory, null));
+        int written = 0;
+        boolean tripped = false;
+        // The writer retries a trip while it holds no other rows. Cranky fails each call on its own, so the trip
+        // surfaces only when two calls in a row fail, which a thousand pages does not guarantee.
+        for (int i = 0; i < 20_000; i++) {
+            try {
+                crankyWriter.consume(page("h" + i));
+            } catch (CircuitBreakingException e) {
+                assertThat(e.getMessage(), equalTo(CrankyCircuitBreakerService.ERROR_MESSAGE));
+                tripped = true;
+                break;
+            }
+            int actions = client.bulks.getFirst().numberOfActions();
+            client.answer(CREATED);
+            written += actions;
+        }
+        assertTrue("cranky breaker did not trip", tripped);
+        assertThat(client.bulks, empty());
+        assertThat(crankyFactory.breaker().getUsed(), equalTo(0L));
+        assertThat(crankyWriter.stats(), equalTo(noFailures(written, written)));
     }
 
     public void testFinishWaitsForOutstandingBulks() {

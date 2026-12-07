@@ -723,3 +723,8 @@ tests:
   - :server:internalClusterTest
   method: testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting
   issue: https://github.com/elastic/elasticsearch/issues/168962
+- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
+  tasks:
+  - :server:internalClusterTest
+  method: testSourceIsReleasedWhenShardFailsAfterCharging
+  issue: https://github.com/elastic/elasticsearch/issues/168997

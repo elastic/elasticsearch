@@ -29,8 +29,8 @@ import java.util.Set;
  * layers it replaces, which would break the bound.
  *
  * <p>This pays off when the base is large compared with the number of writes and a snapshot is wanted after each write, because the base is
- * never copied and the alternative copies it for every snapshot. When no snapshots are needed, or the base is small compared with the number
- * of writes, a mutable map such as {@link CopyOnFirstWriteMap} is cheaper: the layers cost about {@code log(n)} copies per write and
+ * never copied and the alternative copies it for every snapshot. When no snapshots are needed, or the base is small compared with the
+ * number of writes, a mutable map such as {@link CopyOnFirstWriteMap} is cheaper: the layers cost about {@code log(n)} copies per write and
  * {@code log(n)} lookups per read whatever the size of the base, so there it is several times slower and allocates several times more.
  *
  * <p>Values must not be {@code null}.

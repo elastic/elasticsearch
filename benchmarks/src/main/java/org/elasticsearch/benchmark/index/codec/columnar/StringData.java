@@ -407,6 +407,34 @@ public enum StringData {
         }
     },
 
+    /** {@link #CLUSTERED_POD_NAME} where one value in a thousand is drawn from the whole vocabulary, which widens the bounds of every chunk. */
+    OUTLIERS_POD_NAME {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final String[] vocabulary = podVocabulary();
+            final BytesRef[] values = CLUSTERED_POD_NAME.generate(count, random);
+            for (int i = 0; i < count; i++) {
+                if (random.nextInt(1000) == 0) {
+                    values[i] = bytes(vocabulary[random.nextInt(vocabulary.length)]);
+                }
+            }
+            return values;
+        }
+    },
+
+    /** A quarter of the values as in {@link #CLUSTERED_POD_NAME}, then values drawn uniformly from the vocabulary: a start that says nothing about the rest. */
+    EARLY_CLUSTERED_POD_NAME {
+        @Override
+        BytesRef[] generate(int count, Random random) {
+            final String[] vocabulary = podVocabulary();
+            final BytesRef[] values = CLUSTERED_POD_NAME.generate(count, random);
+            for (int i = count / 4; i < count; i++) {
+                values[i] = bytes(vocabulary[random.nextInt(vocabulary.length)]);
+            }
+            return values;
+        }
+    },
+
     /** Runs of 64 equal values, each run a term chosen uniformly from the whole vocabulary: few value changes, no pruning. */
     RUNS_UNRELATED_POD_NAME {
         @Override

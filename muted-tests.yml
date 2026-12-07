@@ -506,11 +506,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:eql.sampleSimpleIpAsKey}
   issue: https://github.com/elastic/elasticsearch/issues/167064
-- class: org.elasticsearch.xpack.esql.action.IntoIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testFailureDuringTheWriteIsNotRetried
-  issue: https://github.com/elastic/elasticsearch/issues/167145
 - class: org.elasticsearch.repositories.gcs.GoogleCloudStorageBlobContainerStatsTests
   tasks:
   - :modules:repository-gcs:test
@@ -656,11 +651,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/168956
-- class: org.elasticsearch.index.SliceRoutingRequiredIT
-  tasks:
-  - :server:internalClusterTest
-  method: testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting
-  issue: https://github.com/elastic/elasticsearch/issues/168962
 - class: org.elasticsearch.get.MultiGetCircuitBreakerIT
   tasks:
   - :server:internalClusterTest

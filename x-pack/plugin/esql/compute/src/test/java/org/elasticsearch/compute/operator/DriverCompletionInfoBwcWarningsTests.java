@@ -10,16 +10,21 @@ package org.elasticsearch.compute.operator;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
+import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.contains;
@@ -52,6 +57,7 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
         DriverCompletionInfo original = new DriverCompletionInfo(
             42,
             100,
+            0,
             0,
             0,
             0,
@@ -110,6 +116,7 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             SearchLoadMetrics.EMPTY,
             List.of(),
             List.of(),
@@ -139,6 +146,7 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
         DriverCompletionInfo original = new DriverCompletionInfo(
             1,
             2,
+            0,
             0,
             0,
             0,
@@ -180,6 +188,7 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
             2,
             3,
             4,
+            0,
             5,
             6,
             700,
@@ -204,6 +213,130 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
         assertThat(old.driverNanos(), equalTo(0L));
     }
 
+    /**
+     * {@code externalBytesRead} round-trips on current nodes, survives the copies and adds up in both accumulators.
+     * From nodes that predate it, and sent no profiles to recover it from, it reads 0, while {@code bytesRead} still round-trips.
+     */
+    public void testExternalBytesRead() throws IOException {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        DriverCompletionInfo original = new DriverCompletionInfo(
+            1,
+            2,
+            3,
+            40,
+            30,
+            0,
+            0,
+            0,
+            0,
+            SearchLoadMetrics.EMPTY,
+            List.of(),
+            List.of(),
+            null,
+            false,
+            true,
+            Set.of()
+        );
+
+        TransportVersion current = TransportVersion.current();
+        assertThat(deserialize(serialize(original, current), current, threadContext).externalBytesRead(), equalTo(30L));
+        assertThat(original.withAdditionalWarnings(List.of("warning")).externalBytesRead(), equalTo(30L));
+        assertThat(original.withoutApproximationApplied().externalBytesRead(), equalTo(30L));
+
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED);
+        DriverCompletionInfo old = deserialize(serialize(original, before), before, threadContext);
+        assertThat(old.bytesRead(), equalTo(40L));
+        assertThat(old.externalBytesRead(), equalTo(0L));
+
+        DriverCompletionInfo.Accumulator accumulator = new DriverCompletionInfo.Accumulator();
+        DriverCompletionInfo.AtomicAccumulator atomic = new DriverCompletionInfo.AtomicAccumulator();
+        for (int i = 0; i < 2; i++) {
+            accumulator.accumulate(original);
+            atomic.accumulate(original);
+        }
+        assertThat(accumulator.finish().externalBytesRead(), equalTo(60L));
+        assertThat(atomic.finish().externalBytesRead(), equalTo(60L));
+    }
+
+    /** A node that predates {@code externalBytesRead} sends profiles only: what its external-source operators read is in them. */
+    public void testExternalBytesReadRecoveredFromOlderNodeProfiles() throws IOException {
+        DriverProfile profile = new DriverProfile(
+            "test",
+            "cluster",
+            "node",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            List.of(new OperatorStatus("external", new ExternalStatus(30)), new OperatorStatus("other", null)),
+            DriverSleeps.empty()
+        );
+        // Sent as 0, as by a node that does not know it: only the profiles can tell on the receiving side.
+        DriverCompletionInfo original = new DriverCompletionInfo(
+            1,
+            2,
+            3,
+            40,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SearchLoadMetrics.EMPTY,
+            List.of(profile, profile),
+            List.of(),
+            null,
+            false,
+            true,
+            Set.of()
+        );
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(DriverCompletionInfo.ESQL_EXTERNAL_BYTES_SCANNED);
+        DriverCompletionInfo recovered = deserialize(serialize(original, before), before, threadContext);
+        assertThat(recovered.externalBytesRead(), equalTo(60L));
+        // A node that knows it is taken at its word.
+        TransportVersion current = TransportVersion.current();
+        assertThat(deserialize(serialize(original, current), current, threadContext).externalBytesRead(), equalTo(0L));
+        // Once recovered it travels on as the count, not recovered a second time.
+        assertThat(deserialize(serialize(recovered, current), current, threadContext).externalBytesRead(), equalTo(60L));
+    }
+
+    /** The status of an external-source operator, reduced to the bytes it read. */
+    private record ExternalStatus(long bytesRead) implements Operator.Status, CapturingExternalSourceStatus {
+        static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
+            Operator.Status.class,
+            "test_external",
+            in -> new ExternalStatus(in.readVLong())
+        );
+
+        @Override
+        public Map<String, List<Map<String, Object>>> capturedSourceMetadata() {
+            return Map.of();
+        }
+
+        @Override
+        public String getWriteableName() {
+            return ENTRY.name;
+        }
+
+        @Override
+        public TransportVersion getMinimalSupportedVersion() {
+            return TransportVersion.minimumCompatible();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeVLong(bytesRead);
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            return builder.startObject().field("bytes_read", bytesRead).endObject();
+        }
+    }
+
     private static BytesReference serialize(DriverCompletionInfo info, TransportVersion version) throws IOException {
         try (BytesStreamOutput out = new BytesStreamOutput()) {
             out.setTransportVersion(version);
@@ -214,7 +347,8 @@ public class DriverCompletionInfoBwcWarningsTests extends ESTestCase {
 
     private static DriverCompletionInfo deserialize(BytesReference bytes, TransportVersion version, ThreadContext threadContext)
         throws IOException {
-        try (StreamInput in = bytes.streamInput()) {
+        NamedWriteableRegistry registry = new NamedWriteableRegistry(List.of(ExternalStatus.ENTRY));
+        try (StreamInput in = new NamedWriteableAwareStreamInput(bytes.streamInput(), registry)) {
             in.setTransportVersion(version);
             return DriverCompletionInfo.readFrom(in, threadContext);
         }

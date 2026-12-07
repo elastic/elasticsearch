@@ -27,7 +27,9 @@ import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.dataset.CloseDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.DeleteDatasetAction;
+import org.elasticsearch.xpack.esql.datasources.dataset.OpenDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.PutDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.CloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.DataSourceService;
@@ -283,8 +285,12 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         // --- discovery (coordinator), multi-file listing path ---
         Measurement filesScanned = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_FILES_SCANNED), "local");
         assertThat("discovery.files_scanned must record the two-file listing", filesScanned.getLong(), equalTo(2L));
-        Measurement bytesScanned = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED), "local");
-        assertThat("discovery.bytes_scanned must be positive", bytesScanned.getLong(), greaterThan(0L));
+        Measurement bytesListed = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_BYTES_LISTED), "local");
+        assertThat(
+            "discovery.bytes_listed must be the size of the two listed files",
+            bytesListed.getLong(),
+            equalTo(Files.size(dir.resolve("part-1.csv")) + Files.size(dir.resolve("part-2.csv")))
+        );
         assertThat(
             "discovery.duration must be recorded (value may be sub-ms)",
             forType(histograms(ExternalSourceMetrics.DISCOVERY_DURATION), "local"),
@@ -599,6 +605,60 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
                 OpenDataSourceAction.INSTANCE,
                 new OpenDataSourceAction.Request(TIMEOUT, TIMEOUT, new String[] { "ds_closed" })
             )
+        );
+    }
+
+    /**
+     * The same as for a closed data source, for a dataset closed on its own: the data source stays open, only the dataset is
+     * refused, and the refusal is still counted under {@code closed}.
+     */
+    public void testQueryRefusedForAClosedDatasetIsCountedAsClosed() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("e.csv"), "emp_no:integer\n1\n");
+        assertAcked(
+            client().execute(
+                PutDataSourceAction.INSTANCE,
+                new PutDataSourceAction.Request(TIMEOUT, TIMEOUT, "ds_closed", "test", null, new HashMap<>())
+            )
+        );
+        assertAcked(
+            client().execute(
+                PutDatasetAction.INSTANCE,
+                new PutDatasetAction.Request(
+                    TIMEOUT,
+                    TIMEOUT,
+                    "emp_closed",
+                    "ds_closed",
+                    dir.resolve("e.csv").toUri().toString(),
+                    null,
+                    new HashMap<>(Map.of("format", "csv"))
+                )
+            )
+        );
+        assertAcked(
+            client().execute(CloseDatasetAction.INSTANCE, new CloseDatasetAction.Request(TIMEOUT, TIMEOUT, new String[] { "emp_closed" }))
+        );
+        int closed = DataSourceUsageAccumulator.ERROR_TYPE_NAMES.indexOf("closed");
+        long closedBefore = clusterTotal(a -> a.queryFailures(closed));
+        resetAllMeters();
+
+        Exception e = expectThrows(Exception.class, () -> {
+            try (var ignored = run(syncEsqlQueryRequest("FROM emp_closed | LIMIT 1"), TIMEOUT)) {
+                // the dataset is refused before anything is read
+            }
+        });
+        collectAllMeters();
+
+        assertThat(e.getMessage(), containsString("dataset [emp_closed] is closed"));
+        List<Measurement> failed = counters(ExternalSourceMetrics.QUERIES_TOTAL).stream()
+            .filter(m -> ExternalSourceMetrics.OUTCOME_FAILURE.equals(m.attributes().get(ExternalSourceMetrics.OUTCOME_ATTRIBUTE)))
+            .toList();
+        assertThat(failed, hasSize(1));
+        assertThat(failed.get(0).attributes().get(ExternalSourceMetrics.ERROR_TYPE_ATTRIBUTE), equalTo("closed"));
+        assertThat(clusterTotal(a -> a.queryFailures(closed)) - closedBefore, equalTo(1L));
+
+        assertAcked(
+            client().execute(OpenDatasetAction.INSTANCE, new OpenDatasetAction.Request(TIMEOUT, TIMEOUT, new String[] { "emp_closed" }))
         );
     }
 
@@ -1467,7 +1527,7 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
     private void assertNoSchemeAttribute() {
         for (String name : List.of(
             ExternalSourceMetrics.DISCOVERY_FILES_SCANNED,
-            ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED,
+            ExternalSourceMetrics.DISCOVERY_BYTES_LISTED,
             ExternalSourceMetrics.DISCOVERY_DURATION,
             ExternalSourceMetrics.PARSE_ROWS_TOTAL,
             ExternalSourceMetrics.PARSE_DURATION,

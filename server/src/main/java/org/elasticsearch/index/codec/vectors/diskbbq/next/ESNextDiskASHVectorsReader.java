@@ -392,7 +392,8 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
             long[] postingOffsets = readPostingListOffsets(centroidSlice, numVectors, numCentroids, dimension, Float.BYTES);
 
             for (int c = 0; c < numCentroids; c++) {
-                postingSlice.seek(postingOffsets[c] + Integer.BYTES);
+                // ASH's posting list header starts with the size (see AshPostingsListWriter), unlike DiskBBQ's
+                postingSlice.seek(postingOffsets[c]);
                 clusterSizes[c] = postingSlice.readVInt();
             }
 

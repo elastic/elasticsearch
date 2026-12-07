@@ -332,7 +332,9 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
         );
         final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(format))
             .setUseCompoundFile(false)
-            .setMergePolicy(mergePolicy);
+            .setMergePolicy(mergePolicy)
+            .setMaxBufferedDocs(Integer.MAX_VALUE)
+            .setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
         iwc.getCodec().compoundFormat().setShouldUseCompoundFile(false);
         return iwc;
     }

@@ -11,9 +11,11 @@ import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.admin.indices.flush.TransportShardFlushAction;
 import org.elasticsearch.action.admin.indices.refresh.TransportShardRefreshAction;
+import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.bulk.BulkResponse;
+import org.elasticsearch.action.bulk.BulkShardRequest;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.MultiGetItemResponse;
@@ -37,28 +39,39 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.RefCounted;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportRequest;
+import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 
+import java.io.IOException;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.xpack.stateless.reshard.SplitSourceService.RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 // Test that requests (index, flush, refresh) handled by a stale coordinating are forwarded correctly by the primary node
 // -- When the coordinator that is coordinating a replication request has stale cluster state (w.r.t resharding state),
@@ -289,6 +302,124 @@ public class StatelessIntermediateReshardRoutingIT extends AbstractStatelessPlug
 
         // Account for the two specific documents we indexed
         finishReshardAndAssert(indexName, initialDocs, docsToIndex + 2, 2);
+    }
+
+    public void testBatchIndexingWithStaleSummary() throws Exception {
+        assumeTrue("batch indexing needs its feature flag", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
+
+        // Create master and index nodes
+        String masterNode = startMasterOnlyNode();
+        String indexNode = startIndexNode();
+        startSearchNode();
+        ensureStableCluster(3);
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
+
+        // Create an index with one shard
+        final String indexName = randomIndexName();
+        final IndexMode indexMode = randomFrom(IndexMode.STANDARD, IndexMode.VECTORDB_DOCUMENT, IndexMode.VECTORDB_COLUMNAR);
+        final int dims = 4;
+        Settings.Builder indexSettings = indexSettings(1, 1);
+        if (indexMode != IndexMode.STANDARD) {
+            indexSettings.put(IndexSettings.MODE.getKey(), indexMode.getName());
+        }
+        if (indexMode.isStrictColumnar() == false) {
+            indexSettings.put(IndexSettings.BATCH_INDEXING.getKey(), true);
+        }
+        logger.info("--> testing index mode [{}]", indexMode);
+        assertAcked(prepareCreate(indexName).setSettings(indexSettings).setMapping(batchIndexingMapping(dims)));
+        ensureGreen(indexName);
+
+        final Map<String, Integer> countById = new HashMap<>();
+        final int initialDocs = randomIntBetween(10, 20);
+        for (int i = 0; i < initialDocs; i++) {
+            countById.put("initial-" + i, i);
+        }
+        assertNoFailures(indexBatchDocs(indexNode, indexName, dims, countById));
+        flush(indexName);
+
+        final Index index = resolveIndex(indexName);
+        final IndexMetadata currentIndexMetadata = indexMetadata(internalCluster().clusterService(indexNode).state(), index);
+        final IndexMetadata indexMetadataPostSplit = IndexMetadata.builder(currentIndexMetadata).reshardAddShards(2).build();
+        final IndexRouting indexRoutingPostSplit = IndexRouting.fromIndexMetadata(indexMetadataPostSplit);
+
+        final Map<String, Integer> staleCountById = new HashMap<>();
+        final int staleDocsPerShard = randomIntBetween(10, 30);
+        for (int shard = 0; shard < 2; shard++) {
+            for (int i = 0; i < staleDocsPerShard; i++) {
+                staleCountById.put(makeIdForShard(indexRoutingPostSplit, shard, staleCountById.keySet()), 1000 + staleCountById.size());
+            }
+        }
+
+        String isolatedSearchNode = startSearchNode();
+        ensureStableCluster(4);
+
+        MockTransportService isolatedTransportService = MockTransportService.getInstance(isolatedSearchNode);
+
+        CyclicBarrier handoffBarrier = new CyclicBarrier(2);
+        CountDownLatch blockSplit = new CountDownLatch(1);
+
+        MockTransportService indexTransportService = MockTransportService.getInstance(indexNode);
+        holdAtHandoff(indexTransportService, handoffBarrier, blockSplit);
+
+        final AtomicInteger staleRequestsWithBatch = new AtomicInteger();
+        final AtomicInteger staleRequestsWithoutBatch = new AtomicInteger();
+        indexTransportService.addRequestHandlingBehavior(
+            TransportShardBulkAction.ACTION_NAME + "[p]",
+            (handler, request, channel, task) -> {
+                // the primary action receives the request wrapped for its target allocation id
+                BulkShardRequest shardRequest = (BulkShardRequest) ((TransportReplicationAction.ConcreteShardRequest<?>) request)
+                    .getRequest();
+                if (shardRequest.shardId().getIndexName().equals(indexName) && shardRequest.splitShardCountSummary().asInt() == 1) {
+                    (shardRequest.getBulkShardBatch() != null ? staleRequestsWithBatch : staleRequestsWithoutBatch).incrementAndGet();
+                }
+                handler.messageReceived(request, channel, task);
+            }
+        );
+
+        client(masterNode).execute(TransportReshardAction.TYPE, new ReshardIndexRequest(indexName)).actionGet();
+
+        waitForClusterState(isolatedSearchNode, clusterState -> {
+            IndexReshardingMetadata reshardingMetadata = clusterState.projectState().metadata().index(indexName).getReshardingMetadata();
+            return reshardingMetadata != null
+                && reshardingMetadata.getSplit().getTargetShardState(1) == IndexReshardingState.Split.TargetShardState.CLONE;
+        }).actionGet();
+
+        final var blockUpdates = new AtomicBoolean(true);
+        isolatedTransportService.addRequestHandlingBehavior(
+            PublicationTransportHandler.PUBLISH_STATE_ACTION_NAME,
+            (handler, request, channel, task) -> {
+                if (blockUpdates.get()) {
+                    // Block cluster state updates by sending an error response
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
+                    logger.info("Blocking cluster state publication on isolated search node");
+                    channel.sendResponse(new IllegalStateException("cluster state updates blocked"));
+                } else {
+                    logger.info("Unblocking cluster state publication on isolated search node");
+                    handler.messageReceived(request, channel, task);
+                }
+            }
+        );
+
+        try {
+            handoffBarrier.await();
+
+            final BulkResponse staleBulkResponse = indexBatchDocs(isolatedSearchNode, indexName, dims, staleCountById);
+
+            assertThat("the stale coordinator sent a request without a batch", staleRequestsWithoutBatch.get(), equalTo(0));
+            assertThat("the stale coordinator did not send a request", staleRequestsWithBatch.get(), greaterThan(0));
+            assertNoFailures(staleBulkResponse);
+
+            blockSplit.countDown();
+            blockUpdates.set(false);
+            publishTrivialClusterStateUpdate();
+        } finally {
+            indexTransportService.clearAllRules();
+            isolatedTransportService.clearAllRules();
+        }
+
+        countById.putAll(staleCountById);
+        finishReshardAndAssert(indexName, initialDocs, staleCountById.size(), 2);
+        assertDocumentsInIndex(indexName, countById);
     }
 
     // Test forwarding of flush requests by the primary shard when the coordinator is so stale that
@@ -936,6 +1067,92 @@ public class StatelessIntermediateReshardRoutingIT extends AbstractStatelessPlug
                 return routingValue;
             }
         }
+    }
+
+    /**
+     * Generate an id that routes to the given shardId of indexRouting, and that is not one of the ids that are already in use.
+     */
+    private static String makeIdForShard(IndexRouting indexRouting, int shardId, Set<String> usedIds) {
+        while (true) {
+            String id = "stale-" + randomAlphaOfLength(8);
+            if (usedIds.contains(id) == false && indexRouting.indexShard(new IndexRequest().id(id)) == shardId) {
+                return id;
+            }
+        }
+    }
+
+    /**
+     * The mapping of the indices of the tests of batch indexing: all of the fields have a type that the batch path indexes, and the
+     * mapping is strict as the mappings of the indices that use a strictly columnar index mode usually are.
+     */
+    private static XContentBuilder batchIndexingMapping(int dims) throws IOException {
+        XContentBuilder mapping = JsonXContent.contentBuilder();
+        mapping.startObject();
+        {
+            mapping.startObject("_doc");
+            {
+                mapping.field("dynamic", "strict");
+                mapping.startObject("properties");
+                {
+                    mapping.startObject("name").field("type", "keyword").endObject();
+                    mapping.startObject("count").field("type", "long").endObject();
+                    mapping.startObject("vector").field("type", "dense_vector").field("dims", dims).endObject();
+                }
+                mapping.endObject();
+            }
+            mapping.endObject();
+        }
+        mapping.endObject();
+        return mapping;
+    }
+
+    /**
+     * Indexes a document for each entry of {@code countById} with one bulk request, which {@code node} coordinates and which is
+     * indexed as a batch when the index uses batch indexing. The documents are what {@link #assertDocumentsInIndex} checks for.
+     * The request is not waited for forever, as a primary that cannot index it may never complete it.
+     */
+    private BulkResponse indexBatchDocs(String node, String indexName, int dims, Map<String, Integer> countById) {
+        BulkRequestBuilder bulk = client(node).prepareBulk();
+        for (Map.Entry<String, Integer> entry : countById.entrySet()) {
+            float[] vector = new float[dims];
+            for (int i = 0; i < dims; i++) {
+                // not zero, which is not a direction for a vector similarity
+                vector[i] = randomFloat() + 0.1f;
+            }
+            bulk.add(
+                new IndexRequest(indexName).id(entry.getKey())
+                    .source(Map.of("name", "name-" + entry.getKey(), "count", entry.getValue(), "vector", vector))
+            );
+        }
+        BulkResponse response = bulk.execute().actionGet(TimeValue.timeValueSeconds(60));
+        for (BulkItemResponse itemResponse : response) {
+            if (itemResponse.isFailed()) {
+                logger.error("First failed bulk item", ExceptionsHelper.unwrapCause(itemResponse.getFailure().getCause()));
+                break;
+            }
+        }
+        return response;
+    }
+
+    /**
+     * Checks that the index has the documents of {@code expectedCountById}, each once, with the {@code name} and the {@code count}
+     * that {@link #indexBatchDocs} gave it, and no other.
+     */
+    private void assertDocumentsInIndex(String indexName, Map<String, Integer> expectedCountById) {
+        assertResponse(
+            prepareSearch(indexName).setQuery(QueryBuilders.matchAllQuery()).setSize(expectedCountById.size()).setTrackTotalHits(true),
+            searchResponse -> {
+                assertNoFailures(searchResponse);
+                assertThat(searchResponse.getHits().getTotalHits().value(), equalTo((long) expectedCountById.size()));
+                Map<String, Integer> actualCountById = new HashMap<>();
+                for (SearchHit hit : searchResponse.getHits()) {
+                    Map<String, Object> source = hit.getSourceAsMap();
+                    assertThat("name of document " + hit.getId(), source.get("name"), equalTo("name-" + hit.getId()));
+                    actualCountById.put(hit.getId(), ((Number) source.get("count")).intValue());
+                }
+                assertThat(actualCountById, equalTo(expectedCountById));
+            }
+        );
     }
 
     private static IndexMetadata indexMetadata(ClusterState state, Index index) {

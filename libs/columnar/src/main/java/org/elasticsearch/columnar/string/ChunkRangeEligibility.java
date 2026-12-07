@@ -22,7 +22,7 @@ final class ChunkRangeEligibility {
     enum Verdict {
         /** The region is written. */
         KEEP,
-        /** Nothing rules chunks out, and the column records it so that a merge need not find out again. */
+        /** Too little rules chunks out, and the column records it so that a merge need not find out again. */
         REJECT,
         /** No region, and nothing is concluded about a merge that includes the column. */
         UNDECIDED
@@ -42,9 +42,14 @@ final class ChunkRangeEligibility {
 
     private ChunkRangeEligibility() {}
 
+    /**
+     * Returns the verdict for a column whose chunks gave {@code entries} entries with the given overlap. A column that
+     * reaches {@link #MIN_ENTRIES_TO_KEEP} entries is either kept or rejected, so that a merge that includes it does not
+     * work its bounds out again. A column with fewer entries is rejected only when nearly every entry overlaps.
+     */
     static Verdict decide(int entries, double overlap) {
-        if (entries >= MIN_ENTRIES_TO_KEEP && overlap <= MAX_OVERLAP_TO_KEEP) {
-            return Verdict.KEEP;
+        if (entries >= MIN_ENTRIES_TO_KEEP) {
+            return overlap <= MAX_OVERLAP_TO_KEEP ? Verdict.KEEP : Verdict.REJECT;
         }
         if (entries >= MIN_ENTRIES_TO_REJECT && overlap >= MIN_OVERLAP_TO_REJECT) {
             return Verdict.REJECT;

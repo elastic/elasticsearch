@@ -18,7 +18,7 @@ public class ChunkRangeEligibilityTests extends ESTestCase {
         final int enough = between(ChunkRangeEligibility.MIN_ENTRIES_TO_KEEP, 1000);
         assertEquals(ChunkRangeEligibility.Verdict.KEEP, ChunkRangeEligibility.decide(enough, ChunkRangeEligibility.MAX_OVERLAP_TO_KEEP));
         assertEquals(
-            ChunkRangeEligibility.Verdict.UNDECIDED,
+            ChunkRangeEligibility.Verdict.REJECT,
             ChunkRangeEligibility.decide(enough, Math.nextUp(ChunkRangeEligibility.MAX_OVERLAP_TO_KEEP))
         );
         assertEquals(
@@ -27,8 +27,13 @@ public class ChunkRangeEligibilityTests extends ESTestCase {
         );
     }
 
+    public void testAColumnWithEnoughEntriesToKeepIsNeverLeftUndecided() {
+        final int enough = between(ChunkRangeEligibility.MIN_ENTRIES_TO_KEEP, 1000);
+        assertNotEquals(ChunkRangeEligibility.Verdict.UNDECIDED, ChunkRangeEligibility.decide(enough, randomDoubleBetween(0, 1, true)));
+    }
+
     public void testARejectionNeedsEnoughEntriesAndNearlyTotalOverlap() {
-        final int enough = between(ChunkRangeEligibility.MIN_ENTRIES_TO_REJECT, 1000);
+        final int enough = between(ChunkRangeEligibility.MIN_ENTRIES_TO_REJECT, ChunkRangeEligibility.MIN_ENTRIES_TO_KEEP - 1);
         assertEquals(
             ChunkRangeEligibility.Verdict.REJECT,
             ChunkRangeEligibility.decide(enough, ChunkRangeEligibility.MIN_OVERLAP_TO_REJECT)

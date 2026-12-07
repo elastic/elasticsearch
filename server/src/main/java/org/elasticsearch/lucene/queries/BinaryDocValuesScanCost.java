@@ -12,9 +12,11 @@ package org.elasticsearch.lucene.queries;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.search.IndexSearcher;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.tracking.TrackingBinaryDocValues;
+import org.elasticsearch.search.internal.ContextIndexSearcher;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -29,6 +31,8 @@ import java.io.UncheckedIOException;
  * front instead of OOMing.
  */
 public interface BinaryDocValuesScanCost {
+
+    String DECODE_BREAKER_LABEL = "binary_doc_values_decode";
 
     /**
      * @return the field this query reads binary doc values from.
@@ -65,5 +69,20 @@ public interface BinaryDocValuesScanCost {
             max = Math.max(max, estimate >= 0 ? estimate : TrackingBinaryDocValues.ESTIMATED_SIZE);
         }
         return max;
+    }
+
+    /**
+     * Reserves, on the request circuit breaker, the memory that reading binary doc values of
+     * {@code field} on {@code ctx} will allocate for its decode buffer. Call it before the buffer
+     * is allocated: the reservation is released when the leaf finishes, and the charge trips the
+     * breaker (including its real-heap check) while the buffers of the other clauses are still
+     * unallocated. No-op when {@code searcher} is not a {@link ContextIndexSearcher} or has no
+     * breaker.
+     */
+    static void chargeDecodeBuffer(IndexSearcher searcher, LeafReaderContext ctx, String field) {
+        if (ContextIndexSearcher.circuitBreakerOrNull(searcher) != null) {
+            long bytes = estimateDecodeBytes(field, ctx.reader());
+            ((ContextIndexSearcher) searcher).chargeLeaf(ctx, bytes, DECODE_BREAKER_LABEL);
+        }
     }
 }

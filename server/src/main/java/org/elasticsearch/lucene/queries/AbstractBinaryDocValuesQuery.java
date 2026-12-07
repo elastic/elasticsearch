@@ -26,11 +26,9 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
 import org.elasticsearch.index.mapper.blockloader.docvalues.MultiValueArrayOrderInlineNullBinaryDocValuesReader;
 import org.elasticsearch.index.mapper.blockloader.docvalues.MultiValueSeparateCountBinaryDocValuesReader;
-import org.elasticsearch.search.internal.ContextIndexSearcher;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -73,9 +71,6 @@ abstract class AbstractBinaryDocValuesQuery extends Query implements BinaryDocVa
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         float matchCost = matchCost();
-        // Captured for the binary doc values decode checkpoint below. These are full-column scans, so every surviving decoder actually
-        // decodes and allocates its buffer - the circuit breaker is the primary guard here.
-        final CircuitBreaker breaker = ContextIndexSearcher.circuitBreakerOrNull(searcher);
         return new ConstantScoreWeight(this, boost) {
 
             @Override
@@ -92,9 +87,8 @@ abstract class AbstractBinaryDocValuesQuery extends Query implements BinaryDocVa
 
                     @Override
                     public DocIdSetIterator iterator(long leadCost) throws IOException {
-                        // Checkpoint before opening: the probe is 0-byte heap sampling, so
-                        // checking before the allocation skips it entirely when under pressure.
-                        ContextIndexSearcher.checkBinaryDvDecodeBreaker(breaker);
+                        // Reserve the decode buffer on the request breaker before the reader can allocate it.
+                        BinaryDocValuesScanCost.chargeDecodeBuffer(searcher, context, fieldName);
                         final DocIdSetIterator disi = getDocIdSetIterator(context, matchCost);
                         if (disi == null) {
                             return DocIdSetIterator.empty();

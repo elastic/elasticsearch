@@ -2051,10 +2051,7 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
 
     public void testLoggingOfComputeCallsAndIterationsSinceConvergence() {
         final var clusterSettings = new ClusterSettings(
-            Settings.builder()
-                .put(DesiredBalanceComputer.PROGRESS_LOG_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(5L))
-                .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
-                .build(),
+            Settings.builder().put(DesiredBalanceComputer.PROGRESS_LOG_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(5L)).build(),
             ClusterSettings.BUILT_IN_CLUSTER_SETTINGS
         );
         final var timeInMillis = new AtomicLong(-1L);
@@ -2148,7 +2145,7 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         // Converges right away, verify the debug level convergence message.
         assertLoggerExpectationsFor(
             getComputeRunnableForIsFreshPredicate.apply(ignored -> true),
-            getLogExpectation.apply(new LogExpectationData(true, "3ms", 2, "4ms"))
+            getLogExpectation.apply(new LogExpectationData(true, "2ms", 2, "3ms"))
         );
         assertFinishReason.accept(DesiredBalance.ComputationFinishReason.CONVERGED);
         final var lastConvergenceTimestampMillis = computer.getLastConvergedTimeMillis();

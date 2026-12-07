@@ -310,20 +310,16 @@ public class Verifier {
     }
 
     /**
-     * Counts a query that the {@code esql.query.max_fillnull_fields} cap rejected, and reports whether this failure is that rejection so
-     * the caller can stop retrying it. Counting lives here, called from {@code EsqlSession#analyzeWithRetry}, rather than at the cap
-     * check in {@link #verify}, because the verifier runs for every analysis attempt. The count is a no-op for a {@link #withoutMetrics()}
-     * verifier, whose diagnostic walks - the analyze-only view-definition pass - must not count as usage, just as
-     * {@link #recordFillNullUsage} is; the returned flag does not depend on metrics, as the retry decision is the same either way.
-     *
-     * @return whether the cap rejected this query, i.e. one of its failures is a {@link FillNullLimitFailure}
+     * Counts, once, a query that the {@code esql.query.max_fillnull_fields} cap rejected, as it fails for good. Called from
+     * {@code EsqlSession#analyzeWithRetry} rather than from the cap check in {@link #verify}: the verifier runs for every analysis
+     * attempt, and a query with an index filter is analyzed again without it, so counting at the check would count it once per attempt.
+     * A no-op for a {@link #withoutMetrics()} verifier, whose diagnostic walks - the analyze-only view-definition pass - must not count
+     * as usage, just as {@link #recordFillNullUsage} is.
      */
-    public boolean recordFillNullRejection(VerificationException failure) {
-        boolean rejected = failure.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance);
-        if (rejected && metrics != null) {
+    public void recordFillNullRejection(VerificationException failure) {
+        if (metrics != null && failure.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)) {
             metrics.incFillNull(FillNullMetric.REJECTED);
         }
-        return rejected;
     }
 
     /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */

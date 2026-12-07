@@ -28,8 +28,9 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * Builds the elements of a nested field as a batch of their own, so that the field mappers map them column-major like any other
- * batch.
+ * Shreds the values of a nested field into a batch of its own, so that the field mappers map the elements on the batch path like
+ * the fields of any other batch. "Shredding" means splitting nested records into flat columns, as in Dremel and Parquet: here, one row
+ * for each element and one column for each child field.
  *
  * <p>The coordinating node encodes without the mapping. The elements of a nested array arrive as one {@code KEY_VALUE} blob each,
  * packed in one column named after the nested field, and the object spelling ({@code {"n":{"b":1}}}) arrives as the leaves under the

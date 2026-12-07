@@ -14,11 +14,9 @@ import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
-import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
@@ -165,8 +163,7 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
             case SampledTimeSeriesAggregateExec tsAgg -> {
                 assert sampleProbability.equals(tsAgg.sampleProbability())
                     : "aggregate and time-series aggregate with different sample probabilities";
-                yield tsAgg.withoutSampling()
-                    .replaceChild(addSample(tsAgg.child(), tsAgg.sampleProbability(), tsAgg.seed(), tsid(tsAgg.groupings())));
+                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), tsAgg.sampleProbability(), tsAgg.seed(), tsAgg.tsid()));
             }
             // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
             case TimeSeriesAggregateExec ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
@@ -193,8 +190,7 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
             case SampledTimeSeriesAggregate tsAgg -> {
                 assert sampleProbability.equals(tsAgg.sampleProbability())
                     : "aggregate and time-series aggregate with different sample probabilities";
-                yield tsAgg.withoutSampling()
-                    .replaceChild(addSample(tsAgg.child(), tsAgg.sampleProbability(), tsAgg.seed(), tsid(tsAgg.groupings())));
+                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), tsAgg.sampleProbability(), tsAgg.seed(), tsAgg.tsid()));
             }
             // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
             case TimeSeriesAggregate ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
@@ -206,17 +202,6 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
                 : new Sample(Source.EMPTY, sampleProbability, leaf);
             default -> throw new IllegalStateException("Unexpected plan: " + plan.getClass());
         };
-    }
-
-    /**
-     * Returns the {@code _tsid} that a time-series aggregate groups by.
-     */
-    private static Attribute tsid(List<? extends Expression> groupings) {
-        return groupings.stream()
-            .map(Expressions::attribute)
-            .filter(attribute -> attribute != null && attribute.dataType() == DataType.TSID_DATA_TYPE)
-            .findFirst()
-            .orElseThrow(() -> new IllegalStateException("time-series aggregate without _tsid grouping: " + groupings));
     }
 
     /**

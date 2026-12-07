@@ -2900,12 +2900,16 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
                         try {
                             // Randomly fail relocations to test how deal with failed shards with IndexEngine and a hollow commit
                             if (failRelocations && randomIntBetween(0, 10) <= 2) {
-                                logger.info("--> Failing relocation between nodes {} and {}", sourceNode, targetNode);
-                                relocationFailedLatch = breakRelocation(
+                                final String recoveryActionToBlock = randomBoolean()
+                                    ? START_RELOCATION_ACTION_NAME
+                                    : PRIMARY_CONTEXT_HANDOFF_ACTION_NAME;
+                                logger.info(
+                                    "--> Failing relocation [{}] between nodes {} and {}",
+                                    recoveryActionToBlock,
                                     sourceNode,
-                                    targetNode,
-                                    randomBoolean() ? START_RELOCATION_ACTION_NAME : PRIMARY_CONTEXT_HANDOFF_ACTION_NAME
+                                    targetNode
                                 );
+                                relocationFailedLatch = breakRelocation(sourceNode, targetNode, recoveryActionToBlock);
                             }
 
                             if (failObjectStore && relocationFailedLatch == null && randomIntBetween(0, 10) <= 2) {
@@ -2939,8 +2943,9 @@ public class StatelessHollowIndexShardsIT extends AbstractStatelessPluginIntegTe
                             ).get(timeout.getSeconds(), TimeUnit.SECONDS);
 
                             if (relocationFailedLatch != null) {
+                                logger.info("--> Waiting for failed relocation between nodes {} and {}", sourceNode, targetNode);
+                                safeAwait(relocationFailedLatch, TimeValue.timeValueSeconds(30));
                                 logger.info("--> Failed relocation between nodes {} and {}", sourceNode, targetNode);
-                                safeAwait(relocationFailedLatch);
                             } else if (failingObjectStore == false) {
                                 assertAcked(response);
                                 // Note that the shard may still need time to fully relocate, that's why we ensure green without

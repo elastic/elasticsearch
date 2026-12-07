@@ -44,9 +44,6 @@ public class IntoMappingCheckTests extends ESTestCase {
         IntoDestinationMapping lenientPrefix = mapping("""
             {"dynamic": "strict", "properties": {"a.x": {"type": "long"}}, "prefix_properties": {"a": {"dynamic": "true"}}}""");
         assertThat(failures(lenientPrefix, column("a.y", LONG)), empty());
-        IntoDestinationMapping disabledPrefix = mapping("""
-            {"dynamic": "strict", "properties": {}, "prefix_properties": {"a": {"enabled": false}}}""");
-        assertThat(failures(disabledPrefix, column("a.y", LONG)), empty());
         IntoDestinationMapping strictPrefix = mapping("""
             {"properties": {"a.x": {"type": "long"}}, "prefix_properties": {"a": {"dynamic": "strict"}}}""");
         assertThat(
@@ -109,10 +106,16 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(mapping("{\"properties\": {\"f\": {\"type\": \"flattened\"}}}"), column("f.key", KEYWORD)), empty());
     }
 
-    public void testScalarIntoDisabledObjectIsAllowed() {
+    public void testDisabledObjectIsNotSpecial() {
         IntoDestinationMapping mapping = mapping("""
             {"dynamic": "strict", "properties": {"o": {"type": "object", "enabled": false}}}""");
-        assertThat(failures(mapping, column("o", KEYWORD), column("o.anything", LONG), column("o.deeper.x", LONG)), empty());
+        assertThat(
+            failures(mapping, column("o", KEYWORD), column("o.anything", LONG)),
+            containsInAnyOrder(
+                "INTO cannot write column [o] of type [keyword] to object field [o] in [dest]",
+                "INTO cannot write column [o.anything]: [dest] does not map it and its mapping is [dynamic: strict]"
+            )
+        );
     }
 
     public void testUnknownColumnUnderStrictDynamicIsRejected() {

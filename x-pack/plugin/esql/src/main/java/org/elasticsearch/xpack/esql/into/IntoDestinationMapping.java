@@ -24,7 +24,7 @@ import java.util.Set;
 
 /**
  * The mapping an {@code INTO} destination writes against, reduced to what the planning-time {@link IntoMappingCheck} asks of
- * it: which dotted paths are mapped, and the {@code dynamic} and {@code enabled} settings that apply to those that are not.
+ * it: which dotted paths are mapped, and the {@code dynamic} setting that applies to those that are not.
  * It reads only the coordinator's {@link ProjectMetadata}, with no transport calls, so it can run inside the analyzer's
  * verifier.
  * <p>
@@ -56,12 +56,8 @@ public final class IntoDestinationMapping {
         }
     }
 
-    /**
-     * What an object path contributes, each already combined with its enclosing objects: the {@code dynamic} that applies to
-     * a field it does not map, and whether it is {@code enabled} (a disabled object keeps what it is given in {@code _source}
-     * without parsing it).
-     */
-    private record ObjectInfo(Dynamic dynamic, boolean enabled) {}
+    /** The {@code dynamic} an object path applies to a field it does not map, already combined with its enclosing objects. */
+    private record ObjectInfo(Dynamic dynamic) {}
 
     /** The full dotted paths of the leaf fields and the runtime fields, which take their multi-fields and sub-fields below them. */
     private final Set<String> leaves;
@@ -90,7 +86,7 @@ public final class IntoDestinationMapping {
     /** Builds the mapping of a parsed mapping source, which has no {@code _doc} wrapper. */
     static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream) {
         Walk walk = new Walk();
-        walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE, true));
+        walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE));
         if (root.get(PREFIX_PROPERTIES) instanceof Map<?, ?> prefixes) {
             walk.prefixes(prefixes);
         }
@@ -133,12 +129,6 @@ public final class IntoDestinationMapping {
      */
     public Dynamic dynamicFor(String path) {
         return enclosingObject(objectPaths, path).dynamic();
-    }
-
-    /** Whether {@code path} is a disabled object or lies below one, where the destination keeps values without parsing them. */
-    public boolean isInDisabledObject(String path) {
-        ObjectInfo self = objectPaths.get(path);
-        return (self != null ? self : enclosingObject(objectPaths, path)).enabled() == false;
     }
 
     private static ObjectInfo enclosingObject(Map<String, ObjectInfo> objects, String path) {
@@ -185,11 +175,6 @@ public final class IntoDestinationMapping {
         return fromMapping(source, abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null);
     }
 
-    /** Whether a mapping parameter says {@code false}, as either a boolean or a string, which the mapper accepts alike. */
-    private static boolean isExplicitlyFalse(Object setting) {
-        return Boolean.FALSE.equals(setting) || "false".equals(setting);
-    }
-
     /** Flattens a mapping into the collections of an {@link IntoDestinationMapping}. */
     private static final class Walk {
         final Set<String> leaves = new HashSet<>();
@@ -197,7 +182,7 @@ public final class IntoDestinationMapping {
         final Set<String> prefixPaths = new HashSet<>();
 
         /**
-         * A strict columnar index keeps the {@code dynamic} and {@code enabled} of its objects in {@code prefix_properties}, keyed by
+         * A strict columnar index keeps the {@code dynamic} of its objects in {@code prefix_properties}, keyed by
          * the path of the object, instead of in {@code properties}. Each prefix inherits from the one that encloses it.
          */
         void prefixes(Map<?, ?> prefixes) {
@@ -233,10 +218,7 @@ public final class IntoDestinationMapping {
 
         private static ObjectInfo objectInfo(Map<?, ?> settings, ObjectInfo enclosing) {
             Object dynamic = settings.get("dynamic");
-            return new ObjectInfo(
-                dynamic == null ? enclosing.dynamic() : Dynamic.parse(dynamic),
-                enclosing.enabled() && isExplicitlyFalse(settings.get("enabled")) == false
-            );
+            return new ObjectInfo(dynamic == null ? enclosing.dynamic() : Dynamic.parse(dynamic));
         }
     }
 }

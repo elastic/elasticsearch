@@ -111,9 +111,6 @@ public final class IntoMappingCheck {
         if (IdFieldMapper.NAME.equals(name) || DocCountFieldMapper.NAME.equals(name) || holdsOnlyNulls(column)) {
             return;
         }
-        if (mapping.isInDisabledObject(name)) {
-            return;
-        }
         if (column.dataType() != DataType.SOURCE && mapping.isObject(name)) {
             Attribute at = column.withLocation(into.source());
             failures.add(fail(at, CANNOT_WRITE_TO_OBJECT, name, column.dataType().typeName(), name, into.destination()));

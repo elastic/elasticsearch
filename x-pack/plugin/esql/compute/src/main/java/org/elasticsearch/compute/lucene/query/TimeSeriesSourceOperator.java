@@ -7,6 +7,7 @@
 
 package org.elasticsearch.compute.lucene.query;
 
+import org.apache.lucene.search.LeafCollector;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.ShardContext;
@@ -16,6 +17,7 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.RefCounted;
 
+import java.io.IOException;
 import java.util.List;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
@@ -23,12 +25,17 @@ import java.util.function.LongSupplier;
 /**
  * Extension of {@link LuceneSourceOperator} for time-series aggregation that inserts metadata blocks,
  * such as slice index and future max timestamp, to allow downstream operators to optimize processing.
+ * <p>
+ * With {@code newestDocPerTsid}, it emits only the newest matching document of each time series in a segment; see
+ * {@link NewestDocPerTsidCollector}.
  */
 public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
     private static final int MAX_TARGET_PAGE_SIZE = 2048;
     private static final int CHUNK_SIZE = 128;
 
     public static final class Factory extends LuceneSourceOperator.Factory {
+        private final boolean newestDocPerTsid;
+
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
             Function<ShardContext, List<LuceneSliceQueue.QueryAndTags>> queryFunction,
@@ -39,6 +46,36 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
             int limit,
             LongSupplier directoryBytesRead,
             QueryWarnings singleValueQueryWarnings
+        ) {
+            this(
+                contexts,
+                queryFunction,
+                dataPartitioning,
+                docThresholdForAutoStrategy,
+                taskConcurrency,
+                maxPageSize,
+                limit,
+                directoryBytesRead,
+                singleValueQueryWarnings,
+                false
+            );
+        }
+
+        /**
+         * @param newestDocPerTsid emit only the newest matching document of each time series. Only correct if the consumers need
+         *                         nothing else, and nothing between this source and them drops documents.
+         */
+        public Factory(
+            IndexedByShardId<? extends ShardContext> contexts,
+            Function<ShardContext, List<LuceneSliceQueue.QueryAndTags>> queryFunction,
+            DataPartitioning dataPartitioning,
+            int docThresholdForAutoStrategy,
+            int taskConcurrency,
+            int maxPageSize,
+            int limit,
+            LongSupplier directoryBytesRead,
+            QueryWarnings singleValueQueryWarnings,
+            boolean newestDocPerTsid
         ) {
             super(
                 contexts,
@@ -54,6 +91,7 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
                 LuceneSliceQueue.MIN_DOCS_PER_SLICE,
                 singleValueQueryWarnings
             );
+            this.newestDocPerTsid = newestDocPerTsid;
         }
 
         @Override
@@ -66,15 +104,24 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
                 limit,
                 limiter,
                 directoryBytesRead,
-                singleValueQueryWarnings
+                singleValueQueryWarnings,
+                newestDocPerTsid
             );
         }
 
         @Override
         public String describe() {
-            return "TimeSeriesSourceOperator[maxPageSize = " + maxPageSize + ", limit = " + limit + "]";
+            return "TimeSeriesSourceOperator[maxPageSize = "
+                + maxPageSize
+                + ", limit = "
+                + limit
+                + (newestDocPerTsid ? ", newestDocPerTsid" : "")
+                + "]";
         }
     }
+
+    private final boolean newestDocPerTsid;
+    private NewestDocPerTsidCollector newestDocPerTsidCollector;
 
     public TimeSeriesSourceOperator(
         IndexedByShardId<? extends RefCounted> shardContextCounters,
@@ -84,7 +131,8 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
         int limit,
         Limiter limiter,
         LongSupplier directoryBytesRead,
-        QueryWarnings singleValueQueryWarnings
+        QueryWarnings singleValueQueryWarnings,
+        boolean newestDocPerTsid
     ) {
         super(
             shardContextCounters,
@@ -99,6 +147,19 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
             null,
             true
         );
+        this.newestDocPerTsid = newestDocPerTsid;
+    }
+
+    @Override
+    LeafCollector leafCollector(LuceneScorer scorer) throws IOException {
+        if (newestDocPerTsid == false) {
+            return super.leafCollector(scorer);
+        }
+        if (newestDocPerTsidCollector == null) {
+            newestDocPerTsidCollector = new NewestDocPerTsidCollector(super.leafCollector(scorer));
+        }
+        newestDocPerTsidCollector.setLeaf(scorer, scorer.leafReaderContext());
+        return newestDocPerTsidCollector;
     }
 
     @Override

@@ -572,7 +572,7 @@ public class LuceneSourceOperator extends LuceneOperator {
                 }
                 try {
                     scorer.scoreNextRange(
-                        leafCollector,
+                        leafCollector(scorer),
                         scorer.leafReaderContext().reader().getLiveDocs(),
                         // Note: if (maxPageSize - currentPagePos) is a small "remaining" interval, this could lead to slow collection with
                         // a highly selective filter. Having a large "enough" difference between max- and minPageSize (and thus
@@ -624,6 +624,13 @@ public class LuceneSourceOperator extends LuceneOperator {
         } finally {
             processingNanos += System.nanoTime() - start;
         }
+    }
+
+    /**
+     * The collector that scores the next range of {@code scorer}. Subclasses may wrap the default one to collect fewer documents.
+     */
+    LeafCollector leafCollector(LuceneScorer scorer) throws IOException {
+        return leafCollector;
     }
 
     private IntVector buildDocsVector() {

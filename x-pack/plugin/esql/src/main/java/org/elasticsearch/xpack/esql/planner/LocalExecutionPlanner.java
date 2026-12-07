@@ -531,6 +531,7 @@ public class LocalExecutionPlanner {
             physicalOperationProviders.analysisRegistry(),
             new Holder<>(),
             new Holder<>(),
+            new Holder<>(false),
             singleNodeOptimizations,
             sortBound,
             reducingExternalScan
@@ -950,7 +951,15 @@ public class LocalExecutionPlanner {
         LocalExecutionPlannerContext context,
         boolean allowPartitionedOutput
     ) {
-        var source = plan(aggregate.child(), context);
+        boolean newestDocPerTsid = aggregate instanceof TimeSeriesAggregateExec ts && NewestDocPerTsid.suffices(ts);
+        boolean previousNewestDocPerTsid = context.newestDocPerTsid().get();
+        context.newestDocPerTsid().set(newestDocPerTsid);
+        final PhysicalOperation source;
+        try {
+            source = plan(aggregate.child(), context);
+        } finally {
+            context.newestDocPerTsid().set(previousNewestDocPerTsid);
+        }
         HashAggregationOperator.ParallelConfig parallelConfig = null;
         if (parallelWorkerExecutor != null) {
             parallelConfig = new HashAggregationOperator.ParallelConfig(
@@ -3896,6 +3905,11 @@ public class LocalExecutionPlanner {
         @Nullable AnalysisRegistry analysisRegistry,
         Holder<TopNExec> lastVisitedTopN,
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
+        /**
+         * Whether the time-series source being planned only needs the newest matching document of each time series. Set while
+         * planning the input of a {@link TimeSeriesAggregateExec} that {@link NewestDocPerTsid#suffices}.
+         */
+        Holder<Boolean> newestDocPerTsid,
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
         boolean reducingExternalScan

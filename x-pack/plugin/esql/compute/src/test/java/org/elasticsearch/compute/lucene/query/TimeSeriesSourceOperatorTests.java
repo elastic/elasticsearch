@@ -9,6 +9,8 @@ package org.elasticsearch.compute.lucene.query;
 
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.IntPoint;
+import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.document.SortedDocValuesField;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexReader;
@@ -17,14 +19,20 @@ import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.NoMergePolicy;
+import org.apache.lucene.index.SortedDocValues;
+import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.search.FilterWeight;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.ScorerSupplier;
+import org.apache.lucene.search.Sort;
+import org.apache.lucene.search.SortField;
+import org.apache.lucene.search.SortedNumericSortField;
 import org.apache.lucene.search.Weight;
 import org.apache.lucene.store.Directory;
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.lucene.search.Queries;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.DocBlock;
@@ -47,6 +55,8 @@ import org.elasticsearch.compute.test.TestDriverRunner;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper;
+import org.elasticsearch.index.mapper.TimeSeriesIdFieldMapper;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.hamcrest.Matcher;
 import org.junit.After;
@@ -54,16 +64,21 @@ import org.junit.Before;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.matchesRegex;
 
 public class TimeSeriesSourceOperatorTests extends SourceOperatorTestCase {
@@ -262,7 +277,8 @@ public class TimeSeriesSourceOperatorTests extends SourceOperatorTestCase {
                     LuceneOperator.NO_LIMIT,
                     Limiter.NO_LIMIT,
                     () -> 0L,
-                    QueryWarnings.EMIT
+                    QueryWarnings.EMIT,
+                    false
                 )
             ) {
                 int collectedDocs = 0;
@@ -294,6 +310,128 @@ public class TimeSeriesSourceOperatorTests extends SourceOperatorTestCase {
         } finally {
             Releasables.close(searchers);
         }
+    }
+
+    /**
+     * Checks that with {@code newestDocPerTsid} the source emits each series at most once per segment, and that the newest emitted
+     * document of each series is its newest matching document.
+     */
+    public void testNewestDocPerTsid() throws Exception {
+        Sort timeSeriesSort = new Sort(
+            new SortField(TimeSeriesIdFieldMapper.NAME, SortField.Type.STRING),
+            new SortedNumericSortField(DataStreamTimestampFieldMapper.DEFAULT_PATH, SortField.Type.LONG, true)
+        );
+        boolean useSkipper = randomBoolean();
+        long minTimestamp = between(0, 5_000);
+        long maxTimestamp = minTimestamp + between(0, 10_000);
+        boolean filterByTimestamp = randomBoolean();
+        Map<BytesRef, Long> expected = new HashMap<>();
+        int numShards = between(1, 3);
+        int totalDocs = 0;
+        for (int shard = 0; shard < numShards; shard++) {
+            Directory directory = newDirectory();
+            directories.add(directory);
+            List<Document> documents = new ArrayList<>();
+            int numSeries = between(1, 30);
+            for (int s = 0; s < numSeries; s++) {
+                BytesRef tsid = new BytesRef("tsid-" + s);
+                int numDocs = rarely() ? between(100, 5_000) : between(1, 100);
+                for (int i = 0; i < numDocs; i++) {
+                    long timestamp = i * 10L + between(0, 9);
+                    Document document = new Document();
+                    document.add(
+                        useSkipper
+                            ? SortedDocValuesField.indexedField(TimeSeriesIdFieldMapper.NAME, tsid)
+                            : new SortedDocValuesField(TimeSeriesIdFieldMapper.NAME, tsid)
+                    );
+                    document.add(new SortedNumericDocValuesField(DataStreamTimestampFieldMapper.DEFAULT_PATH, timestamp));
+                    document.add(new LongPoint(DataStreamTimestampFieldMapper.DEFAULT_PATH, timestamp));
+                    documents.add(document);
+                    if (filterByTimestamp == false || (timestamp >= minTimestamp && timestamp <= maxTimestamp)) {
+                        expected.merge(tsid, timestamp, Math::max);
+                    }
+                }
+            }
+            Collections.shuffle(documents, random());
+            totalDocs += documents.size();
+            try (IndexWriter writer = new IndexWriter(directory, newIndexWriterConfig().setIndexSort(timeSeriesSort))) {
+                for (Document document : documents) {
+                    writer.addDocument(document);
+                    if (rarely()) {
+                        writer.commit();
+                    }
+                }
+            }
+            readers.add(DirectoryReader.open(directory));
+        }
+        List<LuceneSourceOperatorTests.MockShardContext> contexts = new ArrayList<>();
+        for (int i = 0; i < readers.size(); i++) {
+            contexts.add(new LuceneSourceOperatorTests.MockShardContext(readers.get(i), i));
+        }
+        Query query = filterByTimestamp
+            ? LongPoint.newRangeQuery(DataStreamTimestampFieldMapper.DEFAULT_PATH, minTimestamp, maxTimestamp)
+            : Queries.ALL_DOCS_INSTANCE;
+        var factory = new TimeSeriesSourceOperator.Factory(
+            new IndexedByShardIdFromList<>(contexts),
+            c -> List.of(new LuceneSliceQueue.QueryAndTags(query, List.of())),
+            DataPartitioning.AUTO,
+            LuceneOperator.SMALL_INDEX_BOUNDARY,
+            randomIntBetween(1, 4),
+            between(10, 2000),
+            LuceneOperator.NO_LIMIT,
+            () -> 0L,
+            QueryWarnings.EMIT,
+            true
+        );
+        assertThat(factory.describe(), containsString("newestDocPerTsid"));
+        Map<LeafReaderContext, List<Integer>> docsPerLeaf = new HashMap<>();
+        DriverContext driverContext = driverContext();
+        SinkOperator sinkOperator = new PageConsumerOperator(p -> {
+            try {
+                DocVector docVector = p.<DocBlock>getBlock(0).asVector();
+                for (int i = 0; i < docVector.getPositionCount(); i++) {
+                    LeafReaderContext leaf = readers.get(docVector.shards().getInt(i)).leaves().get(docVector.segments().getInt(i));
+                    docsPerLeaf.computeIfAbsent(leaf, k -> new ArrayList<>()).add(docVector.docs().getInt(i));
+                }
+            } finally {
+                p.releaseBlocks();
+            }
+        });
+        Driver driver = new Driver(
+            "driver",
+            "test",
+            "cluster",
+            "node",
+            0,
+            0,
+            driverContext,
+            () -> "test",
+            factory.get(driverContext),
+            List.of(),
+            sinkOperator,
+            TimeValue.timeValueNanos(1),
+            () -> {}
+        );
+        new TestDriverRunner().run(driver);
+
+        Map<BytesRef, Long> actual = new HashMap<>();
+        int emitted = 0;
+        for (var e : docsPerLeaf.entrySet()) {
+            List<Integer> docs = e.getValue().stream().sorted().toList();
+            SortedDocValues tsids = e.getKey().reader().getSortedDocValues(TimeSeriesIdFieldMapper.NAME);
+            SortedNumericDocValues timestamps = e.getKey().reader().getSortedNumericDocValues(DataStreamTimestampFieldMapper.DEFAULT_PATH);
+            Set<BytesRef> seriesInLeaf = new HashSet<>();
+            for (int doc : docs) {
+                assertTrue(tsids.advanceExact(doc));
+                assertTrue(timestamps.advanceExact(doc));
+                BytesRef tsid = BytesRef.deepCopyOf(tsids.lookupOrd(tsids.ordValue()));
+                assertTrue("series [" + tsid.utf8ToString() + "] emitted twice in a segment", seriesInLeaf.add(tsid));
+                actual.merge(tsid, timestamps.nextValue(), Math::max);
+            }
+            emitted += docs.size();
+        }
+        assertThat(actual, equalTo(expected));
+        assertThat(emitted, lessThanOrEqualTo(totalDocs));
     }
 
     public void testSliceIndex() throws Exception {

@@ -1793,7 +1793,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
         final FailureStrategy finalStrategy;
         if (failureStrategy == FailureStrategy.RETRY) {
-            finalStrategy = canRetryRecovery(shardRouting, inFlightTicket.localRecoveryRetries())
+            finalStrategy = canRetryRecovery(shardRouting, inFlightTicket.localRecoveryRetries() + 1)
                 ? FailureStrategy.RETRY
                 : FailureStrategy.FAIL_SEND;
         } else {
@@ -1925,15 +1925,15 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         }
     }
 
-    private boolean canRetryRecovery(ShardRouting shardRouting, int localRecoveryRetries) {
+    private boolean canRetryRecovery(ShardRouting shardRouting, int attemptsSoFar) {
         final int maxAttempts = localRecoveryMaxAttempts;
         if (localRecoveryRetryEnabled == false) {
             logger.debug("Not retrying recovery locally: local recovery retry is disabled {}", shardRouting);
             return false;
-        } else if (localRecoveryRetries + 1 >= maxAttempts) {
+        } else if (attemptsSoFar >= maxAttempts) {
             logger.debug(
                 "Not retrying recovery locally: already made [{}] attempts, limit is [{}] {}",
-                localRecoveryRetries + 1,
+                attemptsSoFar,
                 maxAttempts,
                 shardRouting
             );

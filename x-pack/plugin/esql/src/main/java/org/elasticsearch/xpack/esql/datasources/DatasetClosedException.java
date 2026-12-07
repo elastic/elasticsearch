@@ -13,10 +13,11 @@ import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.VerificationException;
 
 /**
- * A query named a dataset whose data source an admin closed. It is a client error (400). A closed index fails a query
- * through a cluster block (403); a dataset has no block, so this is an error of its own. It is a type of its own so failure
- * telemetry can file it apart from a user's query mistakes and from {@code other}, and the message names the dataset only:
- * reading a dataset needs {@code read} on the dataset, so the caller may not be allowed to learn the name of its data source.
+ * A query named a dataset that an admin closed, or whose data source an admin closed. It is a client error (400). A closed
+ * index fails a query through a cluster block (403); a dataset has no block, so this is an error of its own. It is a type of
+ * its own so failure telemetry can file it apart from a user's query mistakes and from {@code other}, and the message names
+ * the dataset only: reading a dataset needs {@code read} on the dataset, so the caller may not be allowed to learn the name
+ * of its data source.
  * <p>
  * The same refusal is raised by a data node that starts its part of a query after the close ({@link #refusedByDataNode}). It
  * cannot be this class: it must stay an {@link ElasticsearchStatusException} with status 400, which the data node handler
@@ -28,8 +29,15 @@ public final class DatasetClosedException extends VerificationException {
     /** Metadata that marks a closed-dataset refusal raised on a data node; metadata crosses a node boundary, the class does not. */
     public static final String DATA_NODE_REFUSAL_METADATA_KEY = "es.dataset_closed";
 
+    private final String dataset;
+
     public DatasetClosedException(String dataset) {
         super("dataset [{}] is closed", dataset);
+        this.dataset = dataset;
+    }
+
+    public String dataset() {
+        return dataset;
     }
 
     /** The refusal of a data node, for a dataset of a data source that is closed on its cluster state. */

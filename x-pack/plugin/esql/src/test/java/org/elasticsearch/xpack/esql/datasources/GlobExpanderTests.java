@@ -5446,6 +5446,82 @@ public class GlobExpanderTests extends ESTestCase {
     }
 
     /**
+     * One account, so the pruned day is the lone peek. That day is over the children cap ({@code listChildren}
+     * returns null). The walk keeps {@code day=01} and must not fall back to a flat listing of {@code AWSLogs/}.
+     */
+    public void testGlobstarLonePrunedDayOverChildrenCapStillFinishes() throws Exception {
+        assertGlobstarLonePrunedDayOverChildrenCapStillFinishes(false);
+    }
+
+    public void testGlobstarLonePrunedDayOverChildrenCapStillFinishesAsync() throws Exception {
+        assertGlobstarLonePrunedDayOverChildrenCapStillFinishes(true);
+    }
+
+    private void assertGlobstarLonePrunedDayOverChildrenCapStillFinishes(boolean async) throws Exception {
+        List<StorageEntry> files = List.of(
+            awsDay("111", "2026", "01", "01", "a.parquet"),
+            awsDay("111", "2026", "01", "02", "other-day.parquet")
+        );
+        var hints = List.of(
+            hint("year", PartitionFilterHintExtractor.Operator.EQUALS, 2026),
+            hint("month", PartitionFilterHintExtractor.Operator.EQUALS, 1),
+            hint("day", PartitionFilterHintExtractor.Operator.EQUALS, 1)
+        );
+        TreeStubProvider provider = new TreeStubProvider(files);
+        provider.nullListChildrenContaining = "day=02";
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globstar = "s3://bucket/AWSLogs/**/*.parquet";
+        FileList result = async
+            ? expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, MAX, Integer.MAX_VALUE, 4, () -> false)
+            : GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
+        assertEquals(
+            List.of(
+                "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/"
+                    + "year=2026/month=01/day=01/a.parquet"
+            ),
+            paths(result)
+        );
+        assertFalse(
+            "a failed peek of the pruned day must not flat-list AWSLogs/",
+            provider.listedPrefixes.contains("s3://bucket/AWSLogs/")
+        );
+        assertFalse(provider.enumeratedFiles.stream().anyMatch(p -> p.contains("day=02")));
+    }
+
+    /**
+     * One pruned year after the account/service/region prefix, with {@code month=abc} only under that year.
+     * The terminal peek widens {@code month}, the walk is rejected, and the closed year range must not
+     * drop the widened file from the flat re-list.
+     */
+    public void testGlobstarLonePrunedYearClosedRangeKeepsWidenedFile() throws Exception {
+        assertGlobstarLonePrunedYearClosedRangeKeepsWidenedFile(false);
+    }
+
+    public void testGlobstarLonePrunedYearClosedRangeKeepsWidenedFileAsync() throws Exception {
+        assertGlobstarLonePrunedYearClosedRangeKeepsWidenedFile(true);
+    }
+
+    private void assertGlobstarLonePrunedYearClosedRangeKeepsWidenedFile(boolean async) throws Exception {
+        String widened = "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/"
+            + "year=2025/month=abc/a.parquet";
+        String kept = "s3://bucket/AWSLogs/aws-account-id=111/aws-service=vpcflowlogs/aws-region=us-east-1/"
+            + "year=2026/month=06/b.parquet";
+        var hints = List.of(
+            hint("year", PartitionFilterHintExtractor.Operator.GREATER_THAN_OR_EQUAL, 2026),
+            hint("year", PartitionFilterHintExtractor.Operator.LESS_THAN_OR_EQUAL, 2030)
+        );
+        TreeStubProvider provider = new TreeStubProvider(List.of(entry(widened, 100), entry(kept, 100)));
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globstar = "s3://bucket/AWSLogs/**/*.parquet";
+        FileList result = async
+            ? expandSync(globstar, provider, hints, HIVE_ON, MAX, MAX, MAX, Integer.MAX_VALUE, 4, () -> false)
+            : GlobExpander.expand(globstar, provider, hints, HIVE_ON, MAX, MAX);
+        assertEquals(Set.of(widened, kept), new LinkedHashSet<>(paths(result)));
+        assertEquals(DataType.KEYWORD, result.partitionMetadata().partitionColumns().get("month"));
+        assertTrue("the rejected walk re-lists the prefix", provider.listedPrefixes.contains("s3://bucket/AWSLogs/"));
+    }
+
+    /**
      * One pruned year out of ten, after account/service/region. Finishing the nine survivors costs more
      * extra LIST pages than the {@code listChildren} calls already spent, so the probe still flat-lists
      * the prefix instead of one recursive LIST per year.
@@ -8804,6 +8880,8 @@ public class GlobExpanderTests extends ESTestCase {
         final List<String> enumeratedFiles = Collections.synchronizedList(new ArrayList<>());
         final Map<String, Integer> keysPulled = Collections.synchronizedMap(new LinkedHashMap<>());
         boolean childrenUnsupported = false;
+        /** {@link #listChildren} returns null when the prefix contains this fragment, as it does past the children cap. */
+        String nullListChildrenContaining;
         /**
          * Renders a child directory with the separator the store's own listing carries. Every provider in this repo
          * strips it before building the path, so the default is off and matches them; this spelling is what the
@@ -8877,6 +8955,9 @@ public class GlobExpanderTests extends ESTestCase {
             }
             String p = withTrailingSlash(prefix.toString());
             childListedPrefixes.add(p);
+            if (nullListChildrenContaining != null && p.contains(nullListChildrenContaining)) {
+                return null;
+            }
             List<StorageEntry> files = new ArrayList<>();
             Set<String> dirs = new LinkedHashSet<>();
             for (StorageEntry e : allEntries) {

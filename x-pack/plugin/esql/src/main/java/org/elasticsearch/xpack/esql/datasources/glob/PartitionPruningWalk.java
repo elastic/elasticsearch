@@ -1791,6 +1791,11 @@ final class PartitionPruningWalk {
          */
         private boolean forceFinishPrunedFrontier;
         /**
+         * The level that produced {@link #pendingPeeks} already listed files beside those folders.
+         * A terminal peek of the pruned sibling would be listing objects, not a deeper partition key.
+         */
+        private boolean levelHadFiles;
+        /**
          * Async walk defers {@link #finishSurvivors()} onto {@link #finishSurvivorsAsync} so remaining
          * folders list through {@link #listObjectsParallel} instead of blocking the callback thread.
          */
@@ -2359,11 +2364,7 @@ final class PartitionPruningWalk {
                     return;
                 }
                 int listingsSpent = listings.get();
-                WalkDiagnostics.StopReason peekFail = peekLonePrunedDir();
-                if (peekFail != null) {
-                    withdrawAsync(listener, peekFail);
-                    return;
-                }
+                peekLonePrunedDir();
                 if (pending.isEmpty() || listingsSpent + dirs.size() > maxDirectoryListings || anyLevelHinted) {
                     finishSurvivorsAsync(concurrency, executor, listener, listingsSpent);
                     return;
@@ -2398,10 +2399,7 @@ final class PartitionPruningWalk {
             }
             // Snapshot before the type peek so that one LIST does not flip a weak prune into a finish.
             int listingsSpent = listings.get();
-            WalkDiagnostics.StopReason peekFail = peekLonePrunedDir();
-            if (peekFail != null) {
-                return withdraw(peekFail);
-            }
+            peekLonePrunedDir();
             if (pending.isEmpty() || listingsSpent + dirs.size() > maxDirectoryListings) {
                 return finishSurvivors(listingsSpent);
             }
@@ -2409,27 +2407,19 @@ final class PartitionPruningWalk {
         }
 
         /**
-         * No hint remains, so the next key level — and its one-level type peek — never runs. A single pruned
-         * directory is still cheap to type ({@code month=abc} under the dropped year). A wider prune is left
-         * unpeeked: listing every other day is the cost this walk refuses.
+         * No hint remains, so the next key level never runs. One pruned directory is peeked for a
+         * type-widening child ({@code month=abc} under the dropped year). A wider prune is not peeked.
+         * Children over {@link #MAX_LISTED_CHILDREN}, or a peek past the listing budget, do not withdraw:
+         * that folder is already outside the listing, and a leaf day of flow logs must not flat-list the
+         * prefix. A level that already held files is not peeked — its pruned sibling is objects, not a
+         * deeper key, and a layout bug only inside a pruned folder stays unverifiable.
          */
-        @Nullable
-        private WalkDiagnostics.StopReason peekLonePrunedDir() throws IOException {
-            if (forceFinishPrunedFrontier == false || pendingPeeks.size() != 1) {
-                return null;
+        private void peekLonePrunedDir() throws IOException {
+            if (forceFinishPrunedFrontier == false || pendingPeeks.size() != 1 || levelHadFiles) {
+                return;
             }
-            WalkDiagnostics.StopReason fail = processPendingPeeks(
-                provider,
-                pendingPeeks,
-                seenValues,
-                listings,
-                maxDirectoryListings,
-                cancelled,
-                templateLayout,
-                walkLevel
-            );
+            processPendingPeeks(provider, pendingPeeks, seenValues, listings, maxDirectoryListings, cancelled, templateLayout, walkLevel);
             pendingPeeks = List.of();
-            return fail;
         }
 
         @Nullable
@@ -2652,6 +2642,7 @@ final class PartitionPruningWalk {
                 return null;
             }
             pendingPeeks = newPeeks != null ? newPeeks : List.of();
+            levelHadFiles = level.levelFiles.isEmpty() == false;
             if (level.hintedLevel == false) {
                 boolean globstarIdentity = descendUnhintedGlobstarLevel(level.levelKeys, pending, keyedGlobKeys, anyLevelHinted, walkLevel);
                 if (globstarIdentity) {

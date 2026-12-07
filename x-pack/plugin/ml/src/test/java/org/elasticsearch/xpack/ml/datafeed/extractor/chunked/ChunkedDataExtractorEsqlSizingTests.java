@@ -151,21 +151,11 @@ public class ChunkedDataExtractorEsqlSizingTests extends ESTestCase {
         assertThat(sizing.isTruncated(EsqlDataExtractor.INJECTED_ROW_LIMIT - 1), is(false));
     }
 
-    public void testLoweredClusterLimitIsTruncated() {
-        ChunkedDataExtractorEsqlSizing sizing = esqlSizing(5_000L);
-        assertThat(sizing.isTruncated(5_000L), is(true));
-        assertThat(sizing.isTruncated(4_999L), is(false));
-    }
-
     private static OptionalLong truncated(ChunkedDataExtractorEsqlSizing sizing, long start, long end) {
         return sizing.onTruncated(start, end, false, new SearchInterval(start, end));
     }
 
     private static ChunkedDataExtractorEsqlSizing esqlSizing() {
-        return esqlSizing(EsqlDataExtractor.INJECTED_ROW_LIMIT);
-    }
-
-    private static ChunkedDataExtractorEsqlSizing esqlSizing(long rowLimit) {
         ChunkedDataExtractorContext.TimeAligner timeAligner = ChunkedDataExtractorFactory.newIntervalTimeAligner(TIME_BUCKET_MILLIS);
         ChunkedDataExtractorContext context = new ChunkedDataExtractorContext(
             "job",
@@ -179,6 +169,6 @@ public class ChunkedDataExtractorEsqlSizingTests extends ESTestCase {
             true,
             0L
         );
-        return new ChunkedDataExtractorEsqlSizing(context, () -> rowLimit);
+        return new ChunkedDataExtractorEsqlSizing(context);
     }
 }

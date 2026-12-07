@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -31,7 +30,6 @@ import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
-import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.junit.Before;
 
@@ -72,15 +70,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     public void testNewExtractorShouldMapContextFields() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
-            client,
-            datafeed,
-            job,
-            timingStatsReporter,
-            RAW_TIME_COLUMN,
-            null,
-            EsqlRowLimit.DEFAULT
-        );
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(1000L, 2000L);
 
@@ -97,53 +87,11 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(context.extraFilters(), nullValue());
     }
 
-    public void testNewWindowedExtractorShouldCoverTheWindowAndUseTheEffectiveRowLimit() {
-        Job job = buildJob("job-1", TIME_FIELD, null);
-        DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
-        TimeColumn bucketed = new TimeColumn(TIME_FIELD, TimeValue.timeValueMinutes(15).millis());
-        Settings lowered = Settings.builder().put(EsqlRowLimit.RESULT_TRUNCATION_MAX_SIZE_KEY, 5_000).build();
-        EsqlRowLimit rowLimit = new EsqlRowLimit(() -> Settings.EMPTY, () -> lowered);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
-            client,
-            datafeed,
-            job,
-            timingStatsReporter,
-            bucketed,
-            null,
-            rowLimit
-        );
-        EsqlDataExtractorFactory raw = new EsqlDataExtractorFactory(
-            client,
-            datafeed,
-            job,
-            timingStatsReporter,
-            RAW_TIME_COLUMN,
-            null,
-            rowLimit
-        );
-
-        DataExtractor extractor = factory.newWindowedExtractor(0L, 900_000L, 900_000L, false, 900_000L);
-
-        assertThat(extractor, instanceOf(EsqlWindowedDataExtractor.class));
-        assertThat(extractor.getEndTime(), equalTo(900_000L));
-        // Both queries request 10000 rows and get the lowered cluster limit.
-        assertThat(factory.esqlRowLimit(), equalTo(5_000L));
-        assertThat(raw.esqlRowLimit(), equalTo(5_000L));
-    }
-
     public void testNewExtractorShouldPassTheExtraFilterIntoContext() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
         QueryBuilder extra = QueryBuilders.boolQuery().mustNot(QueryBuilders.termsQuery("_tier", "data_frozen", "data_cold"));
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
-            client,
-            datafeed,
-            job,
-            timingStatsReporter,
-            RAW_TIME_COLUMN,
-            extra,
-            EsqlRowLimit.DEFAULT
-        );
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, extra);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(1000L, 2000L);
 
@@ -168,15 +116,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     public void testDelayedDataCheckEnabledShouldSetRequiredSummaryCountFieldOnNewExtractor() {
         Job job = buildJob("job-1", TIME_FIELD, SUMMARY_COUNT_FIELD);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", DelayedDataCheckConfig.defaultDelayedDataCheckConfig(), null);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
-            client,
-            datafeed,
-            job,
-            timingStatsReporter,
-            RAW_TIME_COLUMN,
-            null,
-            EsqlRowLimit.DEFAULT
-        );
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(0L, 1000L);
 
@@ -187,15 +127,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         Job job = buildJob("job-1", TIME_FIELD, null);
         Map<String, String> headers = Map.of("es-security-runas-user", "test-user");
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, headers);
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
-            client,
-            datafeed,
-            job,
-            timingStatsReporter,
-            RAW_TIME_COLUMN,
-            null,
-            EsqlRowLimit.DEFAULT
-        );
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(0L, 1000L);
 
@@ -205,15 +137,7 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
     public void testProjectRoutingShouldBeCopiedIntoContextOnNewExtractor() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeedWithProjectRouting("datafeed-1", "job-1", "_alias:_origin");
-        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
-            client,
-            datafeed,
-            job,
-            timingStatsReporter,
-            RAW_TIME_COLUMN,
-            null,
-            EsqlRowLimit.DEFAULT
-        );
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, RAW_TIME_COLUMN, null);
 
         EsqlDataExtractor extractor = (EsqlDataExtractor) factory.newExtractor(0L, 1000L);
 
@@ -411,7 +335,6 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             job,
             timingStatsReporter,
             extraFilters,
-            EsqlRowLimit.DEFAULT,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onFailure.get(), nullValue());
@@ -438,7 +361,6 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
             job,
             timingStatsReporter,
             null,
-            EsqlRowLimit.DEFAULT,
             ActionListener.wrap(onResponse::set, onFailure::set)
         );
         assertThat(onResponse.get(), nullValue());

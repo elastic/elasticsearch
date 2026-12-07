@@ -2316,35 +2316,37 @@ public class EsqlSession {
                     configuration.pragmas(),
                     flags,
                     planningCpu.meteredCpu(
-                        recordClosedRefusal(delegate, projectMetadata, executionInfo).delegateFailureAndWrap((datasetDelegate, rewritten) -> {
-                            datasetResolutionProfile.stop();
-                            recordDatasetNames(rewritten, projectMetadata, executionInfo);
-                            // Once per query: index resolution may be retried without the filter, but the destination does not
-                            // change. Nothing reads the destination before this, since the checks that do read cluster state,
-                            // which security does not filter, and a ROW source needs no index privilege that would stop the
-                            // caller first.
-                            authorizeIntoDestinations(
-                                intoDestinationAuthorizer,
-                                scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
-                                projectMetadata,
-                                configuration.explainOnly() == false,
-                                planningCpu.meteredCpu(
-                                    datasetDelegate.delegateFailureAndWrap(
-                                        (authorizedListener, authorized) -> analyzedPlanAfterDatasetResolution(
-                                            authorized,
-                                            unmappedResolution,
-                                            viewSettings,
-                                            configuration,
-                                            executionInfo,
-                                            requestFilter,
-                                            timestampBounds,
-                                            indexViewOrigins,
-                                            authorizedListener
+                        recordClosedRefusal(delegate, projectMetadata, executionInfo).delegateFailureAndWrap(
+                            (datasetDelegate, rewritten) -> {
+                                datasetResolutionProfile.stop();
+                                recordDatasetNames(rewritten, projectMetadata, executionInfo);
+                                // Once per query: index resolution may be retried without the filter, but the destination does not
+                                // change. Nothing reads the destination before this, since the checks that do read cluster state,
+                                // which security does not filter, and a ROW source needs no index privilege that would stop the
+                                // caller first.
+                                authorizeIntoDestinations(
+                                    intoDestinationAuthorizer,
+                                    scopeIndexPatternsInViews(rewritten, unmappedResolution, viewSettings),
+                                    projectMetadata,
+                                    configuration.explainOnly() == false,
+                                    planningCpu.meteredCpu(
+                                        datasetDelegate.delegateFailureAndWrap(
+                                            (authorizedListener, authorized) -> analyzedPlanAfterDatasetResolution(
+                                                authorized,
+                                                unmappedResolution,
+                                                viewSettings,
+                                                configuration,
+                                                executionInfo,
+                                                requestFilter,
+                                                timestampBounds,
+                                                indexViewOrigins,
+                                                authorizedListener
+                                            )
                                         )
                                     )
-                                )
-                            );
-                        })
+                                );
+                            }
+                        )
                     )
                 );
             }))

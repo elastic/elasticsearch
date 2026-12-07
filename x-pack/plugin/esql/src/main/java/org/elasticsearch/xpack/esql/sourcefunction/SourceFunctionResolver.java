@@ -77,8 +77,7 @@ public class SourceFunctionResolver {
      *                 transport response lands on a transport worker, a field-caps handler on
      *                 {@code search_coordination} - and the caller resumes planning on {@code search} and asserts
      *                 it. Making that the facility's business rather than each function's is the difference
-     *                 between a contract and a thing every function has to remember; the sibling
-     *                 {@code DatasetResolver} takes the same executor for the same reason.
+     *                 between a contract and a thing every function has to remember.
      */
     public SourceFunctionResolver(SourceFunctionRegistry registry, Executor executor) {
         this.registry = registry;
@@ -226,10 +225,10 @@ public class SourceFunctionResolver {
         // This covers a relation the engine completes too, which looks exempt and is not. Each occurrence of an
         // unresolved leaf does become its own relation downstream, so sharing one reads as harmless -- but what
         // runs downstream is keyed by the leaf's IDENTITY, not by its contents, and the scope that is keyed with
-        // it varies per place. DatasetResolver collects a ScopedRelation per occurrence, each carrying its own
-        // wildcardsMatchDatasets, and then skips any relation already in an IdentityHashMap, so one object
-        // standing at two places is resolved once under whichever scope reached it first and the other place
-        // silently inherits that answer. One rule for both kinds is also simply easier to state, and a rule with
+        // it varies per place. A stage that collects one scoped relation per occurrence and then skips any
+        // relation it has already seen by identity resolves an object standing at two places once, under
+        // whichever scope reached it first, and the other place silently inherits that answer. One rule for both kinds is also simply
+        // easier to state, and a rule with
         // a carve-out is the one a function author reads as permission.
         Map<LeafPlan, UnresolvedSourceFunctionRelation> installed = new IdentityHashMap<>(leaves.size());
         for (int i = 0; i < leaves.size(); i++) {

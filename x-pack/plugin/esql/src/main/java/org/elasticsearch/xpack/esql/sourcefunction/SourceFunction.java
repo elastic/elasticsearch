@@ -23,9 +23,8 @@ import java.util.List;
  * It does not return a schema, because a relation has an output. A function whose columns follow from its
  * arguments returns a resolved leaf; a function whose columns are only knowable by looking returns an
  * <i>unresolved</i> leaf, which the ordinary analyzer then resolves. Not every stage, though: resolution runs
- * immediately after view expansion and before dataset rewriting, so a leaf a function returns reaches the
- * dataset rewrite, view scoping, pre-analysis and field resolution, but not view expansion, which has already
- * run by then. A function wanting a view expanded returns that relation itself, and one naming a view is
+ * immediately after view expansion and before every stage that completes a relation, so a leaf a function
+ * returns reaches all of those, but not view expansion, which has already run by then. A function wanting a view expanded returns that relation itself, and one naming a view is
  * refused rather than read as an index that does not exist.
  * <p>
  * Three things a function cannot do, each of which something else owns. It cannot authorize: nothing here checks

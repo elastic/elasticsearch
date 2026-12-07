@@ -90,6 +90,12 @@ public class StorageProviderRegistry implements Closeable {
     private final RetryScheduler retryScheduler;
     @Nullable
     private final ThreadContext threadContext;
+
+    @Nullable
+    ThreadContext threadContext() {
+        return threadContext;
+    }
+
     /**
      * Gate for {@code file://} local-disk reads. Defaults to {@link LocalFileAccess#UNRESTRICTED} in
      * test-only constructors; production always goes through the seven-argument constructor via {@code DataSourceModule}.

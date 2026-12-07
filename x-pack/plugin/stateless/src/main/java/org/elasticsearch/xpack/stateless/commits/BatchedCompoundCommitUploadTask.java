@@ -148,13 +148,10 @@ public class BatchedCompoundCommitUploadTask extends RetryableAction<BccUploadRe
         final BlobContainer blobContainer;
         try {
             // TODO: The Directory is used to get the blobContainer which can be obtained by using
-            // objectStoreService, shardId and primary term. So there is no need to depend on StatelessCommitRef which gets
-            // awkward when there are multiple of them.
-            // For now we sill use StatelessCommitRef since VBCC can only have a single CC
+            // objectStoreService, shardId and primary term.
             // In multi-project that lookup reads the cluster state, where the index may not be applied yet.
-            blobContainer = BlobStoreCacheDirectory.unwrapDirectory(
-                virtualBcc.getPendingCompoundCommits().getFirst().getCommitReference().getDirectory()
-            ).getBlobContainer(virtualBcc.getPrimaryTermAndGeneration().primaryTerm());
+            blobContainer = BlobStoreCacheDirectory.unwrapDirectory(virtualBcc.getDirectory())
+                .getBlobContainer(virtualBcc.getPrimaryTermAndGeneration().primaryTerm());
         } catch (Exception e) {
             listener.onFailure(e);
             return;
@@ -167,6 +164,7 @@ public class BatchedCompoundCommitUploadTask extends RetryableAction<BccUploadRe
             l.onResponse(new BccUploadResult(uploadedBcc, totalUploadTimeMs, attemptTiming.get()));
         }))) {
             if (cacheWarmedAttempted.compareAndSet(false, true)) {
+                assert virtualBcc.isFrozen();
                 cacheWarmingService.warmCacheBeforeUpload(virtualBcc, refCountingListener.acquire().delegateResponse((l, e) -> {
                     logger.warn(format("%s unexpected error warming cache for commit upload", shardId), e);
                     // A warm failure should not fail the upload

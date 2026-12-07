@@ -512,7 +512,16 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         SourceEncoder encoder,
         Set<String> floatElementPaths
     ) throws IOException {
-        try (EscfEncoder escfEncoder = new EscfEncoder(BytesRefRecycler.NON_RECYCLING_INSTANCE, encoder.allowSimd, floatElementPaths)) {
+        // The coordinating node keeps the elements at float element paths in 4-byte children once every node supports them,
+        // and in 8-byte children before; the shard must index the same either way.
+        try (
+            EscfEncoder escfEncoder = new EscfEncoder(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                encoder.allowSimd,
+                floatElementPaths,
+                randomBoolean()
+            )
+        ) {
             // a leaf that the other shard adds first is filled with absent rows per document, one it adds last is backfilled
             final boolean otherShardFirst = randomBoolean();
             if (otherShardFirst) {
@@ -687,7 +696,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 if (ColumnGroupResolver.findColumnGroup(path, mappingLookup) instanceof ColumnGroupResolver.ColumnGroupLookup.Owned owned) {
                     final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, c, path.length(), owned.ownerPath());
                     groupPaths.computeIfAbsent(owned.mapper(), m -> new HashSet<>()).add(groupLeaf.relativePath());
-                    if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT && groupLeaf.ownerObject() < 0) {
+                    if (groupLeaf.ownerObject() < 0) {
                         causes.add("leaf [" + path + "] is not in an object at the group mapper's path [" + owned.ownerPath() + "]");
                     }
                 } else {

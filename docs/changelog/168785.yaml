@@ -1,5 +1,5 @@
 area: DLM
 issues: [167121]
 pr: 168785
-summary: Include index and project context in read-only repository errors during DLM frozen conversion
+summary: Fix incorrect error message when DLM frozen transition fails due to read only repository
 type: bug

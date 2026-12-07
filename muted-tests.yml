@@ -356,11 +356,6 @@ tests:
   - :x-pack:qa:multi-project:xpack-rest-tests-with-multiple-projects:yamlRestTest
   method: "test {yaml=security/authz/90_tsdb_fls_hidden_timestamp_id/GET with the _id returned by search when field level security hides @timestamp}"
   issue: https://github.com/elastic/elasticsearch/issues/163725
-- class: org.elasticsearch.index.mapper.UnmappedFieldsTests
-  tasks:
-  - :server:test
-  method: testAllFieldsLoaderReleasesItsReservationWhenItFails
-  issue: https://github.com/elastic/elasticsearch/issues/163868
 - class: org.elasticsearch.multi_cluster.MultiClusterYamlTestSuiteIT
   tasks:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
@@ -624,11 +619,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testReadChargesRequestBreaker
   issue: https://github.com/elastic/elasticsearch/issues/168834
-- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/167507
 - class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -719,3 +709,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#yamlRestTest
   method: test {yaml=esql/230_folding/MV_SORT with invalid non-foldable order}
   issue: https://github.com/elastic/elasticsearch/issues/169075
+- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testLargeStreamIsDeletedInSeveralBulks
+  issue: https://github.com/elastic/elasticsearch/issues/169087

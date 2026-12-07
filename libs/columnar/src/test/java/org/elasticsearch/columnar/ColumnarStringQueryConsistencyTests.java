@@ -224,21 +224,21 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             cases.add(
                 new Case(
                     "term [" + probe + "]",
-                    ColumnarStringTermQuery.term(FIELD, term, singleValued, s -> {}),
+                    ColumnarStringTermQuery.term(FIELD, term, singleValued, ScanBudget.UNLIMITED),
                     v -> any(v, x -> x.equals(probe))
                 )
             );
             cases.add(
                 new Case(
                     "prefix [" + probe + "]",
-                    ColumnarStringTermQuery.prefix(FIELD, term, singleValued, s -> {}),
+                    ColumnarStringTermQuery.prefix(FIELD, term, singleValued, ScanBudget.UNLIMITED),
                     v -> any(v, x -> x.startsWith(probe))
                 )
             );
             cases.add(
                 new Case(
                     "contains [" + probe + "]",
-                    ColumnarStringTermQuery.contains(FIELD, term, singleValued, s -> {}),
+                    ColumnarStringTermQuery.contains(FIELD, term, singleValued, ScanBudget.UNLIMITED),
                     v -> any(v, x -> x.contains(probe))
                 )
             );
@@ -246,7 +246,7 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
                 new Case(
                     "not [" + probe + "]",
                     new BooleanQuery.Builder().add(MatchAllDocsQuery.INSTANCE, Occur.FILTER)
-                        .add(ColumnarStringTermQuery.term(FIELD, term, singleValued, s -> {}), Occur.MUST_NOT)
+                        .add(ColumnarStringTermQuery.term(FIELD, term, singleValued, ScanBudget.UNLIMITED), Occur.MUST_NOT)
                         .build(),
                     v -> v != DELETED && any(v, x -> x.equals(probe)) == false
                 )
@@ -262,7 +262,7 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
                         Operations.determinize(new RegExp(pattern).toAutomaton(), Operations.DEFAULT_DETERMINIZE_WORK_LIMIT),
                         pattern,
                         singleValued,
-                        s -> {}
+                        ScanBudget.UNLIMITED
                     ),
                     v -> any(v, x -> x.matches(regex))
                 )
@@ -272,9 +272,9 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             new Case(
                 "prefix [a] and contains [b]",
                 new BooleanQuery.Builder().add(
-                    ColumnarStringTermQuery.prefix(FIELD, new BytesRef("a"), singleValued, s -> {}),
+                    ColumnarStringTermQuery.prefix(FIELD, new BytesRef("a"), singleValued, ScanBudget.UNLIMITED),
                     Occur.FILTER
-                ).add(ColumnarStringTermQuery.contains(FIELD, new BytesRef("b"), singleValued, s -> {}), Occur.FILTER).build(),
+                ).add(ColumnarStringTermQuery.contains(FIELD, new BytesRef("b"), singleValued, ScanBudget.UNLIMITED), Occur.FILTER).build(),
                 v -> any(v, x -> x.startsWith("a")) && any(v, x -> x.contains("b"))
             )
         );
@@ -282,9 +282,14 @@ public class ColumnarStringQueryConsistencyTests extends ESTestCase {
             new Case(
                 "contains [google] and not contains [.google.]",
                 new BooleanQuery.Builder().add(
-                    ColumnarStringTermQuery.contains(FIELD, new BytesRef("google"), singleValued, s -> {}),
+                    ColumnarStringTermQuery.contains(FIELD, new BytesRef("google"), singleValued, ScanBudget.UNLIMITED),
                     Occur.FILTER
-                ).add(ColumnarStringTermQuery.contains(FIELD, new BytesRef(".google."), singleValued, s -> {}), Occur.MUST_NOT).build(),
+                )
+                    .add(
+                        ColumnarStringTermQuery.contains(FIELD, new BytesRef(".google."), singleValued, ScanBudget.UNLIMITED),
+                        Occur.MUST_NOT
+                    )
+                    .build(),
                 v -> any(v, x -> x.contains("google")) && any(v, x -> x.contains(".google.")) == false
             )
         );

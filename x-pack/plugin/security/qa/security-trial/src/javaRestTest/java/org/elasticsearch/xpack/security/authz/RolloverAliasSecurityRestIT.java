@@ -17,6 +17,8 @@ import org.elasticsearch.xpack.security.SecurityOnTrialLicenseRestTestCase;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.containsString;
 
@@ -32,12 +34,18 @@ public class RolloverAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestC
     public void testRolloverCannotAttachOutOfNamespaceAlias() throws IOException {
         createNamespaceScopedUser();
         createWriteAliasIndex("my-index-000001", "my-alias");
+        // the alias of another user, which already points at their index
+        createIndexWithAlias("other-index-000001", "other-alias");
 
         final Request injectAlias = rolloverRequest("my-alias", null, """
             {"aliases":{"other-alias":{"is_write_index":true}}}""");
         final ResponseException e = expectThrows(ResponseException.class, () -> performRequestAsUser("my_user", injectAlias));
         assertEquals(403, e.getResponse().getStatusLine().getStatusCode());
         assertThat(e.getMessage(), containsString("action [indices:admin/aliases] is unauthorized"));
+
+        // the other alias still points only at the other index, and the denied rollover did not create an index
+        assertAliasPointsOnlyAt("other-alias", "other-index-000001");
+        expectThrows(ResponseException.class, () -> adminClient().performRequest(new Request("GET", "/my-index-000002")));
 
         // an in-namespace body alias still works
         final Request inNamespaceAlias = rolloverRequest("my-alias", null, """
@@ -106,6 +114,21 @@ public class RolloverAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestC
         upsertRole("""
             {"indices":[{"names":["my-*"],"privileges":["manage"]}]}""", "my_role");
         createUser("my_user", PASSWORD, List.of("my_role"));
+    }
+
+    /**
+     * Creates an index with an alias that has no explicit write index, like the alias of another user that points at their own index.
+     */
+    private void createIndexWithAlias(String index, String alias) throws IOException {
+        final Request request = new Request("PUT", "/" + index);
+        request.setJsonEntity(Strings.format("""
+            {"aliases":{"%s":{}}}""", alias));
+        assertOK(adminClient().performRequest(request));
+    }
+
+    private void assertAliasPointsOnlyAt(String alias, String index) throws IOException {
+        final Map<String, Object> response = entityAsMap(adminClient().performRequest(new Request("GET", "/_alias/" + alias)));
+        assertEquals(Set.of(index), response.keySet());
     }
 
     private void createWriteAliasIndex(String index, String alias) throws IOException {

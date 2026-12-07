@@ -17,6 +17,8 @@ import org.elasticsearch.xpack.security.SecurityOnTrialLicenseRestTestCase;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.containsString;
 
@@ -34,15 +36,17 @@ public class ResizeAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestCas
         createUser("my_user", PASSWORD, List.of("my_role"));
         createWriteBlockedSourceIndex();
 
-        for (String alias : List.of("other-alias", "unrelated-alias")) {
-            final Request clone = cloneRequest("my-copy-denied", Strings.format("""
-                {"aliases":{"%s":{}}}""", alias));
-            final ResponseException e = expectThrows(ResponseException.class, () -> performRequestAsUser("my_user", clone));
-            assertEquals(403, e.getResponse().getStatusLine().getStatusCode());
-            assertThat(e.getMessage(), containsString("action [indices:admin/aliases] is unauthorized"));
-            // the denied clone must not have created the index
-            expectThrows(ResponseException.class, () -> adminClient().performRequest(new Request("GET", "/my-copy-denied")));
-        }
+        // the alias of another user, which already points at their index
+        createIndexWithAlias("other-index-000001", "other-alias");
+
+        final Request clone = cloneRequest("my-copy-denied", """
+            {"aliases":{"other-alias":{"is_write_index":true}}}""");
+        final ResponseException e = expectThrows(ResponseException.class, () -> performRequestAsUser("my_user", clone));
+        assertEquals(403, e.getResponse().getStatusLine().getStatusCode());
+        assertThat(e.getMessage(), containsString("action [indices:admin/aliases] is unauthorized"));
+        // the other alias still points only at the other index, and the denied clone did not create the index
+        assertAliasPointsOnlyAt("other-alias", "other-index-000001");
+        expectThrows(ResponseException.class, () -> adminClient().performRequest(new Request("GET", "/my-copy-denied")));
 
         // an in-namespace body alias still works
         assertOK(performRequestAsUser("my_user", cloneRequest("my-copy", """
@@ -90,6 +94,21 @@ public class ResizeAliasSecurityRestIT extends SecurityOnTrialLicenseRestTestCas
         assertThat(e.getMessage(), containsString("action [indices:admin/aliases] is unauthorized"));
         // the denied clone must not have created the index
         expectThrows(ResponseException.class, () -> adminClient().performRequest(new Request("GET", "/my-copy-restricted")));
+    }
+
+    /**
+     * Creates an index with an alias that has no explicit write index, like the alias of another user that points at their own index.
+     */
+    private void createIndexWithAlias(String index, String alias) throws IOException {
+        final Request request = new Request("PUT", "/" + index);
+        request.setJsonEntity(Strings.format("""
+            {"aliases":{"%s":{}}}""", alias));
+        assertOK(adminClient().performRequest(request));
+    }
+
+    private void assertAliasPointsOnlyAt(String alias, String index) throws IOException {
+        final Map<String, Object> response = entityAsMap(adminClient().performRequest(new Request("GET", "/_alias/" + alias)));
+        assertEquals(Set.of(index), response.keySet());
     }
 
     private void createWriteBlockedSourceIndex() throws IOException {

@@ -1903,7 +1903,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq(requestId),
             eq(authentication),
             eq(TransportIndicesAliasesAction.NAME),
-            requestWithIndices("a", "a2"),
+            requestNamedWithIndices("RolloverAuthorizationRequest", "a", "a2"),
             authzInfoRoles(new String[] { role.getName() })
         );
         verifyNoMoreInteractions(auditTrail);
@@ -2004,7 +2004,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq(requestId),
             eq(authentication),
             eq(TransportCreateIndexAction.TYPE.name()),
-            requestWithIndices("b"),
+            requestNamedWithIndices("RolloverAuthorizationRequest", "b"),
             authzInfoRoles(new String[] { role.getName() })
         );
         verifyNoMoreInteractions(auditTrail);
@@ -2438,7 +2438,7 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq(requestId),
             eq(authentication),
             eq(TransportIndicesAliasesAction.NAME),
-            requestWithIndices("b", "other-alias"),
+            requestNamedWithIndices("ResizeAuthorizationRequest", "b", "other-alias"),
             authzInfoRoles(new String[] { role.getName() })
         );
         verifyNoMoreInteractions(auditTrail);
@@ -5005,6 +5005,18 @@ public class AuthorizationServiceTests extends ESTestCase {
 
     private static ResizeRequest newResizeRequest(String sourceIndex, String targetIndex) {
         return new ResizeRequest(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, ResizeType.CLONE, sourceIndex, targetIndex);
+    }
+
+    /**
+     * Matches a request of the class with the given simple name, which is what the audit trail logs as the request name, whose
+     * {@link IndicesRequest#indices()} are exactly the given names.
+     */
+    static TransportRequest requestNamedWithIndices(String simpleClassName, String... indices) {
+        return argThat(
+            request -> request.getClass().getSimpleName().equals(simpleClassName)
+                && request instanceof IndicesRequest indicesRequest
+                && Arrays.equals(indicesRequest.indices(), indices)
+        );
     }
 
     /**

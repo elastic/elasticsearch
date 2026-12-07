@@ -24,7 +24,6 @@ import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.engine.Engine;
-import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
@@ -287,7 +286,7 @@ class FieldCapabilitiesFetcher {
                     reported == null ? TextFieldMapper.Defaults.POSITION_INCREMENT_GAP : reported.getPositionIncrementGap(ft.name()),
                     indexLocalAnalyzer,
                     ft.isStaticallySingleValued(),
-                    ft instanceof AbstractScriptFieldType<?>
+                    context.isRuntimeField(field, ft)
                 );
                 responseMap.put(field, fieldCap);
             } else {
@@ -353,12 +352,18 @@ class FieldCapabilitiesFetcher {
     }
 
     /**
+     * Ends every dedup hash so that it never equals one from a node before {@link FieldCapabilities#FIELD_CAPS_RUNTIME_FIELD}: the
+     * coordinator shares caps across equal hashes, and such a node never reports {@link IndexFieldCapabilities#isRuntimeField}.
+     */
+    private static final String RUNTIME_FIELD_FLAG_HASH_SUFFIX = "+runtime-field";
+
+    /**
      * Indices with the same key share one response. Besides the mapping, the key includes the settings that change the response
      * without changing the mapping: {@code index.analysis} and {@code index.mapping.doc_values.multi_value}.
      */
     static String mappingDedupHash(MappingMetadata mapping, IndexMode indexMode, SearchExecutionContext context) {
         return mapping.getSha256() + indexMode + analyzerNamesDigest(configuredAnalyzerNames(context))
-            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings());
+            + FieldMapper.DOC_VALUES_MULTI_VALUE_SETTING.get(context.getIndexSettings().getSettings()) + RUNTIME_FIELD_FLAG_HASH_SUFFIX;
     }
 
     /**
@@ -473,8 +478,7 @@ class FieldCapabilitiesFetcher {
             Predicate<MappedFieldType> next = switch (filter) {
                 case "+metadata" -> ft -> context.isMetadataField(ft.name());
                 case "-metadata" -> ft -> context.isMetadataField(ft.name()) == false;
-                case "-nested" -> ft -> ft instanceof AbstractScriptFieldType<?>
-                    || context.nestedLookup().getNestedParent(ft.name()) == null;
+                case "-nested" -> ft -> context.isRuntimeField(ft.name(), ft) || context.nestedLookup().getNestedParent(ft.name()) == null;
                 case "-multifield" -> ft -> context.isMultiField(ft.name()) == false;
                 default -> throw new IllegalArgumentException("Unknown field caps filter [" + filter + "]");
             };

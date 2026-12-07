@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
@@ -72,11 +73,12 @@ import java.util.Set;
  *       {@code splits}, {@code datasetName}. These are what a data-node operator needs to read; in
  *       the distributed path the data node reads the files via the serialized {@code splits}.</li>
  *   <li><b>Build-time state (not serialized):</b> {@code fileList}, {@code schemaMap},
- *       {@code unifiedSchema}. These are coordinator-resolved and read off the exec by split
- *       discovery and {@code planExternalSource}. {@code fileList} and {@code schemaMap} originate
- *       on {@code ExternalRelation} and are coordinator-only (a data node deserializes the relation
- *       with {@code FileList.UNRESOLVED} / an empty {@code schemaMap}, so {@code toPhysicalExec()}
- *       does not rebuild them there); the data node relies on the serialized {@code splits} instead.
+ *       {@code unifiedSchema}, {@code listingContinuation}. These are coordinator-resolved and read
+ *       off the exec by split discovery and {@code planExternalSource}. {@code fileList},
+ *       {@code schemaMap}, and {@code listingContinuation} originate on {@code ExternalRelation} and
+ *       are coordinator-only (a data node deserializes the relation with {@code FileList.UNRESOLVED}
+ *       / an empty {@code schemaMap} / a null continuation, so {@code toPhysicalExec()} does not
+ *       rebuild them there); the data node relies on the serialized {@code splits} instead.
  *       {@code unifiedSchema} is the exception: {@code toPhysicalExec()} rebuilds it on every node
  *       from the serialized {@code metadata.schema()}.</li>
      *   <li><b>Local-execution pushdown hints (not serialized):</b> {@code pushedFilter},
@@ -163,6 +165,13 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      */
     @Nullable
     private final LocalSupplier matchInitialPage;
+    /**
+     * Coordinator-only — not serialized. Seed listing context plus resume token so a LIMIT query can
+     * fetch later pages after the first-page splits have been consumed. {@code null} on the eager
+     * path and on a data node.
+     */
+    @Nullable
+    private final ListingContinuation listingContinuation;
 
     /**
      * Public 13-arg ctor used by {@link #info()} (via constructor reference) and by tree tests.
@@ -290,7 +299,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             false,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            null
         );
     }
 
@@ -404,6 +414,52 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         DeclaredReadSpec declaredReadSpec,
         @Nullable LocalSupplier matchInitialPage
     ) {
+        this(
+            source,
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            null
+        );
+    }
+
+    ExternalSourceExec(
+        Source source,
+        String sourcePath,
+        String sourceType,
+        List<Attribute> attributes,
+        Map<String, Object> config,
+        Map<String, Object> sourceMetadata,
+        Object pushedFilter,
+        List<Expression> pushedExpressions,
+        int pushedLimit,
+        @Nullable BlockHash.TopNDef pushedTopN,
+        Integer estimatedRowSize,
+        FileList fileList,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        @Nullable ExternalSchema unifiedSchema,
+        List<ExternalSplit> splits,
+        @Nullable String datasetName,
+        boolean deferredExtraction,
+        DeclaredReadSpec declaredReadSpec,
+        @Nullable LocalSupplier matchInitialPage,
+        @Nullable ListingContinuation listingContinuation
+    ) {
         super(source);
         if (sourcePath == null) {
             throw new IllegalArgumentException("sourcePath must not be null");
@@ -432,6 +488,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.deferredExtraction = deferredExtraction;
         this.declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         this.matchInitialPage = matchInitialPage;
+        this.listingContinuation = listingContinuation;
     }
 
     /**
@@ -749,7 +806,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            newMatchInitialPage
+            newMatchInitialPage,
+            listingContinuation
         );
     }
 
@@ -794,7 +852,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -823,7 +882,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -852,7 +912,43 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
+        );
+    }
+
+    @Nullable
+    public ListingContinuation listingContinuation() {
+        return listingContinuation;
+    }
+
+    /**
+     * Returns a copy carrying a listing continuation. Coordinator-only; omitted from {@link #writeTo}
+     * and left {@code null} by {@link #readFrom}. Copied by the other {@code with*} methods so a
+     * later pushdown rewrite does not drop it.
+     */
+    public ExternalSourceExec withListingContinuation(@Nullable ListingContinuation newListingContinuation) {
+        return new ExternalSourceExec(
+            source(),
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            newListingContinuation
         );
     }
 
@@ -876,7 +972,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -900,7 +997,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -924,7 +1022,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -960,7 +1059,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -987,7 +1087,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -1027,7 +1128,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -1071,7 +1173,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             true,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -1101,7 +1204,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             newDatasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -1131,7 +1235,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -1199,7 +1304,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             datasetName,
             deferredExtraction,
             declaredReadSpec,
-            matchInitialPage
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -1231,7 +1337,40 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // so expression rewriting leaves the page alone. Mirrors pushedFilter.
         return NodeInfo.create(
             this,
-            ExternalSourceExec::new,
+            (
+                src,
+                path,
+                type,
+                attrs,
+                cfg,
+                meta,
+                filter,
+                exprs,
+                limit,
+                size,
+                files,
+                schemas,
+                splitList,
+                ds,
+                spec,
+                page) -> new ExternalSourceExec(
+                    src,
+                    path,
+                    type,
+                    attrs,
+                    cfg,
+                    meta,
+                    filter,
+                    exprs,
+                    limit,
+                    size,
+                    files,
+                    schemas,
+                    splitList,
+                    ds,
+                    spec,
+                    page
+                ).withListingContinuation(listingContinuation),
             sourcePath,
             sourceType,
             attributes,
@@ -1302,7 +1441,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             && Objects.equals(datasetName, other.datasetName)
             && deferredExtraction == other.deferredExtraction
             && Objects.equals(declaredReadSpec, other.declaredReadSpec)
-            && Objects.equals(matchInitialPage, other.matchInitialPage);
+            && Objects.equals(matchInitialPage, other.matchInitialPage)
+            && listingContinuation == other.listingContinuation;
     }
 
     @Override

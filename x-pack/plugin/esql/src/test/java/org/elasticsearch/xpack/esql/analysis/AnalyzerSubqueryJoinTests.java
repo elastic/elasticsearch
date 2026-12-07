@@ -277,8 +277,8 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
 
     /**
      * A {@code FORK} or {@code UNION ALL} merges the columns of its branches, so the searched column is followed into each branch, as a
-     * field of a {@code LOOKUP JOIN} is. The column of one branch being a subquery column is enough. The {@code LIMIT}s keep the
-     * search above the merge.
+     * field of a {@code LOOKUP JOIN} is: when every branch outputs a field or a subquery column of that name, the column of the last
+     * branch decides. The {@code LIMIT}s keep the search above the merge.
      */
     public void testFullTextFunctionOnSubqueryColumnAfterMerge() {
         for (String query : List.of("""
@@ -296,8 +296,8 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             | WHERE MATCH(language_name, "French")
             """, """
             FROM
-              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
-              (FROM languages)
+              (FROM languages),
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
             | SORT language_code
             | LIMIT 5
             | WHERE MATCH(language_name, "French")
@@ -309,6 +309,37 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
                         + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
                 )
             );
+        }
+    }
+
+    /**
+     * After a {@code FORK} or {@code UNION ALL}, a column that isn't a subquery column in the last branch, or that a branch computes
+     * from one, is searched as a field of a {@code LOOKUP JOIN} would be.
+     */
+    public void testFullTextFunctionAfterMergeOnColumnOtherThanSubqueryColumn() {
+        for (String query : List.of("""
+            FROM
+              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+              (FROM languages)
+            | SORT language_code
+            | LIMIT 5
+            | WHERE MATCH(language_name, "French")
+            """, """
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | EVAL l = language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(l, "French")
+            """, """
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | FILLNULL "none" ON language_name
+            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+            | WHERE MATCH(language_name, "French")
+            """)) {
+            analyzer().query(query);
         }
     }
 

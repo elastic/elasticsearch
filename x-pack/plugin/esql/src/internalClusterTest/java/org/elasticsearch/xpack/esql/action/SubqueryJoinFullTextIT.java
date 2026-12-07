@@ -144,6 +144,21 @@ public class SubqueryJoinFullTextIT extends AbstractEsqlIntegTestCase {
             """, "[MATCH] function cannot operate on [info], supplied by a JOIN on a subquery [%s JOIN (FROM lookup) ON key]");
     }
 
+    /**
+     * Each branch of the {@code FORK} outputs the copy, not the subquery column, so the search is of the values of each row, as for a
+     * copy of a field of a {@code LOOKUP JOIN}.
+     */
+    public void testSearchOnEvalCopyOfSubqueryColumnAfterFork() {
+        assertRowsForEachJoin("""
+            FROM data
+            | %s JOIN (FROM lookup) ON key
+            | EVAL i = info
+            | FORK (WHERE key == "us" | LIMIT 5) (WHERE key == "uk" | LIMIT 5)
+            | WHERE MATCH(i, "Britain")
+            | KEEP key, i
+            """, List.of(List.of("uk", "Britain")));
+    }
+
     public void testSearchOnConvertedSubqueryColumn() {
         assertRowsForEachJoin("""
             FROM data

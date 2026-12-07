@@ -92,12 +92,10 @@ import org.elasticsearch.xpack.esql.score.ExpressionScoreMapper;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -520,15 +518,6 @@ public abstract class FullTextFunction extends Function
         java.util.function.Function<E, String> typeErrorMsgProvider,
         Failures failures
     ) {
-        // The optimizer replaces a JOIN on a subquery with a hash join and the commands around it, which keep the join's source.
-        Map<String, String> joinCommands = new HashMap<>();
-        plan.forEachDown(lp -> {
-            if (lp instanceof SubqueryJoin subqueryJoin) {
-                joinCommands.put(lp.sourceText(), subqueryJoin.config().type().joinName() + " JOIN");
-            } else if (lp instanceof HashJoin hashJoin && HashJoin.isEsqlJoin(hashJoin)) {
-                joinCommands.put(lp.sourceText(), hashJoin.esqlCommand());
-            }
-        });
         Set<String> inheritedSourceTexts = new HashSet<>();
         plan.forEachDown(UnionAll.class, unionAll -> inheritedSourceTexts.add(unionAll.sourceText()));
         // A filter pushed into a UnionAll branch is checked independently after optimization, when its ancestor
@@ -563,9 +552,9 @@ public abstract class FullTextFunction extends Function
                         // TopN is the optimized SORT + LIMIT. Its source is the SORT command, so the first
                         // token would be "SORT", which is misleading: SORT alone is allowed before full-text.
                         errorMessage = "SORT and LIMIT";
-                    } else if (joinCommands.containsKey(sourceText)) {
+                    } else if (lp instanceof SubqueryJoin subqueryJoin) {
                         // The first token, LEFT or INNER, doesn't name the command.
-                        errorMessage = joinCommands.get(sourceText);
+                        errorMessage = subqueryJoin.config().type().joinName() + " JOIN";
                     } else if (inheritedSourceTexts.contains(sourceText)) {
                         // UnionAll and analyzer-generated nodes around it can inherit the complete multi-source FROM clause. Report that
                         // clause instead of its misleading first token.
@@ -757,14 +746,14 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * Whether {@code plan} is a {@code JOIN} on a subquery that outputs {@code column} from its subquery. After optimization the join
-     * is a {@link HashJoin}.
+     * Whether {@code plan} is a join that adds {@code column} from a query of its own: a {@code JOIN} on a subquery, or a
+     * {@link HashJoin}, which the optimizer replaces that join with.
      */
     private static boolean suppliesSubqueryColumn(LogicalPlan plan, Attribute column) {
         List<Attribute> subqueryColumns;
         if (plan instanceof SubqueryJoin join) {
             subqueryColumns = join.rightOutputFields();
-        } else if (plan instanceof HashJoin join && HashJoin.isEsqlJoin(join)) {
+        } else if (plan instanceof HashJoin join) {
             subqueryColumns = join.addedFields();
         } else {
             return false;
@@ -854,25 +843,22 @@ public abstract class FullTextFunction extends Function
                     return;
                 }
 
-                // Every branch must contain this field, not just one
+                // Every branch must contain this field, or a column that a JOIN on a subquery adds, not just one. The column of the
+                // last branch decides.
                 FieldAttribute candidate = null;
+                Join candidateJoin = null;
                 for (LogicalPlan branch : mergePlan.children()) {
-                    FieldAttribute match = branch.output()
-                        .stream()
-                        .filter(a -> a.name().equals(currentName) && a instanceof FieldAttribute)
-                        .map(a -> (FieldAttribute) a)
-                        .findFirst()
-                        .orElse(null);
-                    if (match == null) {
-                        candidate = null;
+                    Attribute match = branch.output().stream().filter(a -> a.name().equals(currentName)).findFirst().orElse(null);
+                    candidate = match instanceof FieldAttribute fieldAttribute ? fieldAttribute : null;
+                    candidateJoin = match == null || candidate != null ? null : joinSupplying(branch, match);
+                    if (candidate == null && candidateJoin == null) {
                         break;
                     }
-                    candidate = match;
                 }
                 if (candidate != null) {
                     resolved.set(candidate);
-                } else if (searchesConvertedValues == false) {
-                    subqueryJoin.set(subqueryJoinOfAnyBranch(mergePlan, currentName));
+                } else if (candidateJoin != null && searchesConvertedValues == false) {
+                    subqueryJoin.set(candidateJoin);
                 }
                 breakEarly.set(true);
                 return;
@@ -898,23 +884,21 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * The {@code JOIN} on a subquery that supplies the column named {@code name} in a branch of {@code mergePlan}, or {@code null} if
-     * none does. One branch is enough: the merged column holds that branch's subquery values.
+     * The join in {@code plan} that adds {@code column} from a query of its own, or {@code null} if none does or a {@code FILLNULL}
+     * fills the column after the join.
      */
     @Nullable
-    private Join subqueryJoinOfAnyBranch(MergePlan mergePlan, String name) {
-        for (LogicalPlan branch : mergePlan.children()) {
-            for (Attribute column : branch.output()) {
-                if (column.name().equals(name)) {
-                    Join join = resolveSearchedColumn(branch, column).subqueryJoin();
-                    if (join != null) {
-                        return join;
-                    }
-                    break;
-                }
+    private static Join joinSupplying(LogicalPlan plan, Attribute column) {
+        Holder<Join> join = new Holder<>();
+        plan.forEachDownMayReturnEarly((p, breakEarly) -> {
+            if (p instanceof FillNull fillNull && fillNull.fills(column)) {
+                breakEarly.set(true);
+            } else if (suppliesSubqueryColumn(p, column)) {
+                join.set((Join) p);
+                breakEarly.set(true);
             }
-        }
-        return null;
+        });
+        return join.get();
     }
 
     @Override

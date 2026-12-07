@@ -148,6 +148,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     private final ExternalSourceAuthorizer externalSourceAuthorizer;
     /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; see {@link #waitUntilReady}. */
     private final AtomicReference<TimeValue> workerReadyTimeout = new AtomicReference<>();
+    private final ShardResolutionMetrics shardResolutionMetrics;
 
     DataNodeComputeHandler(
         ComputeService computeService,
@@ -167,6 +168,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         this.exchangeService = exchangeService;
         this.searchExecutor = searchExecutor;
         this.threadPool = transportService.getThreadPool();
+        this.shardResolutionMetrics = new ShardResolutionMetrics(transportService.getTelemetryProvider().getMeterRegistry());
         this.federationAvailable = Federation.isAvailable(clusterService.getSettings());
         this.externalSourceAuthorizer = new ExternalSourceAuthorizer(
             client,
@@ -216,7 +218,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             clusterAlias,
             configuration.allowPartialResults(),
             maxConcurrentNodesPerCluster == null ? -1 : maxConcurrentNodesPerCluster,
-            configuration.pragmas().unavailableShardResolutionAttempts()
+            configuration.pragmas().unavailableShardResolutionAttempts(),
+            shardResolutionMetrics
         ) {
             @Override
             protected void sendRequest(

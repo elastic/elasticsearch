@@ -1912,14 +1912,19 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         return true;
     }
 
+    /**
+     * Empty-buffer before outstanding: {@code pollPage} increments outstanding, then drops
+     * {@code size()}. Reading outstanding first lets a producer see 0, then empty, and LIST
+     * while the page is still on its way to Limit.
+     */
     private boolean isCaughtUp() {
         if (sliceQueue != null && sliceQueue.claimed() > 0) {
             return false;
         }
-        if (outstandingEmitted.get() != 0) {
+        if (allBuffersEmpty() == false) {
             return false;
         }
-        return allBuffersEmpty();
+        return outstandingEmitted.get() == 0;
     }
 
     private void notifyCaughtUp() {

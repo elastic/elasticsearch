@@ -112,7 +112,7 @@ public class RetryRecoveryIT extends AbstractIndexRecoveryIntegTestCase {
     protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
         return Settings.builder()
             .put(super.nodeSettings(nodeOrdinal, otherSettings))
-            .put(IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_SETTING.getKey(), true)
+            .put(IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), true)
             .build();
     }
 

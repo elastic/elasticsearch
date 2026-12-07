@@ -1514,7 +1514,7 @@ public class StatelessPlugin extends Plugin
             RecoveryDirectCancellationService.ENABLE_DIRECT_CANCELLATIONS_FOR_SNAPSHOTS_SETTING,
             RecoveryGateMonitor.ENABLE_RECOVERY_GATES_SETTING,
             RecoveryGateMonitor.RECHECK_INTERVAL_SETTING,
-            IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_SETTING,
+            IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING,
             IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING
         );
     }

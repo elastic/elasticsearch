@@ -144,7 +144,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     /// Enable / disable local retry functionality on recovery failure. When `false`, [FailureStrategy#RETRY]
     /// will be treated as [FailureStrategy#FAIL_SEND] by [ShardRecoveryListener]. When `true`, the number of local retries will be limited
     /// by [#INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING].
-    public static final Setting<Boolean> INDICES_RECOVERY_LOCAL_RETRY_SETTING = Setting.boolSetting(
+    public static final Setting<Boolean> INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING = Setting.boolSetting(
         "indices.recovery.local_retry.enabled",
         false,
         Setting.Property.NodeScope,
@@ -155,7 +155,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     /// is treated as a [FailureStrategy#FAIL_SEND] and the failure is reported to the master. This count includes the original attempt, so
     /// a value of 1 means no local retries at all.
     ///
-    /// This only takes effect if [#INDICES_RECOVERY_LOCAL_RETRY_SETTING] is enabled.
+    /// This only takes effect if [#INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING] is enabled.
     ///
     /// If this setting is adjusted dynamically, it only applies to future retries. Lowering it does not cause in-flight retries that are
     /// now over the limit to be cancelled.
@@ -382,7 +382,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         this.shardCloseExecutor = new ShardCloseExecutor(settings, threadPool.generic());
         // settings only registered in serverless and in tests today:
         clusterService.getClusterSettings()
-            .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_SETTING, b -> localRecoveryRetryEnabled = b);
+            .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING, b -> localRecoveryRetryEnabled = b);
         clusterService.getClusterSettings()
             .initializeAndWatchIfRegistered(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING, n -> localRecoveryMaxAttempts = n);
     }

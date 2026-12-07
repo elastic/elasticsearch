@@ -76,8 +76,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
+import static org.elasticsearch.indices.cluster.IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING;
 import static org.elasticsearch.indices.cluster.IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING;
-import static org.elasticsearch.indices.cluster.IndicesClusterStateService.INDICES_RECOVERY_LOCAL_RETRY_SETTING;
 import static org.elasticsearch.indices.cluster.IndicesClusterStateService.SHARD_LOCK_RETRY_INTERVAL_SETTING;
 import static org.elasticsearch.indices.cluster.IndicesClusterStateService.SHARD_LOCK_RETRY_TIMEOUT_SETTING;
 import static org.elasticsearch.indices.recovery.FailureStrategy.ABORT;
@@ -262,7 +262,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
     public void testRetryDisabledBecomesFailSend() {
         // Disable local retries
         clusterService.getClusterSettings()
-            .applySettings(Settings.builder().put(INDICES_RECOVERY_LOCAL_RETRY_SETTING.getKey(), false).build());
+            .applySettings(Settings.builder().put(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), false).build());
         ShardRouting shardRouting = applyInitializingPrimary();
 
         handleRecoveryFailureWithRetry(shardRouting);
@@ -279,7 +279,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         clusterService.getClusterSettings()
             .applySettings(
                 Settings.builder()
-                    .put(INDICES_RECOVERY_LOCAL_RETRY_SETTING.getKey(), true)
+                    .put(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), true)
                     .put(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING.getKey(), maxAttempts)
                     .build()
             );
@@ -1769,10 +1769,10 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
 
     private IndicesClusterStateService createService(TimeValue shardLockRetryTimeout) {
         Set<Setting<?>> settingsSet = new HashSet<>(ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
-        settingsSet.add(INDICES_RECOVERY_LOCAL_RETRY_SETTING);
+        settingsSet.add(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING);
         settingsSet.add(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING);
         Settings settings = Settings.builder()
-            .put(INDICES_RECOVERY_LOCAL_RETRY_SETTING.getKey(), true)
+            .put(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), true)
             .put(SHARD_LOCK_RETRY_INTERVAL_SETTING.getKey(), TimeValue.timeValueMillis(1))
             .put(SHARD_LOCK_RETRY_TIMEOUT_SETTING.getKey(), shardLockRetryTimeout)
             .build();
@@ -1859,7 +1859,7 @@ public class IndicesClusterStateServicePendingAllocationStateTests extends Abstr
         clusterService.getClusterSettings()
             .applySettings(
                 Settings.builder()
-                    .put(INDICES_RECOVERY_LOCAL_RETRY_SETTING.getKey(), true)
+                    .put(INDICES_RECOVERY_LOCAL_RETRY_ENABLED_SETTING.getKey(), true)
                     .put(INDICES_RECOVERY_LOCAL_RETRY_MAX_ATTEMPTS_SETTING.getKey(), maxAttempts)
                     .build()
             );

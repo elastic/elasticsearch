@@ -547,9 +547,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         createRetrySource();
         assertAcked(
             indicesAdmin().prepareUpdateSettings(RETRY_SOURCE)
-                .setSettings(
-                    Settings.builder().put("index.routing.allocation.include._name", dataNodes.get(1) + "," + dataNodes.get(2))
-                )
+                .setSettings(Settings.builder().put("index.routing.allocation.include._name", dataNodes.get(1) + "," + dataNodes.get(2)))
         );
         ensureGreen(RETRY_SOURCE);
         String wide = "x".repeat(2048);

@@ -11,11 +11,12 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
 
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * The most rows ES|QL returns for one datafeed query: the requested limit, lowered by the ES|QL result truncation setting that applies
- * to the source. The settings belong to the ES|QL plugin, so they are read by key at every call, from the cluster settings and then the
+ * to the query. The settings belong to the ES|QL plugin, so they are read by key at every call, from the cluster settings and then the
  * node settings. A missing or invalid value counts as the default.
  */
 public final class EsqlRowLimit {
@@ -27,8 +28,14 @@ public final class EsqlRowLimit {
 
     private static final String SKIPPED = "(?:\\s++|//[^\\n]*+|(?>/\\*.*?\\*/))*+";
     private static final String QUOTED = "\"(?:[^\"\\\\]++|\\\\.)*+\"";
+    private static final String TRIPLE_QUOTED = "\"\"\"[^\\r\\n]*?\"\"\"\"?\"?";
     private static final Pattern TIME_SERIES_SOURCE = Pattern.compile(
-        SKIPPED + "(?:SET\\b(?:[^;\"]++|" + QUOTED + ")*+;" + SKIPPED + ")*+(?:TS|PROMQL)\\b",
+        SKIPPED + "(?:SET\\b(?:[^;\"]++|" + QUOTED + ")*+;" + SKIPPED + ")*+(?<source>TS|PROMQL)\\b",
+        Pattern.CASE_INSENSITIVE | Pattern.DOTALL
+    );
+    // Comments and strings are matched as whole tokens, so a "| STATS" inside them is not a command.
+    private static final Pattern STATS_COMMAND = Pattern.compile(
+        "//[^\\n]*+|(?>/\\*.*?\\*/)|" + TRIPLE_QUOTED + "|" + QUOTED + "|(?<stats>\\|" + SKIPPED + "STATS\\b)",
         Pattern.CASE_INSENSITIVE | Pattern.DOTALL
     );
 
@@ -47,13 +54,29 @@ public final class EsqlRowLimit {
         return new EsqlRowLimit(clusterService::getSettings, () -> clusterService.state().metadata().settings());
     }
 
-    /** True when the first command after any comments and {@code SET} statements is {@code TS} or {@code PROMQL}. */
-    public static boolean isTimeSeriesSource(String esqlQuery) {
-        return TIME_SERIES_SOURCE.matcher(esqlQuery).lookingAt();
+    /**
+     * True when ES|QL caps the query with the time-series setting: the source command is {@code PROMQL}, or it is {@code TS} and the
+     * query has a {@code STATS} command. A {@code TS} query without {@code STATS} uses the regular setting.
+     */
+    public static boolean isTimeSeriesAggregation(String esqlQuery) {
+        Matcher source = TIME_SERIES_SOURCE.matcher(esqlQuery);
+        if (source.lookingAt() == false) {
+            return false;
+        }
+        if (source.group("source").equalsIgnoreCase("PROMQL")) {
+            return true;
+        }
+        Matcher tokens = STATS_COMMAND.matcher(esqlQuery).region(source.end(), esqlQuery.length());
+        while (tokens.find()) {
+            if (tokens.group("stats") != null) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    public long effective(long requested, boolean timeSeriesSource) {
-        long cap = timeSeriesSource
+    public long effective(long requested, boolean timeSeriesAggregation) {
+        long cap = timeSeriesAggregation
             ? read(TIMESERIES_RESULT_TRUNCATION_MAX_SIZE_KEY, DEFAULT_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE)
             : read(RESULT_TRUNCATION_MAX_SIZE_KEY, DEFAULT_RESULT_TRUNCATION_MAX_SIZE);
         return Math.min(requested, cap);

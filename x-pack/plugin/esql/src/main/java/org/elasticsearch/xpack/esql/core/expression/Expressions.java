@@ -93,7 +93,8 @@ public final class Expressions {
                     ua.name(),
                     ua.field(),
                     ua.hasCustomMessage() ? ua.unresolvedMessage() : null,
-                    id
+                    id,
+                    ua.isAlwaysNull()
                 );
                 case ReferenceAttribute ra -> ra.withId(id);
                 case ExternalMetadataAttribute xa -> new ExternalMetadataAttribute(

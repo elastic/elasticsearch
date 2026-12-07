@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -467,11 +468,32 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                     && attr != NO_FIELDS.getFirst()
                     && InSubqueryResolver.isInSubquerySynthetic(attr) == false) {
                     names.add(attr.name());
+                    // The first branch's column stands for all of them, so it is always null only if every branch's column is.
+                    if (attr instanceof UnsupportedAttribute ua
+                        && ua.isAlwaysNull()
+                        && isAlwaysNullInEveryBranch(subplans, ua.name()) == false) {
+                        attr = ua.withAlwaysNull(false);
+                    }
                     output.add(attr);
                 }
             }
         }
         return output;
+    }
+
+    /**
+     * Whether every branch that outputs a column named {@code name} outputs it as an
+     * {@link UnsupportedAttribute#isAlwaysNull() always null} unsupported column. A branch without the column supplies {@code null}.
+     */
+    private static boolean isAlwaysNullInEveryBranch(List<LogicalPlan> subplans, String name) {
+        for (LogicalPlan subplan : subplans) {
+            for (Attribute attr : subplan.output()) {
+                if (attr.name().equals(name) && (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     /**

@@ -754,7 +754,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
     private static FieldAttribute fieldAttribute(Source source, String parentName, String name, EsField field, boolean synthetic) {
         if (field instanceof UnsupportedEsField uef) {
-            return new UnsupportedAttribute(source, name, uef);
+            return UnsupportedAttribute.ofUnsupportedType(source, name, uef);
         }
         if (field instanceof InvalidMappedTsField imtf) {
             // Convert the TS role conflict directly to an UnsupportedAttribute with a meaningful message.
@@ -1353,7 +1353,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             if (attr instanceof FieldAttribute fa && EqlRelation.CONVERTIBLE_TYPES.contains(fa.dataType()) == false) {
                 String typeName = fa.dataType().typeName();
                 UnsupportedEsField field = new UnsupportedEsField(fa.name(), List.of(typeName), null, Map.of());
-                return new UnsupportedAttribute(source, fa.name(), field, "EQL command does not yet support [" + typeName + "] fields");
+                // EqlPageConverter renders an unsupported column as null in every row.
+                return new UnsupportedAttribute(
+                    source,
+                    null,
+                    fa.name(),
+                    field,
+                    "EQL command does not yet support [" + typeName + "] fields",
+                    null,
+                    true
+                );
             }
             return attr;
         }
@@ -6679,10 +6688,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 List<String> dataTypes = collectIncompatibleTypes(k, outputs);
                 return new UnsupportedAttribute(
                     oldAttr.source(),
+                    null,
                     oldAttr.name(),
                     new UnsupportedEsField(oldAttr.name(), dataTypes),
                     "Column [" + oldAttr.name() + "] has conflicting data types in subqueries: " + dataTypes,
-                    oldAttr.id()
+                    oldAttr.id(),
+                    isAlwaysNullInEverySubquery(k, outputs)
                 );
             });
 
@@ -6699,6 +6710,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 newAliases.add(nullAlias);
                 return nullAlias.toAttribute();
             }
+        }
+
+        /**
+         * Whether every subquery supplies the column at {@code columnIndex} as {@code null} or as an
+         * {@link UnsupportedAttribute#isAlwaysNull() always null} unsupported column.
+         */
+        private static boolean isAlwaysNullInEverySubquery(int columnIndex, List<List<Attribute>> outputs) {
+            for (List<Attribute> out : outputs) {
+                Attribute attr = out.get(columnIndex);
+                if (attr.dataType() != NULL && (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         private static List<String> collectIncompatibleTypes(int columnIndex, List<List<Attribute>> outputs) {
@@ -6746,7 +6771,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             oldAttr.name(),
                             ua.field(),
                             ua.hasCustomMessage() ? ua.unresolvedMessage() : null,
-                            oldAttr.id()
+                            oldAttr.id(),
+                            ua.isAlwaysNull()
                         );
                     } else {
                         // keep the id unchanged, otherwise the downstream operators won't recognize the attribute

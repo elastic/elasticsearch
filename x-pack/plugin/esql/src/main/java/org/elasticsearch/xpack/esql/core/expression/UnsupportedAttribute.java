@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.core.expression;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
@@ -47,8 +48,13 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         UnsupportedAttribute::readFrom
     );
 
+    public static final TransportVersion ESQL_UNSUPPORTED_ATTRIBUTE_ALWAYS_NULL = TransportVersion.fromName(
+        "esql_unsupported_attribute_always_null"
+    );
+
     private final boolean hasCustomMessage; // TODO remove me and just use message != null?
     private final String message;
+    private final boolean alwaysNull;
 
     private static String errorMessage(String name, UnsupportedEsField field) {
         return "Cannot use field [" + name + "] with unsupported type [" + String.join(",", field.getOriginalTypes()) + "]";
@@ -74,9 +80,29 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         @Nullable String customMessage,
         @Nullable NameId id
     ) {
+        this(source, qualifier, name, field, customMessage, id, false);
+    }
+
+    public UnsupportedAttribute(
+        Source source,
+        @Nullable String qualifier,
+        String name,
+        UnsupportedEsField field,
+        @Nullable String customMessage,
+        @Nullable NameId id,
+        boolean alwaysNull
+    ) {
         super(source, null, qualifier, name, field, Nullability.TRUE, id, false);
         this.hasCustomMessage = customMessage != null;
         this.message = customMessage == null ? errorMessage(name(), field) : customMessage;
+        this.alwaysNull = alwaysNull;
+    }
+
+    /**
+     * A field of a type ES|QL does not support. Its values are never read, so it is {@link #isAlwaysNull() always null}.
+     */
+    public static UnsupportedAttribute ofUnsupportedType(Source source, String name, UnsupportedEsField field) {
+        return new UnsupportedAttribute(source, null, name, field, null, null, true);
     }
 
     private static UnsupportedAttribute innerReadFrom(StreamInput in) throws IOException {
@@ -86,8 +112,9 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         UnsupportedEsField field = EsField.readFrom(in);
         String message = in.readOptionalString();
         NameId id = NameId.readFrom((PlanStreamInput) in);
+        boolean alwaysNull = in.getTransportVersion().supports(ESQL_UNSUPPORTED_ATTRIBUTE_ALWAYS_NULL) && in.readBoolean();
 
-        return new UnsupportedAttribute(source, qualifier, name, field, message, id);
+        return new UnsupportedAttribute(source, qualifier, name, field, message, id, alwaysNull);
     }
 
     @Override
@@ -99,6 +126,9 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
             field().writeTo(out);
             out.writeOptionalString(hasCustomMessage ? message : null);
             id().writeTo(out);
+            if (out.getTransportVersion().supports(ESQL_UNSUPPORTED_ATTRIBUTE_ALWAYS_NULL)) {
+                out.writeBoolean(alwaysNull);
+            }
         }
     }
 
@@ -135,7 +165,16 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
 
     @Override
     protected NodeInfo<FieldAttribute> info() {
-        return NodeInfo.create(this, UnsupportedAttribute::new, qualifier(), name(), field(), hasCustomMessage ? message : null, id());
+        return NodeInfo.create(
+            this,
+            UnsupportedAttribute::new,
+            qualifier(),
+            name(),
+            field(),
+            hasCustomMessage ? message : null,
+            id(),
+            alwaysNull
+        );
     }
 
     @Override
@@ -148,7 +187,7 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         NameId id,
         boolean synthetic
     ) {
-        return new UnsupportedAttribute(source, qualifier, name, field(), hasCustomMessage ? message : null, id);
+        return new UnsupportedAttribute(source, qualifier, name, field(), hasCustomMessage ? message : null, id, alwaysNull);
     }
 
     protected String label() {
@@ -173,15 +212,38 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         return hasCustomMessage;
     }
 
+    /**
+     * Whether this column is {@code null} in every row, so it cannot tell rows apart. Only set where that is known: a field of a
+     * type ES|QL does not support, a column the {@code EQL} command cannot extract, and a merge of such columns, {@code null}
+     * and missing columns from subqueries. Any other unsupported column, such as a type conflict, may hold values, and is
+     * {@code false} by default.
+     */
+    public boolean isAlwaysNull() {
+        return alwaysNull;
+    }
+
+    /**
+     * This column with {@link #isAlwaysNull()} set to {@code alwaysNull}, or this instance when it is already set that way.
+     */
+    public UnsupportedAttribute withAlwaysNull(boolean alwaysNull) {
+        if (alwaysNull == this.alwaysNull) {
+            return this;
+        }
+        return new UnsupportedAttribute(source(), qualifier(), name(), field(), hasCustomMessage ? message : null, id(), alwaysNull);
+    }
+
     @Override
     protected int innerHashCode(boolean ignoreIds) {
-        return Objects.hash(super.innerHashCode(ignoreIds), hasCustomMessage, message);
+        return Objects.hash(super.innerHashCode(ignoreIds), hasCustomMessage, message, alwaysNull);
     }
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
         var other = (UnsupportedAttribute) o;
-        return super.innerEquals(other, ignoreIds) && hasCustomMessage == other.hasCustomMessage && Objects.equals(message, other.message);
+        return super.innerEquals(other, ignoreIds)
+            && hasCustomMessage == other.hasCustomMessage
+            && Objects.equals(message, other.message)
+            && alwaysNull == other.alwaysNull;
     }
 
     /**

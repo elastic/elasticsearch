@@ -5640,10 +5640,50 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    public void testDedupIgnoresColumnOfNullAndUnsupportedSubqueries() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().query(
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM ranges | KEEP x, name) | DEDUP"
+        );
+    }
+
+    public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubquery() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM ints_longs | KEEP name) | DEDUP");
+    }
+
+    public void testDedupRejectsTimeSeriesRoleConflictMergedWithNullSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM role_conflict | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsNullSubqueryMergedWithTimeSeriesRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM role_conflict | KEEP x, name)",
+            "x"
+        );
+    }
+
     public void testDedupRejectsUnionTypeColumnBeforeUnsupportedSubqueryLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ints_longs | KEEP x), (FROM ranges | KEEP x)", "x");
+    }
+
+    public void testDedupRejectsUnionTypeColumnAfterUnsupportedSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ranges | KEEP x), (FROM ints_longs | KEEP x)", "x");
     }
 
     public void testDedupIgnoresColumnEqlCannotExtract() {
@@ -5657,6 +5697,102 @@ public class VerifierTests extends AnalyzerTestCase {
         );
         analyzer().addIndex("eql_unconv", IndexResolution.valid(EsIndexGenerator.esIndex("eql_unconv", mapping)))
             .query("EQL eql_unconv \"process where true\" | DEDUP");
+    }
+
+    public void testDedupRejectsUnionTypeColumnFromThreeSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            analyzer().addEmployees().addIndex("employees_incompatible", "mapping-default-incompatible.json").stripErrorPrefix(true),
+            "FROM (FROM employees | KEEP emp_no), (FROM employees | KEEP emp_no), (FROM employees_incompatible | KEEP emp_no)",
+            "emp_no"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnKeptBeforeForkLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupUnionTypesAnalyzer(),
+            "FROM test* | KEEP multi_typed, name | FORK (WHERE true) (WHERE true)",
+            "multi_typed"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnKeptAfterForkLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            dedupUnionTypesAnalyzer(),
+            "FROM test* | FORK (WHERE true) (WHERE true) | KEEP multi_typed",
+            "multi_typed"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnInForkBranch() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed, name | FORK (DEDUP) (WHERE true)",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statementError(
+            "SET unmapped_fields=\"load\"; FROM test* | KEEP multi_typed | DEDUP",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnWithUnmappedFieldsNullify() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statementError(
+            "SET unmapped_fields=\"nullify\"; FROM test* | KEEP multi_typed | DEDUP",
+            containsString("Cannot use field [multi_typed] due to ambiguities")
+        );
+    }
+
+    public void testDedupIgnoresUnsupportedColumnKeptBeforeFork() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | FORK (WHERE true) (WHERE true) | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnKeptAfterFork() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | FORK (WHERE true) (WHERE true) | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnInForkBranch() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP unsupported, name | FORK (DEDUP) (WHERE true)");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statement("SET unmapped_fields=\"load\"; FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testDedupIgnoresUnsupportedColumnWithUnmappedFieldsNullify() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().statement("SET unmapped_fields=\"nullify\"; FROM test* | KEEP unsupported, name | DEDUP");
+    }
+
+    public void testRenamingUnsupportedColumnBeforeDedupFailsAtRename() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | RENAME unsupported AS u | KEEP u, name | DEDUP",
+            equalTo("1:21: Cannot use field [unsupported] with unsupported type [ip_range]")
+        );
+    }
+
+    public void testRenamingUnionTypeColumnBeforeDedupFailsAtRename() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | RENAME multi_typed AS m | KEEP m | DEDUP",
+            equalTo(
+                "1:21: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                    + " [integer] in [test1], [long] in [test2]"
+            )
+        );
     }
 
     /**

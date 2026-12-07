@@ -35,11 +35,11 @@ public class DedupGenerator implements CommandGenerator {
         }
         // DEDUP runs over every column in scope, so a non-groupable column would produce a
         // VerificationException. Skip rather than emit a query we know would be rejected.
-        // Unsupported columns are the exception: DEDUP ignores them instead of rejecting them,
-        // unless they are union types, which come back as unsupported with all of their types.
+        // An unsupported column is skipped too: whether DEDUP ignores or rejects it depends on how
+        // the analyzer resolved it, which the response's column type and original_types do not show.
         for (Column c : previousOutput) {
             DataType dt = DataType.fromTypeName(c.type());
-            if (dt == DataType.UNSUPPORTED ? c.originalTypes().size() > 1 : dt != null && dt.isGroupable() == false) {
+            if (dt == DataType.UNSUPPORTED || (dt != null && dt.isGroupable() == false)) {
                 return EMPTY_DESCRIPTION;
             }
         }

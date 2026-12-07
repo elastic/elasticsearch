@@ -125,7 +125,7 @@ Follow these steps to generate a GitLab personal access token:
 
 This connector supports GitLab Cloud (gitlab.com). It also supports GitLab Self-Managed instances: set `host` to your instance URL. Only HTTPS URLs are accepted.
 
-GitLab Self-Managed support is available in 9.7.0, 9.6.1, and 9.5.8 and later. Earlier releases support gitlab.com only.
+GitLab Self-Managed support is available in 9.7.0, 9.6.0, and 9.5.8 and later. Earlier releases support gitlab.com only.
 
 
 ### Configuration [es-connectors-gitlab-client-configuration]

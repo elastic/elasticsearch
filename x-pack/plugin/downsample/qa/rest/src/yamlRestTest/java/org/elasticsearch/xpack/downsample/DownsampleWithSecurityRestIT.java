@@ -32,7 +32,7 @@ public class DownsampleWithSecurityRestIT extends ESClientYamlSuiteTestCase {
         .setting("xpack.security.enabled", "true")
         .rolesFile(Resource.fromClasspath("roles.yml"))
         .user(USERNAME, PASSWORD)
-        // A user with index privileges only, see downsample-with-security/20_limited_privileges.yml
+        // A user with index privileges only, see downsample-with-security/10_basic.yml
         .user("downsample_limited_user", "limited-password", "downsample_limited_role", false)
         .build();
 

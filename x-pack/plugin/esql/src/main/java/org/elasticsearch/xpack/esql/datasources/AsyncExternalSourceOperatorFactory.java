@@ -503,6 +503,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 DynamicThreshold live = dynamicThreshold();
                 return live != null && SplitThresholdSkip.dominated(split, live);
             });
+            this.sliceQueue.setSkipPlan(this::noFurtherCandidates);
         }
         this.errorPolicy = errorPolicy != null ? errorPolicy : formatReader.defaultErrorPolicy();
         this.parsingParallelism = Math.max(1, parsingParallelism);

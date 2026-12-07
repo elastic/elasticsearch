@@ -459,7 +459,8 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
 
     /**
      * First listed file holds the LIMIT; later files are larger so largest-first coalescing
-     * would have opened them first. Dispatch stays listing order: one file read.
+     * would have opened them first. Page size 2 leaves a listing continuation, which is what
+     * keeps dispatch in listing order.
      */
     public void testDenseMatchOnFirstListedFileReadsOneFile() throws Exception {
         int fileCount = 40;
@@ -468,6 +469,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
 
         CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
         QueryPragmas oneDriver = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1).build());
         try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10", oneDriver)) {
             assertThat(getValuesList(response).size(), equalTo(10));

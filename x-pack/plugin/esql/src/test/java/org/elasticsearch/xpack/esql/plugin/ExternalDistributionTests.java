@@ -28,9 +28,14 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
@@ -607,15 +612,18 @@ public class ExternalDistributionTests extends ESTestCase {
             );
         }
         ExternalSourceExec exec = createExternalSourceExec().withSplits(splits);
-        PhysicalPlan limitPlan = new LimitExec(SRC, exec, new Literal(SRC, 10, DataType.INTEGER), null);
+        PhysicalPlan eagerLimit = new LimitExec(SRC, exec, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertFalse("eager LIMIT still coalesces", ComputeService.keepListingOrder(eagerLimit));
 
-        PhysicalPlan coalesced = ComputeService.coalesceSplits(limitPlan, () -> 14);
+        ExternalSourceExec paged = exec.withListingContinuation(listingContinuation());
+        PhysicalPlan pagedLimit = new LimitExec(SRC, paged, new Literal(SRC, 10, DataType.INTEGER), null);
+        PhysicalPlan coalesced = ComputeService.coalesceSplits(pagedLimit, () -> 14);
 
         List<ExternalSourceExec> sources = new ArrayList<>();
         coalesced.forEachDown(ExternalSourceExec.class, sources::add);
         assertEquals(1, sources.size());
         assertEquals("paged LIMIT must not largest-first coalesce", splits, sources.get(0).splits());
-        assertTrue(ComputeService.keepListingOrder(limitPlan));
+        assertTrue(ComputeService.keepListingOrder(pagedLimit));
         assertFalse(ComputeService.keepListingOrder(exec));
     }
 
@@ -955,5 +963,16 @@ public class ExternalDistributionTests extends ESTestCase {
             Map.of(),
             null
         );
+    }
+
+    private static ListingContinuation listingContinuation() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        return new ListingContinuation(seed, new ListingResume("tok-1", 0, 0));
     }
 }

@@ -323,9 +323,10 @@ public final class GlobExpander {
     /**
      * Files one LIST page keeps, plus the counters a later page resumes from. Not a cacheable listing.
      */
-    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken) {
+    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken, List<String> warnings) {
         public FilteredListing {
             kept = List.copyOf(kept);
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
         }
     }
 
@@ -373,7 +374,19 @@ public final class GlobExpander {
                 kept.add(entry);
             }
         }
-        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken());
+        List<String> warnings = List.of();
+        if (drain.excludedCount > 0 && kept.isEmpty() && drain.excludedExample != null && drain.excludedExampleEntry != null) {
+            warnings = List.of(
+                exclusionNotice(
+                    drain.excludedCount,
+                    drain.globKeptCount,
+                    prefix.toString(),
+                    drain.excludedExample,
+                    drain.excludedExampleEntry
+                )
+            );
+        }
+        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken(), warnings);
     }
 
     /** Compresses a raw file list into a compact representation (dictionary or Hive-partitioned). */

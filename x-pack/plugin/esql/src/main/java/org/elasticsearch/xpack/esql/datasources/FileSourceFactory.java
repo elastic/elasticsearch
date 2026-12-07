@@ -799,7 +799,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
         if (provider instanceof FileSplitProvider files) {
             queue.setPrefetch((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
                 FileSplitProvider.ListedPage listed = files.listListingPage(cont.refillContext(cancelled, cont.seed().listingMemory()));
-                listener.onResponse(listed.toPrefetch());
+                listener.onResponse(listed.toPrefetch(cont.resume()));
             }));
             queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
                 listener.onResponse(files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page));

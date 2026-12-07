@@ -695,9 +695,10 @@ public class ComputeService {
     /**
      * Paged LIMIT keeps provider listing order. {@link SplitCoalescer} otherwise sorts
      * largest-first, so a dense filter on the first listed file opened 21–25 files.
+     * Eager LIMIT (including implicit 1000) still coalesces.
      */
     static boolean keepListingOrder(PhysicalPlan plan) {
-        return hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
+        return hasListingContinuation(plan) && hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
     }
 
     /** True when any relation or exec on {@code plan} still holds a paged-listing resume. */

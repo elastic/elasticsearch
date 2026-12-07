@@ -20,6 +20,9 @@ import org.elasticsearch.xpack.esql.datasources.spi.SplitStats;
  * threshold. Evaluated when a split is claimed, not when it is appended, so a tightening
  * heap top can drop waiting work. Coalesced groups are skipped only when every child is
  * dominated. Ties are never skipped ({@link DynamicThreshold#dominates} is strict).
+ * <p>
+ * Partition values are checked before file stats: a Hive partition key lives on the path,
+ * not in footer min/max. Missing stats for the sort column are not treated as all-null.
  */
 final class SplitThresholdSkip {
 
@@ -40,14 +43,14 @@ final class SplitThresholdSkip {
             }
             return true;
         }
-        if (statsDominated(split.splitStats(), threshold)) {
+        if (split instanceof FileSplit file && partitionDominated(file, threshold)) {
             return true;
         }
-        return split instanceof FileSplit file && partitionDominated(file, threshold);
+        return statsDominated(split.splitStats(), threshold);
     }
 
     private static boolean statsDominated(@Nullable SplitStats stats, DynamicThreshold threshold) {
-        if (stats == null) {
+        if (stats == null || stats.hasColumn(threshold.columnName()) == false) {
             return false;
         }
         String column = threshold.columnName();
@@ -58,7 +61,8 @@ final class SplitThresholdSkip {
         Object min = stats.columnMin(column);
         Object max = stats.columnMax(column);
         if (min == null && max == null) {
-            return threshold.dominatesNulls(nullCount);
+            // All-null only when every row is a recorded null, not when min/max are unusable.
+            return nullCount == stats.rowCount() && threshold.dominatesNulls(nullCount);
         }
         if (min == null || max == null) {
             return false;
@@ -99,20 +103,32 @@ final class SplitThresholdSkip {
         return null;
     }
 
+    /**
+     * Encode a stats/partition value in the same raw space as {@link DynamicThreshold}. Fail closed
+     * on a type mismatch so TIMESTAMP micros vs nanos, or DECIMAL vs DOUBLE, cannot skip a split.
+     * {@link Double#NaN} is unusable as a bound.
+     */
     @Nullable
     private static Long toRawLong(Object value, ElementType elementType) {
         if (value == null) {
             return null;
         }
         return switch (elementType) {
-            case LONG, INT -> value instanceof Number number ? number.longValue() : null;
-            case BOOLEAN -> {
-                if (value instanceof Boolean bool) {
-                    yield bool ? 1L : 0L;
+            case LONG -> {
+                if (value instanceof Long number) {
+                    yield number;
                 }
-                yield value instanceof Number number ? number.longValue() : null;
+                // Hive partition years are Integer against a LONG threshold.
+                yield value instanceof Integer number ? number.longValue() : null;
             }
-            case DOUBLE -> value instanceof Number number ? NumericUtils.doubleToSortableLong(number.doubleValue()) : null;
+            case INT -> value instanceof Integer number ? number.longValue() : null;
+            case BOOLEAN -> value instanceof Boolean bool ? (bool ? 1L : 0L) : null;
+            case DOUBLE -> {
+                if (value instanceof Double number && number.isNaN() == false) {
+                    yield NumericUtils.doubleToSortableLong(number);
+                }
+                yield null;
+            }
             default -> null;
         };
     }

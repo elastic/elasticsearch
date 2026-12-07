@@ -1150,9 +1150,9 @@ public class FileSplitProvider implements SplitProvider {
             warnings = warnings == null ? List.of() : List.copyOf(warnings);
         }
 
-        ExternalSliceQueue.PrefetchedPage toPrefetch() {
+        ExternalSliceQueue.PrefetchedPage toPrefetch(ListingResume listedFrom) {
             ListingResume resume = nextToken == null ? null : new ListingResume(nextToken, listed, keptCount);
-            return new ExternalSliceQueue.PrefetchedPage(files, resume, warnings);
+            return new ExternalSliceQueue.PrefetchedPage(files, resume, warnings, listedFrom);
         }
     }
 
@@ -1230,7 +1230,9 @@ public class FileSplitProvider implements SplitProvider {
                     filtered.nextToken() != null
                 )
             );
-            return new ListedPage(pageFiles, filtered.nextToken(), filtered.listed(), filtered.keptCount(), List.of());
+            List<String> warnings = new ArrayList<>(filtered.warnings());
+            warnings.addAll(pageFiles.listingWarnings());
+            return new ListedPage(pageFiles, filtered.nextToken(), filtered.listed(), filtered.keptCount(), warnings);
         } finally {
             StorageProviderCache.closeLease(provider);
         }

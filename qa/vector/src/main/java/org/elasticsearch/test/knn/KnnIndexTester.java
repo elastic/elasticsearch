@@ -966,10 +966,8 @@ public class KnnIndexTester {
         // in the order the segments first use each matrix, which the logged counts follow
         Map<UUID, Integer> segmentsById = new LinkedHashMap<>();
         for (LeafReaderContext ctx : reader.leaves()) {
-            UUID id = ESNextDiskASHVectorsReader.projectionMatrixId(ctx.reader(), KnnIndexer.VECTOR_FIELD);
-            if (id != null) {
-                segmentsById.merge(id, 1, Integer::sum);
-            }
+            ESNextDiskASHVectorsReader.projectionMatrixId(ctx.reader(), KnnIndexer.VECTOR_FIELD)
+                .ifPresent(id -> segmentsById.merge(id, 1, Integer::sum));
         }
         if (segmentsById.isEmpty() == false) {
             logger.info(

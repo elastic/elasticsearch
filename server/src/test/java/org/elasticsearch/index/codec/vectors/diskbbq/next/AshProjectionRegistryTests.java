@@ -13,16 +13,17 @@ import org.apache.lucene.store.ByteBuffersDirectory;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.test.ESTestCase;
 
-import java.io.IOException;
+import java.util.Optional;
 import java.util.UUID;
 
+import static org.elasticsearch.test.hamcrest.OptionalMatchers.isEmpty;
+import static org.elasticsearch.test.hamcrest.OptionalMatchers.isPresentWith;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
-import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 /**
- * Unit tests for the rules that decide a shard's shared projection matrix, see {@link AshProjectionRegistry}. Seeding from
- * the readers of a shard's segments is tested end to end, in {@link ESNextDiskASHVectorsFormatTests}.
+ * Unit tests for the rules that decide a shard's shared projection matrix, see {@link AshProjectionRegistry}. Flushes and
+ * merges using it are tested end to end, in {@link ESNextDiskASHVectorsFormatTests}.
  */
 public class AshProjectionRegistryTests extends ESTestCase {
 
@@ -39,79 +40,79 @@ public class AshProjectionRegistryTests extends ESTestCase {
         return AshProjectionMatrix.of(new float[DIMS * nDims], DIMS, nDims, UUID.randomUUID(), trainingSampleSize, 0.5f);
     }
 
-    private static AshProjectionMatrix shared(AshProjectionRegistry registry) throws IOException {
+    private static Optional<AshProjectionMatrix> shared(AshProjectionRegistry registry) {
         return registry.shared("f", DIMS, N_DIMS);
     }
 
-    public void testNoSharedProjectionUntilOneIsOffered() throws IOException {
-        assertThat(shared(registry()), nullValue());
+    public void testNoSharedProjectionUntilOneIsOffered() {
+        assertThat(shared(registry()), isEmpty());
     }
 
-    public void testSharesOnlyProjectionLearnedFromFullSample() throws IOException {
+    public void testSharesOnlyProjectionLearnedFromFullSample() {
         AshProjectionRegistry registry = registry();
         registry.offer("f", learned(N_DIMS, FULL_SAMPLE - 1), FULL_SAMPLE);
         registry.offer("f", AshProjectionMatrix.seeded(DIMS, N_DIMS, randomLong(), null), FULL_SAMPLE);
-        assertThat(shared(registry), nullValue());
+        assertThat(shared(registry), isEmpty());
 
         AshProjectionMatrix full = learned(N_DIMS, randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE));
         registry.offer("f", full, FULL_SAMPLE);
-        assertThat(shared(registry), sameInstance(full));
-        assertThat("per field", registry.shared("g", DIMS, N_DIMS), nullValue());
+        assertThat(shared(registry), isPresentWith(sameInstance(full)));
+        assertThat("per field", registry.shared("g", DIMS, N_DIMS), isEmpty());
     }
 
-    public void testKeepsTheFirstSharedProjection() throws IOException {
+    public void testKeepsTheFirstSharedProjection() {
         AshProjectionRegistry registry = registry();
         AshProjectionMatrix first = learned(N_DIMS, FULL_SAMPLE);
         registry.offer("f", first, FULL_SAMPLE);
         registry.offer("f", learned(N_DIMS, FULL_SAMPLE), FULL_SAMPLE);
-        assertThat(shared(registry), sameInstance(first));
+        assertThat(shared(registry), isPresentWith(sameInstance(first)));
     }
 
-    public void testProjectionOfTheConfiguredShapeReplacesAnotherShape() throws IOException {
+    public void testProjectionOfTheConfiguredShapeReplacesAnotherShape() {
         AshProjectionRegistry registry = registry();
         AshProjectionMatrix otherShape = learned(N_DIMS + 1, FULL_SAMPLE);
         registry.offer("f", otherShape, FULL_SAMPLE);
-        assertThat("not of the shape asked for", shared(registry), nullValue());
-        assertThat(registry.shared("f", DIMS, N_DIMS + 1), sameInstance(otherShape));
+        assertThat("not of the shape asked for", shared(registry), isEmpty());
+        assertThat(registry.shared("f", DIMS, N_DIMS + 1), isPresentWith(sameInstance(otherShape)));
 
         AshProjectionMatrix configured = learned(N_DIMS, FULL_SAMPLE);
         registry.offer("f", configured, FULL_SAMPLE);
-        assertThat(shared(registry), sameInstance(configured));
+        assertThat(shared(registry), isPresentWith(sameInstance(configured)));
     }
 
-    public void testReplaceSharedProjectionThatDoesNotFit() throws IOException {
+    public void testReplaceSharedProjectionThatDoesNotFit() {
         AshProjectionRegistry registry = registry();
         AshProjectionMatrix stale = learned(N_DIMS, FULL_SAMPLE);
         registry.offer("f", stale, FULL_SAMPLE);
         AshProjectionMatrix replacement = learned(N_DIMS, randomIntBetween(FULL_SAMPLE, 2 * FULL_SAMPLE));
         registry.replace("f", stale, replacement, FULL_SAMPLE);
-        assertThat(shared(registry), sameInstance(replacement));
+        assertThat(shared(registry), isPresentWith(sameInstance(replacement)));
     }
 
-    public void testReplacementWithoutFullSampleKeepsSharedProjection() throws IOException {
+    public void testReplacementWithoutFullSampleKeepsSharedProjection() {
         AshProjectionRegistry registry = registry();
         AshProjectionMatrix stale = learned(N_DIMS, FULL_SAMPLE);
         registry.offer("f", stale, FULL_SAMPLE);
         registry.replace("f", stale, learned(N_DIMS, FULL_SAMPLE - 1), FULL_SAMPLE);
-        assertThat(shared(registry), sameInstance(stale));
+        assertThat(shared(registry), isPresentWith(sameInstance(stale)));
 
         // until a replacement learned from a full sample
         AshProjectionMatrix full = learned(N_DIMS, FULL_SAMPLE);
         registry.replace("f", stale, full, FULL_SAMPLE);
-        assertThat(shared(registry), sameInstance(full));
+        assertThat(shared(registry), isPresentWith(sameInstance(full)));
     }
 
-    public void testReplacingAnotherProjectionOffersTheReplacement() throws IOException {
+    public void testReplacingAnotherProjectionOffersTheReplacement() {
         AshProjectionRegistry registry = registry();
         // an input segment's matrix, not the shared one, did not fit: the merge's own matrix is offered
         AshProjectionMatrix replacement = learned(N_DIMS, FULL_SAMPLE);
         registry.replace("f", learned(N_DIMS, FULL_SAMPLE), replacement, FULL_SAMPLE);
-        assertThat(shared(registry), sameInstance(replacement));
+        assertThat(shared(registry), isPresentWith(sameInstance(replacement)));
 
         // and does not replace the shared one, which is not the one that did not fit
         registry.replace("f", learned(N_DIMS, FULL_SAMPLE), learned(N_DIMS, FULL_SAMPLE), FULL_SAMPLE);
         registry.replace("f", learned(N_DIMS, FULL_SAMPLE), learned(N_DIMS, FULL_SAMPLE - 1), FULL_SAMPLE);
-        assertThat(shared(registry), sameInstance(replacement));
+        assertThat(shared(registry), isPresentWith(sameInstance(replacement)));
     }
 
     public void testRamBytesUsedCountsSharedProjection() {

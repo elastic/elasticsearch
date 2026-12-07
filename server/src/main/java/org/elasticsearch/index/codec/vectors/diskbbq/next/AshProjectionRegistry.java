@@ -15,6 +15,7 @@ import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.index.codec.vectors.ash.AshProjectionMatrix;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
 
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -35,10 +36,9 @@ final class AshProjectionRegistry implements Accountable {
         return ShardCodecStateDirectory.getOrCreate(directory, AshProjectionRegistry.class, AshProjectionRegistry::new);
     }
 
-    /** Returns the field's shared W if it projects {@code originalDim} to {@code nDims}, or {@code null}. */
-    AshProjectionMatrix shared(String field, int originalDim, int nDims) {
-        AshProjectionMatrix matrix = shared.get(field);
-        return matrix != null && hasShape(matrix, originalDim, nDims) ? matrix : null;
+    /** Returns the field's shared W, if it has one that projects {@code originalDim} to {@code nDims}. */
+    Optional<AshProjectionMatrix> shared(String field, int originalDim, int nDims) {
+        return Optional.ofNullable(shared.get(field)).filter(matrix -> hasShape(matrix, originalDim, nDims));
     }
 
     /**

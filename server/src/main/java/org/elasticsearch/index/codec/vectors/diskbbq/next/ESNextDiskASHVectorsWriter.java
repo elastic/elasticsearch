@@ -68,6 +68,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -146,13 +147,13 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         return config.trainingFactor() * originalDim;
     }
 
-    /** Returns the shard's shared W of the configured shape, or {@code null}; never without dimensionality reduction. */
-    private AshProjectionMatrix sharedProjection(FieldInfo fieldInfo) throws IOException {
+    /** Returns the shard's shared W of the configured shape, if any; never without dimensionality reduction. */
+    private Optional<AshProjectionMatrix> sharedProjection(FieldInfo fieldInfo) {
         int originalDim = fieldInfo.getVectorDimension();
         IvfSegmentConfig.AshConfig config = ashConfig(fieldInfo);
         int nDims = config.projectedDims(originalDim);
         if (nDims == originalDim) {
-            return null;
+            return Optional.empty();
         }
         return projectionRegistry.shared(fieldInfo.name, originalDim, nDims);
     }
@@ -199,7 +200,9 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
         OverspillAssignments overspillAssignments,
         IvfSegmentConfig ivfSegmentConfig
     ) throws IOException {
-        AshProjectionMatrix shared = sharedProjection(fieldInfo);
+        AshPostingsListWriter.ProjectionSource projectionSource = sharedProjection(fieldInfo).<AshPostingsListWriter.ProjectionSource>map(
+            AshPostingsListWriter.ProjectionSource.Shared::new
+        ).orElseGet(AshPostingsListWriter.ProjectionSource.Train::new);
         return buildAndWriteAshPostingsLists(
             fieldInfo,
             centroidSupplier,
@@ -210,7 +213,7 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             overspillAssignments,
             ivfSegmentConfig,
             quantizerExec,
-            shared == null ? new AshPostingsListWriter.ProjectionSource.Train() : new AshPostingsListWriter.ProjectionSource.Shared(shared),
+            projectionSource,
             ivfSegmentConfig.ashConfig().flushTrainingFactor()
         );
     }
@@ -256,9 +259,9 @@ public class ESNextDiskASHVectorsWriter extends IVFVectorsWriter<FlatCentroidInd
             return new AshPostingsListWriter.ProjectionSource.Train();
         }
         int nDims = config.projectedDims(originalDim);
-        AshProjectionMatrix shared = sharedProjection(fieldInfo);
-        if (shared != null) {
-            return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(shared);
+        Optional<AshProjectionMatrix> shared = sharedProjection(fieldInfo);
+        if (shared.isPresent()) {
+            return new AshPostingsListWriter.ProjectionSource.ReuseIfFits(shared.get());
         }
         List<InheritanceCandidate> candidates = inheritanceCandidates(fieldInfo, mergeState, nDims);
         if (nDims < originalDim) {

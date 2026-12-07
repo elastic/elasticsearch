@@ -28,6 +28,7 @@ import org.elasticsearch.plugins.scanners.StablePluginsRegistry;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.ESTokenStreamTestCase;
 import org.elasticsearch.test.IndexSettingsModule;
+import org.elasticsearch.test.index.IndexVersionUtils;
 
 import java.io.IOException;
 import java.io.StringReader;
@@ -199,6 +200,7 @@ public class MinHashFilterFactoryTests extends ESTokenStreamTestCase {
             .put(prefix + "hash_count", hashCount)
             .put(prefix + "bucket_count", bucketCount)
             .put(prefix + "hash_set_size", hashSetSize)
+            .put(IndexMetadata.SETTING_VERSION_CREATED, randomIndexVersion())
             .put(Environment.PATH_HOME_SETTING.getKey(), createTempDir().toString())
             .build();
         ESTestCase.TestAnalysis analysis = AnalysisTestsHelper.createTestAnalysisFromSettings(settings, new CommonAnalysisPlugin());
@@ -235,7 +237,14 @@ public class MinHashFilterFactoryTests extends ESTokenStreamTestCase {
     private static IndexSettings indexSettings(Settings.Builder settings) {
         return IndexSettingsModule.newIndexSettings(
             "test",
-            settings.put(IndexMetadata.SETTING_VERSION_CREATED, IndexVersion.current()).build()
+            settings.put(IndexMetadata.SETTING_VERSION_CREATED, randomIndexVersion()).build()
         );
+    }
+
+    /**
+     * The checks don't depend on the index creation version, so indices created before they were introduced behave the same.
+     */
+    private static IndexVersion randomIndexVersion() {
+        return randomBoolean() ? IndexVersion.current() : IndexVersionUtils.randomCompatibleWriteVersion();
     }
 }

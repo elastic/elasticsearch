@@ -3041,7 +3041,6 @@ public class NumberFieldMapper extends FieldMapper {
         }
         final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
         Long nullSortableLong = nullValue != null ? type.toSortableLong(nullValue) : null;
-        // The column the values are converted from: the source, or a copy without the malformed documents.
         EscfColumn valuesSource = source;
         EscfColumnData outData;
         try {
@@ -3055,17 +3054,18 @@ public class NumberFieldMapper extends FieldMapper {
                 ctx::addResource
             );
         } catch (IllegalArgumentException e) {
-            // Only scalar columns can skip malformed values; arrays fall back to the row path.
+            // Only scalar columns can skip malformed values; arrays and unions fall back to the row path.
             if (source.kind() == EscfColumnKind.ARRAY || source.kind() == EscfColumnKind.UNION) {
                 throw e;
             }
             try (BatchMalformedValues malformed = ctx.malformedValues(this, isSyntheticSource)) {
-                // Fall back before doing any work when the field or index layout cannot record malformed values in a batch.
+                // Fall back before doing any work when ignore_malformed is off, or the field or index layout cannot record malformed values
+                // in a batch.
                 if (malformed.handled() == false) {
                     throw e;
                 }
                 IntArrayList malformedDocs = NumberColumnTransform.findMalformedDocs(source, type, coerce());
-                // Null: a malformed string may be an unquoted number too big for its type, which the row path accepts.
+                // Null: a malformed string may be an oversized number token, which the row path treats differently from a quoted string.
                 if (malformedDocs == null || malformedDocs.isEmpty()) {
                     throw e;
                 }
@@ -3141,9 +3141,8 @@ public class NumberFieldMapper extends FieldMapper {
     }
 
     /**
-     * Reports each malformed document in {@code _ignored} and stores its value for synthetic source, encoded as the row path
-     * encodes the parser's token. The row path reads a {@code float} or {@code half_float} value with {@code floatValue()}, after
-     * which the parser reports a float.
+     * Reports each malformed document in {@code _ignored} and stores its value for synthetic source as the row path does. A floating
+     * point value of a float or half_float field is stored as a float, since the row path reads it with {@code floatValue()}.
      */
     private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs, NumberType type) {
         final boolean readAsFloat = type == NumberType.FLOAT || type == NumberType.HALF_FLOAT;

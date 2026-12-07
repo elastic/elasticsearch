@@ -1483,7 +1483,7 @@ public class NumberColumnTransformTests extends ESTestCase {
         assertArrayEquals(new int[] { 0, 1, 2 }, malformed("f", NumberType.LONG, false, docs("\"1\"", "\"x\"", "\"\"")));
     }
 
-    /** A number token too large for its type is a string in the column; whether it is malformed is for the row path to say. */
+    /** An oversized number token is a string in the column; whether it is malformed is for the row path to say. */
     public void testFindMalformedDocs_bigNumberTokenIsUndecided() throws IOException {
         for (NumberType type : new NumberType[] { NumberType.BYTE, NumberType.LONG }) {
             try (EscfBatch batch = encode(docs("9223372036854775808", "\"1\""))) {

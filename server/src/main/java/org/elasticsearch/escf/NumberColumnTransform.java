@@ -562,9 +562,8 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * The float the row path reads from the double {@code d} of {@code doc}, a scalar of a DOUBLE column: {@code (float) d}, or the
-     * float parsed from the client's spelling when {@code d} is a float midpoint (see {@link FloatNarrowing}). Used both to convert
-     * a value and to store a malformed one for synthetic source, so that the two agree.
+     * The float the row path reads from the double {@code d} of {@code doc}: {@code (float) d}, or for a float midpoint the float
+     * parsed from the client's spelling (see {@link FloatNarrowing}).
      */
     public static float doubleAsFloat(EscfColumn source, int doc, double d) {
         return FloatNarrowing.isFloatMidpoint(d) ? Float.parseFloat(source.getStringValue(doc).string()) : (float) d;
@@ -607,18 +606,8 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * Finds the documents of a LONG, DOUBLE or STRING column whose value the row path would reject, so that a field with
-     * {@code ignore_malformed} can skip them. Each value is judged as {@link #toSortableLongColumn} converts it, and a
-     * value it would reject is malformed. With {@code coerce=false} every quoted string is malformed, as the row path rejects
-     * each one. An empty string under {@code coerce=true} is a null, not a malformed value.
-     * <p>
-     * The encoder stores a number token too large for a long or a double ({@code BIG_INTEGER}, {@code BIG_DECIMAL}) as a
-     * STRING, so the column cannot tell it from the quoted string of the same digits. The row path accepts the token where it
-     * rejects the string, and keeps its numeric type for synthetic source. A malformed string that reads as such a number is
-     * therefore not decided here.
-     *
-     * @return the malformed documents in ascending order, empty if there are none; or {@code null} when a malformed value
-     *         may be an unquoted number, which only the row path can tell from a quoted string
+     * Finds the documents whose value the row path would reject; {@code null} if a rejected string may be an oversized number token
+     * (BIG_INTEGER, BIG_DECIMAL), which the encoder stores as a STRING but the row path treats differently from a quoted string.
      */
     @Nullable
     public static IntArrayList findMalformedDocs(EscfColumn source, NumberFieldMapper.NumberType type, boolean coerce) {
@@ -704,8 +693,8 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * Whether {@link #fromString} accepts {@code ref} for {@code type}. Only a string that may be valid is parsed, and a
-     * parse that throws is the slow, rare case.
+     * Whether {@link #fromString} converts {@code ref} for {@code type} without an IllegalArgumentException. It skips the parse, and its
+     * exception, for a string without a digit and for an ASCII integer in range.
      */
     private static boolean isValidString(
         BytesRef ref,
@@ -724,10 +713,9 @@ public final class NumberColumnTransform {
             return false;
         }
         if (hasAsciiDigit(ref) == false) {
-            // "NaN" and "Infinity" parse, but no type accepts a non-finite value.
+            // No digit, so not a number; the floating point types parse NaN and Infinity, but no type accepts a non-finite value.
             return false;
         }
-        // Integer types take the ASCII fast path first, as fromString does; the rest parse below.
         final boolean integral = switch (type) {
             case BYTE, SHORT, INTEGER, LONG -> true;
             case FLOAT, HALF_FLOAT, DOUBLE -> false;
@@ -753,8 +741,8 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * Whether {@code ref} reads as a JSON number other than an integer that fits a long: the spelling a number token too large
-     * for its type has. An integer that fits a long never reaches a STRING column as a number token.
+     * Whether {@code ref} reads as a JSON number other than an integer that fits a long, as an oversized number token does. An integer
+     * that fits a long never reaches a STRING column as a number token.
      */
     private static boolean mayBeUnquotedBigNumber(BytesRef ref) {
         final byte[] b = ref.bytes;
@@ -806,10 +794,8 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * Copies a LONG, DOUBLE or STRING column without the given documents, which are left absent.
-     *
-     * @param skip documents to leave out, in ascending order, as {@link #findMalformedDocs} returns them
-     * @return a new column that the caller must release
+     * Copies a LONG, DOUBLE or STRING column without the documents in {@code skip}, as {@link #findMalformedDocs} returns them.
+     * The caller must release the copy.
      */
     public static EscfColumnData withoutDocs(EscfColumn source, IntArrayList skip, Recycler<BytesRef> recycler) {
         final byte kind = source.kind();

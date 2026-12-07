@@ -897,7 +897,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
 
     /**
      * A number too large for a long is a string in the column, as is a quoted one, so the batch cannot tell the two apart and leaves the
-     * decision to the row path, which indexes the number as a number.
+     * decision to the row path, which keeps the malformed number as a number in synthetic source.
      */
     public void testLongField_ignoreMalformedBigIntegerToken() throws IOException {
         assertFallsBackToRowPath(
@@ -919,7 +919,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         );
     }
 
-    /** No document of the batch has a value, so the column the mapper converts is empty. */
+    /** Every value is malformed, so no value is left in the column to convert. */
     public void testLongField_ignoreMalformedAllMalformed() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
@@ -966,7 +966,6 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         );
     }
 
-    /** The batch refuses the documents with an exception, which sends them to the row path. */
     private void assertFallsBackToRowPath(XContentBuilder mapping, Settings settings, String... sources) throws IOException {
         final MapperService mapperService = createMapperService(settings, mapping);
         final RuntimeException e = expectThrows(RuntimeException.class, () -> mapColumnarLeaf(mapperService, FIELD, sources));
@@ -1508,7 +1507,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         );
     }
 
-    /** Time-series mode keeps malformed values in the {@code ._ignore_malformed} column, and the field is also stored. */
+    /** Time-series mode keeps malformed values in the {@code ._ignore_malformed} column, whether or not the field is stored. */
     public void testLongField_tsdbIgnoreMalformed() throws IOException {
         final String idA = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A);
         final String idB = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_B);

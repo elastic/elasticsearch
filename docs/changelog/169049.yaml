@@ -1,0 +1,5 @@
+area: Network
+issues: []
+pr: 169049
+summary: Do not compress HTTP responses smaller than 1kb
+type: enhancement

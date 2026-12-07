@@ -9,9 +9,11 @@ package org.elasticsearch.xpack.esql.parser;
 
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
 
 public class GrammarInDevelopmentParsingTests extends ESTestCase {
@@ -45,6 +47,36 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
     public void testDevelopmentLambda() throws Exception {
         // outside of dev mode, `->` lexes as ARROW but the lambda parser rule is predicate-guarded
         expectThrows(ParsingException.class, () -> parser().parseQuery("row a = 1 | eval b = invoke(a, x -> x)"));
+    }
+
+    public void testNestedExpandParsesOnAReleaseParserWhenNestedIsEnabled() {
+        LogicalPlan plan = parser(false, true).parseQuery("row a = 1 | nested_expand items");
+        assertThat(plan, instanceOf(NestedExpand.class));
+    }
+
+    public void testNestedExpandIsRejectedOnADevParserWhenNestedIsDisabled() {
+        ParsingException pe = expectThrows(ParsingException.class, () -> parser(true, false).parseQuery("row a = 1 | nested_expand items"));
+        assertThat(pe.getMessage(), containsString("mismatched input 'nested_expand'"));
+    }
+
+    public void testNestedExpandIsRejectedOnAReleaseParserWhenNestedIsDisabled() {
+        ParsingException pe = expectThrows(
+            ParsingException.class,
+            () -> parser(false, false).parseQuery("row a = 1 | nested_expand items")
+        );
+        assertThat(pe.getMessage(), containsString("mismatched input 'nested_expand'"));
+        assertThat(pe.getMessage(), not(containsString("DEV_")));
+    }
+
+    public void testEnablingNestedOnAReleaseParserDoesNotOpenOtherDevelopmentGrammar() {
+        EsqlParser parser = parser(false, true);
+        ParsingException into = expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | into foo"));
+        assertThat(into.getMessage(), containsString("mismatched input 'into'"));
+        expectThrows(ParsingException.class, () -> parser.parseQuery("row a = 1 | eval b = invoke(a, x -> x)"));
+    }
+
+    private static EsqlParser parser(boolean isDevVersion, boolean nestedEnabled) {
+        return new EsqlParser(new EsqlConfig(isDevVersion, nestedEnabled, TEST_FUNCTION_REGISTRY));
     }
 
     void parse(String query, String errorMessage) {

@@ -5187,9 +5187,9 @@ public class EsqlCapabilities {
 
         /**
          * {@code NESTED_EXPAND} turns one parent row into one row per object of a mapped nested field.
-         * Snapshot-only until the command is advertised.
+         * Follows {@link EsqlPlugin#NESTED_FEATURE_FLAG}. Later nested capabilities follow this one.
          */
-        NESTED_EXPAND(Build.current().isSnapshot()),
+        NESTED_EXPAND(EsqlPlugin.NESTED_FEATURE_FLAG),
 
         /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line

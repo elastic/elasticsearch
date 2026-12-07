@@ -334,6 +334,11 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      */
     public static final FeatureFlag FLATTENED_KEYS_FEATURE_FLAG = new FeatureFlag("esql_flattened_subfields");
 
+    /**
+     * Whether nested fields can be queried: the {@code NESTED_EXPAND} command and the {@code NESTED_ANY} function.
+     */
+    public static final FeatureFlag NESTED_FEATURE_FLAG = new FeatureFlag("esql_nested");
+
     public static final Setting<TimeValue> ESQL_QUERYLOG_THRESHOLD_WARN_SETTING = Setting.timeSetting(
         "esql.querylog.threshold.warn",
         TimeValue.timeValueMillis(-1),

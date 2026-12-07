@@ -245,6 +245,8 @@ tasks.named("test").configure {
   // inadvertently affected — the per-buffer ledger overhead invalidates timing measurements
   // (OptimizedReaderPerformanceTests is already excluded from the test task for this reason).
   systemProperty 'arrow.memory.debug.allocator', 'true'
+  // Nested is off in release builds unless its feature flag is on, and the nested tests need it.
+  systemProperty 'es.esql_nested_feature_flag_enabled', 'true'
   // FileDataSourceValidatorDocCoverageTests reads this page, so a docs-only edit must rerun the tests.
   inputs.file("${rootDir}/docs/reference/query-languages/esql/esql-data-federation-dataset-settings.md")
     .withPropertyName('datasetSettingsDoc')
@@ -283,6 +285,8 @@ tasks.named("internalClusterTest").configure {
   systemProperty 'es.esql_stream_results_stored_feature_flag_enabled', 'true'
   // The fetch phase is off in release builds unless its feature flag is on, and the fetch phase ITs need it.
   systemProperty 'es.esql_fetch_phase_feature_flag_enabled', 'true'
+  // Nested is off in release builds unless its feature flag is on, and the nested ITs need it.
+  systemProperty 'es.esql_nested_feature_flag_enabled', 'true'
   // Route the absolute docs path through nonInputProperties so it is not part of the build cache key
   // (an absolute path makes the key non-relocatable across CI checkouts). The directory contents are
   // declared separately below as a relative input so real doc changes still invalidate the cache.

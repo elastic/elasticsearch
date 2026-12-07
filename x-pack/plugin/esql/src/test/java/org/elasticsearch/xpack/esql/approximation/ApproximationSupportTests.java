@@ -210,7 +210,7 @@ public class ApproximationSupportTests extends ESTestCase {
         Fuse.class,
         FuseScoreEval.class,
 
-        // NESTED_EXPAND is snapshot-only and its expanded columns have no confidence-interval buckets yet.
+        // NESTED_EXPAND is behind a feature flag and its expanded columns have no confidence-interval buckets yet.
         NestedExpand.class,
 
         // These source commands makes no sense for approximation.

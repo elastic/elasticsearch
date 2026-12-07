@@ -222,10 +222,10 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
 
     /**
      * A star glob over {@code year=} folders is a hive layout without {@code key=} in the glob.
-     * Schema listing fills partition metadata, so LIMIT 10 stays eager.
+     * LIMIT 10 pages; partition values stay non-null; LIST = 1. vpcfmt text LIMIT 10 is the same shape.
      */
-    public void testHiveStarGlobStaysEager() throws Exception {
-        String dataset = registerHiveStarCsv("hive_star_page", 2, 3);
+    public void testHiveStarGlobLimitTenListsOnePage() throws Exception {
+        String dataset = registerHiveStarCsv("hive_star_page", 2, 3, 10);
         String coordinator = internalCluster().getNodeNames()[0];
         query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
 
@@ -233,12 +233,79 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         CountingStorageProvider.listPageSize(2);
         try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | KEEP year | LIMIT 10")) {
             List<List<Object>> rows = getValuesList(response);
-            assertThat(rows.size(), equalTo(6));
+            assertThat(rows.size(), equalTo(10));
             for (List<Object> row : rows) {
-                assertThat(row.get(0), notNullValue());
+                assertThat(row.get(0), equalTo(2024));
             }
         }
-        assertThat("hive layout under a star glob must not page", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("hive star glob LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("hive star glob must not walk year folders", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * Hive {@code year=*} folder glob LIMIT 10 pages with non-null years and one LIST.
+     */
+    public void testHiveYearStarLimitTenListsOnePage() throws Exception {
+        String dataset = registerHiveYearStarCsv("hive_year_star", 2, 3, 10);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | KEEP year | LIMIT 10")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(10));
+            for (List<Object> row : rows) {
+                assertThat(row.get(0), equalTo(2024));
+            }
+        }
+        assertThat("hive year=* LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("hive year=* must not walk year folders", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * vpcfmt_csv {@code WHERE action == "REJECT" | KEEP … | LIMIT 10} analog: a hive csv with
+     * REJECT on the first listing page lists one page.
+     */
+    public void testHiveWhereRejectKeepLimitTenListsOnePage() throws Exception {
+        String dataset = registerHiveActionCsv("hive_reject_limit", 4, 10, f -> f < 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (
+            EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | KEEP action | LIMIT 10")
+        ) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(10));
+            for (List<Object> row : rows) {
+                assertThat(row.get(0), equalTo("REJECT"));
+            }
+        }
+        assertThat("hive WHERE REJECT LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("hive WHERE REJECT must not walk year folders", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * OONI-shaped prefix globstar LIMIT 10 is one recursive LIST, not a walk.
+     */
+    public void testGlobstarPrefixLimitTenListsOnePage() throws Exception {
+        String dataset = registerGlobstarCsv("ooni_globstar", 6, 10);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 10")) {
+            assertThat(getValuesList(response).size(), equalTo(10));
+        }
+        assertThat("globstar prefix LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("globstar prefix must not walk children", CountingStorageProvider.childListings(), equalTo(0L));
+        assertThat(CountingStorageProvider.pathsRead().isEmpty(), equalTo(false));
+        for (String path : CountingStorageProvider.pathsRead()) {
+            assertThat(path, containsString("/nested/"));
+        }
     }
 
     /**
@@ -642,22 +709,70 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
     }
 
-    private String registerHiveStarCsv(String name, int years, int filesPerYear) throws IOException {
+    private String registerHiveStarCsv(String name, int years, int filesPerYear, int rowsPerFile) throws IOException {
+        return registerHiveCsv(name, years, filesPerYear, rowsPerFile, "/*/*.csv", false);
+    }
+
+    private String registerHiveYearStarCsv(String name, int years, int filesPerYear, int rowsPerFile) throws IOException {
+        return registerHiveCsv(name, years, filesPerYear, rowsPerFile, "/year=*/*.csv", false);
+    }
+
+    private String registerHiveActionCsv(String name, int years, int filesPerYear, IntPredicate matchingFile) throws IOException {
+        return registerHiveCsv(name, years, filesPerYear, 10, "/*/*.csv", true, matchingFile);
+    }
+
+    private String registerHiveCsv(String name, int years, int filesPerYear, int rowsPerFile, String globSuffix, boolean actionColumn)
+        throws IOException {
+        return registerHiveCsv(name, years, filesPerYear, rowsPerFile, globSuffix, actionColumn, f -> true);
+    }
+
+    private String registerHiveCsv(
+        String name,
+        int years,
+        int filesPerYear,
+        int rowsPerFile,
+        String globSuffix,
+        boolean actionColumn,
+        IntPredicate matchingFile
+    ) throws IOException {
         Path dir = createTempDir();
+        int fileIndex = 0;
         for (int y = 0; y < years; y++) {
             int year = 2024 + y;
             Path folder = dir.resolve("year=" + year);
             Files.createDirectories(folder);
             for (int f = 0; f < filesPerYear; f++) {
-                StringBuilder sb = new StringBuilder("id,name\n");
-                for (int r = 0; r < 1; r++) {
-                    int id = y * filesPerYear + f;
-                    sb.append(id).append(",row_").append(id).append('\n');
+                StringBuilder sb = new StringBuilder(actionColumn ? "id,action\n" : "id,name\n");
+                boolean reject = matchingFile.test(fileIndex);
+                for (int r = 0; r < rowsPerFile; r++) {
+                    int id = fileIndex * rowsPerFile + r;
+                    if (actionColumn) {
+                        sb.append(id).append(',').append(reject ? "REJECT" : "ACCEPT").append('\n');
+                    } else {
+                        sb.append(id).append(",row_").append(id).append('\n');
+                    }
                 }
                 Files.writeString(folder.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+                fileIndex++;
             }
         }
-        String glob = CountingStorageProvider.location(dir) + "/*/*.csv";
+        String glob = CountingStorageProvider.location(dir) + globSuffix;
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+    }
+
+    private String registerGlobstarCsv(String name, int fileCount, int rowsPerFile) throws IOException {
+        Path dir = createTempDir();
+        Path nested = dir.resolve("nested");
+        Files.createDirectories(nested);
+        for (int f = 0; f < fileCount; f++) {
+            StringBuilder sb = new StringBuilder("id,name\n");
+            for (int r = 0; r < rowsPerFile; r++) {
+                int id = f * rowsPerFile + r;
+                sb.append(id).append(",row_").append(id).append('\n');
+            }
+            Files.writeString(nested.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/" + "**/*.csv";
         return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
     }
 

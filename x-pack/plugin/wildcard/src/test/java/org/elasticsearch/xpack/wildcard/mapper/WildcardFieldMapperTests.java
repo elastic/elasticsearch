@@ -252,8 +252,9 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         // The real trip path (child breaker -> parent real-heap sampling) cannot be triggered deterministically from a unit test, so we
         // substitute a breaker that trips on the confirmation query's doc-values checkpoint to verify it consults the request breaker
-        // and passes 0 bytes. Non-zero calls (e.g. the guarded wildcard automaton build) are let through: they are covered elsewhere and
-        // would otherwise trip before the checkpoint under test ever runs.
+        // and reserves the decode buffer size. Calls under other labels (e.g. the guarded wildcard automaton build) are let through: they
+        // are
+        // covered elsewhere and would otherwise trip before the charge under test ever runs.
         AtomicLong checkpointedBytes = new AtomicLong(-1);
         CircuitBreaker breaker = new NoopCircuitBreaker("test") {
             @Override
@@ -276,8 +277,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         Query wildcardFieldQuery = wildcardFieldType.fieldType().wildcardQuery("*a*", null, null);
         expectThrows(CircuitBreakingException.class, () -> searcher.count(wildcardFieldQuery));
-        // Checkpointed with 0 bytes so the child breaker never accumulates and nothing needs releasing.
-        assertThat(checkpointedBytes.get(), equalTo(0L));
+        // The decode buffer is reserved up front, before any buffer is allocated.
+        assertThat(checkpointedBytes.get(), greaterThan(0L));
 
         // With no breaker configured the confirmation query runs normally.
         searcher.setCircuitBreaker(null);

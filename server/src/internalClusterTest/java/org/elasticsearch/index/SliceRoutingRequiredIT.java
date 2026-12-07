@@ -38,7 +38,7 @@ public class SliceRoutingRequiredIT extends ESIntegTestCase {
      * The plain index is created and mapped after the slice-enabled one, so the slice-enabled index registers the shared mapping
      * first. This is the order of the issue.
      */
-    public void testPlainIndexCreatedAfterSliceEnabledIndexDoesNotRequireRouting() {
+    public void testPlainIndexCreatedAfterSliceEnabledIndexDoesNotRequireRouting() throws Exception {
         createSliceEnabledIndex("sliced");
         indexWithSlice("sliced", "1");
         createPlainIndex("plain");
@@ -50,7 +50,7 @@ public class SliceRoutingRequiredIT extends ESIntegTestCase {
      * The reverse order: the plain index registers the shared mapping first, which must not take the required routing away from the
      * slice-enabled index.
      */
-    public void testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting() {
+    public void testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting() throws Exception {
         createPlainIndex("plain");
         indexWithoutRouting("plain", "2");
         createSliceEnabledIndex("sliced");
@@ -72,7 +72,9 @@ public class SliceRoutingRequiredIT extends ESIntegTestCase {
         assertRequiresRouting(indexMetadata("sliced"));
     }
 
-    private void assertRoutingRequirements() {
+    private void assertRoutingRequirements() throws Exception {
+        // dynamic mapping updates are not acked by all nodes, and the cluster state is read from whichever node gets the request
+        waitNoPendingTasksOnAll();
         IndexMetadata sliced = indexMetadata("sliced");
         IndexMetadata plain = indexMetadata("plain");
         // both indices got the same dynamic mapping from the same document, with the same hash by which the cluster state shares

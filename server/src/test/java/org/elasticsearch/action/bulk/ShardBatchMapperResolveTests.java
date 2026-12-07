@@ -37,6 +37,7 @@ import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper.BatchMapperResolution;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
+import org.elasticsearch.index.mapper.StrictDynamicMappingException;
 import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
@@ -1368,6 +1369,37 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
                 "empty-object skip must not apply outside strict-columnar mode",
                 ShardBatchMapper.resolveMappers(batch, ms.mappingLookup(), standardSettings)
             );
+        }
+    }
+
+    /**
+     * Under {@code dynamic: strict} the sequential path rejects an unmapped empty object or null, so the empty-object skip must not
+     * apply: the batch falls back and the sequential path raises the error. Covers a root {@code dynamic: strict} and a strict object
+     * prefix, which strict columnar modes keep in {@code prefix_properties}.
+     */
+    public void testEmptyObjectColumnUnderDynamicStrictFallsBack() throws IOException {
+        MapperService rootStrict = columnarMapperService(topMapping(b -> {
+            b.field("dynamic", "strict");
+            b.startObject("properties");
+            b.startObject("host").field("type", "keyword").endObject();
+            b.endObject();
+        }));
+        MapperService objectStrict = columnarMapperService(mapping(b -> {
+            b.startObject("host").field("type", "keyword").endObject();
+            b.startObject("obj").field("dynamic", "strict");
+            b.startObject("properties").startObject("field").field("type", "long").endObject().endObject();
+            b.endObject();
+        }));
+        assertStrictEmptyValueFallsBack(rootStrict, "{\"host\":\"srv\",\"sibling\":{}}");
+        assertStrictEmptyValueFallsBack(rootStrict, "{\"host\":\"srv\",\"sibling\":null}");
+        assertStrictEmptyValueFallsBack(objectStrict, "{\"host\":\"srv\",\"obj\":{\"sibling\":{}}}");
+        assertStrictEmptyValueFallsBack(objectStrict, "{\"host\":\"srv\",\"obj\":{\"sibling\":null}}");
+    }
+
+    private void assertStrictEmptyValueFallsBack(MapperService ms, String json) throws IOException {
+        expectThrows(StrictDynamicMappingException.class, () -> ms.documentMapper().parse(source(json)));
+        try (EscfBatch batch = batchOfJson(json)) {
+            assertNull(json, ShardBatchMapper.resolveMappers(batch, ms.mappingLookup(), ms.getIndexSettings()));
         }
     }
 

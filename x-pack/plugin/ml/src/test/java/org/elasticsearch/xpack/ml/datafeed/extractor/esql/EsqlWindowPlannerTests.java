@@ -110,6 +110,28 @@ public class EsqlWindowPlannerTests extends ESTestCase {
         }
     }
 
+    public void testSplitSubBucketWindowLengthShouldBeKeptWithinTheBucket() {
+        long timeSpan = SPAN / 3;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, SPAN, SPAN, false, timeSpan, 1);
+        assertThat(planner.next(), equalTo(new SearchInterval(0, timeSpan)));
+        planner.splitCurrent();
+        assertThat(planner.next(), equalTo(new SearchInterval(0, timeSpan / 2)));
+        assertThat(planner.next(), equalTo(new SearchInterval(timeSpan / 2, timeSpan)));
+        assertThat(planner.next(), equalTo(new SearchInterval(timeSpan, timeSpan + timeSpan / 2)));
+    }
+
+    public void testSplitSubBucketWindowLengthShouldBeKeptInTheNextBucket() {
+        long timeSpan = SPAN / 3;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 2 * SPAN, SPAN, true, timeSpan, 1);
+        planner.next();
+        planner.splitCurrent();
+        long half = timeSpan / 2;
+        List<SearchInterval> windows = drain(planner);
+        assertThat(windows.get(0), equalTo(new SearchInterval(0, half)));
+        SearchInterval firstOfNextBucket = windows.stream().filter(window -> window.startMs() >= SPAN).findFirst().get();
+        assertThat(firstOfNextBucket, equalTo(new SearchInterval(SPAN, SPAN + half)));
+    }
+
     public void testAggregatedTimeSpanBelowBucketSpanShouldRoundDownToTheMinimumWindow() {
         long interval = SPAN / 12;
         // 2.5 intervals round down to 2.

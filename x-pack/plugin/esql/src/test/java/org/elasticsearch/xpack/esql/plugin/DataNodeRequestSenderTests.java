@@ -38,6 +38,7 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.transport.MockTransportService;
@@ -341,6 +342,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         var targetShards = List.of(targetShard(shard1, node1), targetShard(shard2, node2));
         long cpuNanos = between(1, 1_000_000);
         DriverCompletionInfo succeeded = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -1141,6 +1143,37 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         }
         assertThat("the shard is not resolved again", resolutions.get(), equalTo(0));
         assertThat(sent, contains(nodeRequest(node1, shard1)));
+    }
+
+    /**
+     * Without partial results, the first failure of a cancelled query is reported at once, and the failure of a second node request
+     * arrives afterwards. The shard of the first request has no copy left, but it is not failed again as if it never had one: that
+     * failure would win over the cancellation, and the query would fail with "no shard copies found".
+     */
+    public void testCancelledQueryFailsWithTheCancellationAfterItsFirstFailureIsReported() {
+        var secondRequest = new AtomicReference<NodeListener>();
+        var firstFailureReported = new AtomicBoolean();
+        PlainActionFuture<ComputeResponse> future = new PlainActionFuture<>();
+        newSender(SliceSelection.UNSPECIFIED, false, -1, List.of(targetShard(shard1, node1), targetShard(shard2, node2)), shardIds -> {
+            throw new AssertionError("No shard resolution is expected here");
+        }, (node, shardIds, aliasFilters, listener) -> {
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onFailure(new TaskCancelledException("cancelled before node-1 ran"), true));
+            } else {
+                secondRequest.set(listener);
+            }
+        }).startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {
+            // called for each reported failure: the first one lets the second request fail, in a later pass
+            if (firstFailureReported.compareAndSet(false, true) == false) {
+                return;
+            }
+            NodeListener second = secondRequest.get();
+            assertNotNull("both requests are sent in the first pass", second);
+            runWithDelay(() -> second.onFailure(new TaskCancelledException("cancelled before node-2 ran"), true));
+        }, usage -> {}, future);
+        Exception e = expectThrows(Exception.class, future::actionGet);
+        assertNotNull(e.toString(), ExceptionsHelper.unwrap(e, TaskCancelledException.class));
+        assertNull(e.toString(), ExceptionsHelper.unwrap(e, NoShardAvailableActionException.class));
     }
 
     /**

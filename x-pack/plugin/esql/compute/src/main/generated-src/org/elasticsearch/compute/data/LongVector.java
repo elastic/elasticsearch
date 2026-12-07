@@ -22,7 +22,7 @@ import java.io.IOException;
  */
 public sealed interface LongVector extends Vector permits ConstantLongVector, LongArrayVector, LongBigArrayVector, ConstantNullVector,
     org.elasticsearch.compute.data.arrow.LongArrowBufVector, org.elasticsearch.compute.data.arrow.UInt32ArrowBufVector,
-    org.elasticsearch.compute.data.arrow.LongMul1kArrowBufVector {
+    org.elasticsearch.compute.data.arrow.LongMul1kArrowBufVector, LongByteArrayVector, LongShortArrayVector, LongIntArrayVector {
 
     long getLong(int position);
 

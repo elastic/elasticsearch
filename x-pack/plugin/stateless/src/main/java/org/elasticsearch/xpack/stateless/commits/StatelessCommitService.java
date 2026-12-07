@@ -2049,6 +2049,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             if (currentVirtualBcc == null) {
                 final var newVirtualBcc = new VirtualBatchedCompoundCommit(
                     shardId,
+                    reference.getDirectory(),
                     nodeEphemeralId,
                     reference.getPrimaryTerm(),
                     reference.getGeneration(),

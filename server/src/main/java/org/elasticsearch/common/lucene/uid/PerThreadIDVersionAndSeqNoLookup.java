@@ -59,6 +59,7 @@ final class PerThreadIDVersionAndSeqNoLookup {
     private final Object readerKey;
 
     final boolean loadedTimestampRange;
+    private final boolean hasTimestampField;
     final long minTimestamp;
     final long maxTimestamp;
 
@@ -99,9 +100,11 @@ final class PerThreadIDVersionAndSeqNoLookup {
         // which don't have any mapped fields (also not the timestamp field) and just some meta fields like _id, _seq_no etc.
         long minTimestamp = 0;
         long maxTimestamp = Long.MAX_VALUE;
+        boolean hasTimestampField = false;
         if (loadTimestampRange) {
             FieldInfo info = reader.getFieldInfos().fieldInfo(DataStream.TIMESTAMP_FIELD_NAME);
             if (info != null) {
+                hasTimestampField = true;
                 if (info.docValuesSkipIndexType() == DocValuesSkipIndexType.RANGE) {
                     DocValuesSkipper skipper = reader.getDocValuesSkipper(DataStream.TIMESTAMP_FIELD_NAME);
                     assert skipper != null : "no skipper for reader:" + reader + " and parent:" + reader.getContext().parent.reader();
@@ -118,6 +121,15 @@ final class PerThreadIDVersionAndSeqNoLookup {
         }
         this.minTimestamp = minTimestamp;
         this.maxTimestamp = maxTimestamp;
+        this.hasTimestampField = hasTimestampField;
+    }
+
+    /**
+     * Segments without a {@code @timestamp} field (for example tombstone-only segments) keep the unbounded default range.
+     * {@link DataStream#TIMESERIES_LEAF_READERS_SORTER} places them last, so they do not take part in the descending order.
+     */
+    boolean hasTimestampRange() {
+        return hasTimestampField;
     }
 
     PerThreadIDVersionAndSeqNoLookup(LeafReader reader, boolean loadTimestampRange) throws IOException {

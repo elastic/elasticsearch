@@ -698,11 +698,15 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
             .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
             .build();
 
-        final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(clock::incrementAndGet), new AtomicInteger());
+        final var allocateCalls = new AtomicInteger();
+
+        final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(clock::incrementAndGet), allocateCalls);
 
         assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
+        // the call that assigned the new shards went on to make some moves and was stopped by the time allowed, so there was only one
+        assertThat(allocateCalls.get(), equalTo(1));
         // the clock allows only a few moves, and node-0 started with many more shards than that
-        assertThat(shardsOnNode0(desiredBalance), greaterThan(0));
+        assertThat(shardsOnNode0(desiredBalance), allOf(greaterThan(0), lessThan(startedShards)));
     }
 
     /**

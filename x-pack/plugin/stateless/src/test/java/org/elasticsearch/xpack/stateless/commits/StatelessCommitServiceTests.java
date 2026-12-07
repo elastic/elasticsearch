@@ -3695,7 +3695,8 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 sameInstance(expectedException)
             );
             final var virtualBcc = testHarness.commitService.getCurrentVirtualBcc(testHarness.shardId);
-            assertThat(virtualBcc.getLastPendingCompoundCommit().getCommitReference(), sameInstance(commitRef));
+            assertThat(virtualBcc.getLastPendingCompoundCommit().getGeneration(), equalTo(commitRef.getGeneration()));
+            assertThat(virtualBcc.getDirectory(), sameInstance(commitRef.getDirectory()));
             verify(commitRef, never()).close();
         }
     }

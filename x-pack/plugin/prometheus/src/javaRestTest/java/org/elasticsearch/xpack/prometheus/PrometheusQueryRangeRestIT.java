@@ -12,6 +12,8 @@ import org.apache.http.util.EntityUtils;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
+import org.elasticsearch.client.WarningsHandler;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.elasticsearch.xpack.prometheus.proto.RemoteWrite;
 
@@ -587,6 +589,14 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
     }
 
     private ObjectPath executeBinopRangeQuery(String expression) throws IOException {
+        return executeBinopRangeQuery(expression, null);
+    }
+
+    /**
+     * @param warning the one warning that the response is to carry, or {@code null} when it is to carry none: the default
+     *                request options fail the request on any warning
+     */
+    private ObjectPath executeBinopRangeQuery(String expression, @Nullable String warning) throws IOException {
         Request request = prometheusReadRequest(
             "/_prometheus/api/v1/query_range",
             new BasicNameValuePair("query", expression),
@@ -594,7 +604,13 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
             new BasicNameValuePair("end", RANGE_END),
             new BasicNameValuePair("step", RANGE_STEP)
         );
+        if (warning != null) {
+            request.setOptions(request.getOptions().toBuilder().setWarningsHandler(WarningsHandler.PERMISSIVE));
+        }
         Response response = client().performRequest(request);
+        if (warning != null) {
+            assertThat(expression, response.getWarnings(), contains(warning));
+        }
         assertThat(response.getStatusLine().getStatusCode(), equalTo(200));
         ObjectPath responsePath = ObjectPath.createFromResponse(response);
         assertThat(responsePath.evaluate("status"), equalTo("success"));
@@ -698,6 +714,40 @@ public class PrometheusQueryRangeRestIT extends AbstractPrometheusRestIT {
         assertBinopRangeValues("bottomk(1.5, tx)", 10);
         assertBinopRangeValues("topk(2.9, tx)", 30, 12);
         assertBinopRangeValues("topk(0.5, tx)");
+    }
+
+    /** The range twin of {@code PrometheusInstantQueryRestIT#testInstantKOutsideTheIntegerRange}. */
+    public void testRangeKOutsideTheIntegerRange() throws Exception {
+        ingestTestDataUsingRemoteWrite(QUERY_END);
+        for (String function : List.of("bottomk", "topk", "limitk")) {
+            for (String k : List.of("9999999999", "2147483647")) {
+                String expression = function + "(" + k + ", tx)";
+                String warning = function + ": k [" + k + "] is above the result set size limit [10000000]; every series is kept";
+                List<Double> values = PromqlResponseSeries.ofRange(executeBinopRangeQuery(expression, warning))
+                    .stream()
+                    .map(PromqlResponseSeries::value)
+                    .sorted()
+                    .toList();
+                assertThat(expression, values, contains(10.0, 12.0, 30.0));
+            }
+        }
+        assertBinopRangeValues("topk(-9999999999, tx)");
+        for (var queryAndError : List.of(
+            Map.entry("topk(NaN, tx)", "k in call to function [topk] must not be NaN"),
+            Map.entry("limitk(NaN, non_existent)", "k in call to function [limitk] must not be NaN"),
+            Map.entry("bottomk(1e19, tx)", "k [1e19] in call to function [bottomk] overflows int64")
+        )) {
+            Request request = prometheusReadRequest(
+                "/_prometheus/api/v1/query_range",
+                new BasicNameValuePair("query", queryAndError.getKey()),
+                new BasicNameValuePair("start", RANGE_START),
+                new BasicNameValuePair("end", RANGE_END),
+                new BasicNameValuePair("step", RANGE_STEP)
+            );
+            ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(request));
+            assertThat(queryAndError.getKey(), e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+            assertThat(EntityUtils.toString(e.getResponse().getEntity()), containsString(queryAndError.getValue()));
+        }
     }
 
     /** The range twin of {@code PrometheusInstantQueryRestIT#testInstantCountOverNothingIsNoElement}. */

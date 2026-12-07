@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
+import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.capabilities.Resolvables;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -20,8 +21,6 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
-import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToInteger;
-import org.elasticsearch.xpack.esql.expression.function.scalar.math.Floor;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
@@ -186,11 +185,28 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         TranslationSchema partitioning,
         PromqlContext promqlContext
     ) {
+        // Validated at analysis (ResolvePromqlFunctions): a foldable numeric literal that is not NaN and fits an int64.
+        Expression parameter = parameters().getFirst();
+        double k = ((Number) parameter.fold(FoldContext.small())).doubleValue();
+        int maxRows = context.configuration().resultTruncationMaxSize(true);
+        if (k > maxRows) {
+            // TopNBy reserves memory for its limit in every step and partition, whatever they hold, so it only takes a k
+            // that a time series query can return. Above that the TopNBy is not planned and every series is kept, which
+            // is what Prometheus answers unless a step and partition holds more than k series: the warning reports it.
+            // The partition is defined only to rank by, so it is not planned either.
+            HeaderWarning.addWarning(
+                "{}: k [{}] is above the result set size limit [{}]; every series is kept",
+                functionName(),
+                parameter.sourceText(),
+                maxRows
+            );
+            return table.plan();
+        }
         ReductionGrouping grouping = reductionGrouping(context, table, partitioning);
         var order = (Order) buildEsqlFunction(table.value(), promqlContext);
         // Prometheus converts k with an integer cast: `topk(1.5, v)` keeps one series, and a k below one keeps none.
-        Expression k = new ToInteger(source(), new Floor(source(), parameters().getFirst()));
-        LogicalPlan ranked = new TopNBy(source(), grouping.plan(), order != null ? List.of(order) : List.of(), k, grouping.groupings());
+        Expression limit = Literal.integer(source(), (int) Math.max(k, 0));
+        LogicalPlan ranked = new TopNBy(source(), grouping.plan(), order != null ? List.of(order) : List.of(), limit, grouping.groupings());
         // a partition defined only to rank by leaves with the ranking: the table keeps its one label container
         return grouping.plan() == table.plan() ? ranked : new Project(source(), ranked, table.plan().output());
     }

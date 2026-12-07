@@ -2745,9 +2745,10 @@ PROMQL index=k8s step=1h result=(topk(0, network.total_bytes_in{cluster="prod"})
 result:double | step:datetime            | _timeseries:keyword
 ;
 
-// k far larger than any reasonable series count: still returns every series, still ranked. Note: k values near
-// Integer.MAX_VALUE trip ES|QL's circuit breaker (TopNBy's execution pre-sizes a buffer proportional to k, not
-// to the actual row count) - unlike Prometheus, which has no such ceiling. See TOPK's stdDivergence.
+// k far larger than any reasonable series count: still returns every series, still ranked. Note: TopNBy's execution
+// pre-sizes a buffer proportional to k, not to the actual row count, in every step and partition, so a large k can trip
+// ES|QL's circuit breaker - unlike Prometheus, which has no such ceiling. A k above the result set size limit is planned
+// without the TopNBy, see instant_topk_k_above_integer_limit. See TOPK's stdDivergence.
 topk_k_very_large
 required_capability: promql_command_v0
 required_capability: promql_topk

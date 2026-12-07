@@ -2038,3 +2038,32 @@ FROM partial_mapping_sample_data
 2024-10-23T13:55:01.543Z | missing
 2024-10-23T13:53:55.832Z | Connection error?
 ;
+
+// A grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
+nullifyStatsGroupingAliasOfTheUnmappedFieldItReads
+required_capability: optional_fields_nullify_tech_preview
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| STATS c = COUNT(*) BY unmapped_message = TO_UPPER(unmapped_message)
+;
+
+c:long | unmapped_message:keyword
+7      | null
+;
+
+// A bare grouping named like an aliased grouping reads an input field, which is nullified.
+nullifyStatsBareGroupingNamedLikeAnAliasedGrouping
+required_capability: optional_fields_nullify_tech_preview
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="nullify"\;
+FROM partial_mapping_sample_data
+| STATS c = COUNT(*) BY unmapped_message = TO_UPPER(message), unmapped_message
+;
+warning:Line 3:25: Field 'unmapped_message' shadowed by field at line 3:63
+
+c:long | unmapped_message:null
+7      | null
+;

@@ -889,3 +889,29 @@ emp_no:integer | language_name:keyword | tag:keyword
 10004          | null                  | null
 10005          | English               | picked
 ;
+
+mmrAfterLeftOuterJoinSubqueryWithLimitBefore
+skip_flattened_rewrite: join_subquery_on_rejects_flattened
+required_capability: join_on_subquery
+required_capability: mmr_v2
+required_capability: subquery_main_query_checks_scope_fix
+
+FROM mmr_text_vector_keyword
+| SORT keyword_field
+| LIMIT 10
+| LEFT OUTER JOIN (
+    FROM mmr_text_vector_keyword
+    | EVAL is_dup = keyword_field LIKE "*_dup"
+    | KEEP keyword_field, is_dup
+  ) ON keyword_field
+| WHERE is_dup == false
+| MMR [0.1, 0.2, 0.3] ON text_vector LIMIT 3 WITH { "lambda": 0.1 }
+| KEEP keyword_field, text_body
+| SORT keyword_field
+;
+
+keyword_field:keyword | text_body:text
+test3                 | third text
+test6                 | sixth text
+test8                 | eighth text
+;

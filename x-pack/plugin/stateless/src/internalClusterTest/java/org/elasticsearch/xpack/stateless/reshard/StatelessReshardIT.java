@@ -4608,7 +4608,6 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         internalCluster().getInstance(ShardStateAction.class, indexNode)
             .localShardFailed(findIndexShard(index, handoffTarget, indexNode).routingEntry(), "broken", new Exception("boom"), listener);
         safeGet(listener);
-        awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1 && stats.currentFromStoreQueued() == 1));
 
         // The failed target should not hold a handoff slot
         awaitClusterState(

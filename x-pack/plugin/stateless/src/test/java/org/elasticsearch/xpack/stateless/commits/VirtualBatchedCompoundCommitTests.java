@@ -69,6 +69,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 long firstCommitGeneration = indexCommits.get(0).getGeneration();
                 var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "node-id",
                     primaryTerm,
                     firstCommitGeneration,
@@ -143,6 +144,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commit.getGeneration(),
@@ -215,6 +217,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             long firstCommitGeneration = commits.get(0).getGeneration();
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 firstCommitGeneration,
@@ -252,6 +255,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 4), randomBoolean(), true, closedCommitRefGenerations::add);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.get(0).getGeneration(),
@@ -358,6 +362,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(4, 20), randomBoolean(), true, closedCommitRefGenerations::add);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.get(0).getGeneration(),
@@ -453,6 +458,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             long firstCommitGeneration = commits.get(0).getGeneration();
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 firstCommitGeneration,
@@ -595,6 +601,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
     private static VirtualBatchedCompoundCommit newVbcc(FakeStatelessNode fakeNode, long primaryTerm, List<StatelessCommitRef> commits) {
         var vbcc = new VirtualBatchedCompoundCommit(
             fakeNode.shardId,
+            fakeNode.indexingStore.directory(),
             "node-id",
             primaryTerm,
             commits.getFirst().getGeneration(),
@@ -632,6 +639,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(numberOfNewCommits);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.getFirst().getGeneration(),
@@ -715,6 +723,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(2, 4));
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.getFirst().getGeneration(),
@@ -789,6 +798,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var noDeletionsCommits = fakeNode.generateIndexCommits(randomIntBetween(2, 5), false, false, generation -> {});
             var noDeletionsVbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 noDeletionsCommits.getFirst().getGeneration(),
@@ -817,6 +827,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var intermediaryVbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithDeletions.getFirst().getGeneration(),
@@ -834,6 +845,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var vbccWithCopiedGenerationalFiles = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithDeletions.get(intoNewVbcc).getGeneration(),

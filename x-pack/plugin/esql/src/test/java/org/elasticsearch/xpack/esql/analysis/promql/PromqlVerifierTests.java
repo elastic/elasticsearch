@@ -257,6 +257,29 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /**
+     * An {@code or} below a function is nested, even when it equals one of the top-level chain: the chain is a set of nodes,
+     * not of equal expressions. Accepting it failed the translation with a 500.
+     */
+    public void testNestedUnionEqualToTopLevelUnionIsRejected() {
+        String ab = "network.bytes_in or network.connections";
+        String sumAb = "sum by (host) (network.bytes_in) or sum by (host) (network.connections)";
+        String abc = "network.bytes_in or network.connections or network.bytes_out";
+        for (String query : List.of(
+            "(" + ab + ") or abs(" + ab + ")",
+            "(" + ab + ") or ceil(" + ab + ")",
+            "(" + ab + ") or -(" + ab + ")",
+            ab + " or abs(" + ab + ")",
+            "(" + sumAb + ") or abs(" + sumAb + ")",
+            "(" + abc + ") or abs(" + abc + ")"
+        )) {
+            tsdb.error(
+                "PROMQL index=test step=5m " + query,
+                containsString("set operator [or] is only supported at the top-level at this time")
+            );
+        }
+    }
+
     public void testUnionBranchLimit() {
         // A union chain becomes one UnionAll, capped by the cluster max_branch_count_per_merge when no pragma is set.
         int maxOperands = EsqlFlags.ESQL_MAX_BRANCH_COUNT_PER_MERGE.getDefault(Settings.EMPTY);
@@ -293,6 +316,21 @@ public class PromqlVerifierTests extends ESTestCase {
                 containsString("PromQL set operator [or] supports up to [" + cap + "] operands, got [" + (cap + 1) + "]"),
                 containsString("[max_branch_count_per_merge] query pragma")
             )
+        );
+    }
+
+    /** Two equal {@code or}s of the chain are two nodes, and both count toward the operand limit. */
+    public void testUnionBranchLimitCountsEqualUnions() {
+        int cap = 3;
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .configuration(
+                configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAX_BRANCH_COUNT_PER_MERGE.getKey(), cap).build()))
+            );
+        analyzer.error(
+            "PROMQL index=test step=5m (network.bytes_in or network.connections) or (network.bytes_in or network.connections)",
+            containsString("PromQL set operator [or] supports up to [" + cap + "] operands, got [4]")
         );
     }
 

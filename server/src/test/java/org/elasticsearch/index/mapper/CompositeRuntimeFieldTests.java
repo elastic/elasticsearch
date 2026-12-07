@@ -27,6 +27,7 @@ import java.util.Collection;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.is;
 
 public class CompositeRuntimeFieldTests extends MapperServiceTestCase {
 
@@ -89,6 +90,8 @@ public class CompositeRuntimeFieldTests extends MapperServiceTestCase {
         }));
 
         assertNull(mapperService.mappingLookup().getFieldType("obj"));
+        assertThat(mapperService.mappingLookup().isRuntimeField("obj"), is(false));
+        assertThat(mapperService.mappingLookup().isRuntimeField("obj.long-subfield"), is(true));
         assertNull(mapperService.mappingLookup().getFieldType("long-subfield"));
         assertNull(mapperService.mappingLookup().getFieldType("str-subfield"));
         assertNull(mapperService.mappingLookup().getFieldType("double-subfield"));

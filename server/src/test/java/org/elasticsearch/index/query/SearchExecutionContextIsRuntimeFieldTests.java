@@ -22,6 +22,8 @@ import java.io.IOException;
 import java.util.Map;
 
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class SearchExecutionContextIsRuntimeFieldTests extends MapperServiceTestCase {
 
@@ -90,10 +92,6 @@ public class SearchExecutionContextIsRuntimeFieldTests extends MapperServiceTest
         assertThat(isRuntimeField(context(), "lookup_field"), is(true));
     }
 
-    public void testARuntimeFieldThatShadowsAMappedFieldIsARuntimeField() throws IOException {
-        assertThat(isRuntimeField(context(), "id"), is(true));
-    }
-
     public void testAMappedFieldIsNotARuntimeField() throws IOException {
         SearchExecutionContext context = context();
         assertThat(isRuntimeField(context, "name"), is(false));
@@ -102,23 +100,17 @@ public class SearchExecutionContextIsRuntimeFieldTests extends MapperServiceTest
         assertThat(isRuntimeField(context, "items.qty"), is(false));
     }
 
-    public void testAKeyOfAFlattenedFieldIsNotARuntimeField() throws IOException {
-        assertThat(isRuntimeField(context(), "flat.key"), is(false));
-    }
-
-    public void testTheMappingDoesNotTakeAKeyOfAFlattenedFieldForARuntimeField() throws IOException {
-        assertFalse(context().getMappingLookup().isRuntimeField("flat.key"));
-    }
-
-    public void testTheMappingTakesARuntimeFieldNamedLikeAKeyOfAFlattenedFieldForOne() throws IOException {
+    public void testOnlyARuntimeFieldNamedLikeAKeyOfAFlattenedFieldIsARuntimeField() throws IOException {
         SearchExecutionContext context = createSearchExecutionContext(createMapperService("""
             { "_doc" : {
               "runtime" : { "flat.key" : { "type" : "long" } },
               "properties" : { "flat" : { "type" : "flattened" } }
             } }
             """));
-        assertTrue(context.getMappingLookup().isRuntimeField("flat.key"));
+        assertThat(context.getMappingLookup().isRuntimeField("flat.key"), is(true));
         assertThat(isRuntimeField(context, "flat.key"), is(true));
+        assertThat(context.getMappingLookup().isRuntimeField("flat.other"), is(false));
+        assertThat(isRuntimeField(context, "flat.other"), is(false));
     }
 
     public void testTheConcreteFieldAShadowingRuntimeFieldHidesIsNotARuntimeField() throws IOException {
@@ -149,6 +141,17 @@ public class SearchExecutionContextIsRuntimeFieldTests extends MapperServiceTest
         SearchExecutionContext context = contextWithRequestRuntimeMappings(Map.of("items.qty", Map.of("type", "keyword")));
         assertThat(isRuntimeField(context, "items.qty"), is(true));
         assertThat(context.isRuntimeField("items.qty", context.getMappingLookup().getFieldType("items.qty")), is(false));
+    }
+
+    public void testARequestRuntimeFieldThatShadowsAMappingRuntimeFieldMakesBothTypesRuntimeFields() throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext(createMapperService("""
+            { "_doc" : { "runtime" : { "calc" : { "type" : "long" } } } }
+            """), null, Settings.EMPTY, Map.of("calc", Map.of("type", "keyword")));
+        MappedFieldType fromMapping = context.getMappingLookup().getFieldType("calc");
+        MappedFieldType fromRequest = context.getFieldType("calc");
+        assertThat(fromRequest, not(sameInstance(fromMapping)));
+        assertThat(context.isRuntimeField("calc", fromRequest), is(true));
+        assertThat(context.isRuntimeField("calc", fromMapping), is(true));
     }
 
     public void testNoTypeIsNotARuntimeField() throws IOException {

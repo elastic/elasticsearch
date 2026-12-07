@@ -55,6 +55,7 @@ import java.util.Queue;
 /**
  * Implements HTTP pipelining ordering, ensuring that responses are completely served in the same order as their corresponding requests.
  * This handler also throttles write operations and will not pass any writes to the next handler so long as the channel is not writable.
+ * The one exception is the first chunk of a chunked response, which goes out right after its headers.
  */
 public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
 
@@ -468,18 +469,17 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
             isPartComplete = bodyPart.isPartComplete();
             final boolean isBodyComplete = isPartComplete && bodyPart.isLastPart();
             final HttpContent httpContent = isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content);
-            if (unsentResponse == null) {
-                ctx.write(httpContent, promise);
-            } else {
+            if (unsentResponse != null) {
                 if (isBodyComplete && bytes.length() < Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD) {
                     unsentResponse.disableCompression();
                 }
                 final ChannelPromise headersPromise = ctx.newPromise();
                 ctx.write(unsentResponse, headersPromise);
                 combiner.add((Future<Void>) headersPromise);
-                // The headers can use up the write buffer, and then the chunk has to wait for the channel like any other write.
-                enqueueWrite(ctx, httpContent, promise);
             }
+            // The first chunk goes out right after its headers, also if they used up the write buffer. In the queue it could fall behind
+            // a chunk of the next body part, because a continuation writes its chunks as soon as the channel is writable.
+            ctx.write(httpContent, promise);
         } catch (Exception e) {
             promise.tryFailure(e);
             return handleChunkingFailure(ctx, chunkedWrite, e);

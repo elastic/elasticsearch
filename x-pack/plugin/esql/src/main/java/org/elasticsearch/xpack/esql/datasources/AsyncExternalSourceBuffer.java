@@ -68,12 +68,6 @@ public final class AsyncExternalSourceBuffer {
     private final Queue<Page> queue = new ConcurrentLinkedQueue<>();
     // uses a separate counter for size for CAS; and ConcurrentLinkedQueue#size is not a constant time operation.
     private final AtomicInteger queueSize = new AtomicInteger();
-    /**
-     * Factory-wide count of positive pages a driver has polled and not yet notified. Null when this
-     * buffer is not on the filtered-LIMIT ramp. An observed limiter is charged on that notify.
-     */
-    @Nullable
-    private AtomicInteger unchargedPolls;
     private final AtomicLong bytesInBuffer = new AtomicLong();
     private final long maxBufferBytes;
 
@@ -617,27 +611,6 @@ public final class AsyncExternalSourceBuffer {
 
     public int size() {
         return queueSize.get();
-    }
-
-    /** Shares the factory counter the filtered-LIMIT ramp reads before treating an EOF as a miss. */
-    void trackUnchargedPolls(AtomicInteger unchargedPolls) {
-        this.unchargedPolls = unchargedPolls;
-    }
-
-    /** A positive page was just returned from {@code getOutput} and the limiter has not been notified. */
-    void pageReturnedToDriver() {
-        AtomicInteger polls = unchargedPolls;
-        if (polls != null) {
-            polls.incrementAndGet();
-        }
-    }
-
-    /** The poll hook ran, or the operator closed with a poll still pending. */
-    void pageNotified() {
-        AtomicInteger polls = unchargedPolls;
-        if (polls != null) {
-            polls.decrementAndGet();
-        }
     }
 
     /**

@@ -256,13 +256,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private final FilteredLimitReaderRamp<ParkedProducer> readerRamp = new FilteredLimitReaderRamp<>(
         this::noFurtherCandidates,
         parked -> parked.state().buffer.noMoreInputs(),
-        this::rampLimit,
-        this::rampRemaining,
-        this::rampChargedAtSource,
-        this::rampHasUnchargedPoll
+        this::activeRampLimiter
     );
-    /** Positive pages polled by any driver of this factory and not yet notified to the ramp. */
-    private final AtomicInteger unchargedPolls = new AtomicInteger();
     /**
      * Live operator buffers for this factory. Observed-LIMIT refill waits until every buffer is
      * empty and LimitOperator has charged the pages that left them.
@@ -1049,9 +1044,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 }
             }
             producerOwnsHold = true;
-            if (filteredLimitRamp()) {
-                buffer.trackUnchargedPolls(unchargedPolls);
-            }
 
             SourceOperator operator = new AsyncExternalSourceOperator(
                 buffer,
@@ -1759,7 +1751,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 return true;
             }
         }
-        Limiter limiter = sourceLimiter != null ? sourceLimiter : observedLimiter;
+        Limiter limiter = activeRampLimiter();
         return limiter != null && limiter.remaining() == 0;
     }
 
@@ -1896,7 +1888,10 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         if (filteredLimitRamp() == false || noFurtherCandidates()) {
             return;
         }
-        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onUnitEof(state.buffer.size() > 0);
+        // A pushed LIMIT is charged in deliverPage. An observed one is not until LimitOperator sees the page:
+        // read size() before outstandingEmitted, as pollPage raises the latter before dropping the former.
+        boolean uncharged = sourceLimiter == null && (state.buffer.size() > 0 || outstandingEmitted.get() > 0);
+        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onUnitEof(uncharged);
         dispatchParked(drain.toStart(), drain.toSkip());
     }
 
@@ -1904,25 +1899,6 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     @Nullable
     private Limiter activeRampLimiter() {
         return sourceLimiter != null ? sourceLimiter : observedLimiter;
-    }
-
-    private int rampLimit() {
-        Limiter limiter = activeRampLimiter();
-        return limiter == null ? Integer.MAX_VALUE : limiter.limit();
-    }
-
-    private int rampRemaining() {
-        Limiter limiter = activeRampLimiter();
-        return limiter == null ? Integer.MAX_VALUE : limiter.remaining();
-    }
-
-    /** Pushed LIMIT is charged in {@link #deliverPage}; an observed limiter is charged downstream. */
-    private boolean rampChargedAtSource() {
-        return sourceLimiter != null;
-    }
-
-    private boolean rampHasUnchargedPoll() {
-        return unchargedPolls.get() > 0;
     }
 
     private void onPageEmitted() {

@@ -80,13 +80,10 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
     private final FilteredLimitReaderRamp<ParkedProducer> readerRamp = new FilteredLimitReaderRamp<>(
         this::noFurtherCandidates,
         parked -> parked.state().buffer.noMoreInputs(),
-        this::rampLimit,
-        this::rampRemaining,
-        () -> false,
-        this::rampHasUnchargedPoll
+        () -> observedLimiter
     );
-    /** Positive pages polled by any driver of this factory and not yet notified to the ramp. */
-    private final AtomicInteger unchargedPolls = new AtomicInteger();
+    /** Positive pages returned from {@code getOutput} that LimitOperator has not yet charged. */
+    private final AtomicInteger outstandingEmitted = new AtomicInteger();
 
     public AsyncConnectorSourceOperatorFactory(
         Connector connector,
@@ -181,9 +178,6 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
                 completionListener.onFailure(e);
             }
             producerOwnsHold = true;
-            if (filteredLimitRamp()) {
-                buffer.trackUnchargedPolls(unchargedPolls);
-            }
             SourceOperator operator = new AsyncExternalSourceOperator(
                 buffer,
                 driverContext,
@@ -192,7 +186,9 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
                 null,
                 operatorHold,
                 null,
-                filteredLimitRamp() ? this::onFilteredLimitPagePolled : null
+                filteredLimitRamp() ? this::onFilteredLimitPagePolled : null,
+                filteredLimitRamp() ? outstandingEmitted::incrementAndGet : null,
+                null
             );
             succeeded = true;
             return operator;
@@ -262,25 +258,14 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
         if (filteredLimitRamp() == false || noFurtherCandidates()) {
             return;
         }
-        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onUnitEof(state.buffer.size() > 0);
+        // size() before outstandingEmitted: pollPage raises the latter before dropping the former.
+        boolean uncharged = state.buffer.size() > 0 || outstandingEmitted.get() > 0;
+        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onUnitEof(uncharged);
         dispatchParked(drain.toStart(), drain.toSkip());
     }
 
-    private int rampLimit() {
-        Limiter limiter = observedLimiter;
-        return limiter == null ? Integer.MAX_VALUE : limiter.limit();
-    }
-
-    private int rampRemaining() {
-        Limiter limiter = observedLimiter;
-        return limiter == null ? Integer.MAX_VALUE : limiter.remaining();
-    }
-
-    private boolean rampHasUnchargedPoll() {
-        return unchargedPolls.get() > 0;
-    }
-
     private void onFilteredLimitPagePolled() {
+        outstandingEmitted.decrementAndGet();
         FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onProcessedPage();
         if (drain.isEmpty()) {
             return;

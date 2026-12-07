@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.compute.operator.Limiter;
 import org.elasticsearch.test.ESTestCase;
 
 import java.util.List;
@@ -15,11 +16,9 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
-import java.util.function.IntSupplier;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -59,7 +58,7 @@ public class FilteredLimitReaderRampTests extends ESTestCase {
         for (int i = 0; i < 6; i++) {
             assertThat(ramp.submit("p" + i, false), equalTo(FilteredLimitReaderRamp.Submit.PARK));
         }
-        FilteredLimitReaderRamp.Drain<String> first = ramp.doubleCap();
+        FilteredLimitReaderRamp.Drain<String> first = ramp.onUnitEof(false);
         assertThat(first.toStart().size(), equalTo(1));
         CyclicBarrier barrier = new CyclicBarrier(2);
         CountDownLatch done = new CountDownLatch(2);
@@ -96,8 +95,7 @@ public class FilteredLimitReaderRampTests extends ESTestCase {
      * parked producer. Six parked rows make a second doubling (cap 4, three started) distinguishable from a release.
      */
     public void testSecondEmptyPageWaveReleasesAll() {
-        AtomicInteger remaining = new AtomicInteger(100);
-        FilteredLimitReaderRamp<String> ramp = ramp(() -> false, () -> 100, remaining::get, () -> false);
+        FilteredLimitReaderRamp<String> ramp = ramp(new Limiter(100));
         ramp.setProgressPages(1);
         assertThat(ramp.submit("running", false), equalTo(FilteredLimitReaderRamp.Submit.START));
         for (int i = 0; i < 6; i++) {
@@ -117,8 +115,8 @@ public class FilteredLimitReaderRampTests extends ESTestCase {
      * The hit doubles again. Two unchanged intervals after that are what release.
      */
     public void testHitKeepsDoublingUntilTwoEmptyWaves() {
-        AtomicInteger remaining = new AtomicInteger(1_000);
-        FilteredLimitReaderRamp<String> ramp = ramp(() -> false, () -> 1_000, remaining::get, () -> false);
+        Limiter limiter = new Limiter(1_000);
+        FilteredLimitReaderRamp<String> ramp = ramp(limiter);
         ramp.setProgressPages(1);
         assertThat(ramp.submit("running", false), equalTo(FilteredLimitReaderRamp.Submit.START));
         for (int i = 0; i < 8; i++) {
@@ -126,7 +124,7 @@ public class FilteredLimitReaderRampTests extends ESTestCase {
         }
         assertThat(ramp.onProcessedPage().toStart(), equalTo(List.of("p0")));
         assertThat(ramp.cap(), equalTo(2));
-        remaining.set(999);
+        limiter.tryAccumulateHits(1);
         assertThat(ramp.onProcessedPage().toStart(), equalTo(List.of("p1", "p2")));
         assertThat(ramp.cap(), equalTo(4));
         assertThat(ramp.onProcessedPage().toStart(), equalTo(List.of("p3", "p4", "p5", "p6")));
@@ -135,44 +133,25 @@ public class FilteredLimitReaderRampTests extends ESTestCase {
         assertThat(ramp.cap(), equalTo(Integer.MAX_VALUE));
     }
 
-    /** A polled page the limiter has not charged yet is not a miss, and it does not raise the cap. */
-    public void testUnchargedPollDoesNotCountEof() {
-        AtomicInteger remaining = new AtomicInteger(100);
-        AtomicBoolean uncharged = new AtomicBoolean(true);
-        FilteredLimitReaderRamp<String> ramp = ramp(() -> false, () -> 100, remaining::get, () -> false, uncharged::get);
+    /** Unread or uncharged pages can still fill the limiter: such EOFs only double and do not count as a miss. */
+    public void testUnchargedEofOnlyDoubles() {
+        FilteredLimitReaderRamp<String> ramp = ramp(new Limiter(100));
         assertThat(ramp.submit("running", false), equalTo(FilteredLimitReaderRamp.Submit.START));
-        for (int i = 0; i < 6; i++) {
-            assertThat(ramp.submit("p" + i, false), equalTo(FilteredLimitReaderRamp.Submit.PARK));
-        }
-        assertTrue(ramp.onUnitEof(false).isEmpty());
-        assertTrue(ramp.onUnitEof(false).isEmpty());
-        assertThat(ramp.cap(), equalTo(1));
-        assertThat(ramp.parkedCount(), equalTo(6));
-        uncharged.set(false);
-        assertThat(ramp.onUnitEof(false).toStart(), equalTo(List.of("p0")));
-        assertThat(ramp.cap(), equalTo(2));
-        assertThat(ramp.onUnitEof(false).toStart(), equalTo(List.of("p1", "p2", "p3", "p4", "p5")));
-        assertThat(ramp.cap(), equalTo(Integer.MAX_VALUE));
-    }
-
-    /** Unread pages on an observed limiter are not a miss, so two dirty EOFs only double. */
-    public void testBufferedEofDoesNotCountAsEmpty() {
-        AtomicInteger remaining = new AtomicInteger(100);
-        FilteredLimitReaderRamp<String> ramp = ramp(() -> false, () -> 100, remaining::get, () -> false);
-        assertThat(ramp.submit("running", false), equalTo(FilteredLimitReaderRamp.Submit.START));
-        for (int i = 0; i < 6; i++) {
+        for (int i = 0; i < 10; i++) {
             assertThat(ramp.submit("p" + i, false), equalTo(FilteredLimitReaderRamp.Submit.PARK));
         }
         assertThat(ramp.onUnitEof(true).toStart(), equalTo(List.of("p0")));
         assertThat(ramp.onUnitEof(true).toStart(), equalTo(List.of("p1", "p2")));
         assertThat(ramp.cap(), equalTo(4));
-        assertThat(ramp.parkedCount(), equalTo(3));
+        assertThat(ramp.onUnitEof(false).toStart(), equalTo(List.of("p3", "p4", "p5", "p6")));
+        assertThat(ramp.cap(), equalTo(8));
+        assertThat(ramp.onUnitEof(false).toStart(), equalTo(List.of("p7", "p8", "p9")));
+        assertThat(ramp.cap(), equalTo(Integer.MAX_VALUE));
     }
 
-    /** A clean buffer and a limiter that never moved is a miss. The second such EOF releases the rest. */
+    /** A clean EOF and a limiter that never moved is a miss. The second such EOF releases the rest. */
     public void testSecondCleanEofReleasesAll() {
-        AtomicInteger remaining = new AtomicInteger(100);
-        FilteredLimitReaderRamp<String> ramp = ramp(() -> false, () -> 100, remaining::get, () -> false);
+        FilteredLimitReaderRamp<String> ramp = ramp(new Limiter(100));
         assertThat(ramp.submit("running", false), equalTo(FilteredLimitReaderRamp.Submit.START));
         for (int i = 0; i < 6; i++) {
             assertThat(ramp.submit("p" + i, false), equalTo(FilteredLimitReaderRamp.Submit.PARK));
@@ -182,42 +161,11 @@ public class FilteredLimitReaderRampTests extends ESTestCase {
         assertThat(ramp.cap(), equalTo(Integer.MAX_VALUE));
     }
 
-    /**
-     * A pushed limiter is charged before EOF, so buffered pages are already reflected in remaining.
-     * Two EOFs that accepted nothing release, even while pages sit in the buffer.
-     */
-    public void testPushedEofCountsWhilePagesAreBuffered() {
-        AtomicInteger remaining = new AtomicInteger(100);
-        FilteredLimitReaderRamp<String> ramp = ramp(() -> false, () -> 100, remaining::get, () -> true);
-        assertThat(ramp.submit("running", false), equalTo(FilteredLimitReaderRamp.Submit.START));
-        for (int i = 0; i < 6; i++) {
-            assertThat(ramp.submit("p" + i, false), equalTo(FilteredLimitReaderRamp.Submit.PARK));
-        }
-        assertThat(ramp.onUnitEof(true).toStart(), equalTo(List.of("p0")));
-        assertThat(ramp.onUnitEof(true).toStart(), equalTo(List.of("p1", "p2", "p3", "p4", "p5")));
-        assertThat(ramp.cap(), equalTo(Integer.MAX_VALUE));
-    }
-
     private static FilteredLimitReaderRamp<String> openRamp(BooleanSupplier noFurther) {
-        return ramp(noFurther, () -> Integer.MAX_VALUE, () -> Integer.MAX_VALUE, () -> false);
+        return new FilteredLimitReaderRamp<>(noFurther, item -> false, () -> Limiter.NO_LIMIT);
     }
 
-    private static FilteredLimitReaderRamp<String> ramp(
-        BooleanSupplier noFurther,
-        IntSupplier limit,
-        IntSupplier remaining,
-        BooleanSupplier chargedAtSource
-    ) {
-        return ramp(noFurther, limit, remaining, chargedAtSource, () -> false);
-    }
-
-    private static FilteredLimitReaderRamp<String> ramp(
-        BooleanSupplier noFurther,
-        IntSupplier limit,
-        IntSupplier remaining,
-        BooleanSupplier chargedAtSource,
-        BooleanSupplier unchargedPoll
-    ) {
-        return new FilteredLimitReaderRamp<>(noFurther, item -> false, limit, remaining, chargedAtSource, unchargedPoll);
+    private static FilteredLimitReaderRamp<String> ramp(Limiter limiter) {
+        return new FilteredLimitReaderRamp<>(() -> false, item -> false, () -> limiter);
     }
 }

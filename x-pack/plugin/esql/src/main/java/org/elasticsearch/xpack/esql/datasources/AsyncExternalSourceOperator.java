@@ -217,9 +217,6 @@ public class AsyncExternalSourceOperator extends SourceOperator {
     private void notifyPendingPagePolled() {
         if (pendingPagePolled) {
             pendingPagePolled = false;
-            // Drop the uncharged-poll bit before the ramp reads it. LimitOperator charged this page on the
-            // previous driver iteration, which is why the hook is deferred one poll.
-            buffer.pageNotified();
             if (onPagePolled != null) {
                 onPagePolled.run();
             }
@@ -239,11 +236,6 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 }
             });
             if (page != null) {
-                if (onPagePolled != null && page.getPositionCount() > 0) {
-                    // Before any other work, so a producer EOF cannot observe a polled page as a miss.
-                    buffer.pageReturnedToDriver();
-                    pendingPagePolled = true;
-                }
                 if (pagesEmitted == 0) {
                     // First page delivered: record time-to-first-row once. The record method self-guards (best-effort).
                     externalSourceMetrics.recordTimeToFirstRow((startNanos - operatorStartNanos) / 1_000_000, scheme, format);
@@ -255,7 +247,9 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 for (int channel = 0; channel < page.getBlockCount(); channel++) {
                     bytesDecoded += ValueBytes.of(page.getBlock(channel));
                 }
-                // 0-row pages never set pendingPagePolled, but emptying the buffer must still wake caught-up.
+                if (onPagePolled != null && page.getPositionCount() > 0) {
+                    pendingPagePolled = true;
+                }
                 if (onMaybeCaughtUp != null && buffer.size() == 0) {
                     onMaybeCaughtUp.run();
                 }
@@ -348,7 +342,6 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             // Driver.closeEarlyFinishedOperators can close after the last getOutput in the same
             // pass, so the pending handshake never runs on isBlocked. Settle it here or
             // outstandingEmitted stays positive and a sibling parked on caught-up waits forever.
-            // pageNotified drops the uncharged-poll bit in that same handshake.
             notifyPendingPagePolled();
             driverContext.waitForAsyncActions(ActionListener.running(this::recordParseAndSplits));
             finish();

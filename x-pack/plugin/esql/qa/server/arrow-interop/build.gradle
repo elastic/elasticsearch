@@ -1,3 +1,6 @@
+import org.gradle.api.provider.ValueSource
+import org.gradle.api.provider.ValueSourceParameters
+
 import java.util.concurrent.TimeUnit
 
 apply plugin: 'java'
@@ -35,10 +38,14 @@ dependencies {
   clusterModules project(xpackModule('ilm')) // x-pack core registers ILM settings and actions, which must then exist
 }
 
-tasks.named('javaRestTest') {
-  // Docker availability is only checked by a JUnit rule, which skips the whole suite when Docker is missing. It must be a
-  // task input, so that a run skipped for lack of Docker is not reused (up-to-date or from the build cache) once Docker is available.
-  inputs.property('dockerAvailable', providers.provider {
+/**
+ * Tells whether Docker is usable, as the value of a task input. It is a value source, and not a process started while
+ * the build is configured, as that is not compatible with the configuration cache: Gradle runs it on every build, also when the
+ * configuration is reused.
+ */
+abstract class DockerAvailabilityValueSource implements ValueSource<String, ValueSourceParameters.None> {
+  @Override
+  String obtain() {
     try {
       Process probe = new ProcessBuilder('docker', 'info')
         .redirectOutput(ProcessBuilder.Redirect.DISCARD)
@@ -50,9 +57,15 @@ tasks.named('javaRestTest') {
         // Inconclusive, which is not the same as no Docker: a value that is never the same twice, so that nothing is reused
         return 'timeout-' + UUID.randomUUID()
       }
-      return probe.exitValue() == 0
+      return probe.exitValue() == 0 ? 'available' : 'unavailable'
     } catch (IOException e) {
-      false // no docker command
+      return 'unavailable' // no docker command
     }
-  })
+  }
+}
+
+tasks.named('javaRestTest') {
+  // Docker availability is only checked by a JUnit rule, which skips the whole suite when Docker is missing. It must be a
+  // task input, so that a run skipped for lack of Docker is not reused (up-to-date or from the build cache) once Docker is available.
+  inputs.property('dockerAvailable', providers.of(DockerAvailabilityValueSource) {})
 }

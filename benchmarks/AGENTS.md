@@ -163,7 +163,7 @@ columns are not 8-byte aligned, so `EscfBatch.parse` over a paged `BytesReferenc
 
 ```
 cd benchmarks
-../gradlew run --args "org.elasticsearch.benchmark.esql.ResponseFormatBenchmark -p format=arrow -prof gc -rf json -rff build/jmh-result.json" > /tmp/bench/response_format_arrow 2>&1
+../gradlew run --args "org.elasticsearch.benchmark.esql.ResponseFormatBenchmark -p format=arrow -prof gc -rf json -rff build/jmh-result.json" | tee /tmp/bench/response_format_arrow
 ```
 
 `./gradlew run` exits 0 even when the benchmark throws, so grep the output for `Exception`. The self-test runs when

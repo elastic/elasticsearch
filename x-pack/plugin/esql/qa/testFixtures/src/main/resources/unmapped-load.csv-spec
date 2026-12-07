@@ -4849,3 +4849,98 @@ FROM unmapped_compound_outputs
 
 id:keyword | tag:keyword
 ;
+
+// A grouping alias named like the unmapped field that its definition reads. The field in the definition is an input field.
+loadStatsGroupingAliasOfTheUnmappedFieldItReads
+required_capability: optional_fields_v5
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| STATS c = COUNT(*) BY unmapped_message = TO_UPPER(unmapped_message)
+| SORT unmapped_message
+;
+
+c:long | unmapped_message:keyword
+1      | 43
+1      | DISCONNECTED FROM 10.1.0.1
+1      | DISCONNECTED FROM 10.1.0.2
+1      | DISCONNECTED FROM 10.1.0.3
+3      | DISCONNECTION ERROR
+;
+
+// A bare grouping named like an aliased grouping reads an input field. The last of the groupings with a name is the one that
+// groups, so here it is the field, and its values are not changed.
+loadStatsBareGroupingNamedLikeAnAliasedGrouping
+required_capability: optional_fields_v5
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| STATS c = COUNT(*) BY unmapped_message = TO_UPPER(message), unmapped_message
+| SORT unmapped_message
+;
+warning:Line 3:25: Field 'unmapped_message' shadowed by field at line 3:63
+
+c:long | unmapped_message:keyword
+1      | 43
+1      | Disconnected from 10.1.0.1
+1      | Disconnected from 10.1.0.2
+1      | Disconnected from 10.1.0.3
+3      | Disconnection error
+;
+
+// The same two groupings the other way round: the alias is the last one, so it groups, by the upper case of the mapped message.
+loadStatsAliasedGroupingNamedLikeABareGrouping
+required_capability: optional_fields_v5
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| STATS c = COUNT(*) BY unmapped_message, unmapped_message = TO_UPPER(message)
+| SORT unmapped_message
+;
+warning:Line 3:25: Field 'unmapped_message' shadowed by field at line 3:43
+
+c:long | unmapped_message:keyword
+1      | 42
+1      | CONNECTED TO 10.1.0.1!
+1      | CONNECTED TO 10.1.0.2!
+1      | CONNECTED TO 10.1.0.3!
+3      | CONNECTION ERROR?
+;
+
+// Only what an aggregation exports for its aliases is not a field to load. A subquery that names an alias like the field that the
+// outer query reads does not stop the outer query from loading it.
+loadUnmappedFieldAsInSubqueryLeftKeyNamedLikeAnAliasOfTheSubquery
+required_capability: optional_fields_load_with_fork_subqueries_and_views
+required_capability: where_in_subquery_without_view
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| WHERE unmapped_message IN (FROM partial_mapping_sample_data | WHERE message == "42" | STATS BY unmapped_message = "43")
+| KEEP message, unmapped_message
+| SORT message
+;
+
+message:keyword | unmapped_message:keyword
+42              | 43
+;
+
+// The same for a branch of a FORK: the other branch reads the field, and the one that groups by an alias of that name does not hide it.
+loadUnmappedFieldAcrossForkBranchesWithAnAliasedGroupingOfTheSameName
+required_capability: optional_fields_load_with_fork_subqueries_and_views
+required_capability: fork_v9
+required_capability: optional_fields_fix_stats_grouping_alias_of_unmapped_field
+
+SET unmapped_fields="load"\;
+FROM partial_mapping_sample_data
+| FORK (STATS c = COUNT(*) BY unmapped_message = TO_UPPER(message) | KEEP c)
+       (WHERE message IS NOT NULL)
+| STATS branch_rows = COUNT(*), loaded = COUNT(unmapped_message)
+;
+
+branch_rows:long | loaded:long
+12               | 7
+;

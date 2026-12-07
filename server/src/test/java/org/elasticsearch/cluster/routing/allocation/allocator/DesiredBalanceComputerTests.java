@@ -2734,6 +2734,77 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
             new BalancedShardsAllocator(),
             // Force the DesiredBalanceComputer#compute() method to return early after any newly created shard assignment, removing the
             // small grace period to try to finish computation.
+            Settings.builder().put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "0s").build()
+        );
+        var clusterState = createInitialClusterState(4, 4, 3);
+        var index = clusterState.metadata().getProject().index(TEST_INDEX).getIndex();
+
+        var routingAllocation = TestRoutingAllocationFactory.forClusterState(clusterState)
+            .allocationDeciders(
+                new ReplicaAfterPrimaryActiveAllocationDecider(),
+                new SameShardAllocationDecider(createBuiltInClusterSettings())
+            )
+            .build();
+
+        var finalExpectedAssignments = Map.of(
+            new ShardId(index, 0),
+            new ShardAssignment(Set.of("node-0", "node-1", "node-2", "node-3"), 4, 0, 0),
+            new ShardId(index, 1),
+            new ShardAssignment(Set.of("node-0", "node-1", "node-2", "node-3"), 4, 0, 0),
+            new ShardId(index, 2),
+            new ShardAssignment(Set.of("node-0", "node-1", "node-2", "node-3"), 4, 0, 0),
+            new ShardId(index, 3),
+            new ShardAssignment(Set.of("node-0", "node-1", "node-2", "node-3"), 4, 0, 0)
+        );
+
+        /* The first computation round should have returned early after assigning the primary shards only, leaving replicas unassigned. */
+        var desiredBalance = desiredBalanceComputer.compute(
+            DesiredBalance.BECOME_MASTER_INITIAL,
+            new DesiredBalanceInput(randomInt(), routingAllocation, List.of()),
+            queue(),
+            input -> true
+        );
+        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
+        // The target nodes for primary assignments are not known, so shall only assert that the primaries were assigned.
+        assertThat(desiredBalance.assignments().get(new ShardId(index, 0)).assigned(), equalTo(1));
+        assertThat(desiredBalance.assignments().get(new ShardId(index, 0)).unassigned(), equalTo(3));
+        assertThat(desiredBalance.assignments().get(new ShardId(index, 1)).assigned(), equalTo(1));
+        assertThat(desiredBalance.assignments().get(new ShardId(index, 1)).unassigned(), equalTo(3));
+        assertThat(desiredBalance.assignments().get(new ShardId(index, 2)).assigned(), equalTo(1));
+        assertThat(desiredBalance.assignments().get(new ShardId(index, 2)).unassigned(), equalTo(3));
+        assertThat(desiredBalance.assignments().get(new ShardId(index, 3)).assigned(), equalTo(1));
+        assertThat(desiredBalance.assignments().get(new ShardId(index, 3)).unassigned(), equalTo(3));
+
+        /* The second computation round should also have returned early after assigning the replica shards. */
+        desiredBalance = desiredBalanceComputer.compute(
+            desiredBalance,
+            new DesiredBalanceInput(randomInt(), routingAllocation, List.of()),
+            queue(),
+            input -> true
+        );
+        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
+        assertDesiredAssignments(desiredBalance, finalExpectedAssignments);
+
+        /* The third computation round should do nothing, since there are no more shards, but should report finished (converged). */
+        desiredBalance = desiredBalanceComputer.compute(
+            desiredBalance,
+            new DesiredBalanceInput(randomInt(), routingAllocation, List.of()),
+            queue(),
+            input -> true
+        );
+        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.CONVERGED));
+        assertDesiredAssignments(desiredBalance, finalExpectedAssignments);
+    }
+
+    /**
+     * As {@link #testComputationEarlyReturnForNewPrimaryAndReplicaAssignments} with the shards started inline, where the primaries are
+     * started as soon as they are assigned, so that the replicas are assigned in the same round.
+     */
+    public void testComputationEarlyReturnForNewPrimaryAndReplicaAssignmentsWithShardsStartedInline() {
+        var desiredBalanceComputer = createDesiredBalanceComputer(
+            new BalancedShardsAllocator(),
+            // Force the DesiredBalanceComputer#compute() method to return early after any newly created shard assignment, removing the
+            // small grace period to try to finish computation.
             Settings.builder()
                 .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "0s")
                 .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)

@@ -39,8 +39,9 @@ public interface AllocationProgressStrategy {
 
     /**
      * Whether {@link #shardMoved} starts every shard it is told of, so that nothing is left in flight and the allocator can decide its next
-     * change against the simulated result of the last. The allocator then ends each pass at its first change, so that the next pass starts
-     * again with that change in place.
+     * change against the simulated result of the last. A pass moves the shards that cannot remain, or if there are none one not-preferred
+     * shard, or if there were neither one rebalancing move, and the allocator then ends the pass, so that the next pass starts again with
+     * those changes in place.
      */
     boolean startsShardsInline();
 

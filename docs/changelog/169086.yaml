@@ -1,0 +1,5 @@
+area: Reindex
+issues: []
+pr: 169086
+summary: Split reindex pages into bulks bounded by a setting
+type: enhancement

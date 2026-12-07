@@ -569,6 +569,9 @@ public class ComputeService {
      * majority of queries carry no external source that needs coalescing at all.
      */
     static PhysicalPlan coalesceSplits(PhysicalPlan plan, IntSupplier minGroupCount) {
+        if (keepListingOrder(plan)) {
+            return plan;
+        }
         // externalCoalesceFloor never returns less than one, so zero is a safe "not yet resolved" marker.
         int[] resolvedFloor = new int[1];
         return plan.transformUp(ExternalSourceExec.class, exec -> {
@@ -687,6 +690,14 @@ public class ComputeService {
         return plan.anyMatch(
             n -> n instanceof LimitExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Limit.class::isInstance))
         );
+    }
+
+    /**
+     * Paged LIMIT keeps provider listing order. {@link SplitCoalescer} otherwise sorts
+     * largest-first, so a dense filter on the first listed file opened 21–25 files.
+     */
+    static boolean keepListingOrder(PhysicalPlan plan) {
+        return hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
     }
 
     /** True when any relation or exec on {@code plan} still holds a paged-listing resume. */
@@ -866,7 +877,7 @@ public class ComputeService {
             configuration.pragmas().taskConcurrency(clusterService.getSettings()),
             requestPagedListing(plan, configuration.pragmas()),
             ActionListener.wrap(rewritten -> {
-                if (SplitCoalescer.shouldCoalesce(splits.size())) {
+                if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
                     splits.clear();
                     splits.addAll(coalesced);

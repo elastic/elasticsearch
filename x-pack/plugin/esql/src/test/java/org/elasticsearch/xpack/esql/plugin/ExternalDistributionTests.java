@@ -598,6 +598,27 @@ public class ExternalDistributionTests extends ESTestCase {
 
     // --- Split coalescing floor wiring ---
 
+    public void testLimitOnlyPlanKeepsListingOrder() {
+        int fileCount = SplitCoalescer.COALESCING_THRESHOLD + 8;
+        List<ExternalSplit> splits = new ArrayList<>(fileCount);
+        for (int i = 0; i < fileCount; i++) {
+            splits.add(
+                new FileSplit("csv", StoragePath.of("s3://bucket/part-" + i + ".csv"), 0, (i + 1) * 1024L, "csv", Map.of(), Map.of())
+            );
+        }
+        ExternalSourceExec exec = createExternalSourceExec().withSplits(splits);
+        PhysicalPlan limitPlan = new LimitExec(SRC, exec, new Literal(SRC, 10, DataType.INTEGER), null);
+
+        PhysicalPlan coalesced = ComputeService.coalesceSplits(limitPlan, () -> 14);
+
+        List<ExternalSourceExec> sources = new ArrayList<>();
+        coalesced.forEachDown(ExternalSourceExec.class, sources::add);
+        assertEquals(1, sources.size());
+        assertEquals("paged LIMIT must not largest-first coalesce", splits, sources.get(0).splits());
+        assertTrue(ComputeService.keepListingOrder(limitPlan));
+        assertFalse(ComputeService.keepListingOrder(exec));
+    }
+
     public void testCoalesceSplitsFloorsTopLevelSplitCount() {
         int fileCount = 200;
         int minGroupCount = 14;

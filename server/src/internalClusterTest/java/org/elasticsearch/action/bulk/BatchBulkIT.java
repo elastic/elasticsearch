@@ -30,6 +30,7 @@ import org.elasticsearch.action.support.replication.TransportReplicationAction;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Template;
+import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -51,6 +52,8 @@ import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.SeqNoFieldMapper;
 import org.elasticsearch.index.mapper.ShardBatchMapper;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -75,6 +78,7 @@ import org.elasticsearch.search.vectors.KnnVectorQueryBuilder;
 import org.elasticsearch.sourcebatch.SourceBatch;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
@@ -92,6 +96,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -99,6 +104,7 @@ import java.util.concurrent.CountDownLatch;
 
 import static org.elasticsearch.index.codec.vectors.VectorTestUtils.randomFloatVector;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.Matchers.containsString;
@@ -140,6 +146,12 @@ public class BatchBulkIT extends ESIntegTestCase {
             MapperExtrasPlugin.class,
             MockTransportService.TestPlugin.class
         );
+    }
+
+    // Tests of behaviour that depends on the index version set index.version.created.
+    @Override
+    protected boolean forbidPrivateIndexSettings() {
+        return false;
     }
 
     /** Always installs {@link NodeMocksPlugin}, so every run checks for leaked and double-released pages. */
@@ -666,6 +678,110 @@ public class BatchBulkIT extends ESIntegTestCase {
                         assertNotNull(hit.getId(), field);
                         assertThat(hit.getId(), field.getValues().size(), equalTo(1));
                         assertEquals(hit.getId(), expected.doubleValue(), ((Number) field.getValue()).doubleValue(), 1e-9);
+                    }
+                }
+            }
+        );
+    }
+
+    public void testColumnarFieldOnlyInDocsOfOtherShard() {
+        final String index = "test-columnar-field-on-other-shard";
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 2)
+                        .put("index.number_of_replicas", 1)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                )
+                .setMapping("""
+                    {"dynamic":"strict","properties":{"host":{"type":"keyword"},"trusted":{"type":"boolean"}}}""")
+        );
+        ensureGreen(index);
+
+        final String coordinatingNode = findCoordinatingNode();
+
+        // Only the documents of shard 0 have the boolean field. The bulk has one schema for the two shards, so the batch of shard 1
+        // has a column for the field, without a value in it.
+        final IndexRouting indexRouting = IndexRouting.fromIndexMetadata(
+            clusterService().state().metadata().getProject().getIndexSafe(resolveIndex(index))
+        );
+        final int minDocsPerShard = randomIntBetween(1, 20);
+        final int[] docsPerShard = new int[2];
+        final Map<String, Boolean> sent = new LinkedHashMap<>();
+        final BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; docsPerShard[0] < minDocsPerShard || docsPerShard[1] < minDocsPerShard; i++) {
+            final String id = "doc-" + i;
+            final int shard = indexRouting.getShard(id, null);
+            docsPerShard[shard]++;
+            final IndexRequest indexRequest = new IndexRequest(index).id(id).opType(DocWriteRequest.OpType.CREATE);
+            if (shard == 0) {
+                sent.put(id, randomBoolean());
+                indexRequest.source(XContentType.JSON, "host", "host-" + (i % 5), "trusted", sent.get(id));
+            } else {
+                sent.put(id, null);
+                indexRequest.source(XContentType.JSON, "host", "host-" + (i % 5));
+            }
+            bulkRequest.add(indexRequest);
+        }
+        final int numDocs = sent.size();
+
+        final Logger batchLogger = LogManager.getLogger(ShardBatchIndexer.class);
+        final Level origLevel = batchLogger.getLevel();
+        Loggers.setLevel(batchLogger, Level.TRACE);
+        try (var mockLog = MockLog.capture(ShardBatchIndexer.class, ShardBatchMapper.class)) {
+            for (int shard = 0; shard < 2; shard++) {
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "batch indexed on primary of shard " + shard,
+                        ShardBatchIndexer.class.getName(),
+                        Level.TRACE,
+                        "batch indexed [" + docsPerShard[shard] + "] operations on primary shard [[" + index + "][" + shard + "]]"
+                    )
+                );
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "batch indexed on replica of shard " + shard,
+                        ShardBatchIndexer.class.getName(),
+                        Level.TRACE,
+                        "batch indexed [" + docsPerShard[shard] + "] operations on replica shard [[" + index + "][" + shard + "]]"
+                    )
+                );
+            }
+            // Also covers the replicas, which map the batch again.
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no batch mapping fallback",
+                    ShardBatchMapper.class.getName(),
+                    Level.WARN,
+                    "columnar batch mapping failed*"
+                )
+            );
+
+            BulkResponse bulkResponse = client(coordinatingNode).bulk(bulkRequest).actionGet();
+            assertNoFailures(bulkResponse);
+            assertThat(bulkResponse.getItems().length, equalTo(numDocs));
+
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            Loggers.setLevel(batchLogger, origLevel);
+        }
+
+        refresh(index);
+
+        assertResponse(
+            prepareSearch(index).setQuery(QueryBuilders.matchAllQuery()).setSize(numDocs).addDocValueField("trusted"),
+            searchResponse -> {
+                assertNoFailures(searchResponse);
+                assertThat(searchResponse.getHits().getHits().length, equalTo(numDocs));
+                for (SearchHit hit : searchResponse.getHits().getHits()) {
+                    final Boolean expected = sent.get(hit.getId());
+                    final var field = hit.field("trusted");
+                    if (expected == null) {
+                        assertTrue(hit.getId(), field == null || field.getValues().isEmpty());
+                    } else {
+                        assertNotNull(hit.getId(), field);
+                        assertThat(hit.getId(), field.getValues(), equalTo(List.of(expected)));
                     }
                 }
             }
@@ -3586,6 +3702,89 @@ public class BatchBulkIT extends ESIntegTestCase {
         });
     }
 
+    /**
+     * Items of a pre-built batch that fail before they are routed (here, an {@code index} operation on a data stream, which only
+     * accepts {@code create}) leave rows in the batch that no item holds. Those rows are dropped, only the items that failed are
+     * reported as failed, and the rows of the other items reach their shards unchanged.
+     */
+    public void testPreBuiltBatchWithItemsThatFailBeforeRouting() throws Exception {
+        String dataStream = "logs-prebuilt-dropped-rows";
+        putBatchDataStreamTemplate(dataStream, 3);
+        assertAcked(
+            client().execute(
+                CreateDataStreamAction.INSTANCE,
+                new CreateDataStreamAction.Request(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT, dataStream)
+            )
+        );
+        ensureGreen(dataStream);
+
+        String coordinatingNode = findCoordinatingNode();
+        int numDocs = randomIntBetween(10, 30);
+        Instant baseTime = Instant.parse("2025-01-15T10:00:00.000Z");
+
+        SourceBatch batch;
+        try (EscfEncoder encoder = new EscfEncoder()) {
+            for (int i = 0; i < numDocs; i++) {
+                XContentBuilder doc = JsonXContent.contentBuilder();
+                doc.startObject();
+                doc.field("@timestamp", baseTime.plusSeconds(i).toString());
+                doc.field("host", "host-" + (i % 4));
+                doc.field("value", (long) i);
+                doc.endObject();
+                encoder.parseToScratch(BytesReference.bytes(doc), XContentType.JSON);
+                encoder.commitScratchTo(0);
+            }
+            batch = encoder.buildPartition(0);
+        }
+
+        // Every third item is an index operation, which a data stream rejects before the item is routed.
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; i < numDocs; i++) {
+            IndexRequest ir = new IndexRequest(dataStream).opType(
+                i % 3 == 0 ? DocWriteRequest.OpType.INDEX : DocWriteRequest.OpType.CREATE
+            );
+            ir.indexSource().setSourceRow(batch, i, XContentType.JSON);
+            bulkRequest.add(ir);
+        }
+        bulkRequest.setPreBuiltBatches(Map.of(dataStream, batch));
+
+        BulkResponse bulkResponse = client(coordinatingNode).bulk(bulkRequest).actionGet();
+
+        assertTrue(bulkResponse.hasFailures());
+        int expectedDocs = 0;
+        for (int i = 0; i < numDocs; i++) {
+            BulkItemResponse item = bulkResponse.getItems()[i];
+            if (i % 3 == 0) {
+                assertTrue("item " + i + " must fail", item.isFailed());
+                assertThat(item.getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+                assertThat(
+                    item.getFailureMessage(),
+                    containsString("only write ops with an op_type of create are allowed in data streams")
+                );
+            } else {
+                assertFalse("item " + i + " must succeed: " + item.getFailureMessage(), item.isFailed());
+                expectedDocs++;
+            }
+        }
+
+        refresh(dataStream);
+        int finalExpectedDocs = expectedDocs;
+        assertResponse(prepareSearch(dataStream).setTrackTotalHits(true).setSize(numDocs).addSort("value", SortOrder.ASC), response -> {
+            assertNoFailures(response);
+            assertThat(response.getHits().getTotalHits().value(), equalTo((long) finalExpectedDocs));
+            SearchHit[] hits = response.getHits().getHits();
+            int hit = 0;
+            for (int i = 0; i < numDocs; i++) {
+                if (i % 3 == 0) {
+                    continue;
+                }
+                Map<String, Object> source = hits[hit++].getSourceAsMap();
+                assertThat("value mismatch at doc " + i, source.get("value"), equalTo(i));
+                assertThat("host mismatch at doc " + i, source.get("host"), equalTo("host-" + (i % 4)));
+            }
+        });
+    }
+
     public void testPreBuiltBatchTargetsAliasName() throws IOException {
         String index = "test-prebuilt-alias-backed";
         String alias = "test-prebuilt-alias";
@@ -3922,6 +4121,219 @@ public class BatchBulkIT extends ESIntegTestCase {
                         .put("index.number_of_shards", 1)
                         .put("index.number_of_replicas", 0)
                         .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                )
+                .setMapping(mapping)
+        );
+        ensureGreen(index);
+    }
+
+    public void testKeywordNormalizerBatchMatchesRowPath() throws IOException {
+        assertKeywordNormalizerBatchMatchesRowPath(IndexVersion.current(), false);
+    }
+
+    // Strictly columnar indices make ignore_above inert from IGNORE_ABOVE_NO_OP_IN_COLUMNAR, so this runs on the last version before it.
+    public void testKeywordNormalizerWithIgnoreAboveBatchMatchesRowPath() throws IOException {
+        assertKeywordNormalizerBatchMatchesRowPath(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.IGNORE_ABOVE_NO_OP_IN_COLUMNAR),
+            true
+        );
+    }
+
+    private void assertKeywordNormalizerBatchMatchesRowPath(IndexVersion indexVersion, boolean ignoreAboveActive) throws IOException {
+        final String batched = "test-keyword-normalizer-batched";
+        final String sequential = "test-keyword-normalizer-sequential";
+
+        createKeywordNormalizerIndex(batched, indexVersion);
+        createKeywordNormalizerIndex(sequential, indexVersion);
+
+        final int numDocs = 200;
+        final Map<String, String> sources = new LinkedHashMap<>();
+        long cmdZeroDocs = 0;
+        long tagOneDocs = 0;
+        for (int i = 0; i < numDocs; i++) {
+            final String cmd = "Cmd-" + (i % 8) + ".EXE";
+            final String once = "Once-" + i + ".Exe";
+            sources.put("doc-" + i, switch (i % 5) {
+                case 0 -> "{\"name\":\"" + cmd + "\",\"tag\":\"Tag-" + (i % 4) + "\"}";
+                case 1 -> "{\"name\":\"" + once + "\"}";
+                case 2 -> "{\"name\":[\"PowerShell-" + (i % 8) + ".exe\",\"SvcHost.EXE\"],\"tag\":[\"ALPHA\",\"Beta-" + (i % 3) + "\"]}";
+                case 3 -> "{\"name\":[\"" + cmd + "\",null,\"" + once + "\"],\"tag\":\"TAG-" + (i % 4) + "\"}";
+                default -> "{\"other\":\"no-name-here\"}";
+            });
+            if (i % 5 == 0 || i % 5 == 3) {
+                cmdZeroDocs += i % 8 == 0 ? 1 : 0;
+                tagOneDocs += i % 4 == 1 ? 1 : 0;
+            }
+        }
+        // Longer than ignore_above on the fields and on the sub-field, so all three ignore their value where ignore_above is active.
+        final String longName = "LongName".repeat(200);
+        final String longTag = "LongTag".repeat(200);
+        sources.put("doc-long", "{\"name\":\"" + longName + "\",\"tag\":\"" + longTag + "\"}");
+        final String coordinatingNode = findCoordinatingNode();
+
+        final Logger indexerLogger = LogManager.getLogger(ShardBatchIndexer.class);
+        final Logger mapperLogger = LogManager.getLogger(ShardBatchMapper.class);
+        final Level origIndexerLevel = indexerLogger.getLevel();
+        final Level origMapperLevel = mapperLogger.getLevel();
+        Loggers.setLevel(indexerLogger, Level.TRACE);
+        Loggers.setLevel(mapperLogger, Level.DEBUG);
+        try (var mockLog = MockLog.capture(ShardBatchIndexer.class, ShardBatchMapper.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "batch indexed on primary",
+                    ShardBatchIndexer.class.getName(),
+                    Level.TRACE,
+                    "batch indexed * operations on primary shard *"
+                )
+            );
+            // Either fallback re-indexes the documents on the row path, which would make the comparison below prove nothing.
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "normalizer does not disable batch mapping",
+                    ShardBatchMapper.class.getName(),
+                    Level.DEBUG,
+                    "columnar batch mapping disabled*"
+                )
+            );
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no batch mapping fallback",
+                    ShardBatchMapper.class.getName(),
+                    Level.WARN,
+                    "columnar batch mapping failed*"
+                )
+            );
+            assertNoFailures(client(coordinatingNode).bulk(bulkOf(batched, sources)).actionGet());
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            Loggers.setLevel(indexerLogger, origIndexerLevel);
+            Loggers.setLevel(mapperLogger, origMapperLevel);
+        }
+
+        // The same documents again with batch indexing off, so the row path is the oracle.
+        updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), false));
+        try {
+            assertNoFailures(client(coordinatingNode).bulk(bulkOf(sequential, sources)).actionGet());
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(BatchIndexingEnabled.BATCH_INDEXING.getKey()));
+        }
+        refresh(batched, sequential);
+
+        for (String index : List.of(batched, sequential)) {
+            assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("name.caseless", "cmd-0.exe")).setSize(0), cmdZeroDocs);
+            // Only the sub-field is normalized: the field itself keeps the case of the value.
+            assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("name", "Cmd-0.EXE")).setSize(0), cmdZeroDocs);
+            assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("name", "cmd-0.exe")).setSize(0), 0);
+            assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("tag", "tag-1")).setSize(0), tagOneDocs);
+            // An ignored value is not indexed, and its field is recorded in _ignored.
+            final long longDocs = ignoreAboveActive ? 0 : 1;
+            final long ignoredDocs = ignoreAboveActive ? 1 : 0;
+            assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("name", longName)).setSize(0), longDocs);
+            assertHitCount(
+                prepareSearch(index).setQuery(QueryBuilders.termQuery("name.caseless", longName.toLowerCase(Locale.ROOT))).setSize(0),
+                longDocs
+            );
+            assertHitCount(
+                prepareSearch(index).setQuery(QueryBuilders.termQuery("tag", longTag.toLowerCase(Locale.ROOT))).setSize(0),
+                longDocs
+            );
+            for (String field : List.of("name", "name.caseless", "tag")) {
+                assertHitCount(prepareSearch(index).setQuery(QueryBuilders.termQuery("_ignored", field)).setSize(0), ignoredDocs);
+            }
+        }
+        assertSameHits(batched, sequential, QueryBuilders.termQuery("name.caseless", "svchost.exe"), "caseless term in an array");
+        assertSameHits(batched, sequential, QueryBuilders.termQuery("tag", "alpha"), "tag term in an array");
+        assertSameHits(batched, sequential, QueryBuilders.existsQuery("name.caseless"), "caseless exists");
+        assertSameHits(batched, sequential, QueryBuilders.existsQuery("tag"), "tag exists");
+        assertSameHits(batched, sequential, QueryBuilders.matchQuery("name.text", "svchost.exe"), "text sub-field match");
+
+        for (String field : List.of("name.caseless", "tag")) {
+            assertResponse(
+                prepareSearch(batched).addAggregation(new TermsAggregationBuilder("terms").field(field).size(numDocs)).setSize(0),
+                batchResponse -> assertResponse(
+                    prepareSearch(sequential).addAggregation(new TermsAggregationBuilder("terms").field(field).size(numDocs)).setSize(0),
+                    rowResponse -> {
+                        final Map<String, Long> batchBuckets = bucketCounts(batchResponse.getAggregations().get("terms"));
+                        final Map<String, Long> rowBuckets = bucketCounts(rowResponse.getAggregations().get("terms"));
+                        assertThat("terms aggregation on [" + field + "]", batchBuckets, equalTo(rowBuckets));
+                        for (String term : batchBuckets.keySet()) {
+                            assertThat("doc value of [" + field + "]", term, equalTo(term.toLowerCase(Locale.ROOT)));
+                        }
+                    }
+                )
+            );
+        }
+
+        final MultiGetRequest batchGets = new MultiGetRequest();
+        final MultiGetRequest rowGets = new MultiGetRequest();
+        for (String id : sources.keySet()) {
+            batchGets.add(batched, id);
+            rowGets.add(sequential, id);
+        }
+        final MultiGetItemResponse[] fromBatch = client().multiGet(batchGets).actionGet().getResponses();
+        final MultiGetItemResponse[] fromRow = client().multiGet(rowGets).actionGet().getResponses();
+        assertThat(fromBatch.length, equalTo(fromRow.length));
+        for (int i = 0; i < fromBatch.length; i++) {
+            final String id = fromBatch[i].getId();
+            assertNull("batch path failed to read [" + id + "]: " + fromBatch[i].getFailure(), fromBatch[i].getFailure());
+            assertNull("row path failed to read [" + id + "]: " + fromRow[i].getFailure(), fromRow[i].getFailure());
+            assertThat(
+                "source of [" + id + "]",
+                fromBatch[i].getResponse().getSourceAsMap(),
+                equalTo(fromRow[i].getResponse().getSourceAsMap())
+            );
+            if (id.equals("doc-long")) {
+                final Map<String, Object> source = fromBatch[i].getResponse().getSourceAsMap();
+                assertThat(source.get("name"), equalTo(longName));
+                // An ignored value comes back as it was sent. An indexed one comes back from the normalized doc values.
+                assertThat(source.get("tag"), equalTo(ignoreAboveActive ? longTag : longTag.toLowerCase(Locale.ROOT)));
+            }
+        }
+    }
+
+    // The shape of process.name in the Elastic Endpoint mappings, and a field that has a normalizer of its own.
+    private void createKeywordNormalizerIndex(String index, IndexVersion indexVersion) throws IOException {
+        XContentBuilder mapping = JsonXContent.contentBuilder();
+        mapping.startObject();
+        {
+            mapping.startObject("_doc");
+            {
+                mapping.field("dynamic", "strict");
+                mapping.startObject("properties");
+                {
+                    mapping.startObject("name").field("type", "keyword").field("ignore_above", 1024);
+                    {
+                        mapping.startObject("fields");
+                        mapping.startObject("caseless")
+                            .field("type", "keyword")
+                            .field("normalizer", "lowercase")
+                            .field("ignore_above", 1024)
+                            .endObject();
+                        mapping.startObject("text").field("type", "text").endObject();
+                        mapping.endObject();
+                    }
+                    mapping.endObject();
+                    mapping.startObject("tag")
+                        .field("type", "keyword")
+                        .field("normalizer", "lowercase")
+                        .field("ignore_above", 1024)
+                        .endObject();
+                    mapping.startObject("other").field("type", "keyword").endObject();
+                }
+                mapping.endObject();
+            }
+            mapping.endObject();
+        }
+        mapping.endObject();
+
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 1)
+                        .put("index.number_of_replicas", 0)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion)
                 )
                 .setMapping(mapping)
         );
@@ -4352,9 +4764,9 @@ public class BatchBulkIT extends ESIntegTestCase {
     }
 
     /**
-     * A mapping with a {@code nested} field sends every batch to the sequential path, also a batch that has no value for it: the
-     * nested mapper changes the shape of every document, and the batch path cannot write child documents yet (Phase 0 of
-     * elastic/elasticsearch#167077). Phase 1 turns the expectation of this test around: it must then see {@code batch indexed}.
+     * A mapping with a {@code nested} field keeps batch indexing for a batch that has no value for it, and sends a batch with nested
+     * values to the sequential path, because the batch path cannot write child documents yet (Phase 1 of
+     * elastic/elasticsearch#167077). The next steps of Phase 1 turn the second expectation around.
      */
     public void testNestedMappingFallsBackFromBatchMode() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR, IndexMode.VECTORDB_COLUMNAR);
@@ -4369,7 +4781,7 @@ public class BatchBulkIT extends ESIntegTestCase {
         for (int i = 0; i < 20; i++) {
             rootOnlySources.put("doc-" + i, withTimestamp(mode, "\"host\":\"host-" + i + "\""));
         }
-        assertNestedBulkFallsBack(rootOnly, rootOnlySources);
+        assertNestedBulkIsBatched(rootOnly, rootOnlySources);
 
         refresh(withNested, rootOnly);
         assertResponse(prepareSearch(withNested).setQuery(QueryBuilders.matchAllQuery()).setSize(0).setTrackTotalHits(true), response -> {
@@ -4476,8 +4888,8 @@ public class BatchBulkIT extends ESIntegTestCase {
     }
 
     /**
-     * Bulk-indexes {@code sources} and asserts that batch indexing was disabled because of the use of nested field types.
-     * Via followup changes will replace this assertion that batch indexing is enabled.
+     * Bulk-indexes {@code sources} and asserts that the batch path refused them because they have nested values. Later steps of
+     * Phase 1 replace this assertion with one that batch indexing is enabled.
      */
     private void assertNestedBulkFallsBack(String index, Map<String, String> sources) {
         final Logger mapperLogger = LogManager.getLogger(ShardBatchMapper.class);
@@ -4489,10 +4901,10 @@ public class BatchBulkIT extends ESIntegTestCase {
         try (var mapperLog = MockLog.capture(ShardBatchMapper.class); var indexerLog = MockLog.capture(ShardBatchIndexer.class)) {
             mapperLog.addExpectation(
                 new MockLog.SeenEventExpectation(
-                    "nested mapping disables the batch path",
+                    "nested values disable the batch path",
                     ShardBatchMapper.class.getName(),
                     Level.DEBUG,
-                    "batch indexing disabled: mapping defines nested objects"
+                    "columnar batch mapping disabled: the chunk has values for nested objects"
                 )
             );
             indexerLog.addExpectation(
@@ -4510,6 +4922,38 @@ public class BatchBulkIT extends ESIntegTestCase {
             indexerLog.assertAllExpectationsMatched();
         } finally {
             Loggers.setLevel(mapperLogger, origMapperLevel);
+            Loggers.setLevel(indexerLogger, origIndexerLevel);
+        }
+    }
+
+    /** Bulk-indexes {@code sources} and asserts that the batch path indexed them, without a failed batch mapping. */
+    private void assertNestedBulkIsBatched(String index, Map<String, String> sources) {
+        final Logger indexerLogger = LogManager.getLogger(ShardBatchIndexer.class);
+        final Level origIndexerLevel = indexerLogger.getLevel();
+        Loggers.setLevel(indexerLogger, Level.TRACE);
+        try (var mapperLog = MockLog.capture(ShardBatchMapper.class); var indexerLog = MockLog.capture(ShardBatchIndexer.class)) {
+            mapperLog.addExpectation(
+                new MockLog.UnseenEventExpectation(
+                    "no failed batch mapping",
+                    ShardBatchMapper.class.getName(),
+                    Level.WARN,
+                    "columnar batch mapping failed*"
+                )
+            );
+            indexerLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "batch indexed on primary",
+                    ShardBatchIndexer.class.getName(),
+                    Level.TRACE,
+                    "batch indexed * operations on primary shard *"
+                )
+            );
+            final BulkResponse response = client(findCoordinatingNode()).bulk(bulkOf(index, sources)).actionGet();
+            assertNoFailures(response);
+            assertThat(response.getItems().length, equalTo(sources.size()));
+            mapperLog.assertAllExpectationsMatched();
+            indexerLog.assertAllExpectationsMatched();
+        } finally {
             Loggers.setLevel(indexerLogger, origIndexerLevel);
         }
     }

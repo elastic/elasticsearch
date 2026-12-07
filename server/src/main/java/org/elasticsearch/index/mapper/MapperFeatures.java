@@ -230,6 +230,7 @@ public class MapperFeatures implements FeatureSpecification {
      */
     public static final NodeFeature COMPONENT_TEMPLATE_COLUMNAR_FALLBACK_VALIDATION = new NodeFeature(
         "mapper.component_template.columnar_fallback_validation"
+    );
 
     @Override
     public Set<NodeFeature> getFeatures() {

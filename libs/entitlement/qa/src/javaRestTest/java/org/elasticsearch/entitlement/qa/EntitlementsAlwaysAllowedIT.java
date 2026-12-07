@@ -26,7 +26,7 @@ public class EntitlementsAlwaysAllowedIT extends AbstractEntitlementsIT {
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return parameters(RestEntitlementsCheckAction.getAlwaysAllowedCheckActions());
+        return parameters(RestEntitlementsCheckAction.ALWAYS_ALLOWED_ACTIONS);
     }
 
     @Override

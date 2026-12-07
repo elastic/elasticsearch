@@ -30,9 +30,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
-import java.util.Set;
 import java.util.function.Predicate;
-import java.util.stream.Collectors;
 
 import static java.util.Map.entry;
 import static org.elasticsearch.entitlement.qa.test.EntitlementTest.ExpectedAccess.ALWAYS_ALLOWED;
@@ -54,6 +52,11 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         boolean isExpectedNoOp,
         Integer fromJavaVersion
     ) {}
+
+    /**
+     * What a test suite can filter an action on.
+     */
+    public record ActionInfo(String className, String methodName, EntitlementTest.ExpectedAccess expectedAccess) {}
 
     // the actions of each class, by class name and then by method name
     private static final Map<String, Map<String, CheckAction>> checkActions = collectTests(
@@ -193,39 +196,27 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         throw new AssertionError("Entitlement test method [" + method + "] must have no parameters or 1 parameter (Environment)");
     }
 
-    public static Map<String, Set<String>> getCheckActionsAllowedInPlugins() {
-        return getCheckActions(action -> action.expectedAccess().equals(PLUGINS) || action.expectedAccess().equals(ALWAYS_ALLOWED));
-    }
+    public static final Predicate<ActionInfo> ALLOWED_IN_PLUGINS = action -> action.expectedAccess() == PLUGINS
+        || action.expectedAccess() == ALWAYS_ALLOWED;
 
-    public static Map<String, Set<String>> getAlwaysAllowedCheckActions() {
-        return getCheckActions(action -> action.expectedAccess().equals(ALWAYS_ALLOWED));
-    }
+    public static final Predicate<ActionInfo> ALWAYS_ALLOWED_ACTIONS = action -> action.expectedAccess() == ALWAYS_ALLOWED;
 
-    public static Map<String, Set<String>> getAlwaysDeniedCheckActions() {
-        return getCheckActions(action -> action.expectedAccess().equals(ALWAYS_DENIED));
-    }
+    public static final Predicate<ActionInfo> ALWAYS_DENIED_ACTIONS = action -> action.expectedAccess() == ALWAYS_DENIED;
 
-    public static Map<String, Set<String>> getDeniableCheckActions() {
-        return getCheckActions(action -> action.expectedAccess().equals(ALWAYS_ALLOWED) == false);
-    }
+    public static final Predicate<ActionInfo> DENIABLE = action -> action.expectedAccess() != ALWAYS_ALLOWED;
 
     /**
-     * Returns the method names of the actions that match, by class name.
-     * A class with no action that matches is left out.
+     * Returns every action that matches.
      */
-    private static Map<String, Set<String>> getCheckActions(Predicate<CheckAction> filter) {
-        Map<String, Set<String>> methodNamesByClass = new HashMap<>();
-        checkActions.forEach((className, actions) -> {
-            Set<String> methodNames = actions.entrySet()
-                .stream()
-                .filter(kv -> filter.test(kv.getValue()))
-                .map(Map.Entry::getKey)
-                .collect(Collectors.toSet());
-            if (methodNames.isEmpty() == false) {
-                methodNamesByClass.put(className, methodNames);
+    public static List<ActionInfo> getCheckActions(Predicate<ActionInfo> filter) {
+        List<ActionInfo> matches = new ArrayList<>();
+        checkActions.forEach((className, actions) -> actions.forEach((methodName, action) -> {
+            ActionInfo info = new ActionInfo(className, methodName, action.expectedAccess());
+            if (filter.test(info)) {
+                matches.add(info);
             }
-        });
-        return methodNamesByClass;
+        }));
+        return matches;
     }
 
     private static final String NOT_ENTITLED_EXCEPTION_NAME = "org.elasticsearch.entitlement.bridge.NotEntitledException";

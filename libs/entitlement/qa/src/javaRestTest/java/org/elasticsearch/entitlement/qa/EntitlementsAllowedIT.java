@@ -26,7 +26,7 @@ public class EntitlementsAllowedIT extends AbstractEntitlementsIT {
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return parameters(RestEntitlementsCheckAction.getCheckActionsAllowedInPlugins());
+        return parameters(RestEntitlementsCheckAction.ALLOWED_IN_PLUGINS);
     }
 
     @Override

@@ -13,6 +13,8 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.entitlement.qa.EntitlementsTestRule.PolicyBuilder;
+import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction;
+import org.elasticsearch.entitlement.qa.test.RestEntitlementsCheckAction.ActionInfo;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.hamcrest.Description;
 import org.hamcrest.Matcher;
@@ -23,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -79,6 +82,16 @@ public abstract class AbstractEntitlementsIT extends ESRestTestCase {
             (className, methodNames) -> methodNames.forEach(methodName -> parameters.add(new Object[] { className, methodName }))
         );
         return parameters;
+    }
+
+    /**
+     * Makes one test for each action in the test plugin that matches.
+     */
+    static Iterable<Object[]> parameters(Predicate<ActionInfo> filter) {
+        return RestEntitlementsCheckAction.getCheckActions(filter)
+            .stream()
+            .map(action -> new Object[] { action.className(), action.methodName() })
+            .toList();
     }
 
     private Response executeCheck() throws IOException {

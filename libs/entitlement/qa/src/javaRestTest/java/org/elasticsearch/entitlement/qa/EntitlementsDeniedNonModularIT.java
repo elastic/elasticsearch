@@ -26,7 +26,7 @@ public class EntitlementsDeniedNonModularIT extends AbstractEntitlementsIT {
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return parameters(RestEntitlementsCheckAction.getDeniableCheckActions());
+        return parameters(RestEntitlementsCheckAction.DENIABLE);
     }
 
     @Override

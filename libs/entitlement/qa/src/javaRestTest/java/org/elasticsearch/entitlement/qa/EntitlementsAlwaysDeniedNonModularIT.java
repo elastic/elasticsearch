@@ -29,7 +29,7 @@ public class EntitlementsAlwaysDeniedNonModularIT extends AbstractEntitlementsIT
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return parameters(RestEntitlementsCheckAction.getAlwaysDeniedCheckActions());
+        return parameters(RestEntitlementsCheckAction.ALWAYS_DENIED_ACTIONS);
     }
 
     @Override

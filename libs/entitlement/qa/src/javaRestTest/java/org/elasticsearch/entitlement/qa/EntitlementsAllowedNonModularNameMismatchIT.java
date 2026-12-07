@@ -39,7 +39,7 @@ public class EntitlementsAllowedNonModularNameMismatchIT extends AbstractEntitle
 
     @ParametersFactory
     public static Iterable<Object[]> data() {
-        return parameters(RestEntitlementsCheckAction.getCheckActionsAllowedInPlugins());
+        return parameters(RestEntitlementsCheckAction.ALLOWED_IN_PLUGINS);
     }
 
     @Override

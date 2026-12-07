@@ -4593,7 +4593,7 @@ public class BatchBulkIT extends ESIntegTestCase {
     }
 
     /**
-     * Fields with {@code ignore_malformed} are outside what the columnar batch path indexes, so the batch falls back to the row path,
+     * An index that is neither columnar nor time-series is not indexed by the columnar batch path, so the batch falls back to the row path,
      * which parses each document in place from its row with {@code SourceRowXContentParser}. That parser must treat a value a mapper
      * cannot use the way the JSON parser does: the mapper ignores it when it is a scalar, and the document is rejected when it is not.
      * The wrong answer was to hand the mapper a value left over from an earlier token, or a number wrapped around by a narrowing cast.

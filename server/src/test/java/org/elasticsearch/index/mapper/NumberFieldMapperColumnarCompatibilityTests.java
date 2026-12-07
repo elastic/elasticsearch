@@ -901,6 +901,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
      */
     public void testLongField_ignoreMalformedBigIntegerToken() throws IOException {
         assertFallsBackToRowPath(
+            UnsupportedOperationException.class,
             mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
             columnarSettings(),
             "{\"f\":\"1\"}",
@@ -912,6 +913,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
     /** With {@code coerce=false} the row path accepts a number too large for a long, a string in the column, and rejects "x". */
     public void testDoubleField_ignoreMalformedCoerceFalseBigIntegerToken() throws IOException {
         assertFallsBackToRowPath(
+            UnsupportedOperationException.class,
             mapping(b -> b.startObject(FIELD).field("type", "double").field("ignore_malformed", true).field("coerce", false).endObject()),
             columnarSettings(),
             "{\"f\":9223372036854775808}",
@@ -945,6 +947,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
     /** A number and a string in one column make a UNION, which the batch leaves to the row path. */
     public void testLongField_ignoreMalformedMixedNumberAndString() throws IOException {
         assertFallsBackToRowPath(
+            IllegalArgumentException.class,
             mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
             columnarSettings(),
             "{\"f\":1}",
@@ -959,6 +962,7 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
      */
     public void testLongField_ignoreMalformedWithOffsets() throws IOException {
         assertFallsBackToRowPath(
+            IllegalArgumentException.class,
             mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
             multiValueColumnarSettings(),
             "{\"f\":\"1\"}",
@@ -966,10 +970,60 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
         );
     }
 
-    private void assertFallsBackToRowPath(XContentBuilder mapping, Settings settings, String... sources) throws IOException {
+    /**
+     * The batch refuses the documents, which sends them to the row path: with {@link UnsupportedOperationException} for an oversized
+     * number token, and with the converter's {@link IllegalArgumentException} where it cannot skip a malformed value.
+     */
+    private void assertFallsBackToRowPath(
+        Class<? extends RuntimeException> refusal,
+        XContentBuilder mapping,
+        Settings settings,
+        String... sources
+    ) throws IOException {
         final MapperService mapperService = createMapperService(settings, mapping);
-        final RuntimeException e = expectThrows(RuntimeException.class, () -> mapColumnarLeaf(mapperService, FIELD, sources));
-        assertTrue(e.toString(), e instanceof IllegalArgumentException || e instanceof UnsupportedOperationException);
+        final RuntimeException e = expectThrows(refusal, () -> mapColumnarLeaf(mapperService, FIELD, sources));
+        if (refusal == UnsupportedOperationException.class) {
+            assertThat(e.getMessage(), containsString("oversized number token"));
+        }
+    }
+
+    /**
+     * The row path reads a quoted "NaN" for an integer type as 0, so it is no more malformed in a chunk that holds a value out of range
+     * than in one that does not.
+     */
+    public void testByteField_ignoreMalformedNaNString() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "byte").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("byte NaN", 1L, doc("d1", 1L, "{\"f\":\"1\"}"), doc("d2", 2L, "{\"f\":\"NaN\"}")),
+            batch("byte NaN and out of range", 2L, doc("d1", 1L, "{\"f\":\"NaN\"}"), doc("d2", 2L, "{\"f\":\"300\"}"))
+        );
+    }
+
+    /** The row path reads a byte or a short through an int, so a fraction past the bound is cut before the range is checked. */
+    public void testByteAndShortField_ignoreMalformedFractionPastBound() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "byte").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("byte", 1L, doc("d1", 1L, "{\"f\":127.5}"), doc("d2", 2L, "{\"f\":-128.9}"), doc("d3", 3L, "{\"f\":128.5}"))
+        );
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "short").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("short", 1L, doc("d1", 1L, "{\"f\":32767.5}"), doc("d2", 2L, "{\"f\":-32768.5}"), doc("d3", 3L, "{\"f\":32768.5}"))
+        );
+    }
+
+    /** JSON has no infinity, but a number past the range of a double reads as one. */
+    public void testDoubleField_ignoreMalformedInfinity() throws IOException {
+        for (SourceEncoder encoder : SourceEncoder.available()) {
+            assertColumnarMatchesXContent(
+                mapping(b -> b.startObject(FIELD).field("type", "double").field("ignore_malformed", true).endObject()),
+                columnarSettings(),
+                encoder,
+                batch("double infinity " + encoder, 1L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":1e400}"))
+            );
+        }
     }
 
     // ---- store=true (TIME_SERIES / TSDB mode) ------------------------------------------------
@@ -1526,5 +1580,24 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
                 )
             );
         }
+    }
+
+    /** A value malformed for the half_float is left out of the stored float too, though a float would accept it. */
+    public void testHalfFloatField_tsdbStoredIgnoreMalformed() throws IOException {
+        final String idA = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_A);
+        final String idB = TsidExtractingIdFieldMapper.createId(ST_ROUTING_HASH, ST_TSID, ST_TS_B);
+        assertColumnarMatchesXContent(mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("dim").field("type", "keyword").field("time_series_dimension", true).endObject();
+            b.startObject(FIELD).field("type", "half_float").field("ignore_malformed", true).field("store", true).endObject();
+        }),
+            tsdbSettings(),
+            batch(
+                "half_float tsdb stored ignore_malformed",
+                1L,
+                doc(idA, ST_ROUTING, ST_TSID, 1L, "{\"@timestamp\":" + ST_TS_A + ",\"f\":1.5}"),
+                doc(idB, ST_ROUTING, ST_TSID, 2L, "{\"@timestamp\":" + ST_TS_B + ",\"f\":70000.5}")
+            )
+        );
     }
 }

@@ -22,7 +22,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.sourcebatch.FloatNarrowing;
 import org.elasticsearch.sourcebatch.SourceValueType;
-import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.support.AbstractXContentParser;
 
 import java.util.function.Consumer;
@@ -82,12 +81,56 @@ public final class NumberColumnTransform {
         return toSortableLongColumn(source, type, coerce, recycler, nullReplacement, rejectDroppedValues, data -> {});
     }
 
+    public static EscfColumnData toSortableLongColumn(
+        EscfColumn source,
+        NumberFieldMapper.NumberType type,
+        boolean coerce,
+        Recycler<BytesRef> recycler,
+        Long nullReplacement,
+        boolean rejectDroppedValues,
+        Consumer<EscfColumnData> ownedSink
+    ) {
+        return toSortableLongColumn(source, type, coerce, recycler, nullReplacement, rejectDroppedValues, ownedSink, null);
+    }
+
     /**
      * @param rejectDroppedValues whether to throw rather than let an array element produce no output value. The
      *     row path records such a slot in the offsets sidecar as a null ordinal, which {@link ColumnarOffsetsBuilder}
      *     does not emit. Callers that record a sidecar pass {@code true} to fall the chunk back to the row path instead.
+     * @param malformed where to report the documents whose value the row path would reject, which have no value in the result;
+     *     with {@code null}, or for an ARRAY or UNION column, the first such value throws {@link IllegalArgumentException}
      */
     public static EscfColumnData toSortableLongColumn(
+        EscfColumn source,
+        NumberFieldMapper.NumberType type,
+        boolean coerce,
+        Recycler<BytesRef> recycler,
+        Long nullReplacement,
+        boolean rejectDroppedValues,
+        Consumer<EscfColumnData> ownedSink,
+        @Nullable MalformedSink malformed
+    ) {
+        final boolean scalar = source.kind() == EscfColumnKind.LONG
+            || source.kind() == EscfColumnKind.DOUBLE
+            || source.kind() == EscfColumnKind.STRING;
+        if (malformed == null || scalar == false) {
+            return convertBulk(source, type, coerce, recycler, nullReplacement, rejectDroppedValues, ownedSink);
+        }
+        EscfColumnData result;
+        if (malformed.isSkipOnly()) {
+            result = convertSkippingMalformed(source, type, coerce, recycler, nullReplacement, malformed);
+        } else {
+            try {
+                return convertBulk(source, type, coerce, recycler, nullReplacement, rejectDroppedValues, ownedSink);
+            } catch (IllegalArgumentException e) {
+                result = convertSkippingMalformed(source, type, coerce, recycler, nullReplacement, malformed);
+            }
+        }
+        ownedSink.accept(result);
+        return result;
+    }
+
+    private static EscfColumnData convertBulk(
         EscfColumn source,
         NumberFieldMapper.NumberType type,
         boolean coerce,
@@ -146,9 +189,15 @@ public final class NumberColumnTransform {
                 switch (rowType) {
                     case SourceValueType.LONG -> builder.setLong(doc, longToSortable(source.getLongValue(doc), type));
                     case SourceValueType.INT -> builder.setLong(doc, longToSortable(source.getIntValue(doc), type));
-                    case SourceValueType.DOUBLE -> builder.setLong(doc, doubleToSortable(source.getDoubleValue(doc), type, coerce));
+                    case SourceValueType.DOUBLE -> builder.setLong(
+                        doc,
+                        doubleToSortable(source, doc, source.getDoubleValue(doc), type, coerce)
+                    );
                     // The row path widens a float to a double, as the implicit conversion does here.
-                    case SourceValueType.FLOAT -> builder.setLong(doc, doubleToSortable(source.getFloatValue(doc), type, coerce));
+                    case SourceValueType.FLOAT -> builder.setLong(
+                        doc,
+                        doubleToSortable(source, doc, source.getFloatValue(doc), type, coerce)
+                    );
                     case SourceValueType.STRING -> {
                         if (coerceChecked == false) {
                             AbstractXContentParser.checkCoerceString(coerce, classForType(type));
@@ -201,29 +250,32 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * The sortable long for one double value, as {@link #fromDouble} computes it for a whole column. A union row carries no
-     * spelling, so a float midpoint, which the row path parses from the client's text, is left to the row path.
+     * The sortable long for the double {@code d} of {@code doc}, as {@link #fromDouble} computes it for a whole column. A union row
+     * carries no spelling, so a float midpoint, which the row path parses from the client's text, is left to the row path.
      */
-    private static long doubleToSortable(double d, NumberFieldMapper.NumberType type, boolean coerce) {
+    private static long doubleToSortable(EscfColumn source, int doc, double d, NumberFieldMapper.NumberType type, boolean coerce) {
         return switch (type) {
             case DOUBLE -> NumericUtils.doubleToSortableLong(finite(d));
-            case FLOAT -> floatToSortable(narrowToFloat(d));
-            case HALF_FLOAT -> toValidatedHalfFloat(narrowToFloat(d));
-            case BYTE -> narrowedDouble(d, Byte.MIN_VALUE, Byte.MAX_VALUE, "a byte", coerce);
-            case SHORT -> narrowedDouble(d, Short.MIN_VALUE, Short.MAX_VALUE, "a short", coerce);
-            case INTEGER -> narrowedDouble(d, Integer.MIN_VALUE, Integer.MAX_VALUE, "an integer", coerce);
-            case LONG -> narrowedDouble(d, Long.MIN_VALUE, Long.MAX_VALUE, "a long", coerce);
+            case FLOAT -> floatToSortable(narrowToFloat(source, doc, d));
+            case HALF_FLOAT -> toValidatedHalfFloat(narrowToFloat(source, doc, d));
+            case BYTE -> narrowedDouble(d, Byte.MIN_VALUE, Byte.MAX_VALUE, "a byte", coerce, true);
+            case SHORT -> narrowedDouble(d, Short.MIN_VALUE, Short.MAX_VALUE, "a short", coerce, true);
+            case INTEGER -> narrowedDouble(d, Integer.MIN_VALUE, Integer.MAX_VALUE, "an integer", coerce, false);
+            case LONG -> narrowedDouble(d, Long.MIN_VALUE, Long.MAX_VALUE, "a long", coerce, false);
         };
     }
 
-    private static float narrowToFloat(double d) {
+    private static float narrowToFloat(EscfColumn source, int doc, double d) {
+        if (source.kind() == EscfColumnKind.DOUBLE) {
+            return doubleAsFloat(source, doc, d);
+        }
         if (FloatNarrowing.isFloatMidpoint(d)) {
             throw new UnsupportedOperationException("toSortableLongColumn: a UNION double [" + d + "] needs its original spelling");
         }
         return (float) d;
     }
 
-    /** A union row can hold a non-finite double that JSON cannot; the row path rejects it, so reject it to fall back to it. */
+    /** The row path rejects a non-finite double, which {@code 1e400} or a binary format can give; reject it here as well. */
     private static double finite(double d) {
         if (Double.isFinite(d) == false) {
             throw new IllegalArgumentException("[double] supports only finite values, but got [" + d + "]");
@@ -231,14 +283,24 @@ public final class NumberColumnTransform {
         return d;
     }
 
-    private static long narrowedDouble(double d, double min, double max, String typeName, boolean coerce) {
-        if (fitsRange(d, min, max) == false) {
+    /** False for NaN. */
+    private static boolean fitsRange(double d, double min, double max) {
+        return d >= min && d <= max;
+    }
+
+    /**
+     * @param truncateFirst whether the range applies to the value with its fraction cut off, as the row path reads a byte or a short
+     *     through an int; an integer or a long is judged as the double it is
+     */
+    private static long narrowedDouble(double d, double min, double max, String typeName, boolean coerce, boolean truncateFirst) {
+        final double judged = truncateFirst ? (d < 0 ? Math.ceil(d) : Math.floor(d)) : d;
+        if (fitsRange(judged, min, max) == false) {
             throw new IllegalArgumentException("Value [" + d + "] is out of range for " + typeName);
         }
         if (coerce == false && d % 1 != 0) {
             throw new IllegalArgumentException("Value [" + d + "] has a decimal part");
         }
-        return (long) d;
+        return (long) judged;
     }
 
     private static EscfColumnData fromArray(
@@ -289,19 +351,14 @@ public final class NumberColumnTransform {
         Long nullReplacement,
         boolean rejectDroppedValues
     ) {
+        AbstractXContentParser.checkCoerceString(coerce, classForType(type));
         try (EscfColumnBuilder builder = newLongBuilder(recycler)) {
             // retainValues=false: each value is parsed inside the loop body, before the cursor advances.
             ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
             final long min = integerMinForType(type);
             final long max = integerMaxForType(type);
             final long[] scratch = new long[1];
-            boolean coerceChecked = false;
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                // Checked on the first string, so a column left without values (all malformed) does not throw.
-                if (coerceChecked == false) {
-                    AbstractXContentParser.checkCoerceString(coerce, classForType(type));
-                    coerceChecked = true;
-                }
                 BytesRef value = cursor.value();
                 if (coerce && value.length == 0) {
                     if (nullReplacement != null) {
@@ -493,10 +550,7 @@ public final class NumberColumnTransform {
     private static void validateLongRange(EscfColumn source, long min, long max, String typeName) {
         LongTupleCursor cursor = source.longCursor();
         for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-            long l = cursor.longValue();
-            if (l < min || l > max) {
-                throw new IllegalArgumentException("Value [" + l + "] is out of range for " + typeName);
-            }
+            checkedRange(cursor.longValue(), min, max, typeName);
         }
     }
 
@@ -519,10 +573,10 @@ public final class NumberColumnTransform {
         return switch (type) {
             case DOUBLE -> copyDoubleBits(source, recycler);
             case FLOAT -> copyDoubleAsFloat(source, NumberColumnTransform::floatToSortable, recycler);
-            case BYTE -> narrowDoubleToInteger(source, Byte.MIN_VALUE, Byte.MAX_VALUE, "a byte", coerce, recycler);
-            case SHORT -> narrowDoubleToInteger(source, Short.MIN_VALUE, Short.MAX_VALUE, "a short", coerce, recycler);
-            case INTEGER -> narrowDoubleToInteger(source, Integer.MIN_VALUE, Integer.MAX_VALUE, "an integer", coerce, recycler);
-            case LONG -> narrowDoubleToInteger(source, Long.MIN_VALUE, Long.MAX_VALUE, "a long", coerce, recycler);
+            case BYTE -> narrowDoubleToInteger(source, Byte.MIN_VALUE, Byte.MAX_VALUE, "a byte", coerce, true, recycler);
+            case SHORT -> narrowDoubleToInteger(source, Short.MIN_VALUE, Short.MAX_VALUE, "a short", coerce, true, recycler);
+            case INTEGER -> narrowDoubleToInteger(source, Integer.MIN_VALUE, Integer.MAX_VALUE, "an integer", coerce, false, recycler);
+            case LONG -> narrowDoubleToInteger(source, Long.MIN_VALUE, Long.MAX_VALUE, "a long", coerce, false, recycler);
             case HALF_FLOAT -> copyDoubleAsFloat(source, NumberColumnTransform::toValidatedHalfFloat, recycler);
         };
     }
@@ -578,7 +632,7 @@ public final class NumberColumnTransform {
 
     /**
      * Narrows a double to an integer type. Out-of-range always throws (coerce-independent);
-     * a fractional value throws when {@code coerce=false}.
+     * a fractional value throws when {@code coerce=false}. See {@link #narrowedDouble} for {@code truncateFirst}.
      */
     private static EscfColumnData narrowDoubleToInteger(
         EscfColumn source,
@@ -586,12 +640,16 @@ public final class NumberColumnTransform {
         double max,
         String typeName,
         boolean coerce,
+        boolean truncateFirst,
         Recycler<BytesRef> recycler
     ) {
         try (EscfColumnBuilder builder = newLongBuilder(recycler)) {
             LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                builder.setLong(doc, narrowedDouble(Double.longBitsToDouble(cursor.longValue()), min, max, typeName, coerce));
+                builder.setLong(
+                    doc,
+                    narrowedDouble(Double.longBitsToDouble(cursor.longValue()), min, max, typeName, coerce, truncateFirst)
+                );
             }
             return builder.finish(source.docCount());
         }
@@ -606,145 +664,90 @@ public final class NumberColumnTransform {
     }
 
     /**
-     * Finds the documents whose value the row path would reject; {@code null} if a rejected string may be an oversized number token
-     * (BIG_INTEGER, BIG_DECIMAL), which the encoder stores as a STRING but the row path treats differently from a quoted string.
+     * Converts a LONG, DOUBLE or STRING column row by row, leaving out each row the row path would reject. A {@code skipping} sink
+     * leaves out its known documents instead, and lets any other failure through.
      */
-    @Nullable
-    public static IntArrayList findMalformedDocs(EscfColumn source, NumberFieldMapper.NumberType type, boolean coerce) {
-        final IntArrayList malformed = new IntArrayList();
-        switch (source.kind()) {
-            case EscfColumnKind.LONG -> {
-                LongTupleCursor cursor = source.longCursor();
-                for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                    if (isValidLong(cursor.longValue(), type) == false) {
-                        malformed.add(doc);
+    private static EscfColumnData convertSkippingMalformed(
+        EscfColumn source,
+        NumberFieldMapper.NumberType type,
+        boolean coerce,
+        Recycler<BytesRef> recycler,
+        Long nullReplacement,
+        MalformedSink malformed
+    ) {
+        try (EscfColumnBuilder builder = newLongBuilder(recycler)) {
+            final long min = integerMinForType(type);
+            final long max = integerMaxForType(type);
+            final long[] scratch = new long[1];
+            final boolean skipOnly = malformed.isSkipOnly();
+            final IntArrayList known = malformed.docs();
+            int nextKnown = 0;
+            PresentDocIterator present = source.presentDocs();
+            for (int doc = present.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = present.nextDoc()) {
+                if (skipOnly) {
+                    while (nextKnown < known.size() && known.get(nextKnown) < doc) {
+                        nextKnown++;
                     }
-                }
-            }
-            case EscfColumnKind.DOUBLE -> {
-                LongTupleCursor cursor = source.longCursor();
-                for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                    if (isValidDouble(source, doc, Double.longBitsToDouble(cursor.longValue()), type, coerce) == false) {
-                        malformed.add(doc);
-                    }
-                }
-            }
-            case EscfColumnKind.STRING -> {
-                ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
-                final long min = integerMinForType(type);
-                final long max = integerMaxForType(type);
-                final long[] scratch = new long[1];
-                for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                    BytesRef value = cursor.value();
-                    if (isValidString(value, type, coerce, min, max, scratch)) {
+                    if (nextKnown < known.size() && known.get(nextKnown) == doc) {
                         continue;
                     }
-                    if (mayBeUnquotedBigNumber(value)) {
-                        return null;
+                }
+                try {
+                    convertRow(builder, source, doc, type, coerce, nullReplacement, min, max, scratch);
+                } catch (IllegalArgumentException e) {
+                    if (skipOnly) {
+                        throw e;
+                    }
+                    // The encoder stores an oversized number token as a STRING, like a quoted one, but the row path treats the two
+                    // differently, so only it can decide. The message omits the value, as it is user data.
+                    if (source.kind() == EscfColumnKind.STRING && mayBeOversizedNumberToken(source.getBinaryValue(doc))) {
+                        throw new UnsupportedOperationException(
+                            "toSortableLongColumn: a malformed string may be an oversized number token, which only the row path can decide",
+                            e
+                        );
                     }
                     malformed.add(doc);
                 }
             }
-            default -> throw new UnsupportedOperationException(
-                "findMalformedDocs: unsupported ESCF column kind [" + EscfColumnKind.name(source.kind()) + "]"
-            );
+            return builder.finish(source.docCount());
         }
-        return malformed;
     }
 
-    /** Whether {@link #longToSortable} accepts {@code l}, without the cost of an exception. */
-    private static boolean isValidLong(long l, NumberFieldMapper.NumberType type) {
-        return switch (type) {
-            case LONG, FLOAT, DOUBLE -> true;
-            case BYTE -> l >= Byte.MIN_VALUE && l <= Byte.MAX_VALUE;
-            case SHORT -> l >= Short.MIN_VALUE && l <= Short.MAX_VALUE;
-            case INTEGER -> l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE;
-            case HALF_FLOAT -> isValidHalfFloat((float) l);
-        };
-    }
-
-    /**
-     * Whether the bulk conversion for {@code type} ({@link #copyDoubleBits}, {@link #copyDoubleAsFloat} or
-     * {@link #narrowDoubleToInteger}) accepts the double {@code d} of {@code doc}.
-     */
-    private static boolean isValidDouble(EscfColumn source, int doc, double d, NumberFieldMapper.NumberType type, boolean coerce) {
-        return switch (type) {
-            case DOUBLE -> Double.isFinite(d);
-            case FLOAT -> Float.isFinite(doubleAsFloat(source, doc, d));
-            case HALF_FLOAT -> isValidHalfFloat(doubleAsFloat(source, doc, d));
-            case BYTE -> isNarrowable(d, Byte.MIN_VALUE, Byte.MAX_VALUE, coerce);
-            case SHORT -> isNarrowable(d, Short.MIN_VALUE, Short.MAX_VALUE, coerce);
-            case INTEGER -> isNarrowable(d, Integer.MIN_VALUE, Integer.MAX_VALUE, coerce);
-            case LONG -> isNarrowable(d, Long.MIN_VALUE, Long.MAX_VALUE, coerce);
-        };
-    }
-
-    private static boolean isNarrowable(double d, double min, double max, boolean coerce) {
-        return fitsRange(d, min, max) && (coerce || d % 1 == 0);
-    }
-
-    /** False for NaN. */
-    private static boolean fitsRange(double d, double min, double max) {
-        return d >= min && d <= max;
-    }
-
-    private static boolean isValidHalfFloat(float f) {
-        return Float.isFinite(HalfFloatPoint.sortableShortToHalfFloat(HalfFloatPoint.halfFloatToSortableShort(f)));
-    }
-
-    /**
-     * Whether {@link #fromString} converts {@code ref} for {@code type} without an IllegalArgumentException. It skips the parse, and its
-     * exception, for a string without a digit and for an ASCII integer in range.
-     */
-    private static boolean isValidString(
-        BytesRef ref,
+    /** Converts one row of a LONG, DOUBLE or STRING column; the bulk converters apply the same rules to the whole column. */
+    private static void convertRow(
+        EscfColumnBuilder builder,
+        EscfColumn source,
+        int doc,
         NumberFieldMapper.NumberType type,
         boolean coerce,
+        Long nullReplacement,
         long min,
         long max,
         long[] scratch
     ) {
-        if (ref.length == 0) {
-            // An empty string is a null under coerce=true, and rejected otherwise.
-            return coerce;
-        }
-        if (coerce == false) {
-            // AbstractXContentParser.checkCoerceString rejects every string when coerce is off.
-            return false;
-        }
-        if (hasAsciiDigit(ref) == false) {
-            // No digit, so not a number; the floating point types parse NaN and Infinity, but no type accepts a non-finite value.
-            return false;
-        }
-        final boolean integral = switch (type) {
-            case BYTE, SHORT, INTEGER, LONG -> true;
-            case FLOAT, HALF_FLOAT, DOUBLE -> false;
-        };
-        if (integral && tryParseAsciiLong(ref, min, max, scratch)) {
-            return true;
-        }
-        try {
-            stringToSortableLong(ref, type, min, max, scratch);
-            return true;
-        } catch (IllegalArgumentException e) {
-            return false;
-        }
-    }
-
-    private static boolean hasAsciiDigit(BytesRef ref) {
-        for (int i = ref.offset, end = ref.offset + ref.length; i < end; i++) {
-            if (ref.bytes[i] >= '0' && ref.bytes[i] <= '9') {
-                return true;
+        switch (source.kind()) {
+            case EscfColumnKind.LONG -> builder.setLong(doc, longToSortable(source.getLongValue(doc), type));
+            case EscfColumnKind.DOUBLE -> builder.setLong(doc, doubleToSortable(source, doc, source.getDoubleValue(doc), type, coerce));
+            case EscfColumnKind.STRING -> {
+                AbstractXContentParser.checkCoerceString(coerce, classForType(type));
+                BytesRef value = source.getBinaryValue(doc);
+                if (coerce && value.length == 0) {
+                    if (nullReplacement != null) {
+                        builder.setLong(doc, nullReplacement);
+                    }
+                } else {
+                    builder.setLong(doc, stringToSortableLong(value, type, min, max, scratch));
+                }
             }
+            default -> throw new IllegalStateException("unexpected column kind [" + EscfColumnKind.name(source.kind()) + "]");
         }
-        return false;
     }
 
     /**
      * Whether {@code ref} reads as a JSON number other than an integer that fits a long, as an oversized number token does. An integer
      * that fits a long never reaches a STRING column as a number token.
      */
-    private static boolean mayBeUnquotedBigNumber(BytesRef ref) {
+    private static boolean mayBeOversizedNumberToken(BytesRef ref) {
         final byte[] b = ref.bytes;
         int i = ref.offset;
         final int end = ref.offset + ref.length;
@@ -791,62 +794,6 @@ public final class NumberColumnTransform {
             return false;
         }
         return integral == false || tryParseAsciiLong(ref, Long.MIN_VALUE, Long.MAX_VALUE, new long[1]) == false;
-    }
-
-    /**
-     * Copies a LONG, DOUBLE or STRING column without the documents in {@code skip}, as {@link #findMalformedDocs} returns them.
-     * The caller must release the copy.
-     */
-    public static EscfColumnData withoutDocs(EscfColumn source, IntArrayList skip, Recycler<BytesRef> recycler) {
-        final byte kind = source.kind();
-        EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler);
-        try {
-            builder.lockScalar(kind);
-            int next = 0;
-            switch (kind) {
-                case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> {
-                    LongTupleCursor cursor = source.longCursor();
-                    for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                        while (next < skip.size() && skip.get(next) < doc) {
-                            next++;
-                        }
-                        if (next < skip.size() && skip.get(next) == doc) {
-                            continue;
-                        }
-                        if (kind == EscfColumnKind.LONG) {
-                            builder.setLong(doc, cursor.longValue());
-                        } else {
-                            // Keep a stored spelling: a float field narrows a float midpoint from it. Without one, the
-                            // canonical rendering is the spelling, which the format does not store.
-                            BytesRef spelling = ((EscfDoubleColumn) source).lexicalForm(doc);
-                            builder.setDouble(
-                                doc,
-                                Double.longBitsToDouble(cursor.longValue()),
-                                spelling == null ? null : new XContentString.UTF8Bytes(spelling.bytes, spelling.offset, spelling.length)
-                            );
-                        }
-                    }
-                }
-                case EscfColumnKind.STRING -> {
-                    ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
-                    for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                        while (next < skip.size() && skip.get(next) < doc) {
-                            next++;
-                        }
-                        if (next < skip.size() && skip.get(next) == doc) {
-                            continue;
-                        }
-                        builder.setString(doc, cursor.value());
-                    }
-                }
-                default -> throw new UnsupportedOperationException(
-                    "withoutDocs: unsupported ESCF column kind [" + EscfColumnKind.name(kind) + "]"
-                );
-            }
-            return builder.finish(source.docCount());
-        } finally {
-            builder.close();
-        }
     }
 
     private static EscfColumnBuilder newLongBuilder(Recycler<BytesRef> recycler) {

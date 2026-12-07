@@ -55,6 +55,7 @@ import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
+import org.elasticsearch.escf.MalformedSink;
 import org.elasticsearch.escf.NumberColumnTransform;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
@@ -3012,7 +3013,7 @@ public class NumberFieldMapper extends FieldMapper {
 
     @Override
     protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
-        // ignore_malformed is applied by mapColumnBatch for scalar values; arrays and fields with offsets fall back to the row path.
+        // mapColumnBatch applies ignore_malformed to scalar values; arrays, unions and fields with offsets fall back to the row path.
         return switch (fieldType.diskFormat) {
             case NONE -> false;
             case SORTED_NUMERIC -> indexTerms == false && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);
@@ -3041,47 +3042,29 @@ public class NumberFieldMapper extends FieldMapper {
         }
         final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
         Long nullSortableLong = nullValue != null ? type.toSortableLong(nullValue) : null;
-        EscfColumn valuesSource = source;
+        final boolean scalar = source.kind() == EscfColumnKind.LONG
+            || source.kind() == EscfColumnKind.DOUBLE
+            || source.kind() == EscfColumnKind.STRING;
+        MalformedSink malformedDocs = null;
         EscfColumnData outData;
-        try {
+        try (BatchMalformedValues malformed = ignoreMalformed() ? ctx.malformedValues(this, isSyntheticSource) : null) {
+            // Without a sink the first malformed value throws, so the batch falls back to the row path: for arrays and unions, with
+            // ignore_malformed off, or when the field or index layout cannot record malformed values in a batch.
+            if (malformed != null && malformed.handled() && scalar) {
+                malformedDocs = new MalformedSink();
+            }
             outData = NumberColumnTransform.toSortableLongColumn(
-                valuesSource,
+                source,
                 type,
                 coerce(),
                 ctx.recycler(),
                 nullSortableLong,
                 recordsOffsets,
-                ctx::addResource
+                ctx::addResource,
+                malformedDocs
             );
-        } catch (IllegalArgumentException e) {
-            // Only scalar columns can skip malformed values; arrays and unions fall back to the row path.
-            if (source.kind() == EscfColumnKind.ARRAY || source.kind() == EscfColumnKind.UNION) {
-                throw e;
-            }
-            try (BatchMalformedValues malformed = ctx.malformedValues(this, isSyntheticSource)) {
-                // Fall back before doing any work when ignore_malformed is off, or the field or index layout cannot record malformed values
-                // in a batch.
-                if (malformed.handled() == false) {
-                    throw e;
-                }
-                IntArrayList malformedDocs = NumberColumnTransform.findMalformedDocs(source, type, coerce());
-                // Null: a malformed string may be an oversized number token, which the row path treats differently from a quoted string.
-                if (malformedDocs == null || malformedDocs.isEmpty()) {
-                    throw e;
-                }
-                EscfColumnData withoutMalformed = NumberColumnTransform.withoutDocs(source, malformedDocs, ctx.recycler());
-                ctx.addResource(withoutMalformed);
-                valuesSource = EscfColumn.from(withoutMalformed);
-                outData = NumberColumnTransform.toSortableLongColumn(
-                    valuesSource,
-                    type,
-                    coerce(),
-                    ctx.recycler(),
-                    nullSortableLong,
-                    recordsOffsets,
-                    ctx::addResource
-                );
-                recordMalformed(malformed, source, malformedDocs, type);
+            if (malformedDocs != null && malformedDocs.isEmpty() == false) {
+                recordMalformed(malformed, source, malformedDocs.docs(), type);
             }
         }
         assert source.kind() != EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.LONG
@@ -3112,13 +3095,15 @@ public class NumberFieldMapper extends FieldMapper {
                 // quantized to half precision. Re-read the source at float precision rather than
                 // widening outData back, which would store the quantized value.
                 EscfColumnData halfFloatStoredData = NumberColumnTransform.toSortableLongColumn(
-                    valuesSource,
+                    source,
                     NumberType.FLOAT,
                     coerce(),
                     ctx.recycler(),
                     nullValue != null ? NumberType.FLOAT.toSortableLong(nullValue) : null,
                     false,
-                    ctx::addResource
+                    ctx::addResource,
+                    // A value malformed for half_float is skipped for the stored float too, though a float would accept it.
+                    malformedDocs == null || malformedDocs.isEmpty() ? null : MalformedSink.skipping(malformedDocs.docs())
                 );
                 ctx.addColumn(
                     LuceneLongColumn.of(halfFloatStoredData, fieldType().name(), FLOAT_STORED_ONLY_FIELD_TYPE, LongColumn.NumericKind.FLOAT)

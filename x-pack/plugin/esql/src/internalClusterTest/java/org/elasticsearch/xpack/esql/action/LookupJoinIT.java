@@ -191,7 +191,7 @@ public class LookupJoinIT extends AbstractEsqlIntegTestCase {
                 ESRestTestCase.createIndex(restClient, indexName, indexSettings, dataset.loadMappings(), null);
 
                 // Load CSV data if available
-                if (dataset.dataFileName() != null) {
+                if (dataset.hasData()) {
                     CsvTestsDataLoader.loadCsvData(restClient, indexName, dataset.streamData(), dataset.allowSubFields());
                 }
 

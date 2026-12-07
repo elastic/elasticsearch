@@ -7,16 +7,18 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
-import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.junit.Before;
@@ -25,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
@@ -184,7 +187,6 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
      * a view without one, whatever mode the query reading the view sets.
      */
     public void testUnmappedFieldsModeOfView() {
-        assumeTrue("Requires branching views", EsqlCapabilities.Cap.VIEWS_WITH_BRANCHING.isEnabled());
         String body = JOIN_LANGUAGES.strip();
         analyzer().addView("v", "SET unmapped_fields=\"nullify\";\n" + body)
             .statementError("FROM v", containsString("JOIN on a subquery is not supported with unmapped_fields=\"nullify\""));
@@ -210,6 +212,31 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
             | LEFT OUTER JOIN (FROM languages) ON language_code
             | WHERE MATCH(first_name, "x")
             """, containsString("[MATCH] function cannot be used after LIMIT"));
+    }
+
+    /**
+     * The rows come from the left side of the join: a {@code LIMIT} in the subquery limits only the subquery.
+     */
+    public void testMMRLimitedInput() {
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages | LIMIT 10) ON language_code
+            | EVAL dense_embedding=[0.5, 0.4, 0.3, 0.2]::dense_vector
+            | MMR ON dense_embedding LIMIT 10
+            """, containsString("MMR can only be used on a limited number of rows. Consider adding a LIMIT before MMR."));
+    }
+
+    public void testImplicitDefaultLimitWithLimitOnlyInSubquery() {
+        for (String join : List.of("LEFT OUTER", "INNER")) {
+            Limit limit = as(analyzer().query(Strings.format("""
+                FROM test
+                | EVAL language_code = languages
+                | %s JOIN (FROM languages | SORT language_code | LIMIT 5) ON language_code
+                """, join)), Limit.class);
+            assertThat(join, as(limit.limit(), Literal.class).value(), equalTo(1000));
+            assertWarnings("No limit defined, adding default limit of [1000]");
+        }
     }
 
     public void testRemoteIndicesAreRejected() {

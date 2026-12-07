@@ -113,11 +113,12 @@ public class EsqlDatafeedJobsIT extends MlNativeAutodetectIntegTestCase {
         // the first window's row plus the capped rows of the truncated window
         runLookback(datafeedId, jobId, FIRST_WINDOW_END, SECOND_WINDOW_END, ROW_LIMIT + 1L);
         // the truncated window is posted and audited, not dropped without a message
-        assertBusy(
-            () -> assertThat(fetchAllAuditMessages(jobId).toString(), containsString("which is its row limit")),
-            60,
-            TimeUnit.SECONDS
-        );
+        assertBusy(() -> {
+            String audit = fetchAllAuditMessages(jobId).toString();
+            assertThat(audit, containsString("which is its row limit"));
+            // the query returns raw rows, so the audit says how to aggregate them
+            assertThat(audit, containsString("STATS grouped by a BUCKET of the time field"));
+        }, 60, TimeUnit.SECONDS);
     }
 
     public void testEsqlPreviewWithBothBoundsAboveDateNanosMaxShouldReturnNoRows() throws Exception {

@@ -683,3 +683,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testLargeStreamIsDeletedInSeveralBulks
   issue: https://github.com/elastic/elasticsearch/issues/169087
+- class: org.elasticsearch.xpack.esql.action.StoredStreamPageProducerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testAFailedStreamIsNotReportedAsFailedBeforeItsRowsAreReadable
+  issue: https://github.com/elastic/elasticsearch/issues/169130

@@ -182,14 +182,14 @@ public class StoredStreamPageProducer {
             // the subscriber cancelled or the stream ended: the close listener completes the request
             return;
         }
-        readPage();
+        readPages();
     }
 
     /**
      * Reads the next batch: from the page that holds {@code nextRow} the first time, and from the page after the last one read after
      * that. A read does not wait for pages that are not stored yet, see the TODO of the class.
      */
-    private void readPage() {
+    private void readPages() {
         String id = request.streamId();
         TransportReadStreamPagesAction.Request read = nextSeq < 0
             ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow)

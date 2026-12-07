@@ -14,11 +14,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction;
 
-import java.util.Map;
-
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.METADATA_SEQ;
-import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
 
 public class SystemIndexStreamReader {
 
@@ -31,22 +27,18 @@ public class SystemIndexStreamReader {
         this.client = client;
     }
 
-    /**
-     * Reads the metadata of the stream with a realtime get, so a status written a moment ago is seen without waiting for a refresh.
-     * Fails with a {@link ResourceNotFoundException} if the stream or the index does not exist.
-     */
     public void getStreamMetadata(String streamId, ActionListener<StreamMetadata> listener) {
         client.prepareGet(INDEX, streamId).setRouting(streamId).execute(ActionListener.wrap(get -> {
             if (get.isExists() == false) {
                 throw new ResourceNotFoundException(streamId);
             }
-            Map<String, Object> source = get.getSourceAsMap();
-            if ((source.get(PAGE_SEQ_FIELD) instanceof Number seq && seq.longValue() == METADATA_SEQ) == false) {
+            StreamMetadata metadata = StreamMetadataDocument.fromSource(get.getSourceAsMap());
+            if (metadata == null) {
                 // The pages of a stream are documents of the same index, with the id <stream id>_<seq>. An id like that can find a
-                // page, which is not a stream: only the metadata document has the sequence number of the metadata.
+                // page, which is not a stream.
                 throw new ResourceNotFoundException(streamId);
             }
-            listener.onResponse(StreamMetadataDocument.fromSource(source));
+            listener.onResponse(metadata);
         }, e -> {
             if (ExceptionsHelper.unwrapCause(e) instanceof IndexNotFoundException) {
                 listener.onFailure(new ResourceNotFoundException(streamId));

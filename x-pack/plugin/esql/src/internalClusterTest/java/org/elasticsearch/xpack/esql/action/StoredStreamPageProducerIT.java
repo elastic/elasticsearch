@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.StoredStreamPageProducer;
 import org.elasticsearch.xpack.esql.streaming.StreamId;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
+import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleter;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
 import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamWriter;
 import org.junit.After;
@@ -75,6 +76,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.stream.LongStream;
 
@@ -424,7 +426,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
         // once the rows are visible, the client that comes back gets them, and then the failure
         indicesAdmin().prepareRefresh(INDEX).get();
-        writer.status = "FAILED";
+        writer.status = StreamMetadata.Status.FAILED;
         Read rest = getFrom(readNode, id, "offset", "4");
         assertThat(rest.values(), equalTo(range(4, 10)));
         assertThat(rest.last(), hasKey("error"));
@@ -478,6 +480,118 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat(limited.values(), equalTo(range(0, 4)));
         assertThat("with a limit that ends at the last row: " + limited.last(), limited.last().get("complete"), equalTo(true));
         assertThat(limited.last().get("next_offset"), equalTo(4));
+    }
+
+    // ---- a stream that is deleted after it was found, before or during the read
+
+    public void testAStreamDeletedAfterItWasFoundIsNotReadAsComplete() throws Exception {
+        createStream("deleted").append(3).append(3).complete();
+        awaitStored();
+        StreamMetadata found = StreamQueryTestUtils.readStreamMetadata(internalCluster().client(readNode), id("deleted"));
+        assertThat(found.status(), equalTo(StreamMetadata.Status.COMPLETE));
+        deleteStream("deleted");
+        indicesAdmin().prepareRefresh(INDEX).get();
+
+        Read read = read(readStored(readNode, id("deleted"), found, 0, NO_LIMIT, NO_LIMIT, false));
+
+        assertThat(read.values(), empty());
+        assertThat("the last line: " + read.last(), read.last().get("status"), equalTo(200));
+        assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
+        assertEnd(read, false, 0);
+    }
+
+    public void testAStreamDeletedInPartAfterItWasFoundReturnsNoRows() throws Exception {
+        createStream("deleted-part").append(3).append(3).append(3).append(3).complete();
+        awaitStored();
+        String id = id("deleted-part");
+        StreamMetadata found = StreamQueryTestUtils.readStreamMetadata(internalCluster().client(readNode), id);
+        assertThat(found.status(), equalTo(StreamMetadata.Status.COMPLETE));
+        Client store = new OriginSettingClient(client(), ESQL_ORIGIN);
+        store.prepareDelete(INDEX, id).setRouting(id).get();
+        store.prepareDelete(INDEX, id + "_0").setRouting(id).get();
+        store.prepareDelete(INDEX, id + "_1").setRouting(id).get();
+        writers.clear();
+        indicesAdmin().prepareRefresh(INDEX).get();
+
+        Read read = read(readStored(readNode, id, found, 0, NO_LIMIT, NO_LIMIT, false));
+
+        assertThat(read.values(), empty());
+        assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
+        assertEnd(read, false, 0);
+    }
+
+    public void testAStreamDeletedWithoutARefreshIsStillReadWhole() throws Exception {
+        createStream("deleted-unseen").append(3).append(3).complete();
+        awaitStored();
+        StreamMetadata found = StreamQueryTestUtils.readStreamMetadata(internalCluster().client(readNode), id("deleted-unseen"));
+        assertThat(found.status(), equalTo(StreamMetadata.Status.COMPLETE));
+        deleteStream("deleted-unseen");
+
+        Read read = read(readStored(readNode, id("deleted-unseen"), found, 0, NO_LIMIT, NO_LIMIT, false));
+
+        assertThat(read.values(), equalTo(range(0, 6)));
+        assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
+        assertEnd(read, true, 6);
+    }
+
+    public void testAStreamThatEndedAndWasDeletedAfterItWasFoundRunning() throws Exception {
+        Writer writer = createStream("deleted-running").append(3).append(3);
+        awaitStored();
+        String id = id("deleted-running");
+        StreamQueryTestUtils.awaitMetadataStatus(client(), id, StreamMetadata.Status.RUNNING);
+        StreamMetadata foundRunning = StreamQueryTestUtils.readStreamMetadata(internalCluster().client(readNode), id);
+        writer.complete();
+        awaitStored();
+        deleteStream("deleted-running");
+
+        Read unseen = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, false));
+        int nextOffset = ((Number) unseen.last().get("next_offset")).intValue();
+        assertThat("the last line: " + unseen.last(), unseen.values(), equalTo(range(0, nextOffset)));
+        assertFailure(unseen, 404, nextOffset, id);
+
+        indicesAdmin().prepareRefresh(INDEX).get();
+        Read seen = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, false));
+        assertThat(seen.values(), empty());
+        assertThat("the last line: " + seen.last(), seen.last(), not(hasKey("error")));
+        assertEnd(seen, false, 0);
+    }
+
+    public void testAFailedStreamDeletedAfterItWasFoundDoesNotReportItsFailure() throws Exception {
+        createStream("deleted-failed").append(3).append(3).fail(new IllegalStateException("boom"));
+        awaitStored();
+        StreamMetadata found = StreamQueryTestUtils.readStreamMetadata(internalCluster().client(readNode), id("deleted-failed"));
+        assertThat(found.status(), equalTo(StreamMetadata.Status.FAILED));
+        deleteStream("deleted-failed");
+        indicesAdmin().prepareRefresh(INDEX).get();
+
+        Read read = read(readStored(readNode, id("deleted-failed"), found, 0, NO_LIMIT, NO_LIMIT, false));
+
+        assertThat(read.values(), equalTo(range(0, 6)));
+        assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
+        assertEnd(read, false, 6);
+    }
+
+    public void testAStreamDeletedBetweenTwoReadsEndsAsNotComplete() throws Exception {
+        createStream("deleted-between").append(600).append(600).complete();
+        awaitStored();
+        ManualRead read = new ManualRead(id("deleted-between"));
+        read.subscription.request(1);
+        assertBusy(() -> assertThat("the first page was delivered", read.rows.get(), equalTo(600)));
+        read.holdReads = true;
+        read.subscription.request(1);
+        assertBusy(() -> assertNotNull("the read of the second page is under way", read.heldRead.get()));
+
+        deleteStream("deleted-between");
+        indicesAdmin().prepareRefresh(INDEX).get();
+        read.heldRead.get().run();
+
+        assertBusy(() -> assertThat("the read ended", read.completions, hasSize(1)));
+        assertThat("the action completed as a success", read.completions, equalTo(List.of(ActionResponse.Empty.INSTANCE)));
+        assertThat(read.rows.get(), equalTo(600));
+        assertThat(read.error.get(), nullValue());
+        assertThat("the last line: " + read.publisher.footer(), read.publisher.footer().status(), equalTo(200));
+        assertThat("the last line: " + read.publisher.footer(), read.publisher.footer().error(), nullValue());
+        assertFalse("rows are missing, so the read is not complete", read.complete.getAsBoolean());
     }
 
     // ---- a task that is cancelled after the read started
@@ -601,26 +715,33 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
     // ---- helpers
 
-    public static class PageReadCounter extends Plugin implements ActionPlugin {
-        static final AtomicInteger reads = new AtomicInteger();
+    private Writer createStream(String label) {
+        return createStream(label, Instant.now().plusSeconds(3600), List.of());
+    }
 
-        @Override
-        public Collection<ActionFilter> getActionFilters() {
-            return List.of(new ActionFilter.Simple() {
-                @Override
-                public int order() {
-                    return 0;
-                }
+    private Writer createStream(String label, Instant expiration, List<String> warnings) {
+        String node = internalCluster().getRandomDataNodeName();
+        Client client = internalCluster().client(node);
+        SystemIndexStreamWriter streamWriter = new SystemIndexStreamWriter(
+            new OriginSettingClient(client.projectClient(ProjectId.DEFAULT), ESQL_ORIGIN),
+            internalCluster().getInstance(EscfBulkService.class, node),
+            internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST),
+            TransportVersion.current(),
+            writerFailures::add
+        );
+        String id = id(label);
+        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("n", "long", null));
+        streamWriter.createStarted(streamIds.get(label), expiration, ZoneOffset.UTC, columns, Map.of(), warnings);
+        Writer writer = new Writer(id, streamWriter);
+        writers.add(writer);
+        return writer;
+    }
 
-                @Override
-                protected boolean apply(String action, ActionRequest request, ActionListener<?> listener) {
-                    if (action.equals(TransportReadStreamPagesAction.NAME)) {
-                        reads.incrementAndGet();
-                    }
-                    return true;
-                }
-            });
-        }
+    private String id(String label) {
+        return streamIds.computeIfAbsent(
+            label,
+            l -> StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong()))
+        ).encoded();
     }
 
     private final class Writer {
@@ -629,7 +750,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         long rows = 0;
         int pages = 0;
         /** The status the metadata document has when everything written so far is stored. */
-        private String status = "RUNNING";
+        private StreamMetadata.Status status = StreamMetadata.Status.RUNNING;
         private int pagesChecked = 0;
 
         Writer(String id, SystemIndexStreamWriter writer) {
@@ -662,19 +783,19 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
         Writer complete() {
             writer.markComplete(false, 5, pages, rows);
-            status = "COMPLETE";
+            status = StreamMetadata.Status.COMPLETE;
             return this;
         }
 
         Writer cancel() {
             writer.markCanceled();
-            status = "CANCELED";
+            status = StreamMetadata.Status.CANCELED;
             return this;
         }
 
         Writer fail(Exception e) {
             writer.markFailed(false, 5, e);
-            status = "FAILED";
+            status = StreamMetadata.Status.FAILED;
             return this;
         }
 
@@ -688,41 +809,6 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
             });
             pagesChecked = pages;
             indicesAdmin().prepareRefresh(INDEX).get();
-        }
-    }
-
-    private String id(String label) {
-        return streamIds.computeIfAbsent(
-            label,
-            l -> StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong()))
-        ).encoded();
-    }
-
-    private Writer createStream(String label) {
-        return createStream(label, Instant.now().plusSeconds(3600), List.of());
-    }
-
-    private Writer createStream(String label, Instant expiration, List<String> warnings) {
-        String node = internalCluster().getRandomDataNodeName();
-        Client client = internalCluster().client(node);
-        SystemIndexStreamWriter streamWriter = new SystemIndexStreamWriter(
-            new OriginSettingClient(client.projectClient(ProjectId.DEFAULT), ESQL_ORIGIN),
-            internalCluster().getInstance(EscfBulkService.class, node),
-            internalCluster().getInstance(CircuitBreakerService.class, node).getBreaker(CircuitBreaker.REQUEST),
-            TransportVersion.current(),
-            writerFailures::add
-        );
-        String id = id(label);
-        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("n", "long", null));
-        streamWriter.createStarted(streamIds.get(label), expiration, ZoneOffset.UTC, columns, Map.of(), warnings);
-        Writer writer = new Writer(id, streamWriter);
-        writers.add(writer);
-        return writer;
-    }
-
-    private void awaitStored() throws Exception {
-        for (Writer writer : writers) {
-            writer.awaitStored();
         }
     }
 
@@ -785,6 +871,83 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         );
     }
 
+    /** Parses an NDJSON body: the first line, the rows, and the last line. A response with no rows is the first and the last line. */
+    private static Read read(StoredRead stored) throws IOException {
+        List<String> lines = stored.lines();
+        List<Long> values = new ArrayList<>();
+        for (int i = 1; i < lines.size() - 1; i++) {
+            try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, lines.get(i))) {
+                values.add(((Number) parser.list().get(0)).longValue());
+            }
+        }
+        // the first line and its newline
+        return new Read(
+            stored.status(),
+            parse(lines.getFirst()),
+            values,
+            parse(lines.getLast()),
+            lines.getFirst().getBytes(StandardCharsets.UTF_8).length + 1
+        );
+    }
+
+    private static Map<String, Object> parse(String line) throws IOException {
+        try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, line)) {
+            return parser.map();
+        }
+    }
+
+    private static void assertEnd(Read read, boolean complete, long nextOffset) {
+        assertThat("the last line: " + read.last(), read.last().get("complete"), equalTo(complete));
+        assertThat("the last line: " + read.last(), ((Number) read.last().get("next_offset")).longValue(), equalTo(nextOffset));
+    }
+
+    private static List<Long> range(long from, long to) {
+        return LongStream.range(from, to).boxed().toList();
+    }
+
+    /** Reads a stream to its end, each read from the {@code next_offset} of the one before, and returns the rows of every read. */
+    private static List<Long> readAll(CheckedFunction<Long, Read, Exception> readFrom) throws Exception {
+        List<Long> all = new ArrayList<>();
+        long offset = 0;
+        boolean complete = false;
+        for (int calls = 0; complete == false; calls++) {
+            assertThat("the reads must reach the end", calls, lessThan(1000));
+            Read read = readFrom.apply(offset);
+            all.addAll(read.values());
+            offset = ((Number) read.last().get("next_offset")).longValue();
+            complete = (boolean) read.last().get("complete");
+        }
+        return all;
+    }
+
+    private void awaitStored() throws Exception {
+        for (Writer writer : writers) {
+            writer.awaitStored();
+        }
+    }
+
+    public static class PageReadCounter extends Plugin implements ActionPlugin {
+        static final AtomicInteger reads = new AtomicInteger();
+
+        @Override
+        public Collection<ActionFilter> getActionFilters() {
+            return List.of(new ActionFilter.Simple() {
+                @Override
+                public int order() {
+                    return 0;
+                }
+
+                @Override
+                protected boolean apply(String action, ActionRequest request, ActionListener<?> listener) {
+                    if (action.equals(TransportReadStreamPagesAction.NAME)) {
+                        reads.incrementAndGet();
+                    }
+                    return true;
+                }
+            });
+        }
+    }
+
     private record Stored(String streamId, Map<String, Object> header) {}
 
     private Stored storeQueryResult(int docCount) throws Exception {
@@ -807,14 +970,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         Map<String, Object> header = parse(lines.getFirst());
         String streamId = (String) header.get("stream_id");
         assertNotNull("the first line must carry the stream id", streamId);
-        StreamQueryTestUtils.awaitMetadataStatus(client(), streamId, "COMPLETE");
+        StreamQueryTestUtils.awaitMetadataStatus(client(), streamId, StreamMetadata.Status.COMPLETE);
         assertBusy(() -> assertThat(getFrom(readNode, streamId, "max_rows", "1").values(), hasSize(1)));
         return new Stored(streamId, header);
-    }
-
-    private static void assertEnd(Read read, boolean complete, long nextOffset) {
-        assertThat("the last line: " + read.last(), read.last().get("complete"), equalTo(complete));
-        assertThat("the last line: " + read.last(), ((Number) read.last().get("next_offset")).longValue(), equalTo(nextOffset));
     }
 
     private static void assertFailure(Read read, int status, int nextOffset, String reason) {
@@ -823,50 +981,6 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat(read.last().get("status"), equalTo(status));
         assertEnd(read, false, nextOffset);
         assertThat(((Map<?, ?>) read.last().get("error")).get("reason"), equalTo(reason));
-    }
-
-    /** Parses an NDJSON body: the first line, the rows, and the last line. A response with no rows is the first and the last line. */
-    private static Read read(StoredRead stored) throws IOException {
-        List<String> lines = stored.lines();
-        List<Long> values = new ArrayList<>();
-        for (int i = 1; i < lines.size() - 1; i++) {
-            try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, lines.get(i))) {
-                values.add(((Number) parser.list().get(0)).longValue());
-            }
-        }
-        // the first line and its newline
-        return new Read(
-            stored.status(),
-            parse(lines.getFirst()),
-            values,
-            parse(lines.getLast()),
-            lines.getFirst().getBytes(StandardCharsets.UTF_8).length + 1
-        );
-    }
-
-    /** Reads a stream to its end, each read from the {@code next_offset} of the one before, and returns the rows of every read. */
-    private static List<Long> readAll(CheckedFunction<Long, Read, Exception> readFrom) throws Exception {
-        List<Long> all = new ArrayList<>();
-        long offset = 0;
-        boolean complete = false;
-        for (int calls = 0; complete == false; calls++) {
-            assertThat("the reads must reach the end", calls, lessThan(1000));
-            Read read = readFrom.apply(offset);
-            all.addAll(read.values());
-            offset = ((Number) read.last().get("next_offset")).longValue();
-            complete = (boolean) read.last().get("complete");
-        }
-        return all;
-    }
-
-    private static Map<String, Object> parse(String line) throws IOException {
-        try (var parser = JsonXContent.jsonXContent.createParser(XContentParserConfiguration.EMPTY, line)) {
-            return parser.map();
-        }
-    }
-
-    private static List<Long> range(long from, long to) {
-        return LongStream.range(from, to).boxed().toList();
     }
 
     private void rewriteMetadata(String streamId, Consumer<Map<String, Object>> change, boolean refresh) {
@@ -879,6 +993,15 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
             .setSource(source)
             .setRefreshPolicy(refresh ? WriteRequest.RefreshPolicy.IMMEDIATE : WriteRequest.RefreshPolicy.NONE)
             .get();
+    }
+
+    private void deleteStream(String label) {
+        Client store = EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client(), ProjectId.DEFAULT);
+        PlainActionFuture<Boolean> deleted = new PlainActionFuture<>();
+        new SystemIndexStreamDeleter(store).delete(StreamQueryTestUtils.readStreamMetadata(client(), id(label)), false, deleted);
+        assertTrue("the stream was deleted", safeGet(deleted));
+        // awaitStored() expects the metadata of every stream it knows
+        writers.removeIf(writer -> writer.id.equals(id(label)));
     }
 
     /**
@@ -905,6 +1028,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         volatile boolean completed;
         volatile Flow.Subscription subscription;
         volatile PageStreamPublisher publisher;
+        volatile BooleanSupplier complete;
 
         ManualRead(String streamId) {
             Client client = internalCluster().client(readNode);
@@ -941,6 +1065,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
             GetStreamResultRequest request = new GetStreamResultRequest(streamId, 0, NO_LIMIT, NO_LIMIT, null).withResultStreamListener(
                 ActionListener.wrap(stream -> {
                     publisher = stream.publisher();
+                    complete = stream.complete();
                     publisher.subscribe(this);
                 }, completions::add)
             );

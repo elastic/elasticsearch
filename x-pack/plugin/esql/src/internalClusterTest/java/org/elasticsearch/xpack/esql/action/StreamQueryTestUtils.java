@@ -304,13 +304,13 @@ public final class StreamQueryTestUtils {
         }
     }
 
-    public static Map<String, Object> awaitMetadataStatus(Client client, String streamId, String status) throws Exception {
+    public static Map<String, Object> awaitMetadataStatus(Client client, String streamId, StreamMetadata.Status status) throws Exception {
         AtomicReference<Map<String, Object>> source = new AtomicReference<>();
         ESTestCase.assertBusy(() -> {
             try {
                 var metadata = client.prepareGet(INDEX, streamId).setRouting(streamId).get();
                 assertTrue("the metadata document of [" + streamId + "] must exist", metadata.isExists());
-                assertThat(metadata.getSourceAsMap().get(STREAM_STATUS), equalTo(status));
+                assertThat(metadata.getSourceAsMap().get(STREAM_STATUS), equalTo(status.name()));
                 source.set(metadata.getSourceAsMap());
             } catch (IndexNotFoundException | NoShardAvailableActionException e) {
                 throw new AssertionError("the stream index is not ready yet", e);

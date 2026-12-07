@@ -65,7 +65,7 @@ final class TikaImpl {
         new org.apache.tika.parser.xml.DcXMLParser(),
         new org.apache.tika.parser.epub.EpubParser(), };
 
-    /** autodetector based on this subset; package-private for tests comparing against Tika's own extraction */
+    /** autodetector based on this subset */
     static final AutoDetectParser PARSER_INSTANCE = new AutoDetectParser(PARSERS);
 
     /**

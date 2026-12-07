@@ -75,7 +75,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
     }
@@ -135,7 +134,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
 
@@ -397,7 +395,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         processor.execute(ingestDocument);
@@ -421,7 +418,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         processor.execute(ingestDocument);
@@ -448,7 +444,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         Exception exception = expectThrows(Exception.class, () -> processor.execute(ingestDocument));
@@ -472,7 +467,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         Exception exception = expectThrows(Exception.class, () -> processor.execute(ingestDocument));
@@ -524,7 +518,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
 
@@ -550,7 +543,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
 
@@ -595,7 +587,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
 
@@ -654,7 +645,6 @@ public class AttachmentProcessorTests extends ESTestCase {
                 -1,
                 new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
                 "",
-                -1,
                 new SetOnce<>()
             );
             Map<String, Object> document = new HashMap<>();
@@ -680,7 +670,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             randomIntBetween(1, 4),
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         ElasticsearchParseException ex = expectThrows(
@@ -706,7 +695,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             100,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         // Each "QQ==" is four bytes and decodes to two bytes; raw field size exceeds the cap while decoded size stays modest.
@@ -736,7 +724,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             100,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         Map<String, Object> document = new HashMap<>();
@@ -765,7 +752,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             8,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         // 8 characters is exactly at the limit (and decodes to just 6 bytes)
@@ -810,7 +796,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             randomIntBetween(100000, 200000),
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         final var attachmentData = parseDocument("text-in-english.txt", processor);
@@ -838,7 +823,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             bytes,
             nodeLimit,
             "",
-            -1,
             new SetOnce<>()
         );
 
@@ -998,7 +982,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             metricsRef
         );
         int bytes = randomIntBetween(1, 100);
@@ -1025,7 +1008,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             metricsRef
         );
         int bytes = 1_048_576;
@@ -1052,7 +1034,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             metricsRef
         );
         IngestDocument ingestDocument = RandomDocumentPicks.randomIngestDocument(random(), Collections.emptyMap());
@@ -1087,7 +1068,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             0,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             metricsRef
         );
 
@@ -1120,7 +1100,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             metricsRef
         );
         expectThrows(ElasticsearchParseException.class, () -> parseDocument("encrypted.pdf", processor));
@@ -1191,7 +1170,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
 
@@ -1205,7 +1183,7 @@ public class AttachmentProcessorTests extends ESTestCase {
 
     /** If setting the target field fails, the source field must still be there for on_failure handlers. */
     public void testRemoveBinaryKeepsSourceFieldWhenSettingTargetFails() throws Exception {
-        Processor processor = newProcessor("a..b", EnumSet.allOf(AttachmentProcessor.Property.class), 10000, true, -1);
+        Processor processor = newProcessor("a..b", EnumSet.allOf(AttachmentProcessor.Property.class), 10000, true);
         Map<String, Object> document = new HashMap<>();
         Object source = getAsBinaryOrBase64("text-in-english.txt");
         document.put("source_field", source);
@@ -1215,7 +1193,7 @@ public class AttachmentProcessorTests extends ESTestCase {
     }
 
     public void testRemoveBinaryWithContent() throws Exception {
-        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), 10000, true, -1);
+        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), 10000, true);
         Map<String, Object> attachmentData = parseDocument("text-in-english.txt", processor);
         assertThat(attachmentData.get("content"), is("\"God Save the Queen\" (alternatively \"God Save the King\""));
         assertThat(attachmentData.get("language"), is("en"));
@@ -1224,7 +1202,7 @@ public class AttachmentProcessorTests extends ESTestCase {
     /** Tika passes an {@code indexed_chars} below -1 on as a negative length, which the writer rejects. */
     public void testIndexedCharsBelowMinusOneFails() {
         int indexedChars = between(-100, -2);
-        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), indexedChars, false, -1);
+        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), indexedChars, false);
         ElasticsearchParseException e = expectThrows(
             ElasticsearchParseException.class,
             () -> parseDocument("text-in-english.txt", processor)
@@ -1248,7 +1226,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            -1,
             new SetOnce<>()
         );
         Map<String, Object> document = new HashMap<>();
@@ -1265,7 +1242,7 @@ public class AttachmentProcessorTests extends ESTestCase {
 
     /** With the default {@code indexed_chars}, the language is detected from exactly the 100000 extracted chars, untrimmed. */
     public void testLanguageOfLargeDocumentIsDetectedFromExtractedChars() throws Exception {
-        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), 100000, false, -1);
+        Processor processor = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), 100000, false);
         String english = "God Save the Queen, alternatively God Save the King. ";
         // ASCII only, so that Tika does not have to guess the charset
         String french = "Allons enfants de la Patrie, le jour de gloire est arrive. Contre nous de la tyrannie. ";
@@ -1276,47 +1253,6 @@ public class AttachmentProcessorTests extends ESTestCase {
         assertThat(attachmentData.get("content_length"), is(100000L));
         assertThat(attachmentData.get("content"), is(extracted.trim()));
         assertThat(attachmentData.get("language"), is(new LanguageIdentifier(extracted).getLanguage()));
-    }
-
-    public void testLanguageDetectionMaxChars() throws Exception {
-        String english = "God Save the Queen, alternatively God Save the King. ";
-        // ASCII only, so that Tika does not have to guess the charset
-        String french = "Allons enfants de la Patrie, le jour de gloire est arrive. Contre nous de la tyrannie. ";
-        String text = english.repeat(20) + french.repeat(200);
-
-        Processor wholeText = newProcessor("target_field", EnumSet.allOf(AttachmentProcessor.Property.class), -1, false, -1);
-        Map<String, Object> attachmentData = parseText(text, wholeText);
-        assertThat(attachmentData.get("language"), is("fr"));
-
-        int maxChars = english.length() * 20;
-        Processor prefix = new AttachmentProcessor.Factory(
-            Settings.builder().put(AttachmentProcessor.LANGUAGE_DETECTION_MAX_CHARS_SETTING.getKey(), maxChars).build(),
-            new SetOnce<>()
-        ).create(
-            null,
-            randomAlphaOfLength(10),
-            null,
-            new HashMap<>(Map.of("field", "source_field", "target_field", "target_field", "indexed_chars", -1, "remove_binary", false)),
-            null
-        );
-        attachmentData = parseText(text, prefix);
-        assertThat(attachmentData.get("language"), is("en"));
-        // only language detection uses the prefix, the full text is still extracted
-        assertThat(attachmentData.get("content"), is(text.trim()));
-        // Tika ends the text with a newline
-        assertThat(attachmentData.get("content_length"), is(text.length() + 1L));
-    }
-
-    public void testLanguageDetectionMaxCharsSetting() {
-        assertThat(AttachmentProcessor.LANGUAGE_DETECTION_MAX_CHARS_SETTING.get(Settings.EMPTY), is(-1));
-        for (int invalid : new int[] { 0, -2 }) {
-            expectThrows(
-                IllegalArgumentException.class,
-                () -> AttachmentProcessor.LANGUAGE_DETECTION_MAX_CHARS_SETTING.get(
-                    Settings.builder().put(AttachmentProcessor.LANGUAGE_DETECTION_MAX_CHARS_SETTING.getKey(), invalid).build()
-                )
-            );
-        }
     }
 
     /**
@@ -1339,8 +1275,7 @@ public class AttachmentProcessorTests extends ESTestCase {
             "target_field",
             EnumSet.of(AttachmentProcessor.Property.CONTENT, AttachmentProcessor.Property.CONTENT_LENGTH),
             -1,
-            true,
-            -1
+            true
         );
         // warm up, so Tika's class initialization isn't measured
         parseText(randomWords(1000, latin1), processor);
@@ -1394,8 +1329,7 @@ public class AttachmentProcessorTests extends ESTestCase {
         String targetField,
         Set<AttachmentProcessor.Property> properties,
         int indexedChars,
-        boolean removeBinary,
-        int languageDetectionMaxChars
+        boolean removeBinary
     ) {
         return new AttachmentProcessor(
             randomAlphaOfLength(10),
@@ -1411,7 +1345,6 @@ public class AttachmentProcessorTests extends ESTestCase {
             -1,
             new RelativeByteSizeValue(ByteSizeValue.MINUS_ONE),
             "",
-            languageDetectionMaxChars,
             new SetOnce<>()
         );
     }

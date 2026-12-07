@@ -80,25 +80,6 @@ public final class AttachmentProcessor extends AbstractProcessor {
         Setting.Property.NodeScope
     );
 
-    /**
-     * Detects the {@code language} of an attachment from only the first this many chars of its text, or from all of it if -1 (the
-     * default). A limit makes large attachments faster and cheaper to process; for an attachment that mixes languages, the detected
-     * language then reflects its beginning.
-     */
-    public static final Setting<Integer> LANGUAGE_DETECTION_MAX_CHARS_SETTING = Setting.intSetting(
-        "ingest.attachment.language_detection.max_chars",
-        -1,
-        -1,
-        value -> {
-            if (value == 0) {
-                throw new IllegalArgumentException(
-                    "[ingest.attachment.language_detection.max_chars] must be -1 or positive, but was [" + value + "]"
-                );
-            }
-        },
-        Setting.Property.NodeScope
-    );
-
     private final String field;
     private final String targetField;
     private final Set<Property> properties;
@@ -113,8 +94,6 @@ public final class AttachmentProcessor extends AbstractProcessor {
     private final RelativeByteSizeValue maxFieldSizeFromNode;
     private final long maxFieldSizeFromNodeBytes;
     private final String maxFieldSizeExceededMessage;
-    // Chars used for language detection, or -1 for all.
-    private final int languageDetectionMaxChars;
     private final SetOnce<AttachmentIngestMetrics> attachmentMetrics;
 
     AttachmentProcessor(
@@ -131,7 +110,6 @@ public final class AttachmentProcessor extends AbstractProcessor {
         int maxFieldBytesFromProcessor,
         RelativeByteSizeValue maxFieldSizeFromNode,
         String maxFieldSizeExceededMessage,
-        int languageDetectionMaxChars,
         SetOnce<AttachmentIngestMetrics> attachmentMetrics
     ) {
         super(tag, description);
@@ -147,7 +125,6 @@ public final class AttachmentProcessor extends AbstractProcessor {
         this.maxFieldSizeFromNode = maxFieldSizeFromNode;
         this.maxFieldSizeFromNodeBytes = resolveMaxFieldSizeFromNode(maxFieldSizeFromNode);
         this.maxFieldSizeExceededMessage = maxFieldSizeExceededMessage;
-        this.languageDetectionMaxChars = languageDetectionMaxChars;
         this.attachmentMetrics = attachmentMetrics;
     }
 
@@ -309,7 +286,7 @@ public final class AttachmentProcessor extends AbstractProcessor {
 
         if (properties.contains(Property.LANGUAGE) && untrimmedLength > 0) {
             // Detect on the untrimmed chunks before joining, avoiding a full char[] copy.
-            additionalFields.put(Property.LANGUAGE.toLowerCase(), detectLanguage(text, languageDetectionMaxChars));
+            additionalFields.put(Property.LANGUAGE.toLowerCase(), detectLanguage(text));
         }
 
         if (properties.contains(Property.CONTENT) && untrimmedLength > 0) {
@@ -373,14 +350,12 @@ public final class AttachmentProcessor extends AbstractProcessor {
 
     /**
      * Same result as {@code new LanguageIdentifier(text)}, but feeds the profile chunk by chunk instead of copying the text into a char[].
-     *
-     * @param maxChars number of leading chars to look at, or -1 for all
      */
-    static String detectLanguage(ChunkedTextWriter text, int maxChars) {
+    static String detectLanguage(ChunkedTextWriter text) {
         LanguageProfile profile = new LanguageProfile();
         // closing the writer ends the last word, as LanguageProfile(String) does
         try (ProfilingWriter profilingWriter = new ProfilingWriter(profile)) {
-            text.writeTo(profilingWriter, maxChars);
+            text.writeTo(profilingWriter);
         } catch (IOException e) {
             // neither writer does any I/O
             throw new UncheckedIOException(e);
@@ -428,13 +403,11 @@ public final class AttachmentProcessor extends AbstractProcessor {
 
         private final RelativeByteSizeValue maxFieldSizeFromNode;
         private final String maxFieldSizeExceededMessage;
-        private final int languageDetectionMaxChars;
         private final SetOnce<AttachmentIngestMetrics> attachmentMetrics;
 
         public Factory(Settings nodeSettings, SetOnce<AttachmentIngestMetrics> attachmentMetrics) {
             this.maxFieldSizeFromNode = MAX_FIELD_SIZE_SETTING.get(nodeSettings);
             this.maxFieldSizeExceededMessage = MAX_FIELD_SIZE_MESSAGE_SUFFIX_SETTING.get(nodeSettings);
-            this.languageDetectionMaxChars = LANGUAGE_DETECTION_MAX_CHARS_SETTING.get(nodeSettings);
             this.attachmentMetrics = attachmentMetrics;
         }
 
@@ -510,7 +483,6 @@ public final class AttachmentProcessor extends AbstractProcessor {
                 maxFieldBytesFromProcessor,
                 maxFieldSizeFromNode,
                 maxFieldSizeExceededMessage,
-                languageDetectionMaxChars,
                 attachmentMetrics
             );
         }

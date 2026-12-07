@@ -72,7 +72,7 @@ public class TikaDocTests extends ESTestCase {
                 -1
             );
             assertThat(writer.length(), equalTo((long) expected.length()));
-            assertThat(AttachmentProcessor.detectLanguage(writer, -1), equalTo(new LanguageIdentifier(expected).getLanguage()));
+            assertThat(AttachmentProcessor.detectLanguage(writer), equalTo(new LanguageIdentifier(expected).getLanguage()));
             String parsedContent = writer.toTrimmedString();
             assertThat(parsedContent, equalTo(expected.trim()));
             assertThat(metadata.names(), arrayContainingInAnyOrder(expectedMetadata.names()));

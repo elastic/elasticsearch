@@ -111,22 +111,18 @@ final class ChunkedTextWriter extends Writer {
     }
 
     /**
-     * Writes the first {@code maxChars} chars (or all if -1) to {@code out}, chunk by chunk, without copying the whole text.
+     * Writes the chars to {@code out}, chunk by chunk, without copying the whole text.
      */
-    void writeTo(Writer out, long maxChars) throws IOException {
+    void writeTo(Writer out) throws IOException {
         ensureOpen();
         sealBuffer();
-        long remaining = maxChars < 0 ? Long.MAX_VALUE : maxChars;
         // the sealed buffer is empty, reuse it to pass on each chunk
-        for (int i = 0; i < chunks.size() && remaining > 0; i++) {
-            String chunk = chunks.get(i);
-            int chunkEnd = (int) Math.min(chunk.length(), remaining);
-            for (int off = 0; off < chunkEnd; off += buffer.length) {
-                int n = Math.min(buffer.length, chunkEnd - off);
+        for (String chunk : chunks) {
+            for (int off = 0; off < chunk.length(); off += buffer.length) {
+                int n = Math.min(buffer.length, chunk.length() - off);
                 chunk.getChars(off, off + n, buffer, 0);
                 out.write(buffer, 0, n);
             }
-            remaining -= chunkEnd;
         }
     }
 

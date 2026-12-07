@@ -59,11 +59,9 @@ public class ChunkedTextWriterTests extends ESTestCase {
             ChunkedTextWriter writer = new ChunkedTextWriter(randomChunkSize());
             writeInRandomPieces(writer, text);
 
-            int maxChars = randomBoolean() ? -1 : between(0, text.length() + 10);
             StringWriter out = new StringWriter();
-            writer.writeTo(out, maxChars);
-            String expected = maxChars < 0 ? text : text.substring(0, Math.min(maxChars, text.length()));
-            assertThat(out.toString(), equalTo(expected));
+            writer.writeTo(out);
+            assertThat(out.toString(), equalTo(text));
 
             // writing the text out leaves the writer as it was
             assertThat(writer.length(), equalTo((long) text.length()));
@@ -79,7 +77,7 @@ public class ChunkedTextWriterTests extends ESTestCase {
         assertThat(writer.toTrimmedString(), equalTo("text"));
         expectThrows(IllegalStateException.class, () -> writer.write("more", 0, 4));
         expectThrows(IllegalStateException.class, writer::toTrimmedString);
-        expectThrows(IllegalStateException.class, () -> writer.writeTo(new StringWriter(), -1));
+        expectThrows(IllegalStateException.class, () -> writer.writeTo(new StringWriter()));
     }
 
     public void testRejectsInvalidRange() {

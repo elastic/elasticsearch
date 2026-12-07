@@ -53,28 +53,42 @@ public class EsqlRowLimitTests extends ESTestCase {
         assertThat(limit.effective(REQUESTED, false), equalTo(3_000L));
     }
 
-    public void testIsTimeSeriesSource() {
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("SET a=1;\n ts metrics-*"));
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("PROMQL index=metrics-* rate(foo[5m])"));
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("TS metrics-*"));
-        assertFalse(EsqlRowLimit.isTimeSeriesSource("FROM logs"));
-        assertFalse(EsqlRowLimit.isTimeSeriesSource("SET a=1; FROM logs | WHERE x == \"ts\""));
-        assertFalse(EsqlRowLimit.isTimeSeriesSource("FROM tsdb"));
+    public void testTimeSeriesAggregationShouldNeedPromqlOrTsWithStats() {
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("PROMQL index=metrics-* rate(foo[5m])"));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("TS metrics-* | STATS max(rate(x)) BY TBUCKET(1h)"));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("SET a=1;\n ts m\n|\n  stats c = count()"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS metrics-*"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS metrics-* | WHERE x > 1 | KEEP @timestamp, x"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS m | INLINE STATS c = count()"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("FROM logs | STATS c = count()"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("SET a=1; FROM logs | WHERE x == \"ts\""));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("FROM tsdb"));
     }
 
-    public void testIsTimeSeriesSourceSkipsCommentsAndQuotedSetValues() {
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("// note\nTS metrics-*"));
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("/* note;\n more */ ts metrics-*"));
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("// a\nSET x=\"a;b\"; /* c */ // d\n PROMQL index=m up"));
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("SET x=\"a\\\"; b\"; TS m"));
-        assertFalse(EsqlRowLimit.isTimeSeriesSource("// TS metrics-*\nFROM logs"));
-        assertFalse(EsqlRowLimit.isTimeSeriesSource("/* TS */ FROM logs | LIMIT 1"));
+    public void testStatsInCommentsOrStringsShouldNotCountAsCommand() {
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS m | WHERE x == \"| STATS\""));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS m | WHERE x == \"a\\\" | STATS\""));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS m | WHERE x == \"\"\"a \" | STATS\"\"\""));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS m // | STATS c = count()\n| KEEP a"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS m /* | STATS c = count() */ | KEEP a"));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("TS m | WHERE x == \"|\" /* c */ | /* d */ STATS c = count()"));
     }
 
-    public void testIsTimeSeriesSourceHandlesLongInput() {
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("SET " + "x".repeat(100_000) + "; TS m"));
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("SET a=\"" + "x".repeat(100_000) + "\"; TS m"));
-        assertFalse(EsqlRowLimit.isTimeSeriesSource("SET a=1; ".repeat(20_000) + "FROM logs"));
-        assertTrue(EsqlRowLimit.isTimeSeriesSource("// c\n".repeat(20_000) + "TS m"));
+    public void testSourceShouldBeFoundAfterCommentsAndQuotedSetValues() {
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("// note\nTS metrics-* | STATS c = count()"));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("/* note;\n more */ ts metrics-* | STATS c = count()"));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("// a\nSET x=\"a;b\"; /* c */ // d\n PROMQL index=m up"));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("SET x=\"a\\\"; b\"; TS m | STATS c = count()"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("// TS metrics-*\nFROM logs | STATS c = count()"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("/* TS */ FROM logs | STATS c = count()"));
+    }
+
+    public void testLongInputShouldNotOverflowTheStack() {
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("SET " + "x".repeat(100_000) + "; TS m | STATS c = count()"));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("SET a=\"" + "x".repeat(100_000) + "\"; PROMQL index=m up"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("SET a=1; ".repeat(20_000) + "FROM logs"));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("// c\n".repeat(20_000) + "TS m | STATS c = count()"));
+        assertFalse(EsqlRowLimit.isTimeSeriesAggregation("TS m | WHERE x == \"" + "x".repeat(100_000) + "\""));
+        assertTrue(EsqlRowLimit.isTimeSeriesAggregation("TS m " + "| KEEP a ".repeat(20_000) + "| STATS c = count()"));
     }
 }

@@ -484,6 +484,34 @@ public class VerifierMetricsTests extends ESTestCase {
         assertFillNull(c, FillNullMetric.TARGET_NAMES, FillNullMetric.VALUE_LITERAL);
     }
 
+    public void testFillNullInForkBranches() {
+        // Both FORK branches name the same column with a literal; each label is counted once for the query, not once per branch.
+        Counters c = esql("row a = 1 | fork (fillnull 0 ON a) (fillnull 1 ON a)");
+        assertFillNull(c, FillNullMetric.TARGET_NAMES, FillNullMetric.VALUE_LITERAL);
+    }
+
+    public void testFillNullMultipleCommandsDifferentValues() {
+        // Two commands over different columns: the target is names for both, and both fill values are counted once.
+        Counters c = esql("row a = 1, b = 2 | fillnull DEFAULT ON a | fillnull 0 ON b");
+        assertFillNull(c, FillNullMetric.TARGET_NAMES, FillNullMetric.VALUE_DEFAULT, FillNullMetric.VALUE_LITERAL);
+    }
+
+    public void testFillNullInInSubquery() {
+        // The pre-analysis walk descends into the IN subquery, so both FILLNULLs count: the outer one (a pattern target, DEFAULT value)
+        // and the one in the subquery (a names target, literal value). Each label is still counted at most once for the whole query.
+        Counters c = esql(
+            "from employees | where emp_no in (from employees | fillnull 0 ON emp_no | keep emp_no) "
+                + "| fillnull DEFAULT ON first_name* | keep emp_no"
+        );
+        assertFillNull(
+            c,
+            FillNullMetric.TARGET_PATTERN,
+            FillNullMetric.TARGET_NAMES,
+            FillNullMetric.VALUE_DEFAULT,
+            FillNullMetric.VALUE_LITERAL
+        );
+    }
+
     public void testFillNullNotUsed() {
         Counters c = esql("row a = 1 | eval b = a + 1");
         assertFillNull(c);

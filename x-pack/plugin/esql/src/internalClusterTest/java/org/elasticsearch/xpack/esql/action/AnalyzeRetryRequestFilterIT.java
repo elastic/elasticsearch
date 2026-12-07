@@ -62,10 +62,11 @@ public class AnalyzeRetryRequestFilterIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
-     * A query with a request filter is analyzed again without it when analysis fails, so the verifier sees it twice. The query that the
-     * {@code esql.query.max_fillnull_fields} cap rejects fails both times, and is counted as rejected once.
+     * A query with a request filter is normally analyzed again without it when analysis fails. A FILLNULL cap rejection does not depend
+     * on the filter - dropping it only widens the mapping - so {@code EsqlSession#analyzeWithRetry} fails it fast on the first attempt
+     * rather than retrying, and it is counted as rejected exactly once however it is analyzed.
      */
-    public void testFillNullRejectionIsCountedOnceForAQueryThatIsAnalyzedAgain() throws Exception {
+    public void testFillNullCapRejectionWithAFilterIsCountedOnce() throws Exception {
         assumeTrue("requires FILLNULL", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         createIndex("fillnull_cap", "{ \"properties\": { \"a\": { \"type\": \"keyword\" }, \"b\": { \"type\": \"keyword\" } } }");
         indexJson("fillnull_cap", "1", "{ \"a\": \"x\", \"b\": \"y\" }");
@@ -78,11 +79,11 @@ public class AnalyzeRetryRequestFilterIT extends AbstractEsqlIntegTestCase {
             // Not through run(): it may parse the query in the test, with the default flags and not the cap that the setting configures.
             EsqlQueryRequest request = syncEsqlQueryRequest("FROM fillnull_cap | FILLNULL \"z\" ON *").pragmas(randomPragmas());
             request.filter(QueryBuilders.existsQuery("a"));
-            var e = expectThrows(
+            expectThrows(
                 VerificationException.class,
+                containsString("exceeding the limit of 1 set by the [esql.query.max_fillnull_fields]"),
                 () -> client().execute(EsqlQueryAction.INSTANCE, request).actionGet(DEFAULT_REQUEST_TIMEOUT).close()
             );
-            assertThat(e.getMessage(), containsString("exceeding the limit of 1 set by the [esql.query.max_fillnull_fields]"));
             assertThat("counted once, not once per analysis attempt", fillNullRejections() - before, equalTo(1L));
         } finally {
             updateClusterSettings(Settings.builder().putNull(EsqlFlags.ESQL_MAX_FILLNULL_FIELDS.getKey()));

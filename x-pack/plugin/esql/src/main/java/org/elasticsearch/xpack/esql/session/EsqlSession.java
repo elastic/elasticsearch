@@ -3830,9 +3830,11 @@ public class EsqlSession {
             listener.onResponse(new Versioned<>(plan, result.minimumTransportVersion()));
         } catch (VerificationException ve) {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
-            if (usedFilter == false) {
+            // Counts the rejection if the FILLNULL cap turned the query away, and reports it so we can stop: dropping the index filter
+            // only widens the mapping, so it can never bring an over-cap query back under the cap, and retrying would just fail again.
+            boolean fillNullRejected = verifier.recordFillNullRejection(ve);
+            if (usedFilter == false || fillNullRejected) {
                 // if the initial request didn't have a filter, then just pass the exception back to the user
-                verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
                 // Retrying the index resolution with less index filtering. The time range of the query goes first: the request

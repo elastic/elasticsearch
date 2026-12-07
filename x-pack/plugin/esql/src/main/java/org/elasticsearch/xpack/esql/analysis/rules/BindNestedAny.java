@@ -243,7 +243,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                     throw error(attribute, "NESTED_ANY cannot use [" + attribute.name() + "]: a column of that name replaces it here");
                 }
                 if (scope.leaf() instanceof UnsupportedEsField unsupported) {
-                    return UnsupportedAttribute.ofUnsupportedType(attribute.source(), attribute.name(), unsupported);
+                    return new UnsupportedAttribute(attribute.source(), attribute.name(), unsupported);
                 }
                 EsField read = scope.leaf() instanceof TypeConflictedField ? scope.leaf() : field.field();
                 return new FieldAttribute(

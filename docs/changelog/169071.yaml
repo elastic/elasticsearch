@@ -1,0 +1,7 @@
+area: ES|QL
+issues:
+ - 169019
+ - 169020
+pr: 169071
+summary: Make values loading progress with a zero budget
+type: bug

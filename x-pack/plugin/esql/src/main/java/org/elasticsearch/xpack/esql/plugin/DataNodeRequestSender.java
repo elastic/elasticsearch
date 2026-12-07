@@ -119,6 +119,8 @@ abstract class DataNodeRequestSender {
     private final AtomicBoolean changed = new AtomicBoolean();
     private boolean reportedFailure = false; // guarded by sendingLock
     private final AtomicInteger remainingUnavailableShardResolutionAttempts;
+    private final ShardResolutionMetrics metrics;
+    private boolean attemptsExhaustedCounted = false; // guarded by sendingLock
 
     DataNodeRequestSender(
         ClusterService clusterService,
@@ -132,7 +134,8 @@ abstract class DataNodeRequestSender {
         String clusterAlias,
         boolean allowPartialResults,
         int concurrentRequests,
-        int unavailableShardResolutionAttempts
+        int unavailableShardResolutionAttempts,
+        ShardResolutionMetrics metrics
     ) {
         this.clusterService = clusterService;
         this.projectResolver = projectResolver;
@@ -148,6 +151,7 @@ abstract class DataNodeRequestSender {
         this.remainingUnavailableShardResolutionAttempts = new AtomicInteger(
             unavailableShardResolutionAttempts >= 0 ? unavailableShardResolutionAttempts : Integer.MAX_VALUE
         );
+        this.metrics = metrics;
     }
 
     /**
@@ -302,13 +306,18 @@ abstract class DataNodeRequestSender {
      * that gets none is failed by the caller in the same pass, with the failure it has.
      * <p>
      * No shard gets a copy once the resolution attempts are spent: the query has resolved its shards as often as it is allowed to.
+     * The first time this is found, the sender is counted in {@link ShardResolutionMetrics#attemptsExhausted()}.
      * None gets one once the query is cancelled either: nothing is started on another node for the cancellation to stop.
      * <p>
      * The pass is charged against the resolution attempts once, if it gave a copy to a shard.
      */
     private void resolveAgain(TargetShards targetShards, Set<ShardId> pendingRetries) {
         assert sendingLock.isHeldByCurrentThread();
-        if (rootTask.isCancelled() || remainingUnavailableShardResolutionAttempts.get() <= 0) {
+        if (rootTask.isCancelled()) {
+            return;
+        }
+        if (remainingUnavailableShardResolutionAttempts.get() <= 0) {
+            countAttemptsExhausted();
             return;
         }
         boolean charged = false;
@@ -325,6 +334,14 @@ abstract class DataNodeRequestSender {
         }
         if (charged) {
             remainingUnavailableShardResolutionAttempts.decrementAndGet();
+        }
+    }
+
+    private void countAttemptsExhausted() {
+        assert sendingLock.isHeldByCurrentThread();
+        if (attemptsExhaustedCounted == false) {
+            attemptsExhaustedCounted = true;
+            metrics.attemptsExhausted();
         }
     }
 

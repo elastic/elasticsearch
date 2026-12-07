@@ -96,6 +96,25 @@ public class MarkDownsampleShardCompletedAction extends ActionType<AcknowledgedR
         public int shardId() {
             return shardId;
         }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o == null || getClass() != o.getClass()) {
+                return false;
+            }
+            final Request other = (Request) o;
+            return shardId == other.shardId
+                && targetIndex.equals(other.targetIndex)
+                && masterNodeTimeout().equals(other.masterNodeTimeout());
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(targetIndex, shardId, masterNodeTimeout());
+        }
     }
 
     public static class TransportAction extends AcknowledgedTransportMasterNodeAction<Request> {

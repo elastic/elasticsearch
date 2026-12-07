@@ -673,11 +673,6 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/169047
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#yamlRestTest
-  method: test {yaml=esql/230_folding/MV_SORT with invalid non-foldable order}
-  issue: https://github.com/elastic/elasticsearch/issues/169075
 - class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

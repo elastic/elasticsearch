@@ -561,11 +561,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDisableThrottlingUsingTheSetting
   issue: https://github.com/elastic/elasticsearch/issues/163114
-- class: org.elasticsearch.xpack.security.SecurityPluginTests
-  tasks:
-  - :x-pack:plugin:security:internalClusterTest
-  method: testThatPluginIsLoaded
-  issue: https://github.com/elastic/elasticsearch/issues/167800
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test

@@ -112,7 +112,6 @@ public abstract class AbstractPageMappingToIteratorOperator implements Operator 
             next = null;
         }
         if (page.getPositionCount() == 0) {
-            page.releaseBlocks();
             return;
         }
         try {

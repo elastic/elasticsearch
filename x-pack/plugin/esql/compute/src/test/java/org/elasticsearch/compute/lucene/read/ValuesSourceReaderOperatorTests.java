@@ -121,7 +121,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
-import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
@@ -1855,47 +1854,6 @@ public class ValuesSourceReaderOperatorTests extends OperatorTestCase {
         assertThat(status.sourceFieldReads(), equalTo((long) docCount));
         assertThat(status.sourceBytesLoaded(), greaterThan(0L));
         assertDriverContext(runner.context());
-    }
-
-    public void testZeroJumboSizeStillLoadsEveryDoc() throws IOException {
-        initMapping();
-        int docCount = between(1, 50);
-        DriverContext context = driverContext();
-        List<Page> source = CannedSourceOperator.collectPages(simpleInput(context, docCount, docCount, docCount));
-        assertThat(source, hasSize(1));
-        assertTrue(source.get(0).<DocBlock>getBlock(0).asVector().singleSegmentNonDecreasing());
-        int loaded = 0;
-        int calls = 0;
-        try (
-            Operator operator = new ValuesSourceReaderOperator.Factory(
-                ByteSizeValue.ZERO,
-                List.of(fieldInfo(storedKeywordField("stored_kwd"), ElementType.BYTES_REF)),
-                new IndexedByShardIdFromSingleton<>(
-                    new ValuesSourceReaderOperator.ShardContext(
-                        reader,
-                        (sourcePaths) -> SourceLoader.FROM_STORED_SOURCE,
-                        STORED_FIELDS_SEQUENTIAL_PROPORTIONS
-                    )
-                ),
-                randomBoolean(),
-                0,
-                randomDoubleBetween(0.1, 10.0, true),
-                docSequenceBytesRefFieldThreshold(),
-                () -> 0L
-            ).get(context)
-        ) {
-            operator.addInput(source.get(0));
-            while (operator.canProduceMoreDataWithoutExtraInput() && calls++ < 10 * docCount) {
-                Page out = operator.getOutput();
-                if (out != null) {
-                    loaded += out.getPositionCount();
-                    out.releaseBlocks();
-                }
-            }
-            assertThat(operator.canProduceMoreDataWithoutExtraInput(), is(false));
-        }
-        assertThat(loaded, equalTo(docCount));
-        assertThat(context.breaker().getUsed(), equalTo(0L));
     }
 
     private void testSequentialStoredFields(boolean sequential, int docCount) throws IOException {

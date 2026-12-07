@@ -27,11 +27,12 @@ import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
 public interface Disruption {
 
     /// Starts the disruption.
-    void start();
+    void start() throws Exception;
 
     /// Stops the disruption, if it is still active, and waits until the cluster has recovered from it: every node is back in the
-    /// cluster, and every node sees every other node. It does not wait for shards to recover; tests do so for the indices they use.
-    void heal();
+    /// cluster, and every node sees every other node. It also retries allocating shards that exhausted their allocation retries
+    /// during the disruption, but does not wait for shards to recover; tests do so for the indices they use.
+    void heal() throws Exception;
 
     /// Adapts a [ServiceDisruptionScheme]: [#start] registers the scheme with the test cluster and starts it, and [#heal] stops it,
     /// waits for the cluster to heal, and removes it from the test cluster.

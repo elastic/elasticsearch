@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.stateless.disruption;
 
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.get.MultiGetItemResponse;
 import org.elasticsearch.action.get.MultiGetRequestBuilder;
@@ -15,6 +16,7 @@ import org.elasticsearch.action.get.MultiGetResponse;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -41,6 +43,7 @@ import static org.elasticsearch.test.ESTestCase.randomInt;
 import static org.elasticsearch.test.ESTestCase.randomNonNegativeLong;
 import static org.elasticsearch.test.ESTestCase.safeSleep;
 import static org.elasticsearch.test.ESTestCase.startInParallel;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -51,9 +54,10 @@ import static org.hamcrest.Matchers.oneOf;
 /// Indexes documents into one index, remembers which writes were acknowledged, and checks that every acknowledged write is still
 /// readable, to verify that a cluster does not lose acknowledged writes while it is disrupted.
 ///
-/// A write counts as acknowledged only if it returned a successful response. A write that failed or timed out may or may not have
-/// happened, so the tracker asserts nothing about it. Every write uses a new document id, so a document can only be missing or have
-/// the value of its single write.
+/// A write counts as acknowledged only if it returned a successful response. A write that failed with an [ElasticsearchException],
+/// including a timeout, may or may not have happened, so the tracker asserts nothing about it; any other exception fails the test, as
+/// it is more likely a bug in the test than an outcome of the disruption. Every write uses a new document id, so a document can only
+/// be missing or have the value of its single write.
 ///
 /// Requests go through the nodes that a caller passes to each method, so the caller decides which nodes coordinate them, for instance
 /// only the nodes that are still in the cluster after a node was replaced.
@@ -92,7 +96,21 @@ public final class AckedWriteTracker {
             for (int n = 0; n < docsPerNode; n++) {
                 final AckedDoc doc = randomDoc(viaNodes.get(i));
                 final String id = nextId();
-                onAcked(id, doc, prepareIndex(id, doc).get());
+                final DocWriteResponse response;
+                try {
+                    response = prepareIndex(id, doc).get();
+                } catch (ElasticsearchException e) {
+                    // A shard can still move after the cluster healed. If the coordinating node retries a create on the new primary
+                    // after the first attempt succeeded on the old one, the retry finds the document that the first attempt created.
+                    // Only that attempt can have created it, since every write uses a new id.
+                    if (createOnly == false || ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException == false) {
+                        throw e;
+                    }
+                    logger.debug(() -> Strings.format("--> retried create of doc [%s] found its first attempt", id), e);
+                    ackedDocs.put(id, doc);
+                    continue;
+                }
+                onAcked(id, doc, response);
             }
         });
     }
@@ -118,7 +136,7 @@ public final class AckedWriteTracker {
             response = prepareIndex(id, doc).setTimeout(DISRUPTED_WRITE_TIMEOUT).get(DISRUPTED_WRITE_TIMEOUT);
         } catch (ElasticsearchException e) {
             // The write may or may not have happened, so assert nothing about it.
-            failuresByType.merge(e.getClass().getSimpleName(), 1, Integer::sum);
+            failuresByType.merge(ExceptionsHelper.unwrapCause(e).getClass().getSimpleName(), 1, Integer::sum);
             logger.debug(() -> Strings.format("--> write of doc [%s] through [%s] failed", id, node), e);
             return;
         }
@@ -150,7 +168,7 @@ public final class AckedWriteTracker {
         return ackedDocs.size();
     }
 
-    /// The number of failed writes so far, by exception type, to show which failure paths a test exercised.
+    /// The number of failed writes so far, by the type of their cause, to show which failure paths a test exercised.
     public Map<String, Integer> failuresByType() {
         return Map.copyOf(failuresByType);
     }
@@ -161,7 +179,8 @@ public final class AckedWriteTracker {
     /// A real-time get is routed to a search shard, which reads the document from the indexing shard's translog if it is there, and
     /// otherwise reads it locally once it has the commit that contains it, so it checks the write path. The search checks what the
     /// search shards read from the object store: it runs on each node with the `_local` preference, so that every search shard copy
-    /// is read through the node that holds it.
+    /// is read through the node that holds it. If a copy fails the search, the search reads another copy instead, but the check then
+    /// fails on the shard failure.
     public void assertAckedDocsReadable(List<String> viaNodes) throws Exception {
         if (ackedDocs.isEmpty()) {
             return;
@@ -189,6 +208,8 @@ public final class AckedWriteTracker {
                         .setSize(batch.size())
                         .setTrackTotalHits(true),
                     response -> {
+                        assertNoFailures(response);
+                        assertHitCount(response, batch.size());
                         final Set<String> found = new HashSet<>();
                         for (SearchHit hit : response.getHits().getHits()) {
                             found.add(hit.getId());

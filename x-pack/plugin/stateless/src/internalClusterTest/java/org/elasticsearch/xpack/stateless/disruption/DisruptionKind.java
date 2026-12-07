@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.stateless.disruption;
 
 /// A kind of [Disruption], such as a network partition or a node restart, from which [RandomDisruptions] draws. See [DisruptionKinds]
 /// for the existing kinds.
+///
+/// Kinds are often lambdas, so any method added to this interface must have a default implementation.
 @FunctionalInterface
 public interface DisruptionKind {
 

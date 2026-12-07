@@ -21,6 +21,7 @@ import org.elasticsearch.test.disruption.SlowClusterStateProcessing;
 
 import java.util.Random;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -33,10 +34,16 @@ public final class DisruptionKinds {
 
     /// Splits the nodes into two random sides that cannot reach each other, with a random [#randomNetworkLinkDisruptionType].
     public static DisruptionKind networkPartition() {
+        return networkPartition(DisruptionKinds::randomNetworkLinkDisruptionType);
+    }
+
+    /// Splits the nodes into two random sides that cannot reach each other, disrupting the links between them as `linkDisruption`
+    /// chooses.
+    public static DisruptionKind networkPartition(Function<Random, NetworkLinkDisruptionType> linkDisruption) {
         return new DisruptionKind() {
             @Override
             public Disruption create(DisruptionContext context) {
-                return networkDisruption(context, TwoPartitions.random(context.random(), Set.copyOf(context.nodes())));
+                return networkDisruption(context, TwoPartitions.random(context.random(), nodes(context)), linkDisruption);
             }
 
             @Override
@@ -49,10 +56,16 @@ public final class DisruptionKinds {
     /// Splits the nodes into two random sides that cannot reach each other, except through one bridge node that can reach both,
     /// with a random [#randomNetworkLinkDisruptionType].
     public static DisruptionKind networkBridge() {
+        return networkBridge(DisruptionKinds::randomNetworkLinkDisruptionType);
+    }
+
+    /// Splits the nodes into two random sides that cannot reach each other, except through one bridge node that can reach both,
+    /// disrupting the links between the sides as `linkDisruption` chooses.
+    public static DisruptionKind networkBridge(Function<Random, NetworkLinkDisruptionType> linkDisruption) {
         return new DisruptionKind() {
             @Override
             public Disruption create(DisruptionContext context) {
-                return networkDisruption(context, Bridge.random(context.random(), Set.copyOf(context.nodes())));
+                return networkDisruption(context, Bridge.random(context.random(), nodes(context)), linkDisruption);
             }
 
             @Override
@@ -64,14 +77,21 @@ public final class DisruptionKinds {
 
     /// Cuts one of the nodes off from every other node in the cluster, with a random [#randomNetworkLinkDisruptionType].
     public static DisruptionKind isolateNode() {
+        return isolateNode(DisruptionKinds::randomNetworkLinkDisruptionType);
+    }
+
+    /// Cuts one of the nodes off from every other node in the cluster, including nodes that the context does not let it target,
+    /// disrupting its links as `linkDisruption` chooses.
+    public static DisruptionKind isolateNode(Function<Random, NetworkLinkDisruptionType> linkDisruption) {
         return new DisruptionKind() {
             @Override
             public Disruption create(DisruptionContext context) {
-                return networkDisruption(context, isolate(RandomPicks.randomFrom(context.random(), context.nodes())));
+                return networkDisruption(context, isolate(RandomPicks.randomFrom(context.random(), context.nodes())), linkDisruption);
             }
 
             @Override
             public boolean isApplicable(DisruptionContext context) {
+                // the isolated node is cut off from every other node in the cluster, not only from the nodes in the context
                 return internalCluster().size() >= 2;
             }
         };
@@ -135,7 +155,17 @@ public final class DisruptionKinds {
         return new TwoPartitions(Set.of(node), otherNodes);
     }
 
-    private static Disruption networkDisruption(DisruptionContext context, NetworkDisruption.DisruptedLinks links) {
-        return Disruption.of(new NetworkDisruption(links, randomNetworkLinkDisruptionType(context.random())));
+    private static Disruption networkDisruption(
+        DisruptionContext context,
+        NetworkDisruption.DisruptedLinks links,
+        Function<Random, NetworkLinkDisruptionType> linkDisruption
+    ) {
+        return Disruption.of(new NetworkDisruption(links, linkDisruption.apply(context.random())));
+    }
+
+    /// The nodes as an array, for the random partitions to copy into a `HashSet`, whose iteration order depends only on the node
+    /// names, so that a seed reproduces the partitions. The iteration order of an immutable set also depends on a per-JVM salt.
+    private static String[] nodes(DisruptionContext context) {
+        return context.nodes().toArray(String[]::new);
     }
 }

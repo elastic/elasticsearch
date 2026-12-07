@@ -12,10 +12,14 @@ import java.util.Random;
 
 /// What a [DisruptionKind] may disrupt.
 ///
+/// The context only holds what every kind needs. A kind that needs more, such as the index whose shard it fails or a way to start a
+/// replacement node, takes it as an argument of its factory method in [DisruptionKinds].
+///
 /// @param random the source of randomness for choosing and configuring the disruption, so that a seed reproduces it
-/// @param nodes  the nodes that the disruption may target. A network partition only separates nodes in this list from each other,
-///               and a disruption of a single node only picks one of them, which lets a test protect a node, such as a coordinating
-///               node that it sends all its requests through, or target only nodes with some roles.
+/// @param nodes  the nodes that the disruption may target, which lets a test protect a node, such as a coordinating node that it
+///               sends all its requests through, or target only nodes with some roles. A network partition only splits these nodes
+///               into sides, and a disruption of a single node only picks one of these, but isolating a node cuts it off from every
+///               other node in the cluster, including the nodes that are not in this list.
 public record DisruptionContext(Random random, List<String> nodes) {
     public DisruptionContext {
         if (nodes.isEmpty()) {

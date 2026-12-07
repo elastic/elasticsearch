@@ -18,6 +18,7 @@ import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
 
 import static org.elasticsearch.test.ESIntegTestCase.internalCluster;
 import static org.elasticsearch.test.ESTestCase.TEST_REQUEST_TIMEOUT;
+import static org.elasticsearch.test.ESTestCase.assertBusy;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 
@@ -37,7 +38,7 @@ final class ServiceDisruptionSchemeDisruption implements Disruption {
     }
 
     @Override
-    public void start() {
+    public void start() throws Exception {
         logger.info("--> starting disruption [{}]", scheme);
         // Registering the scheme with the test cluster removes it from nodes that stop while it is active, and clears it when the
         // test ends even if the test fails before healing it.
@@ -46,7 +47,7 @@ final class ServiceDisruptionSchemeDisruption implements Disruption {
     }
 
     @Override
-    public void heal() {
+    public void heal() throws Exception {
         logger.info("--> stopping disruption [{}]", scheme);
         scheme.stopDisrupting();
         final InternalTestCluster cluster = internalCluster();
@@ -70,7 +71,8 @@ final class ServiceDisruptionSchemeDisruption implements Disruption {
         cluster.clearDisruptionScheme();
         // A disruption can make a shard exhaust its allocation retries, for instance if its recovery source and target were on
         // opposite sides of a partition, so retry them now that the cluster has healed.
-        ClusterRerouteUtils.rerouteRetryFailed(cluster.client());
+        // The reroute is not acknowledged while a node is still catching up with the cluster state, so retry it.
+        assertBusy(() -> ClusterRerouteUtils.rerouteRetryFailed(cluster.client()));
         logger.info("--> healed disruption [{}]", scheme);
     }
 

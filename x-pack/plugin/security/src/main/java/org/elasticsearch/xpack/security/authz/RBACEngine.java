@@ -24,6 +24,7 @@ import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.get.TransportMultiGetAction;
 import org.elasticsearch.action.index.TransportIndexAction;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportClearScrollAction;
@@ -150,10 +151,6 @@ public class RBACEngine implements AuthorizationEngine {
         "indices:data/read/sql/close_cursor",
         SearchTransportService.CLEAR_SCROLL_CONTEXTS_ACTION_NAME,
         SearchTransportService.MARK_CONTEXT_RELOCATING_ACTION_NAME
-    );
-    private static final Set<String> ESQL_REMOTE_FETCH_ACTIONS = Set.of(
-        "indices:data/read/esql/remote_fetch/exchange_setup",
-        "indices:data/read/esql/remote_fetch/release"
     );
 
     private final Settings settings;
@@ -352,14 +349,7 @@ public class RBACEngine implements AuthorizationEngine {
                 role.checkIndicesAction(action) ? IndexAuthorizationResult.EMPTY : IndexAuthorizationResult.DENIED
             );
         } else if (request instanceof IndicesRequest == false) {
-            if (ESQL_REMOTE_FETCH_ACTIONS.contains(action)) {
-                // Remote fetch operates on retained search contexts instead of resolving indices again. The context contains
-                // the DLS/FLS-wrapped readers from the originating query, and RemoteFetchService separately verifies that the
-                // current authentication can access resources created by the authentication that retained the context.
-                return SubscribableListener.newSucceeded(
-                    role.checkIndicesAction(action) ? IndexAuthorizationResult.EMPTY : IndexAuthorizationResult.DENIED
-                );
-            } else if (SCROLL_RELATED_ACTIONS.contains(action)) {
+            if (SCROLL_RELATED_ACTIONS.contains(action)) {
                 // scroll is special
                 // some APIs are indices requests that are not actually associated with indices. For example,
                 // search scroll request, is categorized under the indices context, but doesn't hold indices names
@@ -513,6 +503,9 @@ public class RBACEngine implements AuthorizationEngine {
         // TODO this may need to change. See https://github.com/elastic/elasticsearch/issues/105598
         if (transportRequest instanceof IndicesRequest.SingleIndexNoWildcards single) {
             return single.allowsRemoteIndices();
+        } else if (transportRequest instanceof RenewPointInTimeRequest) {
+            // like a search on the point in time
+            return true;
         } else {
             return transportRequest instanceof IndicesRequest.Replaceable replaceable && replaceable.allowsRemoteIndices();
         }

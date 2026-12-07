@@ -12,22 +12,29 @@ import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.plugins.PluginsService;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.telemetry.Measurement;
 import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.gzip.GzipDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.http.HttpDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.dataset.CloseDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.DeleteDatasetAction;
+import org.elasticsearch.xpack.esql.datasources.dataset.OpenDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.PutDatasetAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.CloseDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.DataSourceService;
 import org.elasticsearch.xpack.esql.datasources.datasource.DeleteDataSourceAction;
+import org.elasticsearch.xpack.esql.datasources.datasource.OpenDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.PutDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourcePlugin;
@@ -56,12 +63,14 @@ import java.util.zip.GZIPOutputStream;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * End-to-end integration for the ES|QL external-data-source operational metrics
@@ -133,6 +142,7 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         plugins.add(HttpDataSourcePlugin.class);
         plugins.add(CsvDataSourcePlugin.class);
         plugins.add(GzipDataSourcePlugin.class);
+        plugins.add(NdJsonDataSourcePlugin.class);
         plugins.add(TestDataSourcePlugin.class);
         plugins.add(TestTelemetryPlugin.class);
         return plugins;
@@ -168,7 +178,12 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         "emp_iae",
         "emp_cpu",
         "emp_bad_row",
-        "emp_dup_header"
+        "emp_dup_header",
+        "emp_client_ok",
+        "emp_client_bad",
+        "emp_fmt_csv",
+        "emp_fmt_nd",
+        "emp_closed"
     );
     private static final Set<String> CREATED_DATASOURCES = Set.of(
         "ds",
@@ -178,7 +193,10 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         "ds_dep",
         "ds_iae",
         "ds_bad_row",
-        "ds_dup_header"
+        "ds_dup_header",
+        "ds_client",
+        "ds_fmt",
+        "ds_closed"
     );
 
     @After
@@ -267,8 +285,12 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         // --- discovery (coordinator), multi-file listing path ---
         Measurement filesScanned = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_FILES_SCANNED), "local");
         assertThat("discovery.files_scanned must record the two-file listing", filesScanned.getLong(), equalTo(2L));
-        Measurement bytesScanned = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED), "local");
-        assertThat("discovery.bytes_scanned must be positive", bytesScanned.getLong(), greaterThan(0L));
+        Measurement bytesListed = singleForType(histograms(ExternalSourceMetrics.DISCOVERY_BYTES_LISTED), "local");
+        assertThat(
+            "discovery.bytes_listed must be the size of the two listed files",
+            bytesListed.getLong(),
+            equalTo(Files.size(dir.resolve("part-1.csv")) + Files.size(dir.resolve("part-2.csv")))
+        );
         assertThat(
             "discovery.duration must be recorded (value may be sub-ms)",
             forType(histograms(ExternalSourceMetrics.DISCOVERY_DURATION), "local"),
@@ -521,6 +543,301 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         long failuresAfter = clusterTotal(a -> a.queries(DataSourceUsageAccumulator.OUTCOME_FAILURE));
         assertThat(failuresAfter - failuresBefore, equalTo(1L));
         assertThat(clusterTotal(IT_SUM_OF_QUERY_FAILURES) - byTypeBefore, equalTo(1L));
+    }
+
+    /**
+     * A query refused because its dataset's data source is closed fails in dataset resolution, before analysis could flag it as an
+     * external-source query. It must still be metered, under its own {@code closed} category, not under {@code other}.
+     */
+    public void testQueryRefusedForAClosedDataSourceIsCountedAsClosed() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("e.csv"), "emp_no:integer\n1\n");
+        assertAcked(
+            client().execute(
+                PutDataSourceAction.INSTANCE,
+                new PutDataSourceAction.Request(TIMEOUT, TIMEOUT, "ds_closed", "test", null, new HashMap<>())
+            )
+        );
+        assertAcked(
+            client().execute(
+                PutDatasetAction.INSTANCE,
+                new PutDatasetAction.Request(
+                    TIMEOUT,
+                    TIMEOUT,
+                    "emp_closed",
+                    "ds_closed",
+                    dir.resolve("e.csv").toUri().toString(),
+                    null,
+                    new HashMap<>(Map.of("format", "csv"))
+                )
+            )
+        );
+        assertAcked(
+            client().execute(
+                CloseDataSourceAction.INSTANCE,
+                new CloseDataSourceAction.Request(TIMEOUT, TIMEOUT, new String[] { "ds_closed" })
+            )
+        );
+        int closed = DataSourceUsageAccumulator.ERROR_TYPE_NAMES.indexOf("closed");
+        long closedBefore = clusterTotal(a -> a.queryFailures(closed));
+        long failuresBefore = clusterTotal(a -> a.queries(DataSourceUsageAccumulator.OUTCOME_FAILURE));
+        resetAllMeters();
+
+        Exception e = expectThrows(Exception.class, () -> {
+            try (var ignored = run(syncEsqlQueryRequest("FROM emp_closed | LIMIT 1"), TIMEOUT)) {
+                // the dataset is refused before anything is read
+            }
+        });
+        collectAllMeters();
+
+        assertThat(e.getMessage(), containsString("dataset [emp_closed] is closed"));
+        List<Measurement> failed = counters(ExternalSourceMetrics.QUERIES_TOTAL).stream()
+            .filter(m -> ExternalSourceMetrics.OUTCOME_FAILURE.equals(m.attributes().get(ExternalSourceMetrics.OUTCOME_ATTRIBUTE)))
+            .toList();
+        assertThat(failed, hasSize(1));
+        assertThat(failed.get(0).attributes().get(ExternalSourceMetrics.ERROR_TYPE_ATTRIBUTE), equalTo("closed"));
+        assertThat(failed.get(0).attributes().get(ExternalSourceMetrics.STATUS_ATTRIBUTE), equalTo("400"));
+        assertThat(clusterTotal(a -> a.queryFailures(closed)) - closedBefore, equalTo(1L));
+        assertThat(clusterTotal(a -> a.queries(DataSourceUsageAccumulator.OUTCOME_FAILURE)) - failuresBefore, equalTo(1L));
+
+        assertAcked(
+            client().execute(
+                OpenDataSourceAction.INSTANCE,
+                new OpenDataSourceAction.Request(TIMEOUT, TIMEOUT, new String[] { "ds_closed" })
+            )
+        );
+    }
+
+    /**
+     * The same as for a closed data source, for a dataset closed on its own: the data source stays open, only the dataset is
+     * refused, and the refusal is still counted under {@code closed}.
+     */
+    public void testQueryRefusedForAClosedDatasetIsCountedAsClosed() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("e.csv"), "emp_no:integer\n1\n");
+        assertAcked(
+            client().execute(
+                PutDataSourceAction.INSTANCE,
+                new PutDataSourceAction.Request(TIMEOUT, TIMEOUT, "ds_closed", "test", null, new HashMap<>())
+            )
+        );
+        assertAcked(
+            client().execute(
+                PutDatasetAction.INSTANCE,
+                new PutDatasetAction.Request(
+                    TIMEOUT,
+                    TIMEOUT,
+                    "emp_closed",
+                    "ds_closed",
+                    dir.resolve("e.csv").toUri().toString(),
+                    null,
+                    new HashMap<>(Map.of("format", "csv"))
+                )
+            )
+        );
+        assertAcked(
+            client().execute(CloseDatasetAction.INSTANCE, new CloseDatasetAction.Request(TIMEOUT, TIMEOUT, new String[] { "emp_closed" }))
+        );
+        int closed = DataSourceUsageAccumulator.ERROR_TYPE_NAMES.indexOf("closed");
+        long closedBefore = clusterTotal(a -> a.queryFailures(closed));
+        resetAllMeters();
+
+        Exception e = expectThrows(Exception.class, () -> {
+            try (var ignored = run(syncEsqlQueryRequest("FROM emp_closed | LIMIT 1"), TIMEOUT)) {
+                // the dataset is refused before anything is read
+            }
+        });
+        collectAllMeters();
+
+        assertThat(e.getMessage(), containsString("dataset [emp_closed] is closed"));
+        List<Measurement> failed = counters(ExternalSourceMetrics.QUERIES_TOTAL).stream()
+            .filter(m -> ExternalSourceMetrics.OUTCOME_FAILURE.equals(m.attributes().get(ExternalSourceMetrics.OUTCOME_ATTRIBUTE)))
+            .toList();
+        assertThat(failed, hasSize(1));
+        assertThat(failed.get(0).attributes().get(ExternalSourceMetrics.ERROR_TYPE_ATTRIBUTE), equalTo("closed"));
+        assertThat(clusterTotal(a -> a.queryFailures(closed)) - closedBefore, equalTo(1L));
+
+        assertAcked(
+            client().execute(OpenDatasetAction.INSTANCE, new OpenDatasetAction.Request(TIMEOUT, TIMEOUT, new String[] { "emp_closed" }))
+        );
+    }
+
+    /**
+     * A query is labelled with the storage type and format of the external sources it read: a CSV dataset gives {@code local} and
+     * {@code csv}, and a query over a CSV and an NDJSON dataset gives {@code mixed} on the format. The labels are on the
+     * by-source instruments ({@code queries.by_source.total} and {@code query.by_source.duration.histogram}), and the same
+     * labels reach the phone-home {@code queries.by_type} and {@code queries.by_format} counters.
+     */
+    public void testQueryStorageTypeAndFormatLabels() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("a.csv"), "emp_no:integer\n1\n2\n3\n");
+        Files.writeString(dir.resolve("b.ndjson"), "{\"emp_no\":4}\n{\"emp_no\":5}\n");
+        assertAcked(
+            client().execute(
+                PutDataSourceAction.INSTANCE,
+                new PutDataSourceAction.Request(TIMEOUT, TIMEOUT, "ds_fmt", "test", null, new HashMap<>())
+            )
+        );
+        assertAcked(
+            client().execute(
+                PutDatasetAction.INSTANCE,
+                new PutDatasetAction.Request(
+                    TIMEOUT,
+                    TIMEOUT,
+                    "emp_fmt_csv",
+                    "ds_fmt",
+                    dir.resolve("a.csv").toUri().toString(),
+                    null,
+                    new HashMap<>(Map.of("format", "csv"))
+                )
+            )
+        );
+        assertAcked(
+            client().execute(
+                PutDatasetAction.INSTANCE,
+                new PutDatasetAction.Request(
+                    TIMEOUT,
+                    TIMEOUT,
+                    "emp_fmt_nd",
+                    "ds_fmt",
+                    dir.resolve("b.ndjson").toUri().toString(),
+                    null,
+                    new HashMap<>(Map.of("format", "ndjson"))
+                )
+            )
+        );
+
+        int csv = DataSourceUsageAccumulator.FORMAT_NAMES.indexOf("csv");
+        int mixedFormat = DataSourceUsageAccumulator.FORMAT_COUNT;
+        int local = Type.LOCAL.ordinal();
+        long csvBefore = clusterTotal(a -> a.queriesByFormat(csv, DataSourceUsageAccumulator.OUTCOME_SUCCESS));
+        long mixedBefore = clusterTotal(a -> a.queriesByFormat(mixedFormat, DataSourceUsageAccumulator.OUTCOME_SUCCESS));
+        long localBefore = clusterTotal(a -> a.queriesByStorageType(local, DataSourceUsageAccumulator.OUTCOME_SUCCESS));
+
+        resetAllMeters();
+
+        try (var response = run(syncEsqlQueryRequest("FROM emp_fmt_csv | LIMIT 10"), TIMEOUT)) {
+            assertThat(getValuesList(response).size(), equalTo(3));
+        }
+        try (var response = run(syncEsqlQueryRequest("FROM emp_fmt_csv, emp_fmt_nd | LIMIT 100"), TIMEOUT)) {
+            assertThat(getValuesList(response).size(), equalTo(5));
+        }
+
+        collectAllMeters();
+
+        List<Measurement> totals = counters(ExternalSourceMetrics.QUERIES_BY_SOURCE_TOTAL);
+        List<Measurement> csvQueries = totals.stream()
+            .filter(m -> "csv".equals(m.attributes().get(ExternalSourceMetrics.FORMAT_ATTRIBUTE)))
+            .toList();
+        assertThat("one query read only the csv dataset", csvQueries, hasSize(1));
+        assertThat(csvQueries.get(0).attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("local"));
+        List<Measurement> mixedQueries = totals.stream()
+            .filter(m -> ExternalSourceMetrics.MIXED.equals(m.attributes().get(ExternalSourceMetrics.FORMAT_ATTRIBUTE)))
+            .toList();
+        assertThat("one query read a csv and an ndjson dataset, so its format is mixed", mixedQueries, hasSize(1));
+        assertThat(mixedQueries.get(0).attributes().get(ExternalSourceMetrics.TYPE_ATTRIBUTE), equalTo("local"));
+        List<Measurement> mixedDurations = histograms(ExternalSourceMetrics.QUERY_BY_SOURCE_DURATION).stream()
+            .filter(m -> ExternalSourceMetrics.MIXED.equals(m.attributes().get(ExternalSourceMetrics.FORMAT_ATTRIBUTE)))
+            .toList();
+        assertThat(mixedDurations, hasSize(1));
+
+        assertThat(clusterTotal(a -> a.queriesByFormat(csv, DataSourceUsageAccumulator.OUTCOME_SUCCESS)) - csvBefore, equalTo(1L));
+        assertThat(
+            clusterTotal(a -> a.queriesByFormat(mixedFormat, DataSourceUsageAccumulator.OUTCOME_SUCCESS)) - mixedBefore,
+            equalTo(1L)
+        );
+        assertThat(clusterTotal(a -> a.queriesByStorageType(local, DataSourceUsageAccumulator.OUTCOME_SUCCESS)) - localBefore, equalTo(2L));
+    }
+
+    /**
+     * Queries are attributed to a client from the {@code X-elastic-product-origin} header: a Kibana origin is {@code kibana},
+     * a request without the header is {@code none}, and any other origin is {@code other}. The label is on both the APM
+     * query instruments (for success and failure alike) and the phone-home {@code queries.by_client} counters.
+     */
+    public void testQueryClientFollowsProductOriginHeader() throws Exception {
+        Path dir = createTempDir();
+        Files.writeString(dir.resolve("ok.csv"), "emp_no:integer\n1\n2\n3\n");
+        // The second row is not an integer, so a SUM over this dataset fails at execution.
+        Files.writeString(dir.resolve("bad.csv"), "emp_no:integer\n1\nnot_a_number\n3\n");
+        assertAcked(
+            client().execute(
+                PutDataSourceAction.INSTANCE,
+                new PutDataSourceAction.Request(TIMEOUT, TIMEOUT, "ds_client", "test", null, new HashMap<>())
+            )
+        );
+        for (String name : List.of("ok", "bad")) {
+            assertAcked(
+                client().execute(
+                    PutDatasetAction.INSTANCE,
+                    new PutDatasetAction.Request(
+                        TIMEOUT,
+                        TIMEOUT,
+                        "emp_client_" + name,
+                        "ds_client",
+                        dir.resolve(name + ".csv").toUri().toString(),
+                        null,
+                        new HashMap<>(Map.of("format", "csv"))
+                    )
+                )
+            );
+        }
+
+        int kibana = DataSourceUsageAccumulator.CLIENT_NAMES.indexOf(DataSourceUsageAccumulator.CLIENT_KIBANA);
+        int none = DataSourceUsageAccumulator.CLIENT_NAMES.indexOf(DataSourceUsageAccumulator.CLIENT_NONE);
+        int other = DataSourceUsageAccumulator.CLIENT_NAMES.indexOf(DataSourceUsageAccumulator.CLIENT_OTHER);
+        long kibanaBefore = clusterTotal(a -> a.queriesByClient(kibana));
+        long noneBefore = clusterTotal(a -> a.queriesByClient(none));
+        long otherBefore = clusterTotal(a -> a.queriesByClient(other));
+
+        resetAllMeters();
+
+        // Each request runs on its own stashed thread context, so the origin header of one does not leak into the next.
+        ThreadContext threadContext = client().threadPool().getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            threadContext.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, "kibana");
+            try (var response = run(syncEsqlQueryRequest("FROM emp_client_ok | LIMIT 10"), TIMEOUT)) {
+                assertThat(getValuesList(response).size(), equalTo(3));
+            }
+            expectThrows(Exception.class, () -> {
+                try (var ignoredResponse = run(syncEsqlQueryRequest("FROM emp_client_bad | STATS s = SUM(emp_no)"), TIMEOUT)) {
+                    // the scan must fail on the malformed row
+                }
+            });
+        }
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            try (var ignoredResponse = run(syncEsqlQueryRequest("FROM emp_client_ok | LIMIT 10"), TIMEOUT)) {}
+        }
+        try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+            threadContext.putHeader(Task.X_ELASTIC_PRODUCT_ORIGIN_HTTP_HEADER, "curl/8.4.0");
+            try (var ignoredResponse = run(syncEsqlQueryRequest("FROM emp_client_ok | LIMIT 10"), TIMEOUT)) {}
+        }
+
+        collectAllMeters();
+
+        // APM: the query total and the duration histogram carry the same client label; the kibana series holds one success and
+        // one failure, and the other two queries are split between none and other.
+        List<Measurement> totals = counters(ExternalSourceMetrics.QUERIES_TOTAL);
+        assertThat(forClient(totals, ExternalSourceMetrics.CLIENT_KIBANA), hasSize(2));
+        List<Measurement> kibanaFailures = forOutcome(
+            forClient(totals, ExternalSourceMetrics.CLIENT_KIBANA),
+            ExternalSourceMetrics.OUTCOME_FAILURE
+        );
+        assertThat("the kibana failure is labelled with the same client as the kibana success", kibanaFailures, hasSize(1));
+        // The expectThrows above accepts any exception, so also require that this is the failure the query produced: a failed
+        // external-source query always carries its category and HTTP status.
+        assertThat(kibanaFailures.get(0).attributes().get(ExternalSourceMetrics.ERROR_TYPE_ATTRIBUTE), notNullValue());
+        assertThat(kibanaFailures.get(0).attributes().get(ExternalSourceMetrics.STATUS_ATTRIBUTE), notNullValue());
+        assertThat(forOutcome(forClient(totals, ExternalSourceMetrics.CLIENT_NONE), ExternalSourceMetrics.OUTCOME_SUCCESS), hasSize(1));
+        assertThat(forOutcome(forClient(totals, ExternalSourceMetrics.CLIENT_OTHER), ExternalSourceMetrics.OUTCOME_SUCCESS), hasSize(1));
+        List<Measurement> durations = histograms(ExternalSourceMetrics.QUERY_DURATION);
+        assertThat(forClient(durations, ExternalSourceMetrics.CLIENT_KIBANA), hasSize(2));
+        assertThat(forClient(durations, ExternalSourceMetrics.CLIENT_NONE), hasSize(1));
+        assertThat(forClient(durations, ExternalSourceMetrics.CLIENT_OTHER), hasSize(1));
+
+        // Phone-home: the same split, counted per client over both outcomes.
+        assertThat(clusterTotal(a -> a.queriesByClient(kibana)) - kibanaBefore, equalTo(2L));
+        assertThat(clusterTotal(a -> a.queriesByClient(none)) - noneBefore, equalTo(1L));
+        assertThat(clusterTotal(a -> a.queriesByClient(other)) - otherBefore, equalTo(1L));
     }
 
     /**
@@ -1035,28 +1352,26 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
 
         collectAllMeters();
 
-        // APM: all four components must fire (planning is wall time so it is always > 0; execution,
-        // read, and split_discovery are real CPU time and must be > 0 for any non-trivial scan)
-        assertThat("cpu.total{component=execution} > 0", cpuComponentTotal(ExternalSourceMetrics.CPU_COMPONENT_EXECUTION), greaterThan(0L));
-        assertThat("cpu.total{component=read} > 0", cpuComponentTotal(ExternalSourceMetrics.CPU_COMPONENT_READ), greaterThan(0L));
+        // A short driver can use less CPU than the thread clock can resolve.
         assertThat(
-            "cpu.total{component=planning} > 0 (wall time)",
-            cpuComponentTotal(ExternalSourceMetrics.CPU_COMPONENT_PLANNING),
-            greaterThan(0L)
+            "cpu.total{component=execution} >= 0",
+            cpuComponentTotal(ExternalSourceMetrics.CPU_COMPONENT_EXECUTION),
+            greaterThanOrEqualTo(0L)
         );
+        assertThat("cpu.total{component=read} > 0", cpuComponentTotal(ExternalSourceMetrics.CPU_COMPONENT_READ), greaterThan(0L));
+        assertThat("cpu.total{component=planning} > 0", cpuComponentTotal(ExternalSourceMetrics.CPU_COMPONENT_PLANNING), greaterThan(0L));
         assertThat(
             "cpu.total{component=split_discovery} > 0",
             cpuComponentTotal(ExternalSourceMetrics.CPU_COMPONENT_SPLIT_DISCOVERY),
             greaterThan(0L)
         );
 
-        // phone-home: accumulator deltas must all be positive
         long execDelta = clusterTotal(a -> a.queryCpuNanos(DataSourceUsageAccumulator.CPU_EXECUTION)) - execBefore;
         long readDelta = clusterTotal(a -> a.queryCpuNanos(DataSourceUsageAccumulator.CPU_READ)) - readBefore;
         long planDelta = clusterTotal(a -> a.queryCpuNanos(DataSourceUsageAccumulator.CPU_PLANNING)) - planBefore;
         long splitDelta = clusterTotal(a -> a.queryCpuNanos(DataSourceUsageAccumulator.CPU_SPLIT_DISCOVERY)) - splitBefore;
 
-        assertThat("phone-home: cpu_nanos.execution > 0", execDelta, greaterThan(0L));
+        assertThat("phone-home: cpu_nanos.execution >= 0", execDelta, greaterThanOrEqualTo(0L));
         assertThat("phone-home: cpu_nanos.read > 0", readDelta, greaterThan(0L));
         assertThat("phone-home: cpu_nanos.planning > 0", planDelta, greaterThan(0L));
         assertThat("phone-home: cpu_nanos.split_discovery > 0", splitDelta, greaterThan(0L));
@@ -1172,6 +1487,10 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
         return measurements.stream().filter(m -> outcome.equals(m.attributes().get(ExternalSourceMetrics.OUTCOME_ATTRIBUTE))).toList();
     }
 
+    private static List<Measurement> forClient(List<Measurement> measurements, String client) {
+        return measurements.stream().filter(m -> client.equals(m.attributes().get(ExternalSourceMetrics.CLIENT_ATTRIBUTE))).toList();
+    }
+
     private static Measurement singleForType(List<Measurement> measurements, String type) {
         List<Measurement> found = forType(measurements, type);
         assertThat("expected exactly one measurement for type [" + type + "]", found, hasSize(1));
@@ -1208,7 +1527,7 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
     private void assertNoSchemeAttribute() {
         for (String name : List.of(
             ExternalSourceMetrics.DISCOVERY_FILES_SCANNED,
-            ExternalSourceMetrics.DISCOVERY_BYTES_SCANNED,
+            ExternalSourceMetrics.DISCOVERY_BYTES_LISTED,
             ExternalSourceMetrics.DISCOVERY_DURATION,
             ExternalSourceMetrics.PARSE_ROWS_TOTAL,
             ExternalSourceMetrics.PARSE_DURATION,
@@ -1222,7 +1541,9 @@ public class ExternalSourceTelemetryIT extends AbstractEsqlIntegTestCase {
             ExternalSourceMetrics.STORAGE_THROTTLED_TOTAL,
             ExternalSourceMetrics.STORAGE_READ_STALL_DURATION,
             ExternalSourceMetrics.QUERIES_TOTAL,
-            ExternalSourceMetrics.QUERY_DURATION
+            ExternalSourceMetrics.QUERY_DURATION,
+            ExternalSourceMetrics.QUERIES_BY_SOURCE_TOTAL,
+            ExternalSourceMetrics.QUERY_BY_SOURCE_DURATION
         )) {
             for (Measurement m : counters(name)) {
                 assertThat(

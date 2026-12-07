@@ -22,7 +22,9 @@ import org.elasticsearch.telemetry.TestTelemetryPlugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.hamcrest.Matcher;
 
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.empty;
@@ -30,6 +32,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
@@ -185,6 +188,34 @@ public class DesiredBalanceReconcilerMetricsIT extends ESIntegTestCase {
             assertThat((String) nodeStat.attributes().get("node_name"), is(in(nodeNames)));
         }
         assertTrue(currentNodeForecastedDiskUsageMetrics.stream().anyMatch(m -> m.getLong() > 0L));
+    }
+
+    public void testDesiredBalanceComputationHistograms() throws Exception {
+        internalCluster().startNodes(2);
+        prepareCreate("test").setSettings(indexSettings(2, 1)).get();
+        ensureGreen();
+
+        final var telemetryPlugin = getTelemetryPlugin(internalCluster().getMasterName());
+        final var reasons = Arrays.stream(DesiredBalance.ComputationFinishReason.values())
+            .map(DesiredBalance.ComputationFinishReason::name)
+            .collect(Collectors.toSet());
+        // the index has 2 primaries and 2 replicas, so a computation cannot move more than 4 shard copies
+        final Map<String, Matcher<Long>> sanityChecks = Map.of(
+            DesiredBalanceMetrics.COMPUTATION_DURATION_HISTOGRAM_METRIC_NAME,
+            greaterThanOrEqualTo(0L),
+            DesiredBalanceMetrics.COMPUTATION_ITERATIONS_HISTOGRAM_METRIC_NAME,
+            greaterThanOrEqualTo(1L),
+            DesiredBalanceMetrics.COMPUTATION_SHARD_MOVES_HISTOGRAM_METRIC_NAME,
+            lessThanOrEqualTo(4L)
+        );
+        assertBusy(() -> sanityChecks.forEach((name, valueMatcher) -> {
+            final var measurements = telemetryPlugin.getLongHistogramMeasurement(name);
+            assertThat(name, measurements, not(empty()));
+            for (var measurement : measurements) {
+                assertThat(measurement.getLong(), valueMatcher);
+                assertThat((String) measurement.attributes().get(DesiredBalanceMetrics.COMPUTATION_REASON_ATTRIBUTE), is(in(reasons)));
+            }
+        }));
     }
 
     private static void assertOnlyMasterIsPublishingMetrics() {

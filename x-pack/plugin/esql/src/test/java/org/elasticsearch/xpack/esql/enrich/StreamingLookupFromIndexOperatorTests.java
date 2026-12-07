@@ -26,6 +26,7 @@ import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.cluster.routing.GlobalRoutingTable;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
+import org.elasticsearch.cluster.routing.RecoveryPriority;
 import org.elasticsearch.cluster.routing.RoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
@@ -107,6 +108,7 @@ import static org.hamcrest.Matchers.isIn;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 @TestLogging(
     value = "org.elasticsearch.compute.operator.exchange.BidirectionalBatchExchangeClient:DEBUG,"
@@ -347,6 +349,7 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
         BlockFactory blockFactory = TestBlockFactory.getNonBreakingInstance();
 
         IndicesService indicesService = mock(IndicesService.class);
+        when(indicesService.storeBytesReadSupplier()).thenReturn(() -> 0L);
         IndexNameExpressionResolver indexNameExpressionResolver = TestIndexNameExpressionResolver.newInstance();
 
         // Create LookupFromIndexService on each server to handle incoming requests
@@ -439,6 +442,7 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
         BlockFactory blockFactory = TestBlockFactory.getNonBreakingInstance();
 
         IndicesService indicesService = mock(IndicesService.class);
+        when(indicesService.storeBytesReadSupplier()).thenReturn(() -> 0L);
         IndexNameExpressionResolver indexNameExpressionResolver = TestIndexNameExpressionResolver.newInstance();
 
         // Create ExchangeService and LookupFromIndexService on the local node
@@ -526,7 +530,7 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
             org.elasticsearch.cluster.routing.RecoverySource.EmptyStoreRecoverySource.INSTANCE,
             new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
             ShardRouting.Role.DEFAULT,
-            ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
         ).initialize(serverNodes.get(0).getId(), null, 0).moveToStarted(0);
         shardRoutingBuilder.addShard(primaryRouting);
 
@@ -538,7 +542,7 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
                 org.elasticsearch.cluster.routing.RecoverySource.PeerRecoverySource.INSTANCE,
                 new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
                 ShardRouting.Role.DEFAULT,
-                ShardRouting.RecoveryPriority.UNASSIGNED_EXPECTED
+                RecoveryPriority.UNASSIGNED_EXPECTED
             ).initialize(serverNodes.get(i).getId(), null, 0).moveToStarted(0);
             shardRoutingBuilder.addShard(replicaRouting);
         }
@@ -594,7 +598,7 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
             org.elasticsearch.cluster.routing.RecoverySource.EmptyStoreRecoverySource.INSTANCE,
             new UnassignedInfo(UnassignedInfo.Reason.INDEX_CREATED, null),
             ShardRouting.Role.DEFAULT,
-            ShardRouting.RecoveryPriority.UNASSIGNED_NEW_PRIMARY
+            RecoveryPriority.UNASSIGNED_NEW_PRIMARY
         ).initialize(localNode.getId(), null, 0).moveToStarted(0);
         shardRoutingBuilder.addShard(primaryRouting);
 

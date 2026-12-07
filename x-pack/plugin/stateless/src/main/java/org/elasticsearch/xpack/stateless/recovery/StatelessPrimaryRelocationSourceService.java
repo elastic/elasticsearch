@@ -11,6 +11,7 @@ import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.store.AlreadyClosedException;
+import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.support.SubscribableListener;
@@ -23,24 +24,26 @@ import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.service.ClusterService;
-import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.component.AbstractLifecycleComponent;
 import org.elasticsearch.common.logging.ESLogMessage;
-import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.NoOpEngine;
 import org.elasticsearch.index.seqno.ReplicationTracker;
 import org.elasticsearch.index.seqno.RetentionLeaseNotFoundException;
+import org.elasticsearch.index.seqno.RetentionLeases;
 import org.elasticsearch.index.seqno.SequenceNumbers;
+import org.elasticsearch.index.shard.IllegalIndexShardStateException;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
@@ -58,13 +61,17 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.IndexShardCacheWarmer;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
+import org.elasticsearch.xpack.stateless.engine.HollowCommitMetadata;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.HollowShardsMetrics;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
+import org.elasticsearch.xpack.stateless.recovery.metering.StatelessPrimaryRelocationMetricsCollector.PrewarmWaitOutcome;
 import org.elasticsearch.xpack.stateless.utils.StatelessCommitServiceProvider;
+import org.elasticsearch.xpack.stateless.utils.StatelessPrimaryRelocationMetricsCollectorProvider;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -72,6 +79,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -84,7 +92,7 @@ import static org.elasticsearch.common.Strings.format;
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationAction.ID_LOOKUP_RECENCY_THRESHOLD_SETTING;
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING;
 
-/// Source-side stateless primary relocation protocol. Mirrors [PeerRecoverySourceService].
+/// Source-side stateless primary relocation protocol. Mirrors [org.elasticsearch.indices.recovery.PeerRecoverySourceService].
 /// See [StatelessPrimaryRelocationTargetService] for target side logic.
 public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleComponent {
 
@@ -92,6 +100,29 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         "stateless.cluster.primary_relocation.pre_flush_slow_upload_queue_threshold",
         TimeValue.timeValueSeconds(10),
         TimeValue.ZERO,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /// How long the source waits for the prewarm to finish before acquiring permits; value of 0 still sends the prewarm but does not
+    /// wait for it (recorded as timed out).
+    /// If you increase the value of this setting, also increase `stateless.cluster.primary_relocation.slow_relocation_warning_threshold`
+    /// accordingly because the relocation time can be increased by up to this prewarm-wait timeout.
+    public static final Setting<TimeValue> PREWARM_WAIT_TIMEOUT_SETTING = Setting.timeSetting(
+        "stateless.cluster.primary_relocation.prewarm_wait_timeout",
+        TimeValue.timeValueSeconds(5),
+        TimeValue.ZERO,
+        Setting.Property.Dynamic,
+        Setting.Property.NodeScope
+    );
+
+    /**
+     * Whether relocating a hollow shard transfers its hollow commit metadata to the target, so the target does not read the commit from
+     * the object store. When disabled, the target is asked to prewarm and reads the commit from the object store.
+     */
+    public static final Setting<Boolean> TRANSFER_HOLLOW_COMMIT_METADATA_SETTING = Setting.boolSetting(
+        "stateless.cluster.primary_relocation.transfer_hollow_commit_metadata",
+        true,
         Setting.Property.Dynamic,
         Setting.Property.NodeScope
     );
@@ -107,6 +138,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
     private final StatelessCommitServiceProvider statelessCommitServiceProvider;
     private final IndexShardCacheWarmer indexShardCacheWarmer;
     private final HollowShardsMetrics hollowShardsMetrics;
+    private final StatelessPrimaryRelocationMetricsCollectorProvider relocationMetricsCollectorProvider;
     private final Client client;
 
     @Nullable
@@ -115,6 +147,8 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
     private volatile TimeValue slowRelocationWarningThreshold;
     private volatile TimeValue idLookupRecencyThreshold;
     private volatile TimeValue preFlushSlowUploadQueueThreshold;
+    private volatile TimeValue prewarmWaitTimeout;
+    private volatile boolean transferHollowCommitMetadata;
 
     public StatelessPrimaryRelocationSourceService(
         Settings settings,
@@ -125,6 +159,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         StatelessCommitServiceProvider statelessCommitServiceProvider,
         IndexShardCacheWarmer indexShardCacheWarmer,
         HollowShardsMetrics hollowShardsMetrics,
+        StatelessPrimaryRelocationMetricsCollectorProvider relocationMetricsCollectorProvider,
         Client client,
         ByteSizeValue maxHeap
     ) {
@@ -137,6 +172,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         this.statelessCommitServiceProvider = statelessCommitServiceProvider;
         this.indexShardCacheWarmer = indexShardCacheWarmer;
         this.hollowShardsMetrics = hollowShardsMetrics;
+        this.relocationMetricsCollectorProvider = relocationMetricsCollectorProvider;
         this.client = client;
         this.throttledPrimaryRelocations = DiscoveryNode.hasRole(settings, DiscoveryNodeRole.INDEX_ROLE)
             ? new ThrottledPrimaryRelocations(clusterService, recoveryExecutor, this::startRelocationWithFreshClusterState, maxHeap)
@@ -148,6 +184,9 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             .initializeAndWatch(ID_LOOKUP_RECENCY_THRESHOLD_SETTING, value -> this.idLookupRecencyThreshold = value);
         clusterService.getClusterSettings()
             .initializeAndWatch(PRE_FLUSH_SLOW_UPLOAD_QUEUE_THRESHOLD_SETTING, value -> this.preFlushSlowUploadQueueThreshold = value);
+        clusterService.getClusterSettings().initializeAndWatch(PREWARM_WAIT_TIMEOUT_SETTING, value -> this.prewarmWaitTimeout = value);
+        clusterService.getClusterSettings()
+            .initializeAndWatch(TRANSFER_HOLLOW_COMMIT_METADATA_SETTING, value -> this.transferHollowCommitMetadata = value);
     }
 
     /// Registers the shared recovery scheduling listeners (available via Guice when the transport action is constructed).
@@ -161,6 +200,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
     protected void doStart() {
         if (throttledPrimaryRelocations != null) {
             clusterService.addListener(throttledPrimaryRelocations);
+            throttledPrimaryRelocations.start();
         }
     }
 
@@ -199,11 +239,6 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
 
     void startRelocation(Task task, StatelessPrimaryRelocationAction.Request request, ActionListener<StartRelocationResponse> listener) {
         final var parentClient = new ParentTaskAssigningClient(client, clusterService.localNode(), task);
-        // Note that we trigger prewarm on the target before entering the source-side throttle queue. By the time the
-        // relocation reaches `startRelocation`, it has already passed through the target's own recovery throttle (concurrency
-        // limit on incoming recoveries), so the target node cannot be overloaded by prewarm requests. Starting early
-        // overlaps cache warming with any queue wait, reducing overall relocation latency.
-        initiatePrewarm(parentClient, request);
 
         RecoveryClusterStateDelay.ensureClusterStateVersion(
             request.clusterStateVersion(),
@@ -237,40 +272,49 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         );
     }
 
-    private void initiatePrewarm(Client parentClient, StatelessPrimaryRelocationAction.Request request) {
+    /// @param listener is completed with `true` once the target has finished prewarming and with `false` if the prewarm is not sent,
+    /// or with a failure if sending the prewarm or the prewarm itself failed
+    private void initiatePrewarm(
+        Client parentClient,
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        ActionListener<Boolean> listener
+    ) {
         try {
             final ShardId shardId = request.shardId();
             final StatelessCommitService statelessCommitService = statelessCommitServiceProvider.get();
             final BatchedCompoundCommit latestBcc = statelessCommitService.getLatestUploadedBcc(shardId);
             if (latestBcc == null) {
                 logger.trace("{} no uploaded BCC found, skipping initiate prewarm", shardId);
+                listener.onResponse(false);
                 return;
             }
 
-            final var indexService = indicesService.indexServiceSafe(shardId.getIndex());
-            final IndexShard indexShard = indexService.getShard(shardId.id());
             final var engine = indexShard.getEngineOrNull();
             boolean hasRecentIdLookup = engine != null && engine.hasRecentIdLookup(idLookupRecencyThreshold);
 
-            // If the shard is not about to be hollowed, then send an action to the target node to begin warming the cache immediately.
-            // Note that if the shard is already hollow, the target warming will just read a single region.
-            if (hollowShardsService.isHollowableIndexShard(indexShard) == false) {
-                parentClient.execute(
-                    TransportStatelessPrimaryRelocationPrewarmAction.TYPE,
-                    new TransportStatelessPrimaryRelocationPrewarmAction.PrewarmRequest(
-                        request.targetNode(),
-                        new TransportStatelessPrimaryRelocationPrewarmAction.Request(
-                            shardId,
-                            new BlobFileWithLength(latestBcc.toBlobFile(), latestBcc.calculateBccBlobLength()),
-                            hasRecentIdLookup
-                        )
-                    ),
-                    // Prewarm failures are non-fatal, the relocation continues without the benefit of prewarming.
-                    ActionListener.wrap(ignored -> {}, e -> logger.debug(format("%s ignoring prewarm action failure", shardId), e))
-                );
+            // Hollowable shards are not prewarmed since they are hollowed during relocation, and hollow shards are not prewarmed if their
+            // hollow commit metadata is transferred in the handoff.
+            final boolean hollowCommitMetadataTransferred = engine instanceof HollowIndexEngine && transferHollowCommitMetadata;
+            if (hollowCommitMetadataTransferred || hollowShardsService.isHollowableIndexShard(indexShard)) {
+                listener.onResponse(false);
+                return;
             }
+
+            parentClient.execute(
+                TransportStatelessPrimaryRelocationPrewarmAction.TYPE,
+                new TransportStatelessPrimaryRelocationPrewarmAction.PrewarmRequest(
+                    request.targetNode(),
+                    new TransportStatelessPrimaryRelocationPrewarmAction.Request(
+                        shardId,
+                        new BlobFileWithLength(latestBcc.toBccBlob(), latestBcc.calculateBccBlobLength()),
+                        hasRecentIdLookup
+                    )
+                ),
+                listener.map(ignored -> true)
+            );
         } catch (Exception e) {
-            logger.trace(format("%s ignoring prewarm message failure", request.shardId()), e);
+            listener.onFailure(e);
         }
     }
 
@@ -296,11 +340,6 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             return;
         }
 
-        // Wait for the current commit to be durably uploaded before acquiring permits so the upload queue drains first.
-        // If this takes longer than preFlushSlowUploadQueueThreshold set waitIfOnGoing=true so the accumulated BCC uploads
-        // in the queue are uploaded before we acquire the permits. NB the flush has force=false so may do nothing.
-        final var preFlushStep = new SubscribableListener<Engine.FlushResult>();
-
         logShardStats("flushing before acquiring all primary operation permits", indexShard, preFlushEngine);
 
         final var threadDumpListener = SlowRelocationLogger.slowShardOperationListener(
@@ -312,8 +351,31 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         );
 
         final long beforeInitialFlush = threadPool.relativeTimeInMillis();
+
+        final RelocationSourceMetrics.Builder relocationSourceMetricsBuilder = new RelocationSourceMetrics.Builder();
+        preFlush(preFlushEngine, beforeInitialFlush).<TimeValue>andThen((l, preFlushResult) -> {
+            prewarmBestEffort(parentClient, request, indexShard, beforeInitialFlush, l);
+        }).addListener(listener.delegateFailureAndWrap((listener0, initialFlushDuration) -> {
+            acquirePermitsAndHandoff(
+                parentClient,
+                request,
+                indexShard,
+                initialFlushDuration,
+                beforeRelocation,
+                relocationSourceMetricsBuilder,
+                threadDumpListener,
+                listener0
+            );
+        }), recoveryExecutor, threadContext);
+    }
+
+    private SubscribableListener<Engine.FlushResult> preFlush(Engine preFlushEngine, long beforeInitialFlush) {
+        // Wait for the current commit to be durably uploaded before acquiring permits so the upload queue drains first.
+        // If this takes longer than preFlushSlowUploadQueueThreshold set waitIfOnGoing=true so the accumulated BCC uploads
+        // in the queue are uploaded before we acquire the permits. NB the flush has force=false so may do nothing.
+        final var preFlushStep = new SubscribableListener<Engine.FlushResult>();
         if (preFlushEngine instanceof IndexEngine indexEngine) {
-            SubscribableListener.<Void>newForked(indexEngine::waitForCurrentCommitDurability).<Engine.FlushResult>andThen(
+            SubscribableListener.newForked(indexEngine::waitForCurrentCommitDurability).<Engine.FlushResult>andThen(
                 recoveryExecutor,
                 threadContext,
                 (l, unused) -> {
@@ -327,254 +389,426 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             // HollowIndexEngine (hollow shards) and NoOpEngine (closed indices) have nothing to flush or wait for.
             preFlushStep.onResponse(Engine.FlushResult.FLUSH_REQUEST_PROCESSED_AND_NOT_PERFORMED);
         }
+        return preFlushStep;
+    }
 
-        final RelocationSourceMetrics.Builder relocationSourceMetricsBuilder = new RelocationSourceMetrics.Builder();
-        preFlushStep.addListener(listener.delegateFailureAndWrap((listener0, preFlushResult) -> {
-            final var initialFlushDuration = getTimeSince(beforeInitialFlush);
-            final long beforeAcquiringPermits = threadPool.relativeTimeInMillis();
-            if (indexShard.getEngineOrNull() == null) {
-                listener0.onFailure(new AlreadyClosedException("shard " + indexShard.shardId() + " closed during relocation"));
-                return;
+    /// Sends the "prewarm" request to the target and completes `l` once it settles (success, failure, or timeout) with the
+    /// pre-flush duration. Prewarming is purely best-effort: its own outcome never fails `l`, only a metric records it.
+    private void prewarmBestEffort(
+        Client parentClient,
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        long beforeInitialFlush,
+        ActionListener<TimeValue> l
+    ) {
+        // get the duration here and pass to next listener so that the flush-duration does not include the waiting time (timeout below)
+        final var initialFlushDuration = getTimeSince(beforeInitialFlush);
+
+        // send the "prewarm" after the "preflush" so the prewarmed shard on the target is closer to the one we flush,
+        // and hence handoff completes sooner, and we hold the permits for less time
+        final long beforePrewarm = threadPool.rawRelativeTimeInMillis();
+        final var prewarmStep = new SubscribableListener<Boolean>();
+        prewarmStep.addTimeout(prewarmWaitTimeout, threadPool, recoveryExecutor);
+        initiatePrewarm(parentClient, request, indexShard, prewarmStep);
+        // prewarming is best-effort, in case of failures we continue
+        prewarmStep.addListener(ActionListener.runAfter(ActionListener.wrap(prewarmSent -> {
+            relocationMetricsCollectorProvider.get()
+                .recordRelocationSourcePrewarmWait(
+                    threadPool.rawRelativeTimeInMillis() - beforePrewarm,
+                    prewarmSent ? PrewarmWaitOutcome.COMPLETED : PrewarmWaitOutcome.NOT_SENT
+                );
+        }, e -> {
+            logger.debug(format("%s ignoring prewarm failure or timeout", request.shardId()), e);
+            relocationMetricsCollectorProvider.get()
+                .recordRelocationSourcePrewarmWait(
+                    threadPool.rawRelativeTimeInMillis() - beforePrewarm,
+                    e instanceof ElasticsearchTimeoutException ? PrewarmWaitOutcome.TIMED_OUT : PrewarmWaitOutcome.FAILED
+                );
+        }), () -> l.onResponse(initialFlushDuration)));
+    }
+
+    private void acquirePermitsAndHandoff(
+        Client parentClient,
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        TimeValue initialFlushDuration,
+        long beforeRelocation,
+        RelocationSourceMetrics.Builder relocationSourceMetricsBuilder,
+        ActionListener<Void> threadDumpListener,
+        ActionListener<StartRelocationResponse> listener
+    ) {
+        final long beforeAcquiringPermits = threadPool.relativeTimeInMillis();
+        if (indexShard.getEngineOrNull() == null) {
+            listener.onFailure(new AlreadyClosedException("shard " + indexShard.shardId() + " closed during relocation"));
+            return;
+        }
+        // Completed with the pinned upload bound by markRelocating, failed below if the handoff never gets that far.
+        // See StatelessCommitService#installUploadBoundListener
+        final var uploadBoundListener = new SubscribableListener<Long>();
+        indexShard.relocated(request.targetNode().getId(), request.targetAllocationId(), (primaryContext, handoffResultListener) -> {
+            try {
+                handoffPrimaryContext(
+                    parentClient,
+                    request,
+                    indexShard,
+                    primaryContext,
+                    relocationSourceMetricsBuilder,
+                    beforeRelocation,
+                    beforeAcquiringPermits,
+                    initialFlushDuration,
+                    uploadBoundListener,
+                    threadDumpListener,
+                    handoffResultListener
+                );
+            } catch (Exception e) {
+                // Unwind before IndexShard#relocated releases the operation permits, such that a retry stays blocked
+                // until state is clean. No-op if markRelocating already completed the listener.
+                uploadBoundListener.onFailure(e);
+                throw e;
             }
-            // Completed with the pinned upload bound by markRelocating, failed below if the handoff never gets that far.
-            // See StatelessCommitService#installUploadBoundListener
-            final var uploadBoundListener = new SubscribableListener<Long>();
-            final CheckedBiConsumer<ReplicationTracker.PrimaryContext, ActionListener<Void>, Exception> handoffConsumer = (
-                primaryContext,
-                handoffResultListener) -> {
-                threadDumpListener.onResponse(null);
-                // Install the upload bound listener before the final flush, so that a registering search shard cannot pick up a
-                // commit above the upload bound that markRelocating pins after it.
-                statelessCommitServiceProvider.get().installUploadBoundListener(indexShard.shardId(), uploadBoundListener);
-                Engine engine = ensureIndexTierAllowedEngine(indexShard.getEngineOrNull(), indexShard.state(), indexShard.routingEntry());
-                logShardStats("obtained primary context", indexShard, engine);
-                logger.debug("[{}] obtained primary context: [{}]", request.shardId(), primaryContext);
-                final var acquirePermitsDuration = getTimeSince(beforeAcquiringPermits);
+        }, listener.map(unused -> new StartRelocationResponse(relocationSourceMetricsBuilder.build())));
+    }
 
-                // Do not wait on flush durability as we will wait at the stateless commit service level for the upload
-                final long beforeFinalFlush = threadPool.relativeTimeInMillis();
+    private void handoffPrimaryContext(
+        Client parentClient,
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        ReplicationTracker.PrimaryContext primaryContext,
+        RelocationSourceMetrics.Builder relocationSourceMetricsBuilder,
+        long beforeRelocation,
+        long beforeAcquiringPermits,
+        TimeValue initialFlushDuration,
+        SubscribableListener<Long> uploadBoundListener,
+        ActionListener<Void> threadDumpListener,
+        ActionListener<Void> handoffResultListener
+    ) throws Exception {
+        threadDumpListener.onResponse(null);
+        // Install the upload bound listener before the final flush, so that a registering search shard cannot pick up a
+        // commit above the upload bound that markRelocating pins after it.
+        statelessCommitServiceProvider.get().installUploadBoundListener(indexShard, uploadBoundListener);
+        Engine engine = ensureIndexTierAllowedEngine(indexShard.getEngineOrNull(), indexShard.state(), indexShard.routingEntry());
+        logShardStats("obtained primary context", indexShard, engine);
+        logger.debug("[{}] obtained primary context: [{}]", request.shardId(), primaryContext);
+        final var acquirePermitsDuration = getTimeSince(beforeAcquiringPermits);
 
-                final var shardId = indexShard.shardId();
-                final boolean hasRecentIdLookup = engine.hasRecentIdLookup(idLookupRecencyThreshold);
-                if (engine instanceof IndexEngine indexEngine) {
-                    if (hollowShardsService.isHollowableIndexShard(indexShard, false)) {
-                        // Resetting the IndexEngine hollows the shard and switches to a HollowIndexEngine and blocks ingestion
-                        // The block will be removed when the source shard is successfully relocated and closed,
-                        // or will remain in place if the relocation fails until the shard is unhollowed.
-                        logger.debug(() -> "hollowing index engine for shard " + shardId);
+        // Do not wait on flush durability as we will wait at the stateless commit service level for the upload
+        final long beforeFinalFlush = threadPool.relativeTimeInMillis();
 
-                        final var idxVersion = indexShard.indexSettings().getIndexVersionCreated();
-                        if (idxVersion.before(IndexVersions.READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS)) {
-                            // The HollowIndexEngine potentially needs to read referenced .si files.
-                            // On or after the READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS index version those files wil be read from
-                            // memory but before that version, we should prewarm to brings them in the cache in parallel, rather than
-                            // letting the engine fetch them on-demand sequentially.
-                            indexShardCacheWarmer.preWarmIndexShardCache(indexShard, SharedBlobCacheWarmingService.Type.HOLLOWING);
-                        }
+        final boolean hasRecentIdLookup = engine.hasRecentIdLookup(idLookupRecencyThreshold);
+        final FlushOutcome flushOutcome = finalFlushOrHollow(indexShard, engine);
 
-                        long startTime = threadPool.relativeTimeInMillisSupplier().getAsLong();
-                        try {
-                            indexShard.resetEngine(newEngine -> {
-                                assert newEngine instanceof HollowIndexEngine : shardId + " has non-hollow engine " + newEngine;
-                                assert newEngine.getEngineConfig().getEngineResetLock().isWriteLockedByCurrentThread() : shardId;
-                                newEngine.refresh("hollowing"); // warms up reader managers
-                            });
-                        } catch (Exception e) {
-                            indexShard.failShard("failed to reset index engine for shard " + shardId, e);
-                            throw e;
-                        }
-                        hollowShardsService.addHollowShard(indexShard, "hollowing");
-                        hollowShardsMetrics.hollowSuccessCounter().increment();
-                        hollowShardsMetrics.hollowTimeMs().record(threadPool.relativeTimeInMillisSupplier().getAsLong() - startTime);
-                        engine = indexShard.getEngineOrNull();
-                        assert engine == null || engine instanceof HollowIndexEngine : engine;
-                        if (engine == null) {
-                            throw new AlreadyClosedException("shard " + shardId + " closed during relocation");
-                        }
-                    } else {
-                        indexEngine.flush(false, true, ActionListener.noop());
-                    }
-                } else if (engine instanceof HollowIndexEngine) {
-                    hollowShardsService.ensureHollowShard(
-                        indexShard.shardId(),
-                        true,
-                        "hollow shard " + shardId + " should have an ingestion blocker"
-                    );
-                }
-                logShardStats("flush after acquiring primary context completed", indexShard, engine);
-                final boolean relocatedAsHollow = engine instanceof HollowIndexEngine;
-                long lastFlushedGeneration = engine.getLastCommittedSegmentInfos().getGeneration();
+        final var localCheckpoints = new HashMap<>(primaryContext.getCheckpointStates());
+        final var sourceCheckpoints = localCheckpoints.get(indexShard.routingEntry().allocationId().getId());
+        localCheckpoints.put(request.targetAllocationId(), sourceCheckpoints);
 
-                final var localCheckpoints = new HashMap<>(primaryContext.getCheckpointStates());
-                final var sourceCheckpoints = localCheckpoints.get(indexShard.routingEntry().allocationId().getId());
-                localCheckpoints.put(request.targetAllocationId(), sourceCheckpoints);
+        final var targetNodeId = request.targetNode().getId();
+        try {
+            indexShard.removePeerRecoveryRetentionLease(targetNodeId, ActionListener.noop());
+        } catch (RetentionLeaseNotFoundException e) {
+            // ok, we don't know it exists here
+        }
+        indexShard.cloneLocalPeerRecoveryRetentionLease(targetNodeId, ActionListener.noop());
 
-                final var targetNodeId = request.targetNode().getId();
-                try {
-                    indexShard.removePeerRecoveryRetentionLease(targetNodeId, ActionListener.noop());
-                } catch (RetentionLeaseNotFoundException e) {
-                    // ok, we don't know it exists here
-                }
-                indexShard.cloneLocalPeerRecoveryRetentionLease(targetNodeId, ActionListener.noop());
+        final var retentionLeases = indexShard.getRetentionLeases();
+        final var leaseId = ReplicationTracker.getPeerRecoveryRetentionLeaseId(targetNodeId);
+        if (retentionLeases.contains(leaseId) == false) {
+            // This is practically impossible, we only just created this lease, but in theory it could happen since leases have
+            // time-based expiry.
+            throw new RetentionLeaseNotFoundException(leaseId);
+        }
 
-                final var retentionLeases = indexShard.getRetentionLeases();
-                final var leaseId = ReplicationTracker.getPeerRecoveryRetentionLeaseId(targetNodeId);
-                if (retentionLeases.contains(leaseId) == false) {
-                    // This is practically impossible, we only just created this lease, but in theory it could happen since leases have
-                    // time-based expiry.
-                    throw new RetentionLeaseNotFoundException(leaseId);
-                }
+        final var beforeSendingContext = new AtomicLong();
+        final var latestBccBlobLength = new AtomicLong(-1L);
+        final var otherBlobFilesCount = new AtomicLong(-1L);
+        final var markedShardAsRelocating = new SubscribableListener<Void>();
+        final StatelessCommitService statelessCommitService = statelessCommitServiceProvider.get();
+        ActionListener<Void> handoffCompleteListener = statelessCommitService.markRelocating(
+            indexShard.shardId(),
+            flushOutcome.lastFlushedGeneration(),
+            markedShardAsRelocating
+        );
 
-                final var beforeSendingContext = new AtomicLong();
-                final var latestBccBlobLength = new AtomicLong(-1L);
-                final var otherBlobFilesCount = new AtomicLong(-1L);
-                final var markedShardAsRelocating = new SubscribableListener<Void>();
-                final StatelessCommitService statelessCommitService = statelessCommitServiceProvider.get();
-                ActionListener<Void> handoffCompleteListener = statelessCommitService.markRelocating(
-                    indexShard.shardId(),
-                    lastFlushedGeneration,
-                    markedShardAsRelocating
+        // Create a compound listener which will trigger both the stateless commit service listener and top-level
+        // handoffResultListener
+        ActionListener<ActionResponse.Empty> compoundHandoffListener = new ActionListener<>() {
+            @Override
+            public void onResponse(ActionResponse.Empty unused) {
+                final var relocationDuration = getTimeSince(beforeRelocation);
+
+                logger.debug("[{}] primary context handoff succeeded", request.shardId());
+                final TimeValue secondFlushDuration = getTimeBetween(beforeFinalFlush, beforeSendingContext.get());
+                final TimeValue handOffDuration = getTimeSince(beforeSendingContext.get());
+                relocationSourceMetricsBuilder.recordInitialFlushDuration(initialFlushDuration.millis());
+                relocationSourceMetricsBuilder.recordAcquirePermitsDuration(acquirePermitsDuration.millis());
+                relocationSourceMetricsBuilder.recordSecondFlushDuration(secondFlushDuration.millis());
+                relocationSourceMetricsBuilder.recordHandoffDuration(handOffDuration.millis());
+
+                maybeLogSlowRelocation(
+                    request,
+                    indexShard,
+                    relocationDuration,
+                    initialFlushDuration,
+                    acquirePermitsDuration,
+                    secondFlushDuration,
+                    handOffDuration,
+                    hasRecentIdLookup,
+                    flushOutcome.relocatedAsHollow(),
+                    latestBccBlobLength.get(),
+                    otherBlobFilesCount.get()
                 );
 
-                // Create a compound listener which will trigger both the stateless commit service listener and top-level
-                // handoffResultListener
-                ActionListener<ActionResponse.Empty> compoundHandoffListener = new ActionListener<>() {
-                    @Override
-                    public void onResponse(ActionResponse.Empty unused) {
-                        final var relocationDuration = getTimeSince(beforeRelocation);
-
-                        logger.debug("[{}] primary context handoff succeeded", request.shardId());
-                        final TimeValue secondFlushDuration = getTimeBetween(beforeFinalFlush, beforeSendingContext.get());
-                        final TimeValue handOffDuration = getTimeSince(beforeSendingContext.get());
-                        relocationSourceMetricsBuilder.recordInitialFlushDuration(initialFlushDuration.millis());
-                        relocationSourceMetricsBuilder.recordAcquirePermitsDuration(acquirePermitsDuration.millis());
-                        relocationSourceMetricsBuilder.recordSecondFlushDuration(secondFlushDuration.millis());
-                        relocationSourceMetricsBuilder.recordHandoffDuration(handOffDuration.millis());
-
-                        boolean aboveThreshold = relocationDuration.getMillis() >= slowRelocationWarningThreshold.getMillis();
-                        if (aboveThreshold || logger.isDebugEnabled()) {
-                            final var indexingStats = indexShard.indexingStats().getTotal();
-                            final boolean shuttingDown = isShuttingDown();
-                            final var fields = new HashMap<String, Object>();
-                            fields.put("elasticsearch.primary.relocation.shard", request.shardId().toString());
-                            fields.put("elasticsearch.primary.relocation.target_allocation_id", request.targetAllocationId());
-                            fields.put("elasticsearch.primary.relocation.source_node", clusterService.localNode().getName());
-                            fields.put("elasticsearch.primary.relocation.target_node", request.targetNode().getName());
-                            fields.put("elasticsearch.primary.relocation.shutting_down", shuttingDown);
-                            fields.put("elasticsearch.primary.relocation.hollow", relocatedAsHollow);
-                            fields.put("elasticsearch.primary.relocation.duration", relocationDuration.millis());
-                            fields.put("elasticsearch.primary.relocation.initial_flush_duration", initialFlushDuration.millis());
-                            fields.put("elasticsearch.primary.relocation.acquire_permits_duration", acquirePermitsDuration.millis());
-                            fields.put("elasticsearch.primary.relocation.second_flush_duration", secondFlushDuration.millis());
-                            fields.put("elasticsearch.primary.relocation.handoff_duration", handOffDuration.millis());
-                            fields.put("elasticsearch.primary.relocation.has_recent_id_lookup", hasRecentIdLookup);
-                            fields.put("elasticsearch.primary.write_load", indexingStats.getWriteLoad());
-                            fields.put("elasticsearch.primary.recent_write_load", indexingStats.getRecentWriteLoad());
-                            fields.put("elasticsearch.primary.peak_write_load", indexingStats.getPeakWriteLoad());
-                            if (latestBccBlobLength.get() >= 0) {
-                                fields.put("elasticsearch.primary.relocation.bcc_blob_length_in_bytes", latestBccBlobLength.get());
-                                fields.put("elasticsearch.primary.relocation.other_blobs_count", otherBlobFilesCount.get());
-                            }
-                            final var message = new ESLogMessage(
-                                "[{}] primary shard relocation took [{}] (shutting down={}, has recent id lookup={}) "
-                                    + "(including [{}] to flush, [{}] to acquire permits, [{}] to flush again and [{}] to handoff context) "
-                                    + "which is {} the warn threshold of [{}]",
-                                request.shardId(),
-                                relocationDuration,
-                                shuttingDown,
-                                hasRecentIdLookup,
-                                initialFlushDuration,
-                                acquirePermitsDuration,
-                                secondFlushDuration,
-                                handOffDuration,
-                                aboveThreshold ? "above" : "below",
-                                slowRelocationWarningThreshold
-                            ).withFields(fields);
-                            logger.log(Level.INFO, message);
-                        }
-
-                        try {
-                            handoffCompleteListener.onResponse(null);
-                        } finally {
-                            handoffResultListener.onResponse(null);
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        try {
-                            handoffCompleteListener.onFailure(e);
-                        } finally {
-                            handoffResultListener.onFailure(e);
-                        }
-                    }
-                };
-
-                markedShardAsRelocating.addListener(compoundHandoffListener.delegateFailureAndWrap((finalHandoffListener, v) -> {
-                    logger.debug("[{}] flush complete, handing off primary context", request.shardId());
-                    beforeSendingContext.set(threadPool.relativeTimeInMillis());
-
-                    assert assertLastCommitSequenceNumberConsistency(indexShard, sourceCheckpoints, false);
-
-                    // We send info about the latest BCC and blobs, so target node can avoid LISTing the object store.
-                    final BatchedCompoundCommit latestBcc = statelessCommitService.getLatestUploadedBcc(shardId);
-                    assert latestBcc != null : "no uploaded BCC for shard " + shardId;
-                    final long blobLength = latestBcc.calculateBccBlobLength();
-                    final BlobFile latestBccBlob = latestBcc.toBlobFile();
-                    final var lastCommitBlobs = latestBcc.lastCompoundCommit().getBlobFiles();
-                    final var lastCommitIsHollow = latestBcc.lastCompoundCommit().hollow();
-                    // This happens after markRelocating() has triggered the listener. The latest uploaded BCC will be the last. No new
-                    // BCCs will be uploaded after that. However, there could still be VBCCs after the last BCC that we need to ignore.
-                    // Thus, we pass the generation of the last BCC.
-                    final Set<BlobFile> otherBlobFiles = statelessCommitService.getTrackedUploadedBlobFilesUpTo(
-                        shardId,
-                        latestBcc.primaryTermAndGeneration().generation()
-                    );
-                    otherBlobFiles.remove(latestBccBlob);
-                    latestBccBlobLength.set(blobLength);
-                    otherBlobFilesCount.set(otherBlobFiles.size());
-
-                    if (indexShard.getEngineOrNull() == null) {
-                        finalHandoffListener.onFailure(new AlreadyClosedException("shard " + shardId + " closed during relocation"));
-                        return;
-                    }
-                    parentClient.execute(
-                        TransportStatelessPrimaryRelocationHandoffAction.TYPE,
-                        new TransportStatelessPrimaryRelocationHandoffAction.HandoffRequest(
-                            request.targetNode(),
-                            new TransportStatelessPrimaryRelocationHandoffAction.Request(
-                                request.recoveryId(),
-                                request.shardId(),
-                                new ReplicationTracker.PrimaryContext(
-                                    primaryContext.clusterStateVersion(),
-                                    localCheckpoints,
-                                    primaryContext.getRoutingTable()
-                                ),
-                                retentionLeases,
-                                statelessCommitService.getSearchNodesPerCommit(indexShard.shardId()),
-                                new BlobFileWithLength(latestBccBlob, blobLength),
-                                otherBlobFiles,
-                                hasRecentIdLookup,
-                                lastCommitBlobs,
-                                lastCommitIsHollow
-                            )
-                        ),
-                        finalHandoffListener
-                    );
-                }), recoveryExecutor, threadContext);
-            };
-
-            indexShard.relocated(request.targetNode().getId(), request.targetAllocationId(), (primaryContext, handoffResultListener) -> {
                 try {
-                    handoffConsumer.accept(primaryContext, handoffResultListener);
+                    handoffCompleteListener.onResponse(null);
+                } finally {
+                    handoffResultListener.onResponse(null);
+                }
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                try {
+                    handoffCompleteListener.onFailure(e);
+                } finally {
+                    handoffResultListener.onFailure(e);
+                }
+            }
+        };
+
+        markedShardAsRelocating.addListener(compoundHandoffListener.delegateFailureAndWrap((finalHandoffListener, v) -> {
+            logger.debug("[{}] flush complete, handing off primary context", request.shardId());
+            beforeSendingContext.set(threadPool.relativeTimeInMillis());
+
+            assert assertLastCommitSequenceNumberConsistency(indexShard, sourceCheckpoints, false);
+
+            sendHandoff(
+                parentClient,
+                request,
+                indexShard,
+                primaryContext,
+                statelessCommitService,
+                localCheckpoints,
+                retentionLeases,
+                hasRecentIdLookup,
+                latestBccBlobLength,
+                otherBlobFilesCount,
+                finalHandoffListener
+            );
+        }), recoveryExecutor, threadContext);
+    }
+
+    /// The outcome of [#finalFlushOrHollow]: whether the shard ended up hollow, and the generation to mark as relocating from.
+    private record FlushOutcome(boolean relocatedAsHollow, long lastFlushedGeneration) {}
+
+    /// Performs the final flush right after acquiring the primary context, hollowing the shard if it's eligible.
+    private FlushOutcome finalFlushOrHollow(IndexShard indexShard, Engine engine) throws Exception {
+        final var shardId = indexShard.shardId();
+        if (engine instanceof IndexEngine indexEngine) {
+            if (hollowShardsService.isHollowableIndexShard(indexShard, false)) {
+                // Resetting the IndexEngine hollows the shard and switches to a HollowIndexEngine and blocks ingestion
+                // The block will be removed when the source shard is successfully relocated and closed,
+                // or will remain in place if the relocation fails until the shard is unhollowed.
+                logger.debug(() -> "hollowing index engine for shard " + shardId);
+
+                final var idxVersion = indexShard.indexSettings().getIndexVersionCreated();
+                if (idxVersion.before(IndexVersions.READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS)) {
+                    // The HollowIndexEngine potentially needs to read referenced .si files.
+                    // On or after the READ_SI_FILES_FROM_MEMORY_FOR_HOLLOW_COMMITS index version those files wil be read from
+                    // memory but before that version, we should prewarm to brings them in the cache in parallel, rather than
+                    // letting the engine fetch them on-demand sequentially.
+                    indexShardCacheWarmer.preWarmIndexShardCache(indexShard, SharedBlobCacheWarmingService.Type.HOLLOWING);
+                }
+
+                long startTime = threadPool.relativeTimeInMillisSupplier().getAsLong();
+                try {
+                    indexShard.resetEngine(newEngine -> {
+                        assert newEngine instanceof HollowIndexEngine : shardId + " has non-hollow engine " + newEngine;
+                        assert newEngine.getEngineConfig().getEngineResetLock().isWriteLockedByCurrentThread() : shardId;
+                        newEngine.refresh("hollowing"); // warms up reader managers
+                    });
                 } catch (Exception e) {
-                    // Unwind before IndexShard#relocated releases the operation permits, such that a retry stays blocked
-                    // until state is clean. No-op if markRelocating already completed the listener.
-                    uploadBoundListener.onFailure(e);
+                    indexShard.failShard("failed to reset index engine for shard " + shardId, e);
                     throw e;
                 }
-            }, listener0.map(unused -> new StartRelocationResponse(relocationSourceMetricsBuilder.build())));
-        }), recoveryExecutor, threadContext);
+                hollowShardsService.addHollowShard(indexShard, "hollowing");
+                hollowShardsMetrics.hollowSuccessCounter().increment();
+                hollowShardsMetrics.hollowTimeMs().record(threadPool.relativeTimeInMillisSupplier().getAsLong() - startTime);
+                engine = indexShard.getEngineOrNull();
+                assert engine == null || engine instanceof HollowIndexEngine : engine;
+                if (engine == null) {
+                    throw new AlreadyClosedException("shard " + shardId + " closed during relocation");
+                }
+            } else {
+                indexEngine.flush(false, true, ActionListener.noop());
+            }
+        } else if (engine instanceof HollowIndexEngine) {
+            hollowShardsService.ensureHollowShard(shardId, true, "hollow shard " + shardId + " should have an ingestion blocker");
+        }
+        logShardStats("flush after acquiring primary context completed", indexShard, engine);
+        final boolean relocatedAsHollow = engine instanceof HollowIndexEngine;
+        long lastFlushedGeneration = engine instanceof HollowIndexEngine hollowEngine
+            ? hollowEngine.getHollowCommitMetadata().generation()
+            : engine.getLastCommittedSegmentInfos().getGeneration();
+        return new FlushOutcome(relocatedAsHollow, lastFlushedGeneration);
+    }
+
+    /// Logs a structured, slow-relocation-threshold-gated summary of a completed handoff. Pure diagnostics: never affects
+    /// control flow, hence the long but flat parameter list of already-computed values.
+    private void maybeLogSlowRelocation(
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        TimeValue relocationDuration,
+        TimeValue initialFlushDuration,
+        TimeValue acquirePermitsDuration,
+        TimeValue secondFlushDuration,
+        TimeValue handOffDuration,
+        boolean hasRecentIdLookup,
+        boolean relocatedAsHollow,
+        long latestBccBlobLength,
+        long otherBlobFilesCount
+    ) {
+        boolean aboveThreshold = relocationDuration.getMillis() >= slowRelocationWarningThreshold.getMillis();
+        if (aboveThreshold == false && logger.isDebugEnabled() == false) {
+            return;
+        }
+        final var indexingStats = indexShard.indexingStats().getTotal();
+        final boolean shuttingDown = isShuttingDown();
+        final var fields = new HashMap<String, Object>();
+        fields.put("elasticsearch.primary.relocation.shard", request.shardId().toString());
+        fields.put("elasticsearch.primary.relocation.target_allocation_id", request.targetAllocationId());
+        fields.put("elasticsearch.primary.relocation.source_node", clusterService.localNode().getName());
+        fields.put("elasticsearch.primary.relocation.target_node", request.targetNode().getName());
+        fields.put("elasticsearch.primary.relocation.shutting_down", shuttingDown);
+        fields.put("elasticsearch.primary.relocation.hollow", relocatedAsHollow);
+        fields.put("elasticsearch.primary.relocation.duration", relocationDuration.millis());
+        fields.put("elasticsearch.primary.relocation.initial_flush_duration", initialFlushDuration.millis());
+        fields.put("elasticsearch.primary.relocation.acquire_permits_duration", acquirePermitsDuration.millis());
+        fields.put("elasticsearch.primary.relocation.second_flush_duration", secondFlushDuration.millis());
+        fields.put("elasticsearch.primary.relocation.handoff_duration", handOffDuration.millis());
+        fields.put("elasticsearch.primary.relocation.has_recent_id_lookup", hasRecentIdLookup);
+        fields.put("elasticsearch.primary.write_load", indexingStats.getWriteLoad());
+        fields.put("elasticsearch.primary.recent_write_load", indexingStats.getRecentWriteLoad());
+        fields.put("elasticsearch.primary.peak_write_load", indexingStats.getPeakWriteLoad());
+        if (latestBccBlobLength >= 0) {
+            fields.put("elasticsearch.primary.relocation.bcc_blob_length_in_bytes", latestBccBlobLength);
+            fields.put("elasticsearch.primary.relocation.other_blobs_count", otherBlobFilesCount);
+        }
+        final var message = new ESLogMessage(
+            "[{}] primary shard relocation took [{}] (shutting down={}, has recent id lookup={}) "
+                + "(including [{}] to flush, [{}] to acquire permits, [{}] to flush again and [{}] to handoff context) "
+                + "which is {} the warn threshold of [{}]",
+            request.shardId(),
+            relocationDuration,
+            shuttingDown,
+            hasRecentIdLookup,
+            initialFlushDuration,
+            acquirePermitsDuration,
+            secondFlushDuration,
+            handOffDuration,
+            aboveThreshold ? "above" : "below",
+            slowRelocationWarningThreshold
+        ).withFields(fields);
+        logger.log(Level.INFO, message);
+    }
+
+    /// Builds and sends the primary-context handoff request to the target: the final step before permits are released.
+    private void sendHandoff(
+        Client parentClient,
+        StatelessPrimaryRelocationAction.Request request,
+        IndexShard indexShard,
+        ReplicationTracker.PrimaryContext primaryContext,
+        StatelessCommitService statelessCommitService,
+        Map<String, ReplicationTracker.CheckpointState> localCheckpoints,
+        RetentionLeases retentionLeases,
+        boolean hasRecentIdLookup,
+        AtomicLong latestBccBlobLength,
+        AtomicLong otherBlobFilesCount,
+        ActionListener<ActionResponse.Empty> finalHandoffListener
+    ) {
+        final var shardId = indexShard.shardId();
+        // We send info about the latest BCC and blobs, so target node can avoid LISTing the object store.
+        final BatchedCompoundCommit latestBcc = statelessCommitService.getLatestUploadedBcc(shardId);
+        assert latestBcc != null : "no uploaded BCC for shard " + shardId;
+        final long blobLength = latestBcc.calculateBccBlobLength();
+        final BccBlob latestBccBlob = latestBcc.toBccBlob();
+        final Set<BccBlob> lastCommitBlobs = new HashSet<>();
+        for (Blob blob : latestBcc.lastCompoundCommit().getBlobs()) {
+            // TODO(merge-blobs) Ignoring merge blobs here until the feature is fully supported
+            if (blob instanceof BccBlob bccBlob) {
+                lastCommitBlobs.add(bccBlob);
+            }
+        }
+        final var lastCommitIsHollow = latestBcc.lastCompoundCommit().hollow();
+        // This happens after markRelocating() has triggered the listener. The latest uploaded BCC will be the last. No new
+        // BCCs will be uploaded after that. However, there could still be VBCCs after the last BCC that we need to ignore.
+        // Thus, we pass the generation of the last BCC.
+        final Set<BccBlob> otherBccBlobs = statelessCommitService.getTrackedUploadedBccBlobsUpTo(
+            shardId,
+            latestBcc.primaryTermAndGeneration().generation()
+        );
+        otherBccBlobs.remove(latestBccBlob);
+        latestBccBlobLength.set(blobLength);
+        otherBlobFilesCount.set(otherBccBlobs.size());
+
+        final var handoffEngine = indexShard.getEngineOrNull();
+        if (handoffEngine == null) {
+            finalHandoffListener.onFailure(new AlreadyClosedException("shard " + shardId + " closed during relocation"));
+            return;
+        }
+        final HollowShardRecoveryState hollowRecoveryState = transferHollowCommitMetadata
+            && handoffEngine instanceof HollowIndexEngine hollowEngine
+                ? hollowRecoveryState(shardId, hollowEngine.getHollowCommitMetadata(), latestBcc)
+                : null;
+        parentClient.execute(
+            TransportStatelessPrimaryRelocationHandoffAction.TYPE,
+            new TransportStatelessPrimaryRelocationHandoffAction.HandoffRequest(
+                request.targetNode(),
+                new TransportStatelessPrimaryRelocationHandoffAction.Request(
+                    request.recoveryId(),
+                    request.shardId(),
+                    new ReplicationTracker.PrimaryContext(
+                        primaryContext.clusterStateVersion(),
+                        localCheckpoints,
+                        primaryContext.getRoutingTable()
+                    ),
+                    retentionLeases,
+                    statelessCommitService.getSearchNodesPerCommit(indexShard.shardId()),
+                    new BlobFileWithLength(latestBccBlob, blobLength),
+                    otherBccBlobs,
+                    hasRecentIdLookup,
+                    lastCommitBlobs,
+                    lastCommitIsHollow,
+                    hollowRecoveryState
+                )
+            ),
+            finalHandoffListener
+        );
+    }
+
+    /**
+     * Returns the hollow commit metadata to transfer to the relocation target, or {@code null} if the target must read the latest
+     * commit from the object store.
+     *
+     * @param metadata the hollow commit metadata of the engine, or {@code null} if the engine is not hollow
+     */
+    @Nullable
+    static HollowShardRecoveryState hollowRecoveryState(
+        ShardId shardId,
+        @Nullable HollowCommitMetadata metadata,
+        BatchedCompoundCommit latestBcc
+    ) {
+        if (metadata != null && latestBcc.lastCompoundCommit().hollow()) {
+            if (HollowShardRecoveryState.matches(latestBcc, metadata)) {
+                return new HollowShardRecoveryState(latestBcc, metadata);
+            }
+            // A concurrent flush (e.g. by a force merge) can upload another hollow commit after the engine was hollowed
+            logger.debug(
+                "{} hollow engine commit generation [{}] does not match the latest uploaded commit generation [{}], not transferring it",
+                shardId,
+                metadata.generation(),
+                latestBcc.lastCompoundCommit().generation()
+            );
+        }
+        return null;
     }
 
     private void logShardStats(String message, IndexShard indexShard, Engine engine) {
@@ -659,12 +893,22 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
 
         @FunctionalInterface
         interface RelocationRunner {
-            void run(
+            void doRun(
                 Client parentClient,
                 StatelessPrimaryRelocationAction.Request request,
                 IndexShard shard,
                 ActionListener<StartRelocationResponse> listener
             );
+
+            /// Runs [#doRun] and fails `listener` if it throws.
+            default void run(
+                Client parentClient,
+                StatelessPrimaryRelocationAction.Request request,
+                IndexShard shard,
+                ActionListener<StartRelocationResponse> listener
+            ) {
+                ActionListener.run(listener, l -> doRun(parentClient, request, shard, l));
+            }
         }
 
         private volatile CompositeRecoverySchedulingListener schedulingListeners;
@@ -673,9 +917,7 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
         private final RelocationRunner runner;
         private final ByteSizeValue maxHeap;
 
-        /// Effective max concurrent outgoing relocations, derived from
-        /// [DataNodeRecoveryThrottlingSettings#INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_SETTING] and
-        /// [DataNodeRecoveryThrottlingSettings#INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_PER_HEAP_GB_SETTING].
+        /// Effective max concurrent outgoing relocations, see [DataNodeRecoveryThrottlingSettings#watchOutgoingRecoveryLimit].
         private int effectiveMaxConcurrentOutgoingRelocations;
         private int activeRelocationCount = 0;
 
@@ -688,26 +930,13 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             this.executor = executor;
             this.runner = runner;
             this.maxHeap = maxHeap;
+        }
 
-            final ClusterSettings clusterSettings = clusterService.getClusterSettings();
-            final List<Setting<?>> outgoingThrottleSettings = List.of(
-                DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_SETTING,
-                DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_PER_HEAP_GB_SETTING
-            );
-            this.effectiveMaxConcurrentOutgoingRelocations = effectiveMaxConcurrentRelocations(
-                clusterSettings.get(DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_SETTING),
-                clusterSettings.get(
-                    DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_PER_HEAP_GB_SETTING
-                )
-            );
-            // These settings jointly determine the effective outgoing relocation limit. Watch them as a group so that a
-            // single cluster-settings update that changes more than one is applied atomically before startRelocationsUpToLimit runs.
-            clusterSettings.addSettingsUpdateConsumer(
-                settings -> applyOutgoingThrottleSettings(
-                    DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_SETTING.get(settings),
-                    DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_PER_HEAP_GB_SETTING.get(settings)
-                ),
-                outgoingThrottleSettings
+        void start() {
+            DataNodeRecoveryThrottlingSettings.watchOutgoingRecoveryLimit(
+                clusterService.getClusterSettings(),
+                maxHeap,
+                this::applyMaxConcurrentOutgoingRelocations
             );
         }
 
@@ -791,47 +1020,70 @@ public class StatelessPrimaryRelocationSourceService extends AbstractLifecycleCo
             cancelPendingRelocations(ignored -> true, new NodeClosedException(clusterService.localNode()));
         }
 
-        // visible for testing
-        void applyOutgoingThrottleSettings(int newMax, double newHeapRatio) {
+        private void applyMaxConcurrentOutgoingRelocations(int newMax) {
             final boolean maxIncreased;
             synchronized (this) {
                 final int oldMax = effectiveMaxConcurrentOutgoingRelocations;
-                effectiveMaxConcurrentOutgoingRelocations = effectiveMaxConcurrentRelocations(newMax, newHeapRatio);
-                maxIncreased = oldMax < effectiveMaxConcurrentOutgoingRelocations;
+                effectiveMaxConcurrentOutgoingRelocations = newMax;
+                maxIncreased = oldMax < newMax;
             }
             if (maxIncreased) {
-                // Move off the cluster applier thread. The generic executor has an unbounded queue and the cluster
-                // applier thread stops before the thread pool shuts down so this should never be rejected.
+                // Move off the calling thread (the cluster applier thread for updates). The generic executor has an
+                // unbounded queue and the cluster applier thread stops before the thread pool shuts down so this should
+                // never be rejected.
                 executor.execute(this::startRelocationsUpToLimit);
             }
-        }
-
-        /// Computes the effective max concurrent outgoing relocations from the static and heap-based limits.
-        private int effectiveMaxConcurrentRelocations(int maxConcurrent, double perHeapGb) {
-            final double heapInGb = maxHeap.getGbFrac();
-            assert heapInGb >= 0;
-            if (heapInGb == 0) { // Heap size unknown, fall back to the static limit.
-                return maxConcurrent;
-            }
-            return Math.min(maxConcurrent, (int) Math.ceil(heapInGb * perHeapGb));
         }
 
         private void startRelocationsUpToLimit() {
             assert ThreadPool.assertCurrentThreadPool(ThreadPool.Names.GENERIC);
             final List<PendingRelocation> relocationsToStart = new ArrayList<>();
+            final List<PendingRelocation> staleRelocations = new ArrayList<>();
             synchronized (this) {
                 while (activeRelocationCount < effectiveMaxConcurrentOutgoingRelocations && pendingRelocations.isEmpty() == false) {
                     final PendingRelocation relocation = pendingRelocations.poll();
+                    // Requests are only enqueued once the local cluster state is at least as recent as the target request one.
+                    assert clusterService.state().version() >= relocation.request().clusterStateVersion()
+                        : "dequeued " + relocation.request() + " before applying its cluster state version";
+                    // Updated by IndicesClusterStateService applier, so at least as recent as clusterService.state()
+                    final ShardRouting routing = relocation.shard().routingEntry();
+                    if (routing.relocating() == false
+                        || relocation.request().targetAllocationId().equals(routing.allocationId().getRelocationId()) == false) {
+                        staleRelocations.add(relocation);
+                        relocation.shard().recoveryStats().sourceQueuedRecoveryDiscarded();
+                        continue;
+                    }
                     relocationsToStart.add(relocation);
                     relocation.shard().recoveryStats().sourceRecoveryDequeuedAndStarted();
                     activeRelocationCount++;
                 }
             }
+            for (PendingRelocation staleRelocation : staleRelocations) {
+                logger.debug(
+                    "[{}]: discarding stale queued primary relocation to [{}] with allocation ID [{}] : [{}]",
+                    staleRelocation.request().shardId(),
+                    staleRelocation.request().targetNode().descriptionWithoutAttributes(),
+                    staleRelocation.request().targetAllocationId(),
+                    staleRelocation.shard().routingEntry()
+                );
+                staleRelocation.listener()
+                    .onFailure(
+                        new IllegalIndexShardStateException(
+                            staleRelocation.request().shardId(),
+                            staleRelocation.shard().state(),
+                            ": shard is no longer relocating to [" + staleRelocation.request().targetAllocationId() + "]"
+                        )
+                    );
+                schedulingListeners().onQueuedPeerRecoveryDiscardedOnSource();
+            }
             for (PendingRelocation relocation : relocationsToStart) {
                 schedulingListeners().onPeerRecoveryDequeuedAndStartedOnSource();
-                final ActionListener<StartRelocationResponse> wrappedListener = ActionListener.runAfter(
-                    relocation.listener(),
-                    () -> onRelocationComplete(relocation)
+                // Mark the shard before dispatching the relocation so that merges are skipped/aborted for its whole duration.
+                final Releasable activeRelocationMarker = relocation.shard()
+                    .markActivelyRelocatingPrimary(relocation.request().clusterStateVersion());
+                final ActionListener<StartRelocationResponse> wrappedListener = ActionListener.releaseAfter(
+                    ActionListener.releaseAfter(relocation.listener(), Releasables.releaseOnce(() -> onRelocationComplete(relocation))),
+                    activeRelocationMarker
                 );
                 // The generic executor has an unbounded queue and the threadpool shuts down after this service is
                 // stopped (and drains the queue), so the `execute` call cannot throw `EsRejectedExecutionException`.

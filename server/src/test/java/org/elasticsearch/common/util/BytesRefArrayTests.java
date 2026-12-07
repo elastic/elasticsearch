@@ -14,7 +14,11 @@ import org.apache.lucene.util.BytesRefBuilder;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.common.bytes.PagedBytesCursor;
+import org.elasticsearch.common.bytes.ZeroBytesReference;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -23,8 +27,10 @@ import org.elasticsearch.indices.breaker.NoneCircuitBreakerService;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.Before;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -217,6 +223,82 @@ public class BytesRefArrayTests extends ESTestCase {
         }
     }
 
+    public void testAppendBytesReferenceChunksAndSlices() {
+        try (BytesRefArray array = new BytesRefArray(0, mockBigArrays())) {
+            List<BytesRef> expected = new ArrayList<>();
+            for (int i = 0; i < 20; i++) {
+                byte[] data = randomByteArrayOfLength(between(4, 2 * PageCacheRecycler.BYTE_PAGE_SIZE));
+                int split = between(2, data.length - 2);
+                BytesReference reference = i % 2 == 0
+                    ? new BytesArray(data)
+                    : CompositeBytesReference.of(
+                        new BytesArray(data, 0, split),
+                        BytesArray.EMPTY,
+                        new BytesArray(data, split, data.length - split)
+                    );
+                reference = reference.slice(1, data.length - 2);
+                expected.add(BytesRef.deepCopyOf(new BytesRef(data, 1, data.length - 2)));
+                array.append(reference);
+                Arrays.fill(data, (byte) 0); // The array owns the appended bytes, not the reference's backing pages.
+                array.append(BytesArray.EMPTY);
+                expected.add(new BytesRef());
+            }
+            assertEquals(expected.size(), array.size());
+            for (int i = 0; i < expected.size(); i++) {
+                assertEquals(expected.get(i), array.get(i, new BytesRef()));
+            }
+        }
+    }
+
+    public void testAppendBytesReferenceAllocationsIndependentOfChunking() {
+        for (int length : new int[] { 100, PageCacheRecycler.BYTE_PAGE_SIZE, 10 * PageCacheRecycler.BYTE_PAGE_SIZE + 1 }) {
+            byte[] data = randomByteArrayOfLength(length);
+            // Compare large and small chunks through the iterator path.
+            assertEquals(appendAndCountAllocations(data, length / 2), appendAndCountAllocations(data, between(1, 8)));
+        }
+    }
+
+    private int appendAndCountAllocations(byte[] data, int chunkSize) {
+        // Count temporary allocations too; the final retained size can hide repeated growth.
+        int[] allocations = new int[1];
+        BigArrays bigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), new NoneCircuitBreakerService()) {
+            @Override
+            void adjustBreaker(long delta, boolean isDataAlreadyCreated) {
+                if (delta > 0) {
+                    allocations[0]++;
+                }
+                super.adjustBreaker(delta, isDataAlreadyCreated);
+            }
+        };
+        BytesReference[] chunks = new BytesReference[(data.length + chunkSize - 1) / chunkSize];
+        for (int i = 0; i < chunks.length; i++) {
+            int offset = i * chunkSize;
+            chunks[i] = new BytesArray(data, offset, Math.min(chunkSize, data.length - offset));
+        }
+        var reference = CompositeBytesReference.of(chunks);
+        try (BytesRefArray array = new BytesRefArray(0, bigArrays)) {
+            array.append(reference);
+            assertEquals(1L, array.size());
+            assertEquals(new BytesRef(data), array.get(0, new BytesRef()));
+        }
+        return allocations[0];
+    }
+
+    public void testAppendBytesReferenceDoesNotMaterialize() {
+        int length = between(2 * PageCacheRecycler.BYTE_PAGE_SIZE, 3 * PageCacheRecycler.BYTE_PAGE_SIZE);
+        var reference = new ZeroBytesReference(length) {
+            @Override
+            public BytesRef toBytesRef() {
+                throw new AssertionError("append must consume the chunks without materializing a contiguous copy");
+            }
+        };
+        try (BytesRefArray array = new BytesRefArray(0, mockBigArrays())) {
+            array.append(reference);
+            assertEquals(1L, array.size());
+            assertEquals(new BytesRef(new byte[length]), array.get(0, new BytesRef()));
+        }
+    }
+
     public void testAppendPagedBytesCursorSinglePage() {
         try (BytesRefArray array = new BytesRefArray(0, mockBigArrays())) {
             byte[] data = randomByteArrayOfLength(between(1, 100));
@@ -338,6 +420,57 @@ public class BytesRefArrayTests extends ESTestCase {
         }
     }
 
+    public void testDeepCopy() {
+        final int pageSize = PageCacheRecycler.PAGE_SIZE_IN_BYTES;
+        final boolean fewValues = randomBoolean();
+        final int count = fewValues ? randomIntBetween(0, 20) : randomIntBetween(0, 6000);
+        final boolean fixedLength = randomBoolean();
+        final int fixed = randomIntBetween(0, 40);
+        final List<BytesRef> values = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            final int length;
+            if (fixedLength) {
+                length = fixed;
+            } else if (fewValues && randomInt(4) == 0) {
+                length = randomBoolean() ? randomIntBetween(pageSize - 2, pageSize + 2) : randomIntBetween(0, pageSize * 2);
+            } else {
+                length = randomIntBetween(0, 40);
+            }
+            values.add(new BytesRef(randomByteArrayOfLength(length)));
+        }
+        final long byteHint = randomBoolean() ? 0 : randomIntBetween(1, 1000);
+        try (BytesRefArray array = new BytesRefArray(randomIntBetween(0, count + 1), mockBigArrays(), byteHint)) {
+            values.forEach(array::append);
+            try (BytesRefArray copy = array.deepCopy()) {
+                assertThat(copy.size(), equalTo((long) values.size()));
+                assertThat(copy.totalBytes(), equalTo(array.totalBytes()));
+                BytesRef scratch = new BytesRef();
+                for (int i = 0; i < values.size(); i++) {
+                    assertThat(copy.get(i, scratch), equalTo(values.get(i)));
+                }
+
+                // The copy must not share storage with the original.
+                array.truncateTo(0);
+                array.append(new BytesRef("changed"));
+                for (int i = 0; i < values.size(); i++) {
+                    assertThat(copy.get(i, scratch), equalTo(values.get(i)));
+                }
+
+                // The copy must stay appendable.
+                final List<BytesRef> extra = new ArrayList<>();
+                final int extraCount = randomIntBetween(1, 50);
+                for (int i = 0; i < extraCount; i++) {
+                    BytesRef v = new BytesRef(randomByteArrayOfLength(randomIntBetween(0, 40)));
+                    extra.add(v);
+                    copy.append(v);
+                }
+                for (int i = 0; i < extra.size(); i++) {
+                    assertThat(copy.get(values.size() + i, scratch), equalTo(extra.get(i)));
+                }
+            }
+        }
+    }
+
     public void testTruncateThenAppend() {
         int total = randomIntBetween(2, 50);
         int kept = randomIntBetween(0, total - 1);
@@ -410,7 +543,7 @@ public class BytesRefArrayTests extends ESTestCase {
             List<BytesRef> values = new ArrayList<>();
             for (int i = 0; i < total; i++) {
                 byte[] data = new byte[entrySize];
-                java.util.Arrays.fill(data, (byte) i);
+                Arrays.fill(data, (byte) i);
                 BytesRef v = new BytesRef(data);
                 array.append(v);
                 values.add(BytesRef.deepCopyOf(v));
@@ -421,6 +554,80 @@ public class BytesRefArrayTests extends ESTestCase {
             for (int i = 0; i < kept; i++) {
                 assertThat(array.get(i, scratch), equalTo(values.get(i)));
             }
+        }
+    }
+
+    public void testAnyBackingRunCoversExactlyTheValueBytes() {
+        List<BytesRef> values = new ArrayList<>();
+        int target = between(1, PageCacheRecycler.PAGE_SIZE_IN_BYTES * 5);
+        int used = 0;
+        while (used < target) {
+            BytesRef v = new BytesRef(randomAlphaOfLengthBetween(0, 300));
+            used += v.length;
+            values.add(v);
+        }
+        try (BytesRefArray array = new BytesRefArray(between(1, 100), mockBigArrays())) {
+            ByteArrayOutputStream expected = new ByteArrayOutputStream();
+            for (BytesRef v : values) {
+                array.append(v);
+                expected.write(v.bytes, v.offset, v.length);
+            }
+            ByteArrayOutputStream seen = new ByteArrayOutputStream();
+            // anyBackingRun must see every byte values exactly once (and nothing else)
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> {
+                seen.write(bytes, offset, length);
+                return false;
+            }));
+            assertArrayEquals(expected.toByteArray(), seen.toByteArray());
+
+            int[] calls = new int[1];
+            // values are laid out across the storage pages, and must stop at the first accepting run
+            assertTrue(array.anyBackingRun((bytes, offset, length) -> {
+                calls[0]++;
+                return true;
+            }));
+            assertThat(calls[0], equalTo(1));
+        }
+    }
+
+    public void testAnyBackingRunWithNoBytesNeverCallsThePredicate() {
+        try (BytesRefArray array = new BytesRefArray(between(1, 100), mockBigArrays())) {
+            // With no bytes to look at there are no runs, so the predicate is never called and the answer is false
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> { throw new AssertionError("no runs expected"); }));
+            int emptyValues = between(1, 20);
+            for (int i = 0; i < emptyValues; i++) {
+                // empty values should not contribute to any runs
+                array.append(new BytesRef());
+            }
+            assertThat(array.size(), equalTo((long) emptyValues));
+            assertFalse(array.anyBackingRun((bytes, offset, length) -> { throw new AssertionError("no runs expected"); }));
+        }
+    }
+
+    public void testAnyBackingRunFindsASingleMarkerByteAnywhere() {
+        int total = PageCacheRecycler.PAGE_SIZE_IN_BYTES * between(1, 4) + between(0, 1000);
+        byte marker = (byte) 0xE2;
+        int markerAt = between(0, total - 1);
+        try (BytesRefArray array = new BytesRefArray(10, mockBigArrays())) {
+            int written = 0;
+            while (written < total) {
+                int len = Math.min(between(1, 200), total - written);
+                byte[] b = new byte[len];
+                Arrays.fill(b, (byte) 'a');
+                if (markerAt >= written && markerAt < written + len) {
+                    b[markerAt - written] = marker;
+                }
+                array.append(new BytesRef(b));
+                written += len;
+            }
+            assertTrue(array.anyBackingRun((bytes, offset, length) -> {
+                for (int i = offset; i < offset + length; i++) {
+                    if (bytes[i] == marker) {
+                        return true;
+                    }
+                }
+                return false;
+            }));
         }
     }
 
@@ -490,8 +697,15 @@ public class BytesRefArrayTests extends ESTestCase {
     }
 
     public void testAppendCursorDiscardsEntryRefusedByCircuitBreaker() {
-        // As above but through the cursor overload, which reserves its offset the same way but copies the bytes
-        // chunk by chunk out of the cursor rather than from a single array.
+        assertChunkedAppendDiscardsEntryRefusedByCircuitBreaker(false);
+    }
+
+    public void testAppendBytesReferenceDiscardsEntryRefusedByCircuitBreaker() {
+        assertChunkedAppendDiscardsEntryRefusedByCircuitBreaker(true);
+    }
+
+    private void assertChunkedAppendDiscardsEntryRefusedByCircuitBreaker(boolean bytesReference) {
+        // Chunked overloads must discard the entire entry even when copying a later chunk trips the breaker.
         CrankyCircuitBreakerService breakerService = new CrankyCircuitBreakerService();
         BigArrays bigArrays = new MockBigArrays(new MockPageCacheRecycler(Settings.EMPTY), breakerService, true);
         PagedBytesCursor cursor = new PagedBytesCursor();
@@ -508,11 +722,17 @@ public class BytesRefArrayTests extends ESTestCase {
                     byte[] data = randomByteArrayOfLength(between(1, 500));
                     cursor.init(data, 0, data.length);
                     try {
-                        array.append(cursor);
+                        if (bytesReference) {
+                            int split = data.length / 2;
+                            array.append(
+                                CompositeBytesReference.of(new BytesArray(data, 0, split), new BytesArray(data, split, data.length - split))
+                            );
+                        } else {
+                            array.append(cursor);
+                        }
                         expected.add(new BytesRef(data));
                     } catch (CircuitBreakingException e) {
-                        // the entry must be discarded whole; the cursor itself is left partially consumed, so the
-                        // refused entry cannot simply be re-offered
+                        // The entry must be discarded whole, including chunks already copied before the refusal.
                         assertThat(e.getMessage(), equalTo(CrankyCircuitBreakerService.ERROR_MESSAGE));
                         refusals++;
                     }
@@ -608,6 +828,22 @@ public class BytesRefArrayTests extends ESTestCase {
         }
         assertThat("no pass ever saw an append refused", verified, equalTo(true));
         assertThat(breakerService.getBreaker(CircuitBreaker.REQUEST).getUsed(), equalTo(0L));
+    }
+
+    public void testUseAfterClose() {
+        int size = randomIntBetween(1, 16 * 1024);
+        boolean fixedLength = randomBoolean();
+        BytesRefArray array = new BytesRefArray(randomIntBetween(0, size), mockBigArrays());
+        for (int i = 0; i < size; i++) {
+            var value = new BytesRef(randomByteArrayOfLength(fixedLength ? 10 : between(1, 20)));
+            array.append(value);
+        }
+        array.close();
+        BytesRef scratch = new BytesRef();
+        int id = randomIntBetween(0, size - 1);
+        expectThrows(NullPointerException.class, () -> array.get(id, scratch));
+        BytesRef newValue = new BytesRef(randomByteArrayOfLength(fixedLength ? 10 : between(1, 20)));
+        expectThrows(NullPointerException.class, () -> array.append(newValue));
     }
 
     private static BigArrays mockBigArrays() {

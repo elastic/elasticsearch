@@ -40,6 +40,19 @@ public final class DataSourceUsageAccumulator {
     public static final int OUTCOME_COUNT = 3;
     public static final List<String> OUTCOME_NAMES = List.of("success", "failure", "cancelled");
 
+    // ---- client vocabulary (queries.by_client phone-home keys), from the X-elastic-product-origin header ----
+
+    public static final String CLIENT_KIBANA = "kibana";
+    public static final String CLIENT_NONE = "none";
+    public static final String CLIENT_OTHER = "other";
+    /** The closed set of query clients. Anything else is folded to {@link #CLIENT_OTHER} before it reaches this class. */
+    public static final List<String> CLIENT_NAMES = List.of(CLIENT_KIBANA, CLIENT_NONE, CLIENT_OTHER);
+    public static final int CLIENT_COUNT = CLIENT_NAMES.size();
+
+    // ---- per-query storage-type and format labels: "mixed" when a query reads sources that disagree ----
+
+    public static final String MIXED = "mixed";
+
     // ---- format vocabulary (closed set for parse.rows.by_format phone-home keys) ----
 
     public static final int FORMAT_PARQUET = 0;
@@ -74,8 +87,10 @@ public final class DataSourceUsageAccumulator {
     public static final int OP_UPDATED = 1;
     public static final int OP_DELETED = 2;
     public static final int OP_REJECTED = 3;
-    public static final int OP_COUNT = 4;
-    public static final List<String> OP_NAMES = List.of("created", "updated", "deleted", "rejected");
+    public static final int OP_OPENED = 4;
+    public static final int OP_CLOSED = 5;
+    public static final int OP_COUNT = 6;
+    public static final List<String> OP_NAMES = List.of("created", "updated", "deleted", "rejected", "opened", "closed");
 
     // ---- failure error-type vocabulary (queries.failures.by_error_type / discovery.failures.by_error_type) ----
 
@@ -89,6 +104,8 @@ public final class DataSourceUsageAccumulator {
     public static final String ERROR_TYPE_CIRCUIT_BREAKER = "circuit_breaker";
     public static final String ERROR_TYPE_TIMEOUT = "timeout";
     public static final String ERROR_TYPE_RESOURCE_LIMIT = "resource_limit";
+    /** The query named a dataset that an admin closed, or whose data source is closed. Not a query mistake, and not {@code other}. */
+    public static final String ERROR_TYPE_CLOSED = "closed";
     public static final String ERROR_TYPE_OTHER = "other";
     /** The closed set of failure categories. Anything else is a programming error, never a runtime value. */
     public static final List<String> ERROR_TYPE_NAMES = List.of(
@@ -102,6 +119,7 @@ public final class DataSourceUsageAccumulator {
         ERROR_TYPE_CIRCUIT_BREAKER,
         ERROR_TYPE_TIMEOUT,
         ERROR_TYPE_RESOURCE_LIMIT,
+        ERROR_TYPE_CLOSED,
         ERROR_TYPE_OTHER
     );
     public static final int ERROR_TYPE_COUNT = ERROR_TYPE_NAMES.size();
@@ -181,6 +199,8 @@ public final class DataSourceUsageAccumulator {
     private final LongAdder[] storageRequests = adders(TYPE_COUNT);
     private final LongAdder[] storageBytesRead = adders(TYPE_COUNT);
     private final LongAdder[] storageErrors = adders(TYPE_COUNT);
+    /** Terminal storage give-ups by failure category (indexed by {@link #ERROR_TYPE_NAMES}). */
+    private final LongAdder[] storageErrorsByErrorType = adders(ERROR_TYPE_COUNT);
     private final LongAdder[] storageThrottled = adders(TYPE_COUNT);
 
     // ---- unattributed counters ----
@@ -198,6 +218,14 @@ public final class DataSourceUsageAccumulator {
 
     private final LongAdder[] queries = adders(OUTCOME_COUNT);
 
+    // ---- per-client query counter (indexed by {@link #CLIENT_NAMES}) ----
+
+    private final LongAdder[] queriesByClient = adders(CLIENT_COUNT);
+    /** Queries by storage type ([type ordinal, or TYPE_COUNT for mixed][outcome]). */
+    private final LongAdder[][] queriesByStorageType = adders2(TYPE_COUNT + 1, OUTCOME_COUNT);
+    /** Queries by format ([format index, or FORMAT_COUNT for mixed][outcome]). */
+    private final LongAdder[][] queriesByFormat = adders2(FORMAT_COUNT + 1, OUTCOME_COUNT);
+
     // ---- failure counters by error_type (query failures; discovery failures) ----
 
     private final LongAdder[] queryFailuresByErrorType = adders(ERROR_TYPE_COUNT);
@@ -206,6 +234,8 @@ public final class DataSourceUsageAccumulator {
     // ---- per-component CPU counter (ns, indexed by CPU_* constants) ----
 
     private final LongAdder[] queryCpuNanos = adders(CPU_COMPONENT_COUNT);
+    // ---- the same for the queries that failed or were cancelled, indexed by OUTCOME_* then CPU_*; the success row is not used ----
+    private final LongAdder[][] unsuccessfulQueryCpuNanos = adders2(OUTCOME_COUNT, CPU_COMPONENT_COUNT);
 
     private final LongAdder[][] configChanges = new LongAdder[KIND_COUNT][];
     /** Rejected changes by [kind][reason]. Sums to {@code configChanges[kind][OP_REJECTED]} when every rejection carries a reason. */
@@ -228,7 +258,7 @@ public final class DataSourceUsageAccumulator {
     private final LongAdder[] queryTimeToFirstRow = adders(BUCKET_COUNT);
     private final LongAdder[] discoveryDuration = adders(BUCKET_COUNT);
     private final LongAdder[] discoveryFilesScanned = adders(BUCKET_COUNT);
-    private final LongAdder[] discoveryBytesScanned = adders(BUCKET_COUNT);
+    private final LongAdder[] discoveryBytesListed = adders(BUCKET_COUNT);
     private final LongAdder[] parseDuration = adders(BUCKET_COUNT);
     private final LongAdder[] parseSplitsScanned = adders(BUCKET_COUNT);
 
@@ -258,8 +288,14 @@ public final class DataSourceUsageAccumulator {
         storageRetries.increment();
     }
 
-    public void recordError(Type type) {
-        storageErrors[index(type)].increment();
+    /**
+     * @param errorType one of {@link #ERROR_TYPE_NAMES}; counted in {@code storage.errors.by_error_type}
+     */
+    public void recordError(Type type, String errorType) {
+        int ti = index(type);
+        int ei = errorTypeIndex(errorType);
+        storageErrors[ti].increment();
+        storageErrorsByErrorType[ei].increment();
     }
 
     public void recordThrottled(Type type) {
@@ -270,21 +306,34 @@ public final class DataSourceUsageAccumulator {
         bucketTime(storageReadStallDuration, Math.max(0L, millis));
     }
 
-    public void recordQuery(String outcome, long durationMillis, boolean partial) {
-        recordQuery(outcome, durationMillis, partial, null);
-    }
-
     /**
+     * @param client one of {@link #CLIENT_NAMES}; counted in {@code queries.by_client}
      * @param errorType one of {@link #ERROR_TYPE_NAMES}, used only when {@code outcome} is {@code failure}; {@code null}
      *                  there counts as {@link #ERROR_TYPE_OTHER}, so the per-error-type counters always sum to the
      *                  {@code failure} outcome counter
      */
-    public void recordQuery(String outcome, long durationMillis, boolean partial, String errorType) {
+    public void recordQuery(
+        String client,
+        String storageType,
+        String format,
+        String outcome,
+        long durationMillis,
+        boolean partial,
+        String errorType
+    ) {
+        // Resolve every index before the first increment, so an invalid argument cannot leave the counters half-updated.
         int oi = outcomeIndex(outcome);
-        if (oi == OUTCOME_FAILURE) {
-            queryFailuresByErrorType[errorTypeIndex(errorType == null ? ERROR_TYPE_OTHER : errorType)].increment();
+        int ci = clientIndex(client);
+        int ti = queryTypeIndex(storageType);
+        int fi = queryFormatIndex(format);
+        int ei = oi == OUTCOME_FAILURE ? errorTypeIndex(errorType == null ? ERROR_TYPE_OTHER : errorType) : -1;
+        if (ei >= 0) {
+            queryFailuresByErrorType[ei].increment();
         }
         queries[oi].increment();
+        queriesByClient[ci].increment();
+        queriesByStorageType[ti][oi].increment();
+        queriesByFormat[fi][oi].increment();
         bucketTime(queryDuration, Math.max(0L, durationMillis));
         if (oi == OUTCOME_CANCELLED) {
             queriesCancelled.increment();
@@ -296,20 +345,37 @@ public final class DataSourceUsageAccumulator {
 
     /** Accumulates per-component CPU nanos for one successful external-source query. Clamps negatives to zero. */
     public void recordQueryCpu(long execution, long read, long planning, long splitDiscovery) {
-        queryCpuNanos[CPU_EXECUTION].add(Math.max(0L, execution));
-        queryCpuNanos[CPU_READ].add(Math.max(0L, read));
-        queryCpuNanos[CPU_PLANNING].add(Math.max(0L, planning));
-        queryCpuNanos[CPU_SPLIT_DISCOVERY].add(Math.max(0L, splitDiscovery));
+        recordQueryCpu(OUTCOME_SUCCESS, execution, read, planning, splitDiscovery);
+    }
+
+    /**
+     * Accumulates per-component CPU nanos for one external-source query that ended with the outcome of {@code outcomeIndex}.
+     * Clamps negatives to zero. The CPU of the queries that succeeded is what is billed and has its own counters, the ones read
+     * by {@link #queryCpuNanos(int)}, so that those keep matching the billing signal.
+     *
+     * @param outcomeIndex one of the {@code OUTCOME_*} constants
+     */
+    public void recordQueryCpu(int outcomeIndex, long execution, long read, long planning, long splitDiscovery) {
+        checkOutcomeIndex(outcomeIndex);
+        LongAdder[] cpu = outcomeIndex == OUTCOME_SUCCESS ? queryCpuNanos : unsuccessfulQueryCpuNanos[outcomeIndex];
+        cpu[CPU_EXECUTION].add(Math.max(0L, execution));
+        cpu[CPU_READ].add(Math.max(0L, read));
+        cpu[CPU_PLANNING].add(Math.max(0L, planning));
+        cpu[CPU_SPLIT_DISCOVERY].add(Math.max(0L, splitDiscovery));
     }
 
     public void recordTimeToFirstRow(long millis) {
         bucketTime(queryTimeToFirstRow, Math.max(0L, millis));
     }
 
-    public void recordDiscovery(long durationMillis, long filesScanned, long bytesScanned) {
+    /**
+     * @param bytesListed total size of the files the listing found, before any pruning, projection or early stop: what
+     *                    discovery saw, not what a query read (that is {@link #recordBytes})
+     */
+    public void recordDiscovery(long durationMillis, long filesScanned, long bytesListed) {
         bucketTime(discoveryDuration, Math.max(0L, durationMillis));
         bucketCount(discoveryFilesScanned, Math.max(0L, filesScanned));
-        bucketCount(discoveryBytesScanned, Math.max(0L, bytesScanned));
+        bucketCount(discoveryBytesListed, Math.max(0L, bytesListed));
     }
 
     public void recordDiscoveryFailure() {
@@ -350,7 +416,7 @@ public final class DataSourceUsageAccumulator {
 
     /**
      * @param kind {@code datasources} or {@code datasets}
-     * @param op {@code created}, {@code updated}, {@code deleted}, or {@code rejected}
+     * @param op {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, or {@code closed}
      */
     public void recordConfigChange(String kind, String op) {
         recordConfigChange(kind, op, Type.UNKNOWN, null);
@@ -358,7 +424,7 @@ public final class DataSourceUsageAccumulator {
 
     /**
      * @param kind   {@code datasources} or {@code datasets}
-     * @param op     {@code created}, {@code updated}, {@code deleted}, or {@code rejected}
+     * @param op     {@code created}, {@code updated}, {@code deleted}, {@code rejected}, {@code opened}, or {@code closed}
      * @param type   the storage / data-source type the change applies to
      * @param reason one of {@link #REJECT_REASON_NAMES}; only used when {@code op} is {@code rejected}, where {@code null}
      *               counts as {@code other} so the per-reason counters always sum to the {@code rejected} op counter
@@ -386,6 +452,14 @@ public final class DataSourceUsageAccumulator {
         return storageBytesRead[index(type)].sum();
     }
 
+    /** @param errorTypeIndex the index of one of {@link #ERROR_TYPE_NAMES} */
+    public long storageErrorsByErrorType(int errorTypeIndex) {
+        if (errorTypeIndex < 0 || errorTypeIndex >= ERROR_TYPE_COUNT) {
+            throw new IllegalArgumentException("errorTypeIndex out of range: " + errorTypeIndex);
+        }
+        return storageErrorsByErrorType[errorTypeIndex].sum();
+    }
+
     public long storageErrors(Type type) {
         return storageErrors[index(type)].sum();
     }
@@ -402,6 +476,38 @@ public final class DataSourceUsageAccumulator {
     public long queries(int outcomeIndex) {
         checkOutcomeIndex(outcomeIndex);
         return queries[outcomeIndex].sum();
+    }
+
+    /**
+     * @param typeIndex the ordinal of a {@link Type}, or {@code Type.values().length} for {@link #MIXED}
+     * @param outcomeIndex one of the {@code OUTCOME_*} constants
+     */
+    public long queriesByStorageType(int typeIndex, int outcomeIndex) {
+        checkOutcomeIndex(outcomeIndex);
+        if (typeIndex < 0 || typeIndex > TYPE_COUNT) {
+            throw new IllegalArgumentException("typeIndex out of range: " + typeIndex + "; valid range is 0.." + TYPE_COUNT);
+        }
+        return queriesByStorageType[typeIndex][outcomeIndex].sum();
+    }
+
+    /**
+     * @param formatIndex the index of a {@link #FORMAT_NAMES} entry, or {@code FORMAT_COUNT} for {@link #MIXED}
+     * @param outcomeIndex one of the {@code OUTCOME_*} constants
+     */
+    public long queriesByFormat(int formatIndex, int outcomeIndex) {
+        checkOutcomeIndex(outcomeIndex);
+        if (formatIndex < 0 || formatIndex > FORMAT_COUNT) {
+            throw new IllegalArgumentException("formatIndex out of range: " + formatIndex + "; valid range is 0.." + FORMAT_COUNT);
+        }
+        return queriesByFormat[formatIndex][outcomeIndex].sum();
+    }
+
+    /** @param clientIndex the index of one of {@link #CLIENT_NAMES} */
+    public long queriesByClient(int clientIndex) {
+        if (clientIndex < 0 || clientIndex >= CLIENT_COUNT) {
+            throw new IllegalArgumentException("clientIndex out of range: " + clientIndex + "; valid range is 0.." + (CLIENT_COUNT - 1));
+        }
+        return queriesByClient[clientIndex].sum();
     }
 
     public long queriesCancelled() {
@@ -450,6 +556,20 @@ public final class DataSourceUsageAccumulator {
     public long queryCpuNanos(int componentIndex) {
         checkCpuComponentIndex(componentIndex);
         return queryCpuNanos[componentIndex].sum();
+    }
+
+    /**
+     * The CPU of the queries that ended with {@code outcomeIndex}, which for {@link #OUTCOME_SUCCESS} is {@link #queryCpuNanos(int)}.
+     *
+     * @param outcomeIndex one of the {@code OUTCOME_*} constants
+     * @param componentIndex one of the {@code CPU_*} constants
+     */
+    public long queryCpuNanos(int outcomeIndex, int componentIndex) {
+        checkOutcomeIndex(outcomeIndex);
+        checkCpuComponentIndex(componentIndex);
+        return outcomeIndex == OUTCOME_SUCCESS
+            ? queryCpuNanos[componentIndex].sum()
+            : unsuccessfulQueryCpuNanos[outcomeIndex][componentIndex].sum();
     }
 
     /** @param kindIndex one of the {@code KIND_*} constants; @param opIndex one of the {@code OP_*} constants */
@@ -502,9 +622,9 @@ public final class DataSourceUsageAccumulator {
         return discoveryFilesScanned[bucket].sum();
     }
 
-    public long discoveryBytesScanned(int bucket) {
+    public long discoveryBytesListed(int bucket) {
         checkBucketIndex(bucket);
-        return discoveryBytesScanned[bucket].sum();
+        return discoveryBytesListed[bucket].sum();
     }
 
     public long parseDuration(int bucket) {
@@ -537,6 +657,8 @@ public final class DataSourceUsageAccumulator {
             case "updated" -> OP_UPDATED;
             case "deleted" -> OP_DELETED;
             case "rejected" -> OP_REJECTED;
+            case "opened" -> OP_OPENED;
+            case "closed" -> OP_CLOSED;
             default -> throw new IllegalArgumentException("unexpected op: " + op);
         };
     }
@@ -548,6 +670,39 @@ public final class DataSourceUsageAccumulator {
             case "cancelled" -> OUTCOME_CANCELLED;
             default -> throw new IllegalArgumentException("unexpected outcome: " + outcome);
         };
+    }
+
+    /** The storage-type slot of a query: its {@link Type} ordinal, {@link #MIXED} after the types, {@code unknown} for null. */
+    static int queryTypeIndex(String storageType) {
+        if (MIXED.equals(storageType)) {
+            return TYPE_COUNT;
+        }
+        for (Type type : Type.values()) {
+            if (type.key().equals(storageType)) {
+                return type.ordinal();
+            }
+        }
+        return Type.UNKNOWN.ordinal();
+    }
+
+    /** The format slot of a query: its {@link #FORMAT_NAMES} index, {@link #MIXED} after the formats, {@code unresolved} for null. */
+    static int queryFormatIndex(String format) {
+        if (MIXED.equals(format)) {
+            return FORMAT_COUNT;
+        }
+        if (format == null) {
+            return FORMAT_UNRESOLVED;
+        }
+        int i = FORMAT_NAMES.indexOf(format);
+        return i >= 0 ? i : FORMAT_OTHER;
+    }
+
+    static int clientIndex(String client) {
+        int i = CLIENT_NAMES.indexOf(client);
+        if (i < 0) {
+            throw new IllegalArgumentException("unexpected client: " + client);
+        }
+        return i;
     }
 
     static int errorTypeIndex(String errorType) {
@@ -597,6 +752,14 @@ public final class DataSourceUsageAccumulator {
             }
         }
         buckets[thresholds.length].increment();
+    }
+
+    private static LongAdder[][] adders2(int rows, int cols) {
+        LongAdder[][] arr = new LongAdder[rows][];
+        for (int r = 0; r < rows; r++) {
+            arr[r] = adders(cols);
+        }
+        return arr;
     }
 
     private static LongAdder[] adders(int size) {

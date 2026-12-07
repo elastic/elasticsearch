@@ -26,6 +26,7 @@ import java.util.concurrent.ExecutionException;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
@@ -112,6 +113,58 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
     // queries with full cluster (no missing shards)
     // ------------------------------------------------------------------------
 
+    public void testSkippedRemoteKeepsLocalMatches() throws Exception {
+        assertAcked(
+            localClient().admin()
+                .indices()
+                .prepareCreate("test-local")
+                .setSettings(Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0))
+                .setMapping("@timestamp", "type=date", "event.category", "type=keyword", "key", "type=keyword", "value", "type=integer")
+        );
+        for (int value = 1; value <= 2; value++) {
+            localClient().prepareIndex("test-local")
+                .setId(Integer.toString(value))
+                .setSource("@timestamp", 100000 + value, "event.category", "process", "key", "same", "value", value)
+                .get();
+        }
+        localClient().admin().indices().prepareRefresh("test-local").get();
+        assertAcked(
+            localClient().execute(
+                ClusterUpdateSettingsAction.INSTANCE,
+                new ClusterUpdateSettingsRequest(TimeValue.THIRTY_SECONDS, TimeValue.THIRTY_SECONDS).persistentSettings(
+                    Settings.builder().put("cluster.remote." + REMOTE_CLUSTER + ".skip_unavailable", true)
+                )
+            ).get()
+        );
+        cluster(REMOTE_CLUSTER).close();
+
+        for (boolean strict : new boolean[] { false, true }) {
+            for (String query : List.of(
+                "process where true",
+                "sequence [process where value == 1] [process where value == 2]",
+                "sample by key [process where value == 1] [process where value == 2]"
+            )) {
+                EqlSearchRequest request = new EqlSearchRequest().indices("test-local", REMOTE_CLUSTER + ":test-*").query(query);
+                if (strict) {
+                    request.allowPartialSearchResults(false);
+                }
+                EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
+                try {
+                    assertThat(response.shardFailures(), empty());
+                    if (response.hits().events() != null) {
+                        assertEquals(2, response.hits().events().size());
+                    } else {
+                        assertEquals(1, response.hits().sequences().size());
+                        assertThat(response.hits().sequences().getFirst().events().get(0).toString(), containsString("\"value\" : 1"));
+                        assertThat(response.hits().sequences().getFirst().events().get(1).toString(), containsString("\"value\" : 2"));
+                    }
+                } finally {
+                    EqlSearchResponseIntegTestHelpers.decRef(response);
+                }
+            }
+        }
+    }
+
     public void testNoFailures() throws Exception {
         createSchema();
 
@@ -127,7 +180,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 for (int i = 0; i < 10; i++) {
                     assertThat(response.hits().events().get(i).toString(), containsString("\"value\" : " + i));
                 }
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -145,7 +198,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 EqlSearchResponse.Sequence sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 1"));
                 assertThat(sequence.events().get(1).toString(), containsString("\"value\" : 2"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -163,7 +216,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 EqlSearchResponse.Sequence sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 1"));
                 assertThat(sequence.events().get(1).toString(), containsString("\"value\" : 3"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -181,7 +234,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 EqlSearchResponse.Sequence sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 0"));
                 assertThat(sequence.events().get(1).toString(), containsString("\"value\" : 2"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -196,7 +249,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -214,7 +267,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 EqlSearchResponse.Sequence sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 2"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -232,7 +285,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 EqlSearchResponse.Sequence sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 3"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -250,7 +303,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 EqlSearchResponse.Sequence sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 2"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 0"));
-                assertThat(response.shardFailures().length, is(0));
+                assertThat(response.shardFailures(), empty());
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -283,7 +336,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 for (int i = 0; i < 5; i++) {
                     assertThat(response.hits().events().get(i).toString(), containsString("\"value\" : " + (i * 2 + 1)));
                 }
-                assertThat(response.shardFailures().length, is(1));
+                assertThat(response.shardFailures().size(), is(1));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -309,9 +362,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -331,9 +384,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 var sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 1"));
                 assertThat(sequence.events().get(1).toString(), containsString("\"value\" : 3"));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -350,9 +403,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -372,9 +425,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 var sequence = response.hits().sequences().get(0);
                 assertThat(sequence.events().get(0).toString(), containsString("\"value\" : 1"));
                 assertThat(sequence.events().get(2).toString(), containsString("\"value\" : 3"));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -400,9 +453,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -421,9 +474,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 var sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 3"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -439,9 +492,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -474,7 +527,7 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 for (int i = 0; i < 5; i++) {
                     assertThat(response.hits().events().get(i).toString(), containsString("\"value\" : " + (i * 2 + 1)));
                 }
-                assertThat(response.shardFailures().length, is(1));
+                assertThat(response.shardFailures().size(), is(1));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -500,9 +553,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -518,9 +571,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -536,9 +589,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -554,9 +607,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -582,9 +635,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -603,9 +656,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
                 var sample = response.hits().sequences().get(0);
                 assertThat(sample.events().get(0).toString(), containsString("\"value\" : 3"));
                 assertThat(sample.events().get(1).toString(), containsString("\"value\" : 1"));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }
@@ -621,9 +674,9 @@ public class CCSPartialResultsIT extends AbstractMultiClustersTestCase {
             EqlSearchResponse response = localClient().execute(EqlSearchAction.INSTANCE, request).get();
             try {
                 assertThat(response.hits().sequences().size(), equalTo(0));
-                assertThat(response.shardFailures().length, is(1));
-                assertThat(response.shardFailures()[0].index(), is("test-1-remote"));
-                assertThat(response.shardFailures()[0].reason(), containsString("NoShardAvailableActionException"));
+                assertThat(response.shardFailures().size(), is(1));
+                assertThat(response.shardFailures().getFirst().index(), is("test-1-remote"));
+                assertThat(response.shardFailures().getFirst().reason(), containsString("NoShardAvailableActionException"));
             } finally {
                 EqlSearchResponseIntegTestHelpers.decRef(response);
             }

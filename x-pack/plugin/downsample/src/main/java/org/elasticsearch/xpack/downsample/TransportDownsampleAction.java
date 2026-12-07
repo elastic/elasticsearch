@@ -312,8 +312,17 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         final TaskId parentTask = new TaskId(clusterService.localNode().getId(), task.getId());
         // Short circuit if target index has been downsampled:
         final String downsampleIndexName = request.getTargetIndex();
-        if (canShortCircuit(downsampleIndexName, parentTask, request.getWaitTimeout(), startTime, projectMetadata, listener)) {
-            logger.info("Skipping downsampling, because a previous execution already completed downsampling");
+        if (canShortCircuit(
+            sourceIndexMetadata.getIndex(),
+            request.getDownsampleConfig(),
+            downsampleIndexName,
+            parentTask,
+            request.getWaitTimeout(),
+            startTime,
+            projectMetadata,
+            listener
+        )) {
+            logger.info("Skipping downsampling, because a previous execution already completed downsampling or it cannot be resumed");
             return;
         }
         try {
@@ -428,6 +437,8 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                 }, e -> {
                     if (e instanceof ResourceAlreadyExistsException) {
                         if (canShortCircuit(
+                            sourceIndexMetadata.getIndex(),
+                            request.getDownsampleConfig(),
                             request.getTargetIndex(),
                             parentTask,
                             request.getWaitTimeout(),
@@ -435,7 +446,9 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                             clusterService.state().metadata().getProject(projectMetadata.id()),
                             listener
                         )) {
-                            logger.info("Downsample tasks are not created, because a previous execution already completed downsampling");
+                            logger.info(
+                                "Downsample tasks are not created, because a previous execution already completed or cannot be resumed"
+                            );
                             return;
                         }
                         performShardDownsampling(
@@ -462,9 +475,11 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
     }
 
     /**
-     * Shortcircuit when another downsample api invocation already completed successfully.
+     * Short-circuit when another downsample api invocation already completed successfully or cannot be resumed.
      */
     private boolean canShortCircuit(
+        Index sourceIndex,
+        DownsampleConfig config,
         String targetIndexName,
         TaskId parentTask,
         TimeValue waitTimeout,
@@ -482,7 +497,44 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
             // This isn't a downsample index, so fail:
             listener.onFailure(new ResourceAlreadyExistsException(targetIndexMetadata.getIndex()));
             return true;
-        } else if (downsampleStatus == DownsampleTaskStatus.SUCCESS) {
+        }
+        final String recordedSourceName = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY);
+        final String recordedSourceUuid = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID_KEY);
+        final Index recordedSourceIndex = recordedSourceName == null || recordedSourceUuid == null
+            ? null
+            : new Index(recordedSourceName, recordedSourceUuid);
+        if (recordedSourceIndex != null && sourceIndex.equals(recordedSourceIndex) == false) {
+            listener.onFailure(
+                new ResourceAlreadyExistsException(
+                    "The target index [{}] belongs to a different source {}. Choose a different target name, if this is not triggered by"
+                        + " a lifecycle, or delete the existing target index before retrying downsampling {}.",
+                    targetIndexName,
+                    recordedSourceIndex,
+                    sourceIndex
+                )
+            );
+            return true;
+        }
+        // A target can only be reused by a request that has the same configuration it was created with.
+        final String recordedInterval = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_INTERVAL_KEY);
+        final DownsampleConfig.SamplingMethod recordedMethod = DownsampleConfig.SamplingMethod.fromIndexMetadata(targetIndexMetadata);
+        if ((recordedInterval != null && recordedInterval.equals(config.getInterval().toString()) == false)
+            || (recordedMethod != null && recordedMethod != config.getSamplingMethodOrDefault())) {
+            listener.onFailure(
+                new ResourceAlreadyExistsException(
+                    "The target index [{}] was created with interval and sampling method [{}, {}], which differs from the current request"
+                        + " [{}, {}]. Retry with the original configuration, or delete the existing target"
+                        + " index before retrying downsampling.",
+                    targetIndexName,
+                    recordedInterval,
+                    recordedMethod,
+                    config.getInterval(),
+                    config.getSamplingMethodOrDefault()
+                )
+            );
+            return true;
+        }
+        if (downsampleStatus == DownsampleTaskStatus.SUCCESS) {
             listener.onResponse(AcknowledgedResponse.TRUE);
             return true;
         }
@@ -514,7 +566,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
     private void performShardDownsampling(
         final ProjectId projectId,
         DownsampleAction.Request request,
-        ActionListener<AcknowledgedResponse> listener,
+        ActionListener<AcknowledgedResponse> shardsListener,
         int minNumReplicas,
         IndexMetadata sourceIndexMetadata,
         String downsampleIndexName,
@@ -525,6 +577,9 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         String[] dimensionFields,
         Map<String, String> multiFieldSources
     ) {
+        // Each shard reports its failure independently, for example when the master node shuts down every shard fails to wait
+        // for its persistent task. The listener must only be completed once, so only the first failure is reported.
+        final ActionListener<AcknowledgedResponse> listener = ActionListener.notifyOnce(shardsListener);
         final int numberOfShards = sourceIndexMetadata.getNumberOfShards();
         final Index sourceIndex = sourceIndexMetadata.getIndex();
         // NOTE: before we set the number of replicas to 0, as a result here we are

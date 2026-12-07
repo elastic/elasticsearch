@@ -1,0 +1,12 @@
+area: Application
+breaking:
+  area: Application
+  details: Please describe the details of this change for the release notes. You can
+    use asciidoc.
+  impact: Please describe the impact of this change to users
+  notable: false
+  title: "[DO NOT MERGE] Remove Behavioral Analytics"
+issues: []
+pr: 169111
+summary: "[DO NOT MERGE] Remove Behavioral Analytics"
+type: breaking

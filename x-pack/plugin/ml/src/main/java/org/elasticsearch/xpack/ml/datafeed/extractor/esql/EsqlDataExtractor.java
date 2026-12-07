@@ -233,10 +233,10 @@ public class EsqlDataExtractor implements DataExtractor {
         throws IOException {
         long startMs = client.threadPool().relativeTimeInMillis();
         try (EsqlQueryResponse response = runQueryWithSingleRetry(query, filter, params)) {
-            recordAndCheckClusters(response.response());
-            T result = reader.apply(response.response());
+            // Search time ends when the query returns, so reading the rows is not counted.
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(client.threadPool().relativeTimeInMillis() - startMs));
-            return result;
+            recordAndCheckClusters(response.response());
+            return reader.apply(response.response());
         }
     }
 

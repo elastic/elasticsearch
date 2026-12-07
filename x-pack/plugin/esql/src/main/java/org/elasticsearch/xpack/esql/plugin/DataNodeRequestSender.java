@@ -232,39 +232,10 @@ abstract class DataNodeRequestSender {
             while (sendingLock.tryLock()) {
                 try {
                     if (changed.compareAndSet(true, false)) {
-                        var pendingRetries = new HashSet<ShardId>();
-                        for (ShardId shardId : pendingShardIds) {
-                            if (targetShards.getShard(shardId).remainingNodes.isEmpty()) {
-                                if (isRetryableFailure(shardFailures.get(shardId))) {
-                                    pendingRetries.add(shardId);
-                                }
-                            }
-                        }
-                        if (pendingRetries.isEmpty() == false) {
-                            resolveAgain(targetShards, pendingRetries);
-                        }
-                        for (ShardId shardId : pendingShardIds) {
-                            if (targetShards.getShard(shardId).remainingNodes.isEmpty()
-                                && (isRetryableFailure(shardFailures.get(shardId)) == false || pendingRetries.contains(shardId))) {
-                                shardFailures.compute(
-                                    shardId,
-                                    (k, v) -> new ShardFailure(
-                                        true,
-                                        false,
-                                        v == null ? new NoShardAvailableActionException(shardId, "no shard copies found") : v.failure
-                                    )
-                                );
-                            }
-                        }
-                        if (reportedFailure
-                            || (allowPartialResults == false
-                                && shardFailures.values().stream().anyMatch(shardFailure -> shardFailure.fatal))) {
-                            reportedFailure = true;
+                        if (reportedFailure) {
                             reportFailures(computeListener);
                         } else {
-                            for (NodeRequest request : selectNodeRequests(targetShards)) {
-                                sendOneNodeRequest(targetShards, computeListener, request);
-                            }
+                            failOrSendPendingShards(targetShards, computeListener);
                         }
                     }
                 } finally {
@@ -277,6 +248,51 @@ abstract class DataNodeRequestSender {
             }
         } finally {
             listener.onResponse(null);
+        }
+    }
+
+    /**
+     * Fails the pending shards that have no copy left to try, and then either reports the failures, if one of them fails the query,
+     * or sends the next node requests.
+     * <p>
+     * Only runs until a failure is reported. Nothing is sent after that, and later passes only report the failures that arrived since.
+     * Reporting a failure forgets it, so a shard it left pending without copies would look here as if it never had any, and fail with
+     * "no shard copies found". That failure would win over the cancellation that usually follows the first failure.
+     */
+    private void failOrSendPendingShards(TargetShards targetShards, ComputeListener computeListener) {
+        assert sendingLock.isHeldByCurrentThread();
+        assert reportedFailure == false;
+        var pendingRetries = new HashSet<ShardId>();
+        for (ShardId shardId : pendingShardIds) {
+            if (targetShards.getShard(shardId).remainingNodes.isEmpty()) {
+                if (isRetryableFailure(shardFailures.get(shardId))) {
+                    pendingRetries.add(shardId);
+                }
+            }
+        }
+        if (pendingRetries.isEmpty() == false) {
+            resolveAgain(targetShards, pendingRetries);
+        }
+        for (ShardId shardId : pendingShardIds) {
+            if (targetShards.getShard(shardId).remainingNodes.isEmpty()
+                && (isRetryableFailure(shardFailures.get(shardId)) == false || pendingRetries.contains(shardId))) {
+                shardFailures.compute(
+                    shardId,
+                    (k, v) -> new ShardFailure(
+                        true,
+                        false,
+                        v == null ? new NoShardAvailableActionException(shardId, "no shard copies found") : v.failure
+                    )
+                );
+            }
+        }
+        if (allowPartialResults == false && shardFailures.values().stream().anyMatch(shardFailure -> shardFailure.fatal)) {
+            reportedFailure = true;
+            reportFailures(computeListener);
+        } else {
+            for (NodeRequest request : selectNodeRequests(targetShards)) {
+                sendOneNodeRequest(targetShards, computeListener, request);
+            }
         }
     }
 

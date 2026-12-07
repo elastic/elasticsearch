@@ -505,8 +505,7 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
                 Metadata.builder().put(twoCopies, false).build()
             );
         oneOfTwo.onShardStarted(
-            moved.relocate(moveTarget, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO)
-                .getTargetRelocatingShard()
+            moved.relocate(moveTarget, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO).getTargetRelocatingShard()
         );
         final NodeSearchLoadCalculator.NodeLoad stayedLoad = oneOfTwo.calculation().nodeLoads().get(sharedNode);
         assertThat(stayedLoad.cpuCharge(), equalTo(stayedDemand.cpuDemand()));

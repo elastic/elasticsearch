@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
+import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
@@ -30,6 +31,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -448,7 +450,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
 
     public static List<Attribute> outputUnion(List<LogicalPlan> subplans) {
         List<Attribute> output = new ArrayList<>();
-        Set<String> names = new HashSet<>();
+        Map<String, Integer> positions = new HashMap<>();
         // these are attribute names we know should have an UNSUPPORTED data type in the merge output
         Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans);
 
@@ -463,15 +465,23 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
 
                 // Keep union-type cast synthetics ($$field$converted_to$type): a conversion above the merge still references them. Drop
                 // only IN-subquery marks/consts, which are local to the rewrite and leak if they become merge columns.
-                if (names.contains(attr.name()) == false
-                    && attr != NO_FIELDS.getFirst()
-                    && InSubqueryResolver.isInSubquerySynthetic(attr) == false) {
-                    names.add(attr.name());
+                if (attr == NO_FIELDS.getFirst() || InSubqueryResolver.isInSubquerySynthetic(attr)) {
+                    continue;
+                }
+                Integer position = positions.get(attr.name());
+                if (position == null) {
+                    positions.put(attr.name(), output.size());
                     output.add(attr);
+                } else if (isTimeSeriesRoleConflict(attr) && isTimeSeriesRoleConflict(output.get(position)) == false) {
+                    output.set(position, attr);
                 }
             }
         }
         return output;
+    }
+
+    private static boolean isTimeSeriesRoleConflict(Attribute attr) {
+        return attr instanceof UnsupportedAttribute unsupported && unsupported.isTimeSeriesRoleConflict();
     }
 
     /**

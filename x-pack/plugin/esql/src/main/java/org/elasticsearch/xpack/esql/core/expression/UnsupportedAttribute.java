@@ -173,6 +173,14 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
         return hasCustomMessage;
     }
 
+    /**
+     * Whether this column is a time-series role conflict: its original types are empty because no cast can resolve it, and it
+     * carries its own error. A column whose types are all {@code unsupported} or {@code null} has none and is always null.
+     */
+    public boolean isTimeSeriesRoleConflict() {
+        return hasCustomMessage && originalTypes().isEmpty();
+    }
+
     @Override
     protected int innerHashCode(boolean ignoreIds) {
         return Objects.hash(super.innerHashCode(ignoreIds), hasCustomMessage, message);

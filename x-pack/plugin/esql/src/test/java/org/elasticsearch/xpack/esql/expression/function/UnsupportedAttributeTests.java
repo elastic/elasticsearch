@@ -13,7 +13,10 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
 
+import java.util.List;
+
 import static org.elasticsearch.xpack.esql.type.EsFieldTestUtils.randomUnsupportedEsField;
+import static org.hamcrest.Matchers.is;
 
 public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializationTests<UnsupportedAttribute> {
     @Override
@@ -56,5 +59,24 @@ public class UnsupportedAttributeTests extends AbstractNamedExpressionSerializat
     @Override
     protected boolean equalityIgnoresId() {
         return false;
+    }
+
+    public void testNoOriginalTypesWithCustomMessageIsTimeSeriesRoleConflict() {
+        assertThat(unsupported(List.of(), "role conflict").isTimeSeriesRoleConflict(), is(true));
+    }
+
+    public void testOriginalTypesWithCustomMessageIsNotTimeSeriesRoleConflict() {
+        assertThat(unsupported(List.of("integer", "long"), "union type").isTimeSeriesRoleConflict(), is(false));
+        assertThat(unsupported(List.of("ip_range"), "cannot extract").isTimeSeriesRoleConflict(), is(false));
+        assertThat(unsupported(List.of("unsupported", "null"), "merged").isTimeSeriesRoleConflict(), is(false));
+    }
+
+    public void testWithoutCustomMessageIsNotTimeSeriesRoleConflict() {
+        assertThat(unsupported(List.of(), null).isTimeSeriesRoleConflict(), is(false));
+        assertThat(unsupported(List.of("ip_range"), null).isTimeSeriesRoleConflict(), is(false));
+    }
+
+    private static UnsupportedAttribute unsupported(List<String> originalTypes, String customMessage) {
+        return new UnsupportedAttribute(Source.EMPTY, "x", new UnsupportedEsField("x", originalTypes), customMessage);
     }
 }

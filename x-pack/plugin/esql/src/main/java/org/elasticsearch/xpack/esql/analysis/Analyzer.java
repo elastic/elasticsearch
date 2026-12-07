@@ -6677,10 +6677,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // Its presence in unsupportedAttributes also signals that commonType should be UNSUPPORTED.
             UnsupportedAttribute unsupported = unsupportedAttributes.computeIfAbsent(columnIndex, k -> {
                 List<String> dataTypes = collectIncompatibleTypes(k, outputs);
+                List<String> originalTypes = hasTimeSeriesRoleConflict(k, outputs) && onlyUnsupportedOrNull(dataTypes)
+                    ? List.of()
+                    : dataTypes;
                 return new UnsupportedAttribute(
                     oldAttr.source(),
                     oldAttr.name(),
-                    new UnsupportedEsField(oldAttr.name(), dataTypes),
+                    new UnsupportedEsField(oldAttr.name(), originalTypes),
                     "Column [" + oldAttr.name() + "] has conflicting data types in subqueries: " + dataTypes,
                     oldAttr.id()
                 );
@@ -6699,6 +6702,19 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 newAliases.add(nullAlias);
                 return nullAlias.toAttribute();
             }
+        }
+
+        /**
+         * A time-series role conflict has no original types. The merged column keeps that, so it stays a role conflict even though
+         * the other subqueries only supply it as unsupported or {@code null}.
+         */
+        private static boolean hasTimeSeriesRoleConflict(int columnIndex, List<List<Attribute>> outputs) {
+            return outputs.stream()
+                .anyMatch(out -> out.get(columnIndex) instanceof UnsupportedAttribute ua && ua.isTimeSeriesRoleConflict());
+        }
+
+        private static boolean onlyUnsupportedOrNull(List<String> dataTypes) {
+            return dataTypes.stream().allMatch(t -> t.equals(UNSUPPORTED.typeName()) || t.equals(NULL.typeName()));
         }
 
         private static List<String> collectIncompatibleTypes(int columnIndex, List<List<Attribute>> outputs) {

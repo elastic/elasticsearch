@@ -675,8 +675,10 @@ public class RestEsqlIT extends RestEsqlTestCase {
                                 .item("TopNOperator")
                                 .item("ProjectOperator")
                                 .item("ExchangeSinkOperator")
-                            // The top N source emits the values of the sort key, so the data driver doesn't load them
-                            : matchesList().item("LuceneTopNSourceOperator").item("ProjectOperator").item("ExchangeSinkOperator")
+                            : matchesList().item("LuceneTopNSourceOperator")
+                                .item("ValuesSourceReaderOperator")
+                                .item("ProjectOperator")
+                                .item("ExchangeSinkOperator")
                     );
                     case "node_reduce" -> assertThat(
                         sig,
@@ -1731,7 +1733,6 @@ public class RestEsqlIT extends RestEsqlTestCase {
                 .entry("current", DocIdSetIterator.NO_MORE_DOCS)
                 .entry("pages_emitted", greaterThan(0))
                 .entry("rows_emitted", greaterThan(0))
-                .entry("values_loaded", 0)
                 .entry("process_nanos", greaterThan(0))
                 .entry("processed_queries", List.of("*:*"))
                 .entry("bytes_read", greaterThanOrEqualTo(0))
@@ -1774,7 +1775,6 @@ public class RestEsqlIT extends RestEsqlTestCase {
                 .entry("min_competitive_updates", greaterThanOrEqualTo(0));
             case "LuceneTopNSourceOperator" -> matchesMap().entry("pages_emitted", greaterThan(0))
                 .entry("rows_emitted", greaterThan(0))
-                .entry("values_loaded", greaterThanOrEqualTo(0))
                 .entry("current", greaterThan(0))
                 .entry("processed_slices", greaterThan(0))
                 .entry("processed_shards", List.of("rest-esql-test:0"))

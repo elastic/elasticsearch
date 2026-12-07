@@ -16,7 +16,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.compute.data.LongVectorBlock;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperatorStatus;
-import org.elasticsearch.compute.operator.DriverProfile;
 import org.elasticsearch.compute.operator.OperatorStatus;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.search.MockSearchService;
@@ -29,17 +28,14 @@ import org.junit.BeforeClass;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.not;
 
 /**
  * Verifies that the {@link org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator}} is optimized into the reduce driver instead
@@ -123,18 +119,18 @@ public abstract class EsqlReductionLateMaterializationTestCase extends AbstractE
         );
     }
 
-    /*
-     * The tests below push the top N to Lucene. Its source emits the values of the sort keys, so the data driver loads no field.
-     */
-
     public void testPushdownTopN() throws Exception {
-        testLateMaterializationAfterReduceTopN("from test | sort sorted desc | limit 3 | stats sum(read)", Set.of(), Set.of("read"));
+        testLateMaterializationAfterReduceTopN(
+            "from test | sort sorted desc | limit 3 | stats sum(read)",
+            Set.of("sorted"),
+            Set.of("read")
+        );
     }
 
     public void testPushdownTopNMultipleSortedFields() throws Exception {
         testLateMaterializationAfterReduceTopN(
             "from test | sort sorted desc, more asc | limit 3 | stats sum(read)",
-            Set.of(),
+            Set.of("sorted", "more"),
             Set.of("read")
         );
     }
@@ -142,7 +138,7 @@ public abstract class EsqlReductionLateMaterializationTestCase extends AbstractE
     public void testPushdownTopNMultipleRetrievedFields() throws Exception {
         testLateMaterializationAfterReduceTopN(
             "from test | sort sorted desc, more asc | limit 3 | stats x = sum(read), y = max(some_more)",
-            Set.of(),
+            Set.of("sorted", "more"),
             Set.of("read", "some_more")
         );
     }
@@ -150,7 +146,7 @@ public abstract class EsqlReductionLateMaterializationTestCase extends AbstractE
     public void testPushdownTopFilterOnNonProjected() throws Exception {
         testLateMaterializationAfterReduceTopN(
             "from test | where filtered > 0 | sort sorted desc | limit 3 | stats sum(read)",
-            Set.of(),
+            Set.of("sorted"),
             Set.of("read")
         );
     }
@@ -158,14 +154,11 @@ public abstract class EsqlReductionLateMaterializationTestCase extends AbstractE
     public void testPushdownTopFilterOnProjected() throws Exception {
         testLateMaterializationAfterReduceTopN(
             "from test | sort sorted desc | limit 3 | where filtered > 0 | stats sum(read)",
-            Set.of(),
+            Set.of("sorted"),
             Set.of("read", "filtered")
         );
     }
 
-    /**
-     * @param expectedDataLoadedFields the fields the data driver loads, empty if it loads none
-     */
     private void testLateMaterializationAfterReduceTopN(
         String query,
         Set<String> expectedDataLoadedFields,
@@ -175,11 +168,7 @@ public abstract class EsqlReductionLateMaterializationTestCase extends AbstractE
         try (var result = sendQuery(query)) {
             assertThat(result.isRunning(), equalTo(false));
             assertThat(result.isPartial(), equalTo(false));
-            if (expectedDataLoadedFields.isEmpty()) {
-                assertNoFieldExtracted(result, "data");
-            } else {
-                assertSingleKeyFieldExtracted(result, "data", expectedDataLoadedFields);
-            }
+            assertSingleKeyFieldExtracted(result, "data", expectedDataLoadedFields);
             assertSingleKeyFieldExtracted(result, "node_reduce", expectedNodeReduceFields);
             var page = singleValue(result.pages());
             assertThat(page.getPositionCount(), equalTo(1));
@@ -215,29 +204,6 @@ public abstract class EsqlReductionLateMaterializationTestCase extends AbstractE
             }
         }
         assertThat("Values should have been loaded", totalValuesLoader, greaterThan(0L));
-    }
-
-    /**
-     * The driver runs no {@link org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator}, and its top N source emits
-     * the values of the sort keys.
-     */
-    private static void assertNoFieldExtracted(EsqlQueryResponse response, String driverName) {
-        List<DriverProfile> drivers = response.profile().drivers().stream().filter(d -> d.description().equals(driverName)).toList();
-        assertThat(drivers, not(empty()));
-        long valuesLoaded = 0;
-        for (DriverProfile driverProfile : drivers) {
-            assertThat(
-                Strings.format("No ValuesSourceReaderOperator should be present in driver '%s'", driverName),
-                driverProfile.operators().stream().filter(o -> o.operator().startsWith("ValuesSourceReaderOperator")).toList(),
-                empty()
-            );
-            for (OperatorStatus operator : driverProfile.operators()) {
-                if (operator.status() != null) {
-                    valuesLoaded += operator.status().valuesLoaded();
-                }
-            }
-        }
-        assertThat("The top N source should emit the values of the sort keys", valuesLoaded, greaterThan(0L));
     }
 
     private EsqlQueryResponse sendQuery(String query) {

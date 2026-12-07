@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.action;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.compute.lucene.query.LuceneOperator;
 import org.elasticsearch.compute.lucene.read.FetchDocsSourceOperator;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperatorStatus;
 import org.elasticsearch.compute.operator.DriverProfile;
@@ -37,7 +36,6 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcke
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.not;
 
@@ -656,7 +654,7 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
             assertThat(source.get("message"), equalTo(row.get(2)));
         }
         assertFetched(run, 6);
-        assertEmittedByTheTopNSource(run, "@timestamp");
+        assertLoadedOnlyBeforeTheCut(run, "@timestamp");
         assertFetchedOnly(run, "message");
         assertFetchedOnly(run, "_source");
     }
@@ -703,7 +701,7 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         Run run = runBoth("FROM " + index + " | SORT @timestamp DESC | LIMIT 3 | KEEP @timestamp, payload");
         assertThat(run.rows().stream().map(row -> row.get(1)).toList(), equalTo(List.of("ts-payload-7", "ts-payload-6", "ts-payload-5")));
         assertFetched(run, 3);
-        assertEmittedByTheTopNSource(run, "@timestamp");
+        assertLoadedOnlyBeforeTheCut(run, "@timestamp");
         assertFetchedOnly(run, "payload");
     }
 
@@ -759,7 +757,7 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
             )
         );
         assertFetched(run, 3);
-        assertEmittedByTheTopNSource(run, "unique_sort");
+        assertLoadedOnlyBeforeTheCut(run, "unique_sort");
         assertFetchedOnly(run, "content");
     }
 
@@ -940,27 +938,6 @@ public abstract class EsqlFetchPhaseTestCase extends AbstractEsqlIntegTestCase {
         assertTrue("expected [" + field + "] to load before the cut, loaded were " + loaded, containsField(loaded, field));
         Set<String> fetched = fieldsLoadedBy(run, Set.of(FetchService.DESCRIPTION));
         assertFalse("expected [" + field + "] not to load in the fetch, loaded were " + fetched, containsField(fetched, field));
-    }
-
-    /**
-     * The top N source of the data drivers emitted the values of the sort key {@code field} with the candidate rows, so no
-     * driver loads the field, before the cut or in the {@code fetch} drivers.
-     */
-    protected static void assertEmittedByTheTopNSource(Run run, String field) {
-        Set<String> loaded = fieldsLoadedBy(
-            run,
-            Set.of(ComputeService.DATA_DESCRIPTION, ComputeService.REDUCE_DESCRIPTION, FetchService.DESCRIPTION)
-        );
-        assertFalse("expected [" + field + "] not to load, loaded were " + loaded, containsField(loaded, field));
-        long sortValues = run.drivers()
-            .stream()
-            .filter(driver -> driver.description().equals(ComputeService.DATA_DESCRIPTION))
-            .flatMap(driver -> driver.operators().stream())
-            .map(OperatorStatus::status)
-            .filter(LuceneOperator.Status.class::isInstance)
-            .mapToLong(status -> status.valuesLoaded())
-            .sum();
-        assertThat("values of the sort key the top N source emitted", sortValues, greaterThan(0L));
     }
 
     /**

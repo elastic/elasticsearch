@@ -111,12 +111,6 @@ public abstract class LuceneOperator extends SourceOperator {
     long rowsEmitted;
 
     /**
-     * Count of field values this operator emitted. A top N source emits the values of its sort keys, so the plan
-     * doesn't load them again.
-     */
-    long valuesLoaded;
-
-    /**
      * Bytes read from Lucene directory I/O while this operator was active on the driver thread.
      */
     long totalBytesRead;
@@ -653,7 +647,6 @@ public abstract class LuceneOperator extends SourceOperator {
             .required("slice_max", ProfileSchema.integer())
             .required("current", ProfileSchema.integer())
             .required("rows_emitted", ProfileSchema.integer())
-            .required("values_loaded", ProfileSchema.integer())
             .required("bytes_read", ProfileSchema.integer())
             .required("partitioning_strategies", ProfileSchema.dynamicObject(ProfileSchema.string()))
             .optional("min_competitive", MinCompetitiveQuery.Status.PROFILE_SCHEMA.schema())
@@ -665,9 +658,6 @@ public abstract class LuceneOperator extends SourceOperator {
         );
         private static final TransportVersion ESQL_LUCENE_OPERATOR_MIN_COMPETITIVE = TransportVersion.fromName(
             "esql_lucene_operator_min_competitive"
-        );
-        private static final TransportVersion ESQL_LUCENE_OPERATOR_VALUES_LOADED = TransportVersion.fromName(
-            "esql_lucene_operator_values_loaded"
         );
 
         private final int processedSlices;
@@ -681,7 +671,6 @@ public abstract class LuceneOperator extends SourceOperator {
         private final int sliceMax;
         private final int current;
         private final long rowsEmitted;
-        private final long valuesLoaded;
         private final long bytesRead;
         private final Map<String, LuceneSliceQueue.PartitioningStrategy> partitioningStrategies;
         @Nullable
@@ -726,7 +715,6 @@ public abstract class LuceneOperator extends SourceOperator {
             }
             pagesEmitted = operator.pagesEmitted;
             rowsEmitted = operator.rowsEmitted;
-            valuesLoaded = operator.valuesLoaded;
             bytesRead = operator.totalBytesRead;
             partitioningStrategies = operator.sliceQueue.partitioningStrategies();
             minCompetitive = operator.minCompetitiveStatus();
@@ -744,7 +732,6 @@ public abstract class LuceneOperator extends SourceOperator {
             int sliceMax,
             int current,
             long rowsEmitted,
-            long valuesLoaded,
             long bytesRead,
             Map<String, LuceneSliceQueue.PartitioningStrategy> partitioningStrategies,
             @Nullable MinCompetitiveQuery.Status minCompetitive
@@ -760,7 +747,6 @@ public abstract class LuceneOperator extends SourceOperator {
             this.sliceMax = sliceMax;
             this.current = current;
             this.rowsEmitted = rowsEmitted;
-            this.valuesLoaded = valuesLoaded;
             this.bytesRead = bytesRead;
             this.partitioningStrategies = partitioningStrategies;
             this.minCompetitive = minCompetitive;
@@ -785,7 +771,6 @@ public abstract class LuceneOperator extends SourceOperator {
             minCompetitive = serializeMinCompetitive(in.getTransportVersion())
                 ? in.readOptionalWriteable(MinCompetitiveQuery.Status::readFrom)
                 : null;
-            valuesLoaded = serializeValuesLoaded(in.getTransportVersion()) ? in.readVLong() : 0;
         }
 
         @Override
@@ -810,13 +795,6 @@ public abstract class LuceneOperator extends SourceOperator {
             if (serializeMinCompetitive(out.getTransportVersion())) {
                 out.writeOptionalWriteable(minCompetitive);
             }
-            if (serializeValuesLoaded(out.getTransportVersion())) {
-                out.writeVLong(valuesLoaded);
-            }
-        }
-
-        private static boolean serializeValuesLoaded(TransportVersion version) {
-            return version.supports(ESQL_LUCENE_OPERATOR_VALUES_LOADED);
         }
 
         private static boolean serializeMinCompetitive(TransportVersion version) {
@@ -882,11 +860,6 @@ public abstract class LuceneOperator extends SourceOperator {
         }
 
         @Override
-        public long valuesLoaded() {
-            return valuesLoaded;
-        }
-
-        @Override
         public long bytesRead() {
             return bytesRead;
         }
@@ -931,7 +904,6 @@ public abstract class LuceneOperator extends SourceOperator {
             builder.field("slice_max", sliceMax);
             builder.field("current", current);
             builder.field("rows_emitted", rowsEmitted);
-            builder.field("values_loaded", valuesLoaded);
             builder.field("bytes_read", bytesRead);
             builder.field("partitioning_strategies", new TreeMap<>(this.partitioningStrategies));
             if (minCompetitive != null) {
@@ -955,7 +927,6 @@ public abstract class LuceneOperator extends SourceOperator {
                 && sliceMax == status.sliceMax
                 && current == status.current
                 && rowsEmitted == status.rowsEmitted
-                && valuesLoaded == status.valuesLoaded
                 && bytesRead == status.bytesRead
                 && partitioningStrategies.equals(status.partitioningStrategies)
                 && Objects.equals(minCompetitive, status.minCompetitive);
@@ -972,7 +943,6 @@ public abstract class LuceneOperator extends SourceOperator {
                 sliceMax,
                 current,
                 rowsEmitted,
-                valuesLoaded,
                 bytesRead,
                 partitioningStrategies,
                 minCompetitive

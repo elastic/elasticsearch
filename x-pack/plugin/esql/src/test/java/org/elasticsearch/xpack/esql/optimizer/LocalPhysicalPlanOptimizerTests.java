@@ -3816,57 +3816,6 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
         assertThat(sorts.getFirst().field().name(), equalTo("last_name"));
     }
 
-    /**
-     * The source copies the values of the single valued date and integer fields it sorts by from Lucene, so the data
-     * node only loads the other field.
-     * <pre>{@code
-     * ProjectExec[[first_name{f}#6, hire_date{f}#13, emp_no{f}#5]]
-     * \_TopNExec[[Order[hire_date{f}#13,DESC,FIRST], Order[emp_no{f}#5,ASC,LAST]],1000[INTEGER],..]
-     *   \_ExchangeExec[[first_name{f}#6, hire_date{f}#13, emp_no{f}#5],false]
-     *     \_ProjectExec[[first_name{f}#6, hire_date{f}#13, emp_no{f}#5]]
-     *       \_FieldExtractExec[first_name{f}#6][],[]
-     *         \_EsQueryExec[test], indexMode[standard], [_doc{f}#16, hire_date{f}#13, emp_no{f}#5], limit[1000],
-     *              sort[[FieldSort[field=hire_date{f}#13, ..], FieldSort[field=emp_no{f}#5, ..]]] ..
-     * }</pre>
-     */
-    public void testTopNReadsSortValuesFromSource() {
-        var plan = plannerOptimizer.plan("""
-              from test
-            | sort hire_date desc, emp_no
-            | keep first_name, hire_date, emp_no
-            """, IS_SV_STATS);
-
-        var projectExec = as(plan, ProjectExec.class);
-        var topNExec = as(projectExec.child(), TopNExec.class);
-        var exchangeExec = as(topNExec.child(), ExchangeExec.class);
-        var projectDataNode = as(exchangeExec.child(), ProjectExec.class);
-        var fieldExtract = as(projectDataNode.child(), FieldExtractExec.class);
-        assertThat(Expressions.names(fieldExtract.attributesToExtract()), contains("first_name"));
-        var esQueryExec = as(fieldExtract.child(), EsQueryExec.class);
-        assertThat(Expressions.names(esQueryExec.output()), contains("_doc", "hire_date", "emp_no"));
-        assertThat(Expressions.names(esQueryExec.sortValues()), contains("hire_date", "emp_no"));
-    }
-
-    /**
-     * Lucene sorts a multivalued field by its smallest or largest value, which isn't the value of the field.
-     */
-    public void testTopNLoadsMultivaluedSortValues() {
-        var plan = plannerOptimizer.plan("""
-              from test
-            | sort hire_date desc
-            | keep first_name, hire_date
-            """, new TestSearchStats(true, true));
-
-        var projectExec = as(plan, ProjectExec.class);
-        var topNExec = as(projectExec.child(), TopNExec.class);
-        var exchangeExec = as(topNExec.child(), ExchangeExec.class);
-        var projectDataNode = as(exchangeExec.child(), ProjectExec.class);
-        var fieldExtract = as(projectDataNode.child(), FieldExtractExec.class);
-        assertThat(Expressions.names(fieldExtract.attributesToExtract()), containsInAnyOrder("first_name", "hire_date"));
-        var esQueryExec = as(fieldExtract.child(), EsQueryExec.class);
-        assertThat(Expressions.names(esQueryExec.output()), contains("_doc"));
-    }
-
     public void testLimitByNotPushedToSource() {
         var plan = plannerOptimizer.plan("""
             from test

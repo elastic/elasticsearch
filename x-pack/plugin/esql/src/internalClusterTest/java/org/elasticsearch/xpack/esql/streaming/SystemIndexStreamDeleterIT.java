@@ -782,7 +782,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
     /** The stored metadata of a stream, or {@code null} when there is none, which includes that the index does not exist. */
     private StreamMetadata metadata(String id) {
         PlainActionFuture<StreamMetadata> future = new PlainActionFuture<>();
-        new SystemIndexMetadataReader(storeClient()).getStreamMetadata(id, future);
+        new SystemIndexStreamReader(storeClient()).getStreamMetadata(id, future);
         try {
             return future.actionGet(SAFE_AWAIT_TIMEOUT);
         } catch (ResourceNotFoundException e) {

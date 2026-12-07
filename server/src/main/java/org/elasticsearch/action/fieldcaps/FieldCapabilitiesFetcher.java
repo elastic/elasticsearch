@@ -28,7 +28,6 @@ import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.FieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.ObjectMapper;
-import org.elasticsearch.index.mapper.RuntimeField;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
@@ -46,7 +45,6 @@ import org.elasticsearch.tasks.CancellableTask;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -240,7 +238,6 @@ class FieldCapabilitiesFetcher {
     ) {
         boolean includeParentObjects = checkIncludeParents(filters);
         boolean includeDimensions = checkIncludeDimensions(filters);
-        boolean excludeNested = Arrays.asList(filters).contains("-nested");
 
         Predicate<MappedFieldType> filter = buildFilter(filters, types, context);
         boolean isTimeSeriesIndex = context.getIndexSettings().getTimestampBounds() != null;
@@ -295,8 +292,7 @@ class FieldCapabilitiesFetcher {
 
             // Check the ancestor of the field to find nested and object fields.
             // Runtime fields are excluded since they can override any path.
-            // TODO find a way to do this that does not require an instanceof check
-            if (ft instanceof RuntimeField == false && includeParentObjects) {
+            if (includeParentObjects && context.isRuntimeField(field, ft) == false) {
                 int dotIndex = ft.name().lastIndexOf('.');
                 while (dotIndex > -1) {
                     String parentField = ft.name().substring(0, dotIndex);
@@ -308,10 +304,6 @@ class FieldCapabilitiesFetcher {
                     if (context.getFieldType(parentField) == null && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false) {
                         // no field type and not under a subobjects:false context, it must be an object field
                         String type = context.nestedLookup().getNestedMappers().get(parentField) != null ? "nested" : "object";
-                        if (excludeNested && "nested".equals(type)) {
-                            dotIndex = parentField.lastIndexOf('.');
-                            continue;
-                        }
                         // A synthesized object may have no backing ObjectMapper, e.g. for a dotted leaf under a root-level
                         // subobjects:false mapping. It is reported as a plain object nonetheless, so it must carry the
                         // same passthrough status as one, unless prefix properties identify it as an auto-flattened

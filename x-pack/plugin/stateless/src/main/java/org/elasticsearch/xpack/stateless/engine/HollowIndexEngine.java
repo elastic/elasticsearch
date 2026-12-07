@@ -59,6 +59,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -78,6 +79,7 @@ public class HollowIndexEngine extends Engine {
     private final List<ReferenceManager.RefreshListener> internalRefreshListeners;
     private final HollowCommitMetadata commit;
     private final Object segmentInfosLock = new Object();
+    private final ReentrantLock refreshListenersLock = new ReentrantLock();
     @Nullable
     private volatile SegmentInfos segmentInfos;
     private final IndexCommit indexCommit;
@@ -360,39 +362,57 @@ public class HollowIndexEngine extends Engine {
 
     @Override
     public RefreshResult refresh(String source) {
-        // Acquire the engine reset write lock to avoid shard engine resets to run concurrently while calling the refresh listeners.
-        // We could use the engine reset read lock instead, but since we need refresh listeners to be called by a single thread at a time
-        // using the write lock avoids maintaining a second exclusive lock just for this.
-        //
-        // In some cases, the engine reset write lock is already held when this refresh method is called:
-        // - when the HollowIndexEngine is created upon a reset during the relocation action
-        // - when the post_recovery refresh is executed during shard recovery
-        //
-        // In other cases, during normal run of the shard, sometimes the will be a no-op and the refresh listeners won't be called if the
-        // engine reset read lock is held by something else (e.g., concurrent getEngine usages). We think it is OK.
-        final var engineWriteLock = engineConfig.getEngineResetLock().writeLock();
-        if (engineWriteLock.tryLock()) {
+        return refresh(true);
+    }
+
+    @Override
+    public void maybeRefresh(String source, ActionListener<RefreshResult> listener) throws EngineException {
+        ActionListener.completeWith(listener, () -> refresh(false));
+    }
+
+    private RefreshResult refresh(boolean block) {
+        // Acquire the engine reset read lock before the refresh listeners lock to prevent shard engine resets from running concurrently
+        // while calling the refresh listeners, and to match InternalEngine#refresh's lock ordering.
+        final var engineReadLock = engineConfig.getEngineResetLock().readLock();
+        if (block) {
+            engineReadLock.lock();
             try {
-                // The reader is opened at hollowing time once and is never refreshed internally.
-                // We should still call the refresh listeners as some downstream logic depends on refresh listeners being invoked
-                // to populate internal data structures.
+                refreshListenersLock.lock();
                 try {
-                    executeListeners(externalRefreshListeners, ReferenceManager.RefreshListener::beforeRefresh);
-                    executeListeners(internalRefreshListeners, ReferenceManager.RefreshListener::beforeRefresh);
+                    executeRefreshListeners();
                 } finally {
-                    executeListeners(externalRefreshListeners, listener -> listener.afterRefresh(false));
-                    executeListeners(internalRefreshListeners, listener -> listener.afterRefresh(false));
+                    refreshListenersLock.unlock();
                 }
             } finally {
-                engineWriteLock.unlock();
+                engineReadLock.unlock();
+            }
+        } else if (engineReadLock.tryLock()) {
+            try {
+                if (refreshListenersLock.tryLock()) {
+                    try {
+                        executeRefreshListeners();
+                    } finally {
+                        refreshListenersLock.unlock();
+                    }
+                }
+            } finally {
+                engineReadLock.unlock();
             }
         }
         return new RefreshResult(false, config().getPrimaryTermSupplier().getAsLong(), commit.generation());
     }
 
-    @Override
-    public void maybeRefresh(String source, ActionListener<RefreshResult> listener) throws EngineException {
-        ActionListener.completeWith(listener, () -> refresh(source));
+    private void executeRefreshListeners() {
+        // The reader is opened at hollowing time once and is never refreshed internally.
+        // We should still call the refresh listeners as some downstream logic depends on refresh listeners being invoked
+        // to populate internal data structures.
+        try {
+            executeListeners(externalRefreshListeners, ReferenceManager.RefreshListener::beforeRefresh);
+            executeListeners(internalRefreshListeners, ReferenceManager.RefreshListener::beforeRefresh);
+        } finally {
+            executeListeners(externalRefreshListeners, listener -> listener.afterRefresh(false));
+            executeListeners(internalRefreshListeners, listener -> listener.afterRefresh(false));
+        }
     }
 
     @Override

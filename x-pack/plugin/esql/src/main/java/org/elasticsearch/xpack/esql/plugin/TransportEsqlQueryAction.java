@@ -36,6 +36,7 @@ import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
@@ -402,30 +403,53 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
     }
 
     private void innerExecuteWithLogging(Task task, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> listener) {
+        EsqlExecutionInfo executionInfo;
+        try {
+            // async-query uses EsqlQueryTask, so pull the EsqlExecutionInfo out of the task
+            // sync query uses CancellableTask which does not have EsqlExecutionInfo, so create one
+            executionInfo = getOrCreateExecutionInfo(task, request);
+        } catch (VerificationException e) {
+            // an invalid request fails in the query, and so is logged
+            runWithLogging(task, request, null, listener, bounded -> { throw e; });
+            return;
+        }
+        runWithLogging(task, request, executionInfo, listener, bounded -> innerExecute(task, request, executionInfo, bounded));
+    }
+
+    private void runWithLogging(
+        Task task,
+        EsqlQueryRequest request,
+        @Nullable EsqlExecutionInfo executionInfo,
+        ActionListener<EsqlQueryResponse> listener,
+        CheckedConsumer<ActionListener<EsqlQueryResponse>, Exception> query
+    ) {
         if (request.analyzeOnly()) {
-            ActionListener.run(EsqlFailureBounds.wrap(listener, request.query()), bounded -> innerExecute(task, request, bounded));
+            ActionListener.run(EsqlFailureBounds.wrap(listener, request.query()), query);
             return;
         }
         queryInterceptor.wrapAndRun(
             listener,
-            new EsqlCaptureContextBuilder(task, request),
-            (l) -> ActionListener.run(EsqlFailureBounds.wrap(l, request.query()), bounded -> innerExecute(task, request, bounded))
+            new EsqlCaptureContextBuilder(task, request, executionInfo),
+            (l) -> ActionListener.run(EsqlFailureBounds.wrap(l, request.query()), query)
         );
     }
 
-    private void innerExecute(Task task, EsqlQueryRequest request, ActionListener<EsqlQueryResponse> queryListener) {
+    private void innerExecute(
+        Task task,
+        EsqlQueryRequest request,
+        EsqlExecutionInfo executionInfo,
+        ActionListener<EsqlQueryResponse> queryListener
+    ) {
         // The coordination part lives until the query completes, so planning charges the query's breaker too.
+        // Close it before the caller listener, so work that listener starts does not observe this part as still open.
         QueryScheduler.QueryPart coordination = computeService.coordinate(task);
-        ActionListener<EsqlQueryResponse> listener = ActionListener.releaseAfter(queryListener, coordination);
+        ActionListener<EsqlQueryResponse> listener = ActionListener.releaseBefore(coordination, queryListener);
         if (request.allowPartialResults() == null) {
             request.defaultAllowPartialResults(defaultAllowPartialResults);
         }
         TransportVersion localMinimumVersion = clusterService.state().getMinTransportVersion();
         EsqlFlags flags = computeService.createFlags();
         String sessionId = getOrCreateSessionID(task);
-        // async-query uses EsqlQueryTask, so pull the EsqlExecutionInfo out of the task
-        // sync query uses CancellableTask which does not have EsqlExecutionInfo, so create one
-        EsqlExecutionInfo executionInfo = getOrCreateExecutionInfo(task, request);
         // The metrics of the query are reported once, with the first outcome that is decided for it.
         AtomicBoolean metricsCollected = new AtomicBoolean();
         PlanRunner planRunner = (role, plan, configuration, foldCtx, planTimeProfile, maxResultSize, resultListener) -> computeService
@@ -475,6 +499,7 @@ public class TransportEsqlQueryAction extends HandledTransportAction<EsqlQueryRe
                             QueryMetricsListener.Outcome.CANCELLED
                         );
                     }
+                    executionInfo.addFailedWork(result.inner().completionInfo());
                     throw cancelled;
                 }
                 if (request.analyzeOnly() == false) {

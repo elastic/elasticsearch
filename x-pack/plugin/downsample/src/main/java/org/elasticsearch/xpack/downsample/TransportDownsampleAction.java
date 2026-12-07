@@ -314,6 +314,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
         final String downsampleIndexName = request.getTargetIndex();
         if (canShortCircuit(
             sourceIndexMetadata.getIndex(),
+            request.getDownsampleConfig(),
             downsampleIndexName,
             parentTask,
             request.getWaitTimeout(),
@@ -437,6 +438,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                     if (e instanceof ResourceAlreadyExistsException) {
                         if (canShortCircuit(
                             sourceIndexMetadata.getIndex(),
+                            request.getDownsampleConfig(),
                             request.getTargetIndex(),
                             parentTask,
                             request.getWaitTimeout(),
@@ -477,6 +479,7 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
      */
     private boolean canShortCircuit(
         Index sourceIndex,
+        DownsampleConfig config,
         String targetIndexName,
         TaskId parentTask,
         TimeValue waitTimeout,
@@ -508,6 +511,25 @@ public class TransportDownsampleAction extends AcknowledgedTransportMasterNodeAc
                     targetIndexName,
                     recordedSourceIndex,
                     sourceIndex
+                )
+            );
+            return true;
+        }
+        // A target can only be reused by a request that has the same configuration it was created with.
+        final String recordedInterval = targetIndexMetadata.getSettings().get(IndexMetadata.INDEX_DOWNSAMPLE_INTERVAL_KEY);
+        final DownsampleConfig.SamplingMethod recordedMethod = DownsampleConfig.SamplingMethod.fromIndexMetadata(targetIndexMetadata);
+        if ((recordedInterval != null && recordedInterval.equals(config.getInterval().toString()) == false)
+            || (recordedMethod != null && recordedMethod != config.getSamplingMethodOrDefault())) {
+            listener.onFailure(
+                new ResourceAlreadyExistsException(
+                    "The target index [{}] was created with interval and sampling method [{}, {}], which differs from the current request"
+                        + " [{}, {}]. Retry with the original configuration, or delete the existing target"
+                        + " index before retrying downsampling.",
+                    targetIndexName,
+                    recordedInterval,
+                    recordedMethod,
+                    config.getInterval(),
+                    config.getSamplingMethodOrDefault()
                 )
             );
             return true;

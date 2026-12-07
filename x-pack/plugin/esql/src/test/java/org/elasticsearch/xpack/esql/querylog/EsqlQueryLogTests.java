@@ -74,6 +74,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 
 public class EsqlQueryLogTests extends ESTestCase {
@@ -377,6 +378,32 @@ public class EsqlQueryLogTests extends ESTestCase {
         assertThat(msg.get(EsqlLogProducer.PROFILE_PREFIX + EsqlQueryProfile.SPLIT_DISCOVERY_CPU), nullValue());
     }
 
+    /** A failure leaves the phase it failed in running: the log has it with the time it ran, and leaves it running. */
+    public void testProducerLogsThePhaseAFailureLeftRunning() {
+        EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
+        EsqlQueryProfile profile = executionInfo.queryProfile();
+        profile.parsing().start();
+        profile.parsing().stop();
+        profile.datasetResolution().start();
+        EsqlCaptureContext context = new EsqlCaptureContextBuilder(
+            new Task(1, "transport", EsqlQueryAction.NAME, "", TaskId.EMPTY_TASK_ID, Map.of()),
+            syncEsqlQueryRequest("FROM test"),
+            executionInfo
+        ).build(new RuntimeException("dataset closed"));
+
+        ESLogMessage msg = new EsqlLogProducer().produce(
+            context,
+            new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
+            ToXContent.EMPTY_PARAMS
+        ).orElseThrow();
+
+        String prefix = EsqlLogProducer.PROFILE_PREFIX;
+        assertThat(msg.get(prefix + EsqlQueryProfile.PARSING + ".took"), equalTo(Long.toString(profile.parsing().timeTook().nanos())));
+        assertThat(msg.get(prefix + EsqlQueryProfile.DATASET_RESOLUTION + ".took"), notNullValue());
+        assertThat(msg.get(prefix + EsqlQueryProfile.ANALYSIS + ".took"), nullValue());
+        assertNull("logging must not stop the marker", profile.datasetResolution().timeTook());
+    }
+
     /** Each split discovery field is omitted by its own zero, not by the other's. */
     public void testProducerOmitsEachZeroSplitDiscoveryFieldIndependently() {
         long value = randomLongBetween(1, 1_000_000);
@@ -412,17 +439,20 @@ public class EsqlQueryLogTests extends ESTestCase {
             .orElseThrow();
     }
 
-    /** The datasets and data sources a query resolved are logged sorted, each once. */
-    public void testProducerLogsDatasetsAndDataSources() {
+    /** The datasets, data sources and views a query resolved are logged sorted, each once. */
+    public void testProducerLogsDatasetsDataSourcesAndViews() {
         EsqlExecutionInfo executionInfo = new EsqlExecutionInfo(clusterAlias -> false, EsqlExecutionInfo.IncludeExecutionMetadata.NEVER);
         executionInfo.addDataset("sales", "s3_main");
         executionInfo.addDataset("clicks", "gcs_web");
         executionInfo.addDataset("returns", "s3_main");
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM sales_view, clicks, returns");
+        request.setViewSettings(Map.of("sales_view", ViewQuerySettings.DEFAULTS, "inner_view", ViewQuerySettings.DEFAULTS));
 
-        ESLogMessage msg = produce(executionInfo, syncEsqlQueryRequest("FROM sales, clicks, returns"));
+        ESLogMessage msg = produce(executionInfo, request);
 
         assertThat((String[]) msg.getData().get(EsqlLogProducer.DATASETS_FIELD), arrayContaining("clicks", "returns", "sales"));
         assertThat((String[]) msg.getData().get(EsqlLogProducer.DATA_SOURCES_FIELD), arrayContaining("gcs_web", "s3_main"));
+        assertThat((String[]) msg.getData().get(EsqlLogProducer.VIEWS_FIELD), arrayContaining("inner_view", "sales_view"));
     }
 
     public void testSinkDescriptionNamesTheProducer() {

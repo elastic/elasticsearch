@@ -26,6 +26,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.StdDev;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Variance;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.WeightedAvg;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.IgnoreNullMetrics;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -204,12 +205,24 @@ public class ApproximationVerifier {
         Project.class,
         RegexExtract.class,
         Rerank.class,
-        // In a time-series query, the rows are counted up to the time-series aggregate, so it
-        // and the commands between it and the STATS don't change the number of counted rows.
-        TimeSeriesAggregate.class,
-        SampledTimeSeriesAggregate.class,
+        // In a time-series query, the rows are counted up to the time-series aggregate, so the
+        // commands between it and the STATS don't change the number of counted rows. For the
+        // time-series aggregate itself, see preservesRows.
         PackDims.class
     );
+
+    /**
+     * Whether the command preserves all rows, see {@link #ROW_PRESERVING_COMMANDS}.
+     */
+    private static boolean preservesRows(LogicalPlan plan) {
+        if (plan instanceof TimeSeriesAggregate timeSeriesAggregate) {
+            // In a time-series query, the rows are counted up to the time-series aggregate, so it doesn't
+            // change the number of counted rows, unless the rows without any metric value are filtered out
+            // before it (see IgnoreNullMetrics).
+            return IgnoreNullMetrics.metrics(timeSeriesAggregate).isEmpty();
+        }
+        return ROW_PRESERVING_COMMANDS.contains(plan.getClass());
+    }
 
     /**
      * These aggregate functions behave well with random sampling, in the sense
@@ -449,7 +462,7 @@ public class ApproximationVerifier {
                         }
                     });
                 } else if (plan instanceof LeafPlan == false) {
-                    if (ROW_PRESERVING_COMMANDS.contains(plan.getClass()) == false) {
+                    if (preservesRows(plan) == false) {
                         preservesRows.set(false);
                     }
                 }

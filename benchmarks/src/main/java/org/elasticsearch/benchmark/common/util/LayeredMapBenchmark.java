@@ -36,6 +36,8 @@ import java.util.concurrent.TimeUnit;
  * <li>{@code copyEveryWrite}: the naive way to get a snapshot per write, a full {@link HashMap} copy each time.</li>
  * <li>{@code copyOnFirstWrite}: {@link CopyOnFirstWriteMap}, one copy and then in place. It hands out no snapshots, so it is the lower
  * bound for write cost, not a like for like alternative when snapshots are needed.</li>
+ * <li>{@code copyOnFirstWriteSnapshot}: {@link CopyOnFirstWriteMap} with {@code toImmutableMap()} after every write, which is how
+ * {@code ClusterInfoSimulator} used it before it had {@link LayeredMap}.</li>
  * </ul>
  * The state of the map at the end is then read with {@link #lookup} and {@link #iterate}.
  */
@@ -53,7 +55,7 @@ public class LayeredMapBenchmark {
     @Param({ "10", "100", "1000" })
     public int writes;
 
-    @Param({ "layered", "copyEveryWrite", "copyOnFirstWrite" })
+    @Param({ "layered", "copyEveryWrite", "copyOnFirstWrite", "copyOnFirstWriteSnapshot" })
     public String impl;
 
     private Map<String, Long> base;
@@ -134,6 +136,16 @@ public class LayeredMapBenchmark {
                     consume(bh, map.get(baseKeys[i % baseSize]));
                 }
                 yield map.toImmutableMap();
+            }
+            case "copyOnFirstWriteSnapshot" -> {
+                final var map = new CopyOnFirstWriteMap<>(base);
+                Map<String, Long> snapshot = base;
+                for (int i = 0; i < writes; i++) {
+                    map.put(newKeys[i], (long) i);
+                    snapshot = map.toImmutableMap();
+                    consume(bh, snapshot.get(baseKeys[i % baseSize]));
+                }
+                yield snapshot;
             }
             default -> throw new IllegalArgumentException("unknown impl [" + impl + "]");
         };

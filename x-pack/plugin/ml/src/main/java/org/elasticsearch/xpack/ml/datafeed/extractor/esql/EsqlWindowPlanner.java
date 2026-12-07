@@ -15,7 +15,8 @@ import java.util.Deque;
 /**
  * Plans consecutive, gap-free windows over [start, end) aligned to multiples of the bucket span. A multi-bucket planner sizes each
  * window from the rows the previous one returned. A multi-bucket window that reaches the row limit is read again with half its
- * buckets. A window of one bucket or less is halved at a multiple of the minimum window length.
+ * buckets. A window of one bucket or less is halved at a multiple of the minimum window length. A maximum span below the bucket span
+ * cuts each bucket into windows of that span.
  */
 final class EsqlWindowPlanner {
 
@@ -24,6 +25,7 @@ final class EsqlWindowPlanner {
     private final boolean multiBucket;
     private final long maxBuckets;
     private final long minWindowMs;
+    private final long maxSubBucketWindowMs;
     private final Deque<SearchInterval> requeued = new ArrayDeque<>();
 
     private long cursor;
@@ -38,6 +40,9 @@ final class EsqlWindowPlanner {
         this.multiBucket = multiBucket;
         this.maxBuckets = Math.max(1, maxSpanMs / bucketSpanMs);
         this.minWindowMs = minWindowMs;
+        this.maxSubBucketWindowMs = maxSpanMs < bucketSpanMs
+            ? Math.max(minWindowMs, Math.floorDiv(maxSpanMs, minWindowMs) * minWindowMs)
+            : Long.MAX_VALUE;
     }
 
     /** Moves the start of the remaining windows forward to {@code startMs}; an earlier time has no effect. */
@@ -55,6 +60,9 @@ final class EsqlWindowPlanner {
             return current;
         }
         long windowEnd = Math.min(end, (Math.floorDiv(cursor, bucketSpanMs) + bucketsPerWindow) * bucketSpanMs);
+        if (windowEnd - cursor > maxSubBucketWindowMs) {
+            windowEnd = cursor + maxSubBucketWindowMs;
+        }
         current = new SearchInterval(cursor, windowEnd);
         cursor = windowEnd;
         return current;

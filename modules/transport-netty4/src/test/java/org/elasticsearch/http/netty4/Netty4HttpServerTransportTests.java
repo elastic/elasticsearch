@@ -602,8 +602,10 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
                 try {
                     assertThat(response.status(), equalTo(HttpResponseStatus.OK));
                     final String contentEncoding = response.headers().get(HttpHeaderNames.CONTENT_ENCODING);
-                    try (InputStream wire = new ByteBufInputStream(response.content())) {
-                        final InputStream body = "gzip".equals(contentEncoding) ? new GZIPInputStream(wire) : wire;
+                    try (
+                        InputStream wire = new ByteBufInputStream(response.content());
+                        InputStream body = "gzip".equals(contentEncoding) ? new GZIPInputStream(wire) : wire
+                    ) {
                         assertThat(new String(body.readAllBytes(), StandardCharsets.UTF_8), equalTo(expectedBody));
                     }
                     return contentEncoding;

@@ -119,6 +119,8 @@ abstract class DataNodeRequestSender {
     private final AtomicBoolean changed = new AtomicBoolean();
     private boolean reportedFailure = false; // guarded by sendingLock
     private final AtomicInteger remainingUnavailableShardResolutionAttempts;
+    private final ShardResolutionMetrics metrics;
+    private boolean attemptsExhaustedCounted = false; // guarded by sendingLock
 
     DataNodeRequestSender(
         ClusterService clusterService,
@@ -132,7 +134,8 @@ abstract class DataNodeRequestSender {
         String clusterAlias,
         boolean allowPartialResults,
         int concurrentRequests,
-        int unavailableShardResolutionAttempts
+        int unavailableShardResolutionAttempts,
+        ShardResolutionMetrics metrics
     ) {
         this.clusterService = clusterService;
         this.projectResolver = projectResolver;
@@ -148,6 +151,7 @@ abstract class DataNodeRequestSender {
         this.remainingUnavailableShardResolutionAttempts = new AtomicInteger(
             unavailableShardResolutionAttempts >= 0 ? unavailableShardResolutionAttempts : Integer.MAX_VALUE
         );
+        this.metrics = metrics;
     }
 
     /**
@@ -232,39 +236,10 @@ abstract class DataNodeRequestSender {
             while (sendingLock.tryLock()) {
                 try {
                     if (changed.compareAndSet(true, false)) {
-                        var pendingRetries = new HashSet<ShardId>();
-                        for (ShardId shardId : pendingShardIds) {
-                            if (targetShards.getShard(shardId).remainingNodes.isEmpty()) {
-                                if (isRetryableFailure(shardFailures.get(shardId))) {
-                                    pendingRetries.add(shardId);
-                                }
-                            }
-                        }
-                        if (pendingRetries.isEmpty() == false) {
-                            resolveAgain(targetShards, pendingRetries);
-                        }
-                        for (ShardId shardId : pendingShardIds) {
-                            if (targetShards.getShard(shardId).remainingNodes.isEmpty()
-                                && (isRetryableFailure(shardFailures.get(shardId)) == false || pendingRetries.contains(shardId))) {
-                                shardFailures.compute(
-                                    shardId,
-                                    (k, v) -> new ShardFailure(
-                                        true,
-                                        false,
-                                        v == null ? new NoShardAvailableActionException(shardId, "no shard copies found") : v.failure
-                                    )
-                                );
-                            }
-                        }
-                        if (reportedFailure
-                            || (allowPartialResults == false
-                                && shardFailures.values().stream().anyMatch(shardFailure -> shardFailure.fatal))) {
-                            reportedFailure = true;
+                        if (reportedFailure) {
                             reportFailures(computeListener);
                         } else {
-                            for (NodeRequest request : selectNodeRequests(targetShards)) {
-                                sendOneNodeRequest(targetShards, computeListener, request);
-                            }
+                            failOrSendPendingShards(targetShards, computeListener);
                         }
                     }
                 } finally {
@@ -281,18 +256,68 @@ abstract class DataNodeRequestSender {
     }
 
     /**
+     * Fails the pending shards that have no copy left to try, and then either reports the failures, if one of them fails the query,
+     * or sends the next node requests.
+     * <p>
+     * Only runs until a failure is reported. Nothing is sent after that, and later passes only report the failures that arrived since.
+     * Reporting a failure forgets it, so a shard it left pending without copies would look here as if it never had any, and fail with
+     * "no shard copies found". That failure would win over the cancellation that usually follows the first failure.
+     */
+    private void failOrSendPendingShards(TargetShards targetShards, ComputeListener computeListener) {
+        assert sendingLock.isHeldByCurrentThread();
+        assert reportedFailure == false;
+        var pendingRetries = new HashSet<ShardId>();
+        for (ShardId shardId : pendingShardIds) {
+            if (targetShards.getShard(shardId).remainingNodes.isEmpty()) {
+                if (isRetryableFailure(shardFailures.get(shardId))) {
+                    pendingRetries.add(shardId);
+                }
+            }
+        }
+        if (pendingRetries.isEmpty() == false) {
+            resolveAgain(targetShards, pendingRetries);
+        }
+        for (ShardId shardId : pendingShardIds) {
+            if (targetShards.getShard(shardId).remainingNodes.isEmpty()
+                && (isRetryableFailure(shardFailures.get(shardId)) == false || pendingRetries.contains(shardId))) {
+                shardFailures.compute(
+                    shardId,
+                    (k, v) -> new ShardFailure(
+                        true,
+                        false,
+                        v == null ? new NoShardAvailableActionException(shardId, "no shard copies found") : v.failure
+                    )
+                );
+            }
+        }
+        if (allowPartialResults == false && shardFailures.values().stream().anyMatch(shardFailure -> shardFailure.fatal)) {
+            reportedFailure = true;
+            reportFailures(computeListener);
+        } else {
+            for (NodeRequest request : selectNodeRequests(targetShards)) {
+                sendOneNodeRequest(targetShards, computeListener, request);
+            }
+        }
+    }
+
+    /**
      * Resolves again the shards that have no copy left to try and whose failures allow it, on the routing this node has, and gives
      * each the copies it resolves to that are not on a node that was {@link #unreachableNodes unreachable} for this shard. A shard
      * that gets none is failed by the caller in the same pass, with the failure it has.
      * <p>
      * No shard gets a copy once the resolution attempts are spent: the query has resolved its shards as often as it is allowed to.
+     * The first time this is found, the sender is counted in {@link ShardResolutionMetrics#attemptsExhausted()}.
      * None gets one once the query is cancelled either: nothing is started on another node for the cancellation to stop.
      * <p>
      * The pass is charged against the resolution attempts once, if it gave a copy to a shard.
      */
     private void resolveAgain(TargetShards targetShards, Set<ShardId> pendingRetries) {
         assert sendingLock.isHeldByCurrentThread();
-        if (rootTask.isCancelled() || remainingUnavailableShardResolutionAttempts.get() <= 0) {
+        if (rootTask.isCancelled()) {
+            return;
+        }
+        if (remainingUnavailableShardResolutionAttempts.get() <= 0) {
+            countAttemptsExhausted();
             return;
         }
         boolean charged = false;
@@ -309,6 +334,14 @@ abstract class DataNodeRequestSender {
         }
         if (charged) {
             remainingUnavailableShardResolutionAttempts.decrementAndGet();
+        }
+    }
+
+    private void countAttemptsExhausted() {
+        assert sendingLock.isHeldByCurrentThread();
+        if (attemptsExhaustedCounted == false) {
+            attemptsExhaustedCounted = true;
+            metrics.attemptsExhausted();
         }
     }
 

@@ -54,6 +54,7 @@ import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasource.gzip.GzipDecompressionCodec;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
+import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
@@ -244,6 +245,44 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals(1, result.splits().size());
     }
 
+    /**
+     * {@code code:integer} cannot hold {@code 2147483648}, so the virtual column is null. With
+     * {@code code=account} that null must not be copied onto {@code account}: the file can still hold a non-null
+     * {@code account:long}, and {@code WHERE account IS NOT NULL} has to keep it.
+     */
+    public void testFailedCastIdentityBindDoesNotDropIsNotNullOnTheFileColumn() {
+        StoragePath path = StoragePath.of("s3://b/code=2147483648/file.parquet");
+        FileList fileList = GlobExpander.fileListOf(List.of(new StorageEntry(path, 100, Instant.EPOCH)), "s3://b/code=*/*.parquet");
+        Map<String, Object> partitionRow = new HashMap<>();
+        partitionRow.put("code", null);
+        PartitionMetadata partitions = new PartitionMetadata(Map.of("code", DataType.INTEGER), Map.of(path, partitionRow));
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaInfo = Map.of(
+            path,
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(refAttr("account"))), null, null)
+        );
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+            null,
+            fileList,
+            schemaInfo,
+            Map.of(
+                PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+                "hive",
+                PartitionConfig.CONFIG_PARTITION_TYPES,
+                "code:integer",
+                PartitionSpec.CONFIG_PARTITION_SPEC,
+                "code=account"
+            ),
+            partitions,
+            List.of(new IsNotNull(SRC, fieldAttr("account"))),
+            ExternalSchema.EMPTY
+        );
+
+        SplitDiscoveryResult result = provider.discoverSplits(ctx);
+
+        assertEquals(1, result.filesScanned());
+        assertEquals(1, result.splits().size());
+    }
+
     public void testListingHintsForQueryDropsTimestampKeepsYearIn() {
         FieldAttribute ts = new FieldAttribute(
             SRC,
@@ -389,9 +428,10 @@ public class FileSplitProviderTests extends ESTestCase {
             Set.of("aws-region"),
             PartitionSpec.parse("aws-region=region")
         );
+        // The hive key carries the hint, and it stays a file-column comparison.
         assertEquals(
             List.of(
-                new PartitionFilterHintExtractor.PartitionFilterHint(
+                PartitionFilterHintExtractor.PartitionFilterHint.identityBind(
                     "aws-region",
                     PartitionFilterHintExtractor.Operator.EQUALS,
                     List.of("eu")
@@ -7842,6 +7882,54 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
+     * A declared type is the dataset's, not the sample's. An unfit folder past a bounded first-file-wins listing is
+     * named against {@code partition_types}. Raising {@code partition_sample_size} would not change that type.
+     */
+    public void testDeclaredPartitionTypeThatDoesNotFitNamesPartitionTypes() throws Exception {
+        Map<String, byte[]> payloads = new HashMap<>();
+        List<StorageEntry> everyFile = new ArrayList<>();
+        for (String folder : List.of("00", "unknown")) {
+            String objectName = "part-" + folder + ".parquet";
+            payloads.put(objectName, new byte[2000]);
+            everyFile.add(new StorageEntry(StoragePath.of("s3://b/hour=" + folder + "/" + objectName), 2000, Instant.EPOCH));
+        }
+        List<StorageEntry> prefix = List.of(everyFile.get(0));
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "hive",
+            PartitionConfig.CONFIG_PARTITION_TYPES,
+            "hour:integer"
+        );
+        PartitionMetadata overThePrefix = HivePartitionDetector.of(PartitionConfig.fromConfig(config).declaredTypes())
+            .detect(prefix, w -> {});
+        assertEquals(DataType.INTEGER, overThePrefix.partitionColumns().get("hour"));
+
+        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        SplitDiscoveryContext handed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/" + "**/*.parquet"),
+            GlobExpander.truncatedFileListOf(prefix, "s3://b/" + "**/*.parquet"),
+            Map.of(prefix.get(0).path(), new SchemaReconciliation.FileSchemaInfo(anchor, null, null)),
+            config,
+            overThePrefix,
+            List.of(),
+            ExternalSchema.EMPTY
+        );
+        FileSplitProvider provider = rangeAwareProvider(
+            createMockRangeReader(List.of(new SplitRange(0, 2000))),
+            null,
+            Settings.EMPTY,
+            createMultiFileStorageRegistry(payloads, null, everyFile)
+        );
+
+        SplitDiscoveryResult result = provider.discoverSplits(handed);
+
+        assertThat(result.warnings(), hasSize(1));
+        assertThat(result.warnings().get(0), containsString("partition_types"));
+        assertThat(result.warnings().get(0), containsString("hour=unknown"));
+        assertThat(result.warnings().get(0), not(containsString("partition_sample_size")));
+    }
+
+    /**
      * The quietest version of the same problem: the paths past the sample do not agree with it on the partition key
      * set at all, so detection over the full listing answers nothing — a detector answers all or nothing — and every
      * file reads null for every partition column the dataset declares. This is the case that must not pass in
@@ -7963,6 +8051,20 @@ public class FileSplitProviderTests extends ESTestCase {
             PartitionMetadata.EMPTY,
             List.of(),
             ExternalSchema.EMPTY
+        );
+    }
+
+    /** {@link #overAPrefixOf} for the folder {@code s3://b/} under a declared format, as the resolver stamps it. */
+    private static SplitDiscoveryContext overAFolderPrefix(List<StorageEntry> everyFile) {
+        SplitDiscoveryContext prefix = overAPrefixOf(everyFile);
+        return new SplitDiscoveryContext(
+            new SimpleSourceMetadata(prefix.metadata().schema(), "parquet", "s3://b/"),
+            GlobExpander.truncatedFileListOf(List.of(everyFile.get(0)), "s3://b/**"),
+            prefix.schemaMap(),
+            Map.of(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY, List.of(".parquet")),
+            prefix.partitionInfo(),
+            prefix.filterHints(),
+            prefix.querySchema()
         );
     }
 
@@ -8237,6 +8339,39 @@ public class FileSplitProviderTests extends ESTestCase {
                 2 * FileList.LISTING_BYTES_PER_ENTRY + phase2For(everyFile, 2),
                 cold.get()
             );
+        }
+    }
+
+    /**
+     * A folder dataset's scan lists under the address of the pattern the folder means, the one the resolver listed. The
+     * entry the scan published is found by an invalidation aimed at that address; keyed by the folder as written, it
+     * sat at a different address, so a retry after an object changed under the dataset removed the resolver's entry
+     * and left this one stale.
+     */
+    public void testAFolderDatasetsScanListingIsAddressedByItsPattern() throws Exception {
+        Map<String, byte[]> payloads = new HashMap<>();
+        List<StorageEntry> everyFile = twoParquetFiles(payloads);
+        AtomicInteger listings = new AtomicInteger();
+        try (ExternalSourceCacheService cache = new ExternalSourceCacheService(Settings.EMPTY)) {
+            DatasetListingService listingService = new DatasetListingService(Settings.EMPTY, cache, null, null, null);
+            FileSplitProvider provider = rangeAwareProvider(
+                countingRowCountReader(new AtomicInteger(), 10),
+                null,
+                Settings.EMPTY,
+                createMultiFileStorageRegistry(payloads, null, everyFile, listings),
+                listingService
+            );
+            SplitDiscoveryContext folder = overAFolderPrefix(everyFile);
+
+            provider.discoverSplits(folder);
+            assertEquals("the scan listed the folder", 1, listings.get());
+            provider.discoverSplits(folder);
+            assertEquals("and a repeat was served from the cache", 1, listings.get());
+
+            cache.invalidateListingsAt(StoragePath.of("s3://b/**"), "");
+
+            provider.discoverSplits(folder);
+            assertEquals("the invalidation at the pattern's address removed the entry the scan had published", 2, listings.get());
         }
     }
 

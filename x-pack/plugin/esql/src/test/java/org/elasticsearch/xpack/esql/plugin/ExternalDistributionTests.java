@@ -242,6 +242,54 @@ public class ExternalDistributionTests extends ESTestCase {
         assertTrue(strategy instanceof RoundRobinStrategy);
     }
 
+    public void testRequestPagedListingAdaptiveLimitOnly() {
+        PhysicalPlan limitPlan = new LimitExec(SRC, createExternalSourceExec(), new Literal(SRC, 10, DataType.INTEGER), null);
+        assertTrue(ComputeService.requestPagedListing(limitPlan, QueryPragmas.EMPTY));
+        assertFalse(ComputeService.requestPagedListing(createExternalSourceExec(), QueryPragmas.EMPTY));
+    }
+
+    public void testRequestPagedListingRoundRobinStaysEager() {
+        PhysicalPlan limitPlan = new LimitExec(SRC, createExternalSourceExec(), new Literal(SRC, 10, DataType.INTEGER), null);
+        QueryPragmas roundRobin = new QueryPragmas(Settings.builder().put("external_distribution", "round_robin").build());
+        assertFalse(ComputeService.requestPagedListing(limitPlan, roundRobin));
+        QueryPragmas pinned = new QueryPragmas(Settings.builder().put("external_distribution", "coordinator_only").build());
+        assertTrue(ComputeService.requestPagedListing(limitPlan, pinned));
+        assertFalse(ComputeService.requestPagedListing(createExternalSourceExec(), pinned));
+        PhysicalPlan pinnedStats = new AggregateExec(
+            SRC,
+            createExternalSourceExec(),
+            List.of(),
+            List.of(),
+            AggregatorMode.SINGLE,
+            List.of(),
+            null
+        );
+        assertFalse(ComputeService.requestPagedListing(pinnedStats, pinned));
+    }
+
+    public void testRequestPagedListingStatsIsEager() {
+        PhysicalPlan agg = new AggregateExec(SRC, createExternalSourceExec(), List.of(), List.of(), AggregatorMode.SINGLE, List.of(), null);
+        assertFalse(ComputeService.requestPagedListing(agg, QueryPragmas.EMPTY));
+        PhysicalPlan limitThenStats = new LimitExec(SRC, agg, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertFalse(ComputeService.requestPagedListing(limitThenStats, QueryPragmas.EMPTY));
+    }
+
+    public void testRequestPagedListingFilterThenLimitPages() {
+        FieldAttribute field = new FieldAttribute(
+            SRC,
+            "x",
+            new EsField("x", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        PhysicalPlan filter = new FilterExec(
+            SRC,
+            createExternalSourceExec(),
+            new GreaterThan(SRC, field, new Literal(SRC, 0, DataType.INTEGER))
+        );
+        assertFalse(ComputeService.requestPagedListing(filter, QueryPragmas.EMPTY));
+        PhysicalPlan filterThenLimit = new LimitExec(SRC, filter, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertTrue(ComputeService.requestPagedListing(filterThenLimit, QueryPragmas.EMPTY));
+    }
+
     // --- Exchange collapsing tests (safety net for PR5) ---
 
     public void testCollapseExternalSourceExchangeRemovesExchange() {

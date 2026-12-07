@@ -84,6 +84,7 @@ public class EsqlStreamDeleteIT extends AbstractPausableIntegTestCase {
     @BeforeClass
     public static void disableForReleaseBuilds() {
         assumeTrue("ES|QL streaming is not available in release builds yet", Build.current().isSnapshot());
+        assumeTrue("requires batch indexing", BatchIndexingEnabled.FEATURE_FLAG.isEnabled());
     }
 
     private ExecutorService executor;

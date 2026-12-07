@@ -178,10 +178,10 @@ public class WildcardFieldMapperColumnarCompatibilityTests extends AbstractColum
         );
     }
 
-    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} keeps a slot for a null element. */
+    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} keeps a slot for a null element. */
     public void testArrayWithNullOnLegacyIndex() throws IOException {
         assertColumnarMatchesXContent(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
             mapping(b -> b.startObject(FIELD).field("type", "wildcard").endObject()),
             columnarSettings(),
             batch(

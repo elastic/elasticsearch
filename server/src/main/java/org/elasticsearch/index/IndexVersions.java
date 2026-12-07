@@ -314,7 +314,7 @@ public class IndexVersions {
     public static final IndexVersion MIN_HASH_INDEX_PARAM_BOUNDS = def(9_139_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion COLUMNAR_IGNORES_DYNAMIC_FALSE = def(9_140_0_00, Version.LUCENE_10_5_2);
     public static final IndexVersion DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS = def(9_141_0_00, Version.LUCENE_10_5_2);
-    public static final IndexVersion COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG = def(9_142_0_00, Version.LUCENE_10_5_2);
+    public static final IndexVersion COLUMNAR_DROPS_NULL_ELEMENTS = def(9_142_0_00, Version.LUCENE_10_5_2);
 
     /*
      * STOP! READ THIS FIRST! No, really,

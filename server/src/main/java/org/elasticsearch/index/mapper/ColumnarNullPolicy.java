@@ -9,7 +9,6 @@
 
 package org.elasticsearch.index.mapper;
 
-import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -25,7 +24,7 @@ import org.elasticsearch.index.IndexVersions;
  *
  * <p>In a strictly columnar index:
  * <ul>
- *   <li>created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, every remaining null is dropped:
+ *   <li>created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, every remaining null is dropped:
  *   {@code [null]} is an absent field and {@code ["a", null, "b"]} is {@code ["a", "b"]}. No doc value, norm, term or point is written for
  *   it.</li>
  *   <li>created before it, a null keeps a slot only where it is an element of the field's own array, which is the position synthetic
@@ -36,8 +35,6 @@ import org.elasticsearch.index.IndexVersions;
  */
 public final class ColumnarNullPolicy {
 
-    public static final FeatureFlag FEATURE_FLAG = new FeatureFlag("columnar_drops_null_elements");
-
     private ColumnarNullPolicy() {}
 
     public static boolean dropsNulls(IndexSettings indexSettings) {
@@ -45,9 +42,7 @@ public final class ColumnarNullPolicy {
     }
 
     public static boolean dropsNulls(IndexMode mode, IndexVersion indexVersionCreated) {
-        return FEATURE_FLAG.isEnabled()
-            && mode.isStrictColumnar()
-            && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
+        return mode.isStrictColumnar() && indexVersionCreated.onOrAfter(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
     /**
@@ -67,10 +62,8 @@ public final class ColumnarNullPolicy {
         if (dropsNulls(mode, indexVersionCreated)) {
             return false;
         }
-        // Only the legacy behavior of a strictly columnar index reaches here: one created before
-        // COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG, or one created at or after it while the feature flag is off. It keeps a slot only
-        // for a null that is an element of the field's own array. Once the feature flag is removed, an index created at or after the
-        // version that replaces it either is not strictly columnar or drops its nulls, so this stays for the older indices alone.
+        // Only a strictly columnar index created before COLUMNAR_DROPS_NULL_ELEMENTS reaches here. It keeps a slot only for a null that
+        // is an element of the field's own array.
         return elementOfFieldArray;
     }
 

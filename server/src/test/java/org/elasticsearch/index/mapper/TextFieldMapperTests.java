@@ -567,13 +567,13 @@ public class TextFieldMapperTests extends MapperTestCase {
 
     /**
      * Whether a null element keeps its place, by index version: the newest version that still keeps it does, and the current one drops
-     * it while the feature flag is on.
+     * it.
      */
     private static Map<IndexVersion, Boolean> columnarNullKeptByVersion() {
         return Map.of(
             IndexVersion.current(),
-            ColumnarNullPolicy.FEATURE_FLAG.isEnabled() == false,
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
             true
         );
     }

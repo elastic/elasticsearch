@@ -1055,17 +1055,17 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     /**
      * In strictly columnar mode, an array with values within {@link IndexWriter#MAX_TERM_LENGTH}
      * must round-trip with array positions preserved. A null is dropped, unless the index was created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, which keeps its position.
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, which keeps its position.
      */
     public void testColumnarArrayOrderWithPositionsPreserved_keyword() throws IOException {
         String shortValue = randomAlphanumericOfLength(4);
         // Use a value well within the limit to verify array-order preservation without hitting the ceiling.
         String longValue = randomAlphanumericOfLength(500);
-        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it while the flag is on.
+        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it.
         Map<IndexVersion, Boolean> nullKeptByVersion = Map.of(
             IndexVersion.current(),
-            ColumnarNullPolicy.FEATURE_FLAG.isEnabled() == false,
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
             true
         );
         for (Map.Entry<IndexVersion, Boolean> nullKept : nullKeptByVersion.entrySet()) {
@@ -2078,7 +2078,6 @@ public class KeywordFieldMapperTests extends MapperTestCase {
      * A single-element null array is dropped, so the field is absent.
      */
     public void testColumnarSingleElementArrayNullIsAbsent() throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         DocumentMapper mapper = columnarKeywordMapper("field");
 
         String result = syntheticSource(mapper, b -> {
@@ -2090,14 +2089,14 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} must round-trip a single-element null
+     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} must round-trip a single-element null
      * array as {@code [null]}. This test is a complement to {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc
      * values are empty for nulls, meaning we have nothing to reconstruct the source from. This is why offsets are important - they tell
      * us that a null element was present.
      */
     public void testLegacyColumnarSingleElementArrayNullRoundTrip() throws IOException {
         DocumentMapper mapper = columnarKeywordMapper(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
             "field"
         );
 

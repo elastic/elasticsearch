@@ -141,16 +141,14 @@ public class FlattenedColumnarArrayOrderFieldDataTests extends MapperServiceTest
      * {@code keyedInlineNull=true} end-to-end: indexes multiple documents and verifies that
      * {@link org.elasticsearch.index.mapper.blockloader.docvalues.MultiValueSeparateCountBinaryDocValuesReader#matchKeyedInlineNull}
      * correctly skips null slots and matches only the target value. An index created at the current version drops the null, so the
-     * null slot is only written in one created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}.
+     * null slot is only written in one created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}.
      */
     public void testTermQueryMatchesCorrectDocuments() throws IOException {
         assertTermQueryMatchesCorrectDocuments(IndexVersion.current());
     }
 
     public void testTermQueryMatchesCorrectDocumentsOnLegacyIndex() throws IOException {
-        assertTermQueryMatchesCorrectDocuments(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
-        );
+        assertTermQueryMatchesCorrectDocuments(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
     }
 
     private void assertTermQueryMatchesCorrectDocuments(IndexVersion version) throws IOException {

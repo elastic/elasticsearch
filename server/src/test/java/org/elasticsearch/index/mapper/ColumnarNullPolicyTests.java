@@ -24,17 +24,12 @@ import java.util.List;
 
 /**
  * Pins the rule of {@link ColumnarNullPolicy} for every index mode, on both sides of
- * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, with the feature flag as the build has it.
+ * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}.
  */
 public class ColumnarNullPolicyTests extends ESTestCase {
 
-    private static final IndexVersion LEGACY = IndexVersionUtils.getPreviousVersion(
-        IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG
-    );
-    private static final List<IndexVersion> DROPPING_VERSIONS = List.of(
-        IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG,
-        IndexVersion.current()
-    );
+    private static final IndexVersion LEGACY = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+    private static final List<IndexVersion> DROPPING_VERSIONS = List.of(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS, IndexVersion.current());
 
     private static List<IndexMode> strictColumnarModes() {
         return Arrays.stream(IndexMode.values()).filter(IndexMode::isStrictColumnar).toList();
@@ -62,13 +57,12 @@ public class ColumnarNullPolicyTests extends ESTestCase {
         }
     }
 
-    public void testStrictColumnarFromTheVersionDropsNullsWhenTheFlagIsOn() {
-        boolean flag = ColumnarNullPolicy.FEATURE_FLAG.isEnabled();
+    public void testStrictColumnarFromTheVersionDropsNulls() {
         for (IndexMode mode : strictColumnarModes()) {
             for (IndexVersion version : DROPPING_VERSIONS) {
-                String context = mode + " " + version + " flag=" + flag;
-                assertEquals(context, flag, ColumnarNullPolicy.dropsNulls(mode, version));
-                assertEquals(context, flag == false, ColumnarNullPolicy.keepsNullSlot(mode, version, true));
+                String context = mode + " " + version;
+                assertTrue(context, ColumnarNullPolicy.dropsNulls(mode, version));
+                assertFalse(context, ColumnarNullPolicy.keepsNullSlot(mode, version, true));
                 assertFalse(context, ColumnarNullPolicy.keepsNullSlot(mode, version, false));
             }
         }

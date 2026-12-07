@@ -745,16 +745,13 @@ public class IpFieldMapperTests extends MapperTestCase {
     }
 
     public void testColumnarArrayOrderRoundTrip() throws IOException {
-        // A newer index drops the null, while the feature flag is on.
-        assertColumnarArrayOrderRoundTrip(IndexVersion.current(), ColumnarNullPolicy.FEATURE_FLAG.isEnabled() == false);
+        // A newer index drops the null.
+        assertColumnarArrayOrderRoundTrip(IndexVersion.current(), false);
     }
 
     public void testLegacyColumnarArrayOrderRoundTrip() throws IOException {
         // An index created before the version keeps the null in its place.
-        assertColumnarArrayOrderRoundTrip(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
-            true
-        );
+        assertColumnarArrayOrderRoundTrip(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), true);
     }
 
     private void assertColumnarArrayOrderRoundTrip(IndexVersion version, boolean keepsNull) throws IOException {

@@ -107,7 +107,7 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
 
     /**
      * A JSON null with no {@code null_value} is dropped, or, in an index created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, becomes a null slot carrying its key inline.
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, becomes a null slot carrying its key inline.
      */
     public void testExplicitNull() throws IOException {
         assertExplicitNull(IndexVersion.current());
@@ -134,7 +134,7 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
 
     /**
      * An all-null document writes nothing, or, in an index created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, still writes a keyed blob, because null slots carry their keys.
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, still writes a keyed blob, because null slots carry their keys.
      */
     public void testAllNullDocument() throws IOException {
         assertAllNullDocument(IndexVersion.current());
@@ -154,7 +154,7 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
     }
 
     private static IndexVersion legacyVersion() {
-        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
     public void testNullValueSubstitution() throws IOException {

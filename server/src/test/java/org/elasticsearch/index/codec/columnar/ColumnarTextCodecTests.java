@@ -96,13 +96,13 @@ public class ColumnarTextCodecTests extends ESSingleNodeTestCase {
     /**
      * The codec stores a document's values separately and puts them back together on the way out, so an array has to come back
      * through {@code _source} as it went in, with its values in place. An inline null is dropped, unless the index was created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, which keeps its position.
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, which keeps its position.
      */
     public void testArraysAndNullsRoundTripThroughSource() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
         final IndexVersion version = randomFrom(
             IndexVersion.current(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
         );
         createIndex(
             INDEX,

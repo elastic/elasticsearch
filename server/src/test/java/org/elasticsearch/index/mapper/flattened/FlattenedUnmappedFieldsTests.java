@@ -19,7 +19,6 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DocumentParsingException;
 import org.elasticsearch.index.mapper.IgnoredSourceFieldMapper;
@@ -416,7 +415,6 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
 
     /** Arrays keep document order and duplicates but not nulls; the sink stores keywords, so numbers and booleans come back as strings. */
     public void testSyntheticSourceKeepsAbsorbedArraysAndStringifiesValues() throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         DocumentMapper mapper = columnarService(b -> {}).documentMapper();
         long n = randomLongBetween(0, 1000);
 
@@ -431,12 +429,10 @@ public class FlattenedUnmappedFieldsTests extends MapperServiceTestCase {
         assertEquals("{\"flags\":[\"true\",\"false\",\"true\"],\"nums\":[\"" + n + "\",\"" + n + "\",\"" + (n + 1) + "\"]}", source);
     }
 
-    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} also keeps the nulls, in their place. */
+    /** An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} also keeps the nulls, in their place. */
     public void testLegacySyntheticSourceKeepsAbsorbedNulls() throws IOException {
-        DocumentMapper mapper = columnarService(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
-            b -> {}
-        ).documentMapper();
+        DocumentMapper mapper = columnarService(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), b -> {})
+            .documentMapper();
         long n = randomLongBetween(0, 1000);
 
         String source = syntheticSource(mapper, b -> {

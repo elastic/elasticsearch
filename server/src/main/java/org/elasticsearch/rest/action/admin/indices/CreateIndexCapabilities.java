@@ -11,7 +11,6 @@ package org.elasticsearch.rest.action.admin.indices;
 
 import org.elasticsearch.index.IndexSortParser;
 import org.elasticsearch.index.SliceIndexing;
-import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 
 import java.util.HashSet;
@@ -88,8 +87,7 @@ public class CreateIndexCapabilities {
     private static final String DYNAMIC_FLATTENED_CAPABILITY = "dynamic_flattened";
 
     /**
-     * Strictly columnar indices drop their null array elements. Advertised only when the feature flag is on, so yaml tests can gate on it
-     * and skip on builds where nulls are still kept.
+     * Strictly columnar indices drop their null array elements, so yaml tests can gate on it and skip on older nodes that still keep them.
      */
     private static final String COLUMNAR_DROPS_NULL_ELEMENTS_CAPABILITY = "columnar_drops_null_elements";
 
@@ -111,14 +109,12 @@ public class CreateIndexCapabilities {
         caps.add(VECTORDB_DOCUMENT_INDEX_MODE_CAPABILITY);
         caps.add(DOC_VALUES_ON_FAILURE_CAPABILITY);
         caps.add(VECTORDB_COLUMNAR_INDEX_MODE_CAPABILITY);
+        caps.add(COLUMNAR_DROPS_NULL_ELEMENTS_CAPABILITY);
         if (SliceIndexing.SLICE_FEATURE_FLAG.isEnabled()) {
             caps.add(SLICE_INDEXING_CAPABILITY);
         }
         if (FlattenedFieldMapper.UNMAPPED_FIELDS_FEATURE_FLAG.isEnabled()) {
             caps.add(DYNAMIC_FLATTENED_CAPABILITY);
-        }
-        if (ColumnarNullPolicy.FEATURE_FLAG.isEnabled()) {
-            caps.add(COLUMNAR_DROPS_NULL_ELEMENTS_CAPABILITY);
         }
         CAPABILITIES = Set.copyOf(caps);
     }

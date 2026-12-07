@@ -38,7 +38,6 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.FieldStorageVerifier;
 import org.elasticsearch.index.mapper.KeywordFieldMapper;
@@ -858,11 +857,11 @@ public class MatchOnlyTextFieldMapperTests extends MapperTestCase {
         String v1 = randomAlphanumericOfLength(4);
         String v2 = randomAlphanumericOfLength(4);
         String v3 = randomAlphanumericOfLength(4);
-        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it while the flag is on.
+        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it.
         Map<IndexVersion, Boolean> nullKeptByVersion = Map.of(
             IndexVersion.current(),
-            ColumnarNullPolicy.FEATURE_FLAG.isEnabled() == false,
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
             true
         );
         for (Map.Entry<IndexVersion, Boolean> nullKept : nullKeptByVersion.entrySet()) {

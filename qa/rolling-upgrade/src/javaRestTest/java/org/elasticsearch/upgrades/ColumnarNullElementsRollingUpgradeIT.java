@@ -63,8 +63,8 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         }""";
 
     /**
-     * Whether the old cluster already dropped nulls when it created {@link #OLD_INDEX}. It does when it is a build with this change and
-     * the feature flag on, such as an upgrade from the current version or from a snapshot of a branch the change was backported to.
+     * Whether the old cluster already dropped nulls when it created {@link #OLD_INDEX}. It does when it is a build with this change, such
+     * as an upgrade from the current version or from a branch the change was backported to.
      */
     private static boolean oldClusterDropsNulls;
 
@@ -81,7 +81,9 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
                 "the old cluster does not support columnar index modes",
                 clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_index_modes")).orElse(false)
             );
-            oldClusterDropsNulls = clusterDropsNulls();
+            oldClusterDropsNulls = clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(
+                false
+            );
             createIndexWithNullElements(OLD_INDEX);
             return;
         }
@@ -112,10 +114,6 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
             assertNullOnlyOnEveryCopy(OLD_INDEX, oldClusterDropsNulls, "phase-" + phase + "-null-only");
         }
 
-        // Dropping nulls is behind a feature flag, which a release build leaves off.
-        if (clusterDropsNulls() == false) {
-            return;
-        }
         createIndexWithNullElements(NEW_INDEX);
         ensureGreen(NEW_INDEX);
         assertDocuments(NEW_INDEX, true, "1", "2");
@@ -125,10 +123,6 @@ public class ColumnarNullElementsRollingUpgradeIT extends AbstractRollingUpgrade
         for (String field : List.of("kwd", "lng", "ip", "flat")) {
             assertThat("documents with a value in [" + field + "] on the new index", existsCount(NEW_INDEX, field), equalTo(1));
         }
-    }
-
-    private static boolean clusterDropsNulls() throws IOException {
-        return clusterHasCapability("PUT", "/{index}", List.of(), List.of("columnar_drops_null_elements")).orElse(false);
     }
 
     private static void createIndexWithNullElements(String index) throws IOException {

@@ -83,7 +83,6 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortedNumericLongValues;
 import org.elasticsearch.index.mapper.BlockLoader;
-import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.DummyBlockLoaderContext;
 import org.elasticsearch.index.mapper.FieldNamesFieldMapper;
@@ -1589,14 +1588,14 @@ public class FieldSubsetReaderTests extends MapperServiceTestCase {
 
     /**
      * The versions to create the unmapped fields index at, with whether it drops the null of {@code arr}: the newest version before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} keeps a slot for it, which field-level security has to filter, and
-     * the current one drops it while the feature flag is on.
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} keeps a slot for it, which field-level security has to filter, and the current
+     * one drops it.
      */
     private static Map<IndexVersion, Boolean> unmappedDropsNullsByVersion() {
         return Map.of(
             IndexVersion.current(),
-            ColumnarNullPolicy.FEATURE_FLAG.isEnabled(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG),
+            true,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
             false
         );
     }

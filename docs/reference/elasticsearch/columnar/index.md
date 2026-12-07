@@ -23,6 +23,7 @@ You activate a set of changes that collectively align the {{es}} storage model w
 - Mappings are always flat, and object and passthrough fields in mappings are always auto-flattened. Nested fields are not auto flattened.
 - Depending on your license, you can choose between two [`_source` modes](#columnar-source). If using synthetic source, a flattened or columnar representation of the source is generated automatically when it's requested at query time. Alternatively, this columnar source can be generated at index time and stored to the disk as doc values.
 - New multi-value semantics: the original ordering of multiple values per field per document (for example, in arrays) is preserved by default. Optionally, fields in mappings can be configured to only allow one value per document.
+- {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` `null` values are dropped. After a field's `null_value` is applied, any remaining `null` is removed, whether it's the field's whole value or an element of an array. A field with only `null` values has no value, and `["a", null, "b"]` is stored as `["a", "b"]`. In columnar indices created before 9.7, a `null` element of an array is kept in its position in `_source`.
 - Fields in mappings can be configured to reject documents that have no value for them.
 - Metadata fields like `_routing` and `_id` are stored using doc values as well.
 - An optimized doc values format is used by default, further reducing storage footprint, especially when combined with index sorting.
@@ -273,8 +274,8 @@ Columnar `_source` is reconstructed from the values of mapped fields, over an [a
 **Field paths are flat**
 :   Objects are returned as dotted leaf paths, so a document indexed as `{"host": {"name": "host-1"}}` is returned as `{"host.name": "host-1"}`. Use the dotted paths in `_source` include and exclude filters as well.
 
-**Leaf arrays are preserved**
-:   A multi-valued leaf field is returned as it was indexed, including the original order of its values and any duplicates.
+**Leaf arrays keep their order and duplicates, but not their nulls**
+:   A multi-valued leaf field is returned with the original order of its values and any duplicates. {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` `null` elements are dropped, so `["a", null, "b"]` is returned as `["a", "b"]`, an array left with a single value is returned as that value, and a field with only `null` values is missing from `_source`. A field's [`null_value`](/reference/elasticsearch/mapping-reference/null-value.md) replaces each `null` in its position before anything is dropped. In columnar indices created before 9.7, `null` elements of an array are returned in their original positions.
 
 **Arrays of objects lose their grouping**
 :   Auto-flattening turns an array of objects into one multi-valued leaf field per property. Which values belonged to which object is not retained and can't be recovered.
@@ -324,7 +325,7 @@ Both `logsdb` and the columnar modes default to synthetic `_source`, but they ma
 | | `logsdb` | `logsdb_columnar` |
 | --- | --- | --- |
 | Object structure | Objects as named in the mapping; dotted input is expanded into objects | Always flat, dotted leaf paths |
-| Leaf arrays | Preserved by default; order and duplicates are lost where `synthetic_source_keep` is set to `none` | Always preserved |
+| Leaf arrays | Preserved by default; order and duplicates are lost where `synthetic_source_keep` is set to `none` | Order and duplicates always preserved; `null` elements dropped |
 | Arrays of objects | Preserved | Flattened into one multi-valued field per property, grouping lost |
 | Nested fields | Preserved, any depth | Preserved, single level of nesting only |
 | Unmapped, `dynamic: false`, or `enabled: false` content | Retained in `_source` | Dropped |

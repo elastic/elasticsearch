@@ -887,7 +887,7 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
 
     /**
      * An indexed flattened field in strictly columnar mode writes a keyed term only for a non-null leaf. An index created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} records a null leaf as a slot in the keyed binary doc values under
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} records a null leaf as a slot in the keyed binary doc values under
      * the same Lucene field name, and a document whose leaves are all null must still be accepted by Lucene next to documents with
      * values, in either order, add no keyed postings, and keep its null for synthetic source. A newer index drops the null, so that
      * document is simply empty.
@@ -916,7 +916,7 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
 
     /** The newest index version that still records the null leaves of a flattened field. */
     private static IndexVersion legacyColumnarVersion() {
-        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
     /**
@@ -2285,7 +2285,6 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
      * the sub-field being absent for none.
      */
     public void testMappedSubFieldDropsNullsInStrictColumnar() throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         String type = randomFrom("keyword", "long", "ip", "boolean", "date");
         DocumentMapper mapper = createMappedSubFieldMapperService(IndexMode.LOGSDB_COLUMNAR, type).documentMapper();
         List<Object> array = randomArrayWithNull(twoDistinctSubFieldValues(type));
@@ -2297,7 +2296,7 @@ public class FlattenedFieldMapperTests extends MapperTestCase {
     /**
      * A mapped sub-field tells an element of its own array from a bare value by the immediate parent the parser records, so the flattened
      * parser has to record its own arrays and objects. In a strictly columnar index created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} a null inside the sub-field's own array keeps its slot, while a
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} a null inside the sub-field's own array keeps its slot, while a
      * bare null is the sub-field being absent (see {@link ColumnarNullPolicy}).
      */
     public void testMappedSubFieldKeepsNullsInItsOwnArrayInLegacyStrictColumnar() throws IOException {

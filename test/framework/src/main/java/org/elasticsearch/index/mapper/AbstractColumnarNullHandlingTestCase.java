@@ -77,7 +77,7 @@ import static org.hamcrest.Matchers.lessThanOrEqualTo;
  * <ul>
  *   <li>a bare {@code null} is dropped outright: it reaches neither the postings nor the doc values, so the document does not carry
  *       the field at all;</li>
- *   <li>in an index created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG} so is every null inside an array
+ *   <li>in an index created on or after {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} so is every null inside an array
  *       ({@link ColumnarNullPolicy}): {@code [null]} is an absent field and {@code ["a", null, "b"]} is {@code ["a", "b"]};</li>
  *   <li>in an index created before it a null inside an array keeps its slot in the doc values, so synthetic source can put the null
  *       back in its original position, and if the document ends up holding no value the payload reports the field's index options
@@ -145,7 +145,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
 
     /** The newest version that still keeps the null elements of an array, with the ColumNAR codec on. */
     protected static IndexVersion legacyCodecVersion() {
-        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
     /**
@@ -162,7 +162,7 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
      */
     private static List<Layout> layouts() {
         return List.of(
-            new Layout("current", IndexVersion.current(), true, ColumnarNullPolicy.FEATURE_FLAG.isEnabled()),
+            new Layout("current", IndexVersion.current(), true, true),
             new Layout("legacy with codec", legacyCodecVersion(), true, false),
             new Layout("legacy without codec", columnarVersion(false), false, false)
         );
@@ -327,7 +327,6 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
 
     /** A dropped null leaves nothing behind: no doc values, no postings and so no norm. */
     public void testNullInArrayIsDroppedEntirely() throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         MapperService mapperService = codecMapperService();
         assertThat(
             "an all-null array reaches neither the postings nor the doc values",
@@ -355,7 +354,6 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
 
     /** The values around a dropped null are all that is left, in their order. */
     public void testNullBetweenValuesLeavesOnlyTheValues() throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         MapperService mapperService = codecMapperService();
         List<IndexableField> fields = fieldsFor(
             mapperService,
@@ -461,7 +459,6 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
 
     /** A field written as two valueless arrays carries nothing, as a null inside an array is dropped. */
     public void testObjectArrayWritesFieldTwiceWithNoValue() throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         assertThat("the field is not carried", fieldsOfTwoNullArrays(IndexVersion.current()), empty());
     }
 
@@ -677,7 +674,6 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
     private record DocValuesAndNorms(List<Integer> withDocValues, List<Integer> withNorm) {}
 
     private void assertNullOnlyArraysHaveNoDocValuesOrNorm(IndexMode indexMode, IndexingStrategy strategy) throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         final MapperService mapperService = createMapperService(
             IndexVersion.current(),
             Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build(),
@@ -871,7 +867,6 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
 
     /** A dropped null produces no entry in any column, so the batch leaves the document without the field, as the row path does. */
     public void testBatchAllNullArrayProducesNoColumnEntry() throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         MapperService mapperService = codecMapperService();
         withMappedColumns(mapperService, List.of("{\"" + FIELD + "\":[null]}", "{\"" + FIELD + "\":[null,null]}"), columns -> {
             for (Column column : fieldColumns(columns)) {
@@ -885,7 +880,6 @@ public abstract class AbstractColumnarNullHandlingTestCase extends MapperService
      * dropped null leaves the document without the field there too.
      */
     public void testBatchRowCursorLeavesAllNullArrayWithoutTheField() throws IOException {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
         MapperService mapperService = codecMapperService();
         withMappedColumns(
             mapperService,

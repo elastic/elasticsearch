@@ -15,7 +15,6 @@ import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
-import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.DocumentMapper;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.SourceFieldMapper;
@@ -41,13 +40,9 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
         return columnarMapper(IndexVersion.current());
     }
 
-    private static void assumeNullsAreDropped() {
-        assumeTrue("behind a feature flag", ColumnarNullPolicy.FEATURE_FLAG.isEnabled());
-    }
-
     /** The newest index version that still keeps the null slots of a flattened field. */
     private static IndexVersion legacyVersion() {
-        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG);
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
     private DocumentMapper columnarMapper(IndexVersion version) throws IOException {
@@ -109,7 +104,6 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testInterleavedNullsDroppedWithinKey() throws IOException {
-        assumeNullsAreDropped();
         var mapper = columnarMapper();
         assertEquals(
             """
@@ -120,7 +114,7 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
 
     /**
      * A {@code null_value} takes the place of every null, in its position, so the source is the same whichever version created the
-     * index and whether the feature flag is on.
+     * index.
      */
     public void testNullValueReplacesNulls() throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
@@ -160,7 +154,6 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testAllNullArrayIsAbsent() throws IOException {
-        assumeNullsAreDropped();
         var mapper = columnarMapper();
         assertEquals(
             "{}",
@@ -178,7 +171,6 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testLoneNullIsAbsent() throws IOException {
-        assumeNullsAreDropped();
         var mapper = columnarMapper();
         assertEquals("{}", syntheticSource(mapper, b -> b.startObject("field").startArray("key").nullValue().endArray().endObject()));
         assertEquals("{}", syntheticSource(mapper, b -> b.startObject("field").nullField("key").endObject()));
@@ -230,7 +222,6 @@ public class FlattenedColumnarArrayOrderSyntheticSourceTests extends MapperServi
     }
 
     public void testMultipleKeysWithArraysAndNulls() throws IOException {
-        assumeNullsAreDropped();
         var mapper = columnarMapper();
         assertEquals(
             """

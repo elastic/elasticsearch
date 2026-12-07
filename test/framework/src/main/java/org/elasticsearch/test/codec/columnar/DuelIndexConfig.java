@@ -79,7 +79,7 @@ public final class DuelIndexConfig {
 
     /**
      * A strict columnar index whose doc values the ColumNAR codec writes, created just before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}. It keeps the null elements of an array like the {@link #es819}
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}. It keeps the null elements of an array like the {@link #es819}
      * baseline, so the two layouts differ only in the codec, which is what a duel compares.
      */
     public static DuelIndexConfig columnar(final String indexName, final IndexMode mode) {
@@ -89,7 +89,7 @@ public final class DuelIndexConfig {
             baseSettings(mode).put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), true)
                 .put(
                     IndexMetadata.SETTING_VERSION_CREATED,
-                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
+                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
                 )
                 .build(),
             "ColumNAR",

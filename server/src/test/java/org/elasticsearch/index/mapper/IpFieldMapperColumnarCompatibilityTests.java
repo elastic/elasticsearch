@@ -154,7 +154,7 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
 
     /**
      * A bare null is the field being absent, and so is a null inside the field's own array, unless the index was created before
-     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG}, where it keeps its slot. Mixing the shapes in one batch, in random
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, where it keeps its slot. Mixing the shapes in one batch, in random
      * order, checks that the columnar path tells them apart per document the way the row path does.
      */
     public void testBareNullsAndNullArraysInOneBatch() throws IOException {
@@ -162,9 +162,7 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
     }
 
     public void testBareNullsAndNullArraysInOneBatchOnLegacyIndex() throws IOException {
-        assertBareNullsAndNullArraysInOneBatch(
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS_FEATURE_FLAG)
-        );
+        assertBareNullsAndNullArraysInOneBatch(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
     }
 
     private void assertBareNullsAndNullArraysInOneBatch(IndexVersion version) throws IOException {

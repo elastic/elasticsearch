@@ -18,7 +18,6 @@ import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
-import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.CountDownActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -33,7 +32,6 @@ import org.elasticsearch.cluster.action.shard.ShardStateAction;
 import org.elasticsearch.cluster.coordination.ApplyCommitRequest;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
-import org.elasticsearch.cluster.routing.RecoverySource;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
@@ -345,7 +343,11 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
 
     public void testStalePrewarmRequestIsRejected() throws Exception {
         startMasterOnlyNode();
-        final var nodeSettings = Settings.builder().put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false).build();
+        final var nodeSettings = Settings.builder()
+            .put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false)
+            // the source does not wait for the delayed prewarm and moves on to the handoff
+            .put(StatelessPrimaryRelocationSourceService.PREWARM_WAIT_TIMEOUT_SETTING.getKey(), TimeValue.ZERO)
+            .build();
         final var sourceNode = startIndexNode(nodeSettings);
         final var targetNode = startIndexNode(nodeSettings);
 
@@ -354,68 +356,85 @@ public class IndexingShardRelocationIT extends AbstractStatelessPluginIntegTestC
         ensureGreen(indexName);
         indexDocs(indexName, randomIntBetween(10, 30));
         flush(indexName);
+        final var index = resolveIndex(indexName);
 
+        // Hold the first relocation's prewarm request on the target until that relocation has failed and been retried.
+        final var staleAllocationId = new AtomicReference<String>();
         final var prewarmReceived = new CountDownLatch(1);
-        final var releasePrewarm = new CountDownLatch(1);
+        final var releaseStalePrewarm = new SubscribableListener<Void>();
         final var stalePrewarmFailure = new PlainActionFuture<Exception>();
         final var targetTransportService = MockTransportService.getInstance(targetNode);
         targetTransportService.addRequestHandlingBehavior(PREWARM_RELOCATION_ACTION_NAME, (handler, request, channel, task) -> {
-            prewarmReceived.countDown();
-            safeAwait(releasePrewarm);
-            final var observingChannel = new TestTransportChannel(ActionListener.wrap(r -> {
-                stalePrewarmFailure.onFailure(new IllegalStateException("expected stale prewarm to fail, got response: " + r));
-                channel.sendResponse(r);
-            }, e -> {
-                stalePrewarmFailure.onResponse(e);
-                channel.sendResponse(e);
-            }));
-            try {
-                handler.messageReceived(request, observingChannel, task);
-            } catch (Exception e) {
-                observingChannel.sendResponse(e);
+            final var targetAllocationId = ((TransportStatelessPrimaryRelocationPrewarmAction.Request) request).targetAllocationId();
+            if (staleAllocationId.compareAndSet(null, targetAllocationId) == false) {
+                handler.messageReceived(request, channel, task);
+                return;
             }
+            prewarmReceived.countDown();
+            releaseStalePrewarm.addListener(ActionListener.running(() -> {
+                final var observingChannel = new TestTransportChannel(ActionListener.wrap(r -> {
+                    stalePrewarmFailure.onFailure(new IllegalStateException("expected stale prewarm to fail, got response: " + r));
+                    channel.sendResponse(r);
+                }, e -> {
+                    stalePrewarmFailure.onResponse(e);
+                    channel.sendResponse(e);
+                }));
+                try {
+                    handler.messageReceived(request, observingChannel, task);
+                } catch (Exception e) {
+                    observingChannel.sendResponse(e);
+                }
+            }));
         });
 
-        final var existingStoreRecovering = new CountDownLatch(1);
-        final var releaseExistingStoreRecovery = new SubscribableListener<Void>();
-        final var targetEventListener = internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, targetNode);
+        // Drop the connection when the source sends the first relocation's primary context handoff, to cause a relocation failure.
+        final var handoffFailed = new AtomicBoolean();
+        final var sourceTransportService = MockTransportService.getInstance(sourceNode);
+        sourceTransportService.addSendBehavior(targetTransportService, (connection, requestId, action, request, options) -> {
+            if (PRIMARY_CONTEXT_HANDOFF_ACTION_NAME.equals(action) && handoffFailed.compareAndSet(false, true)) {
+                throw new ConnectTransportException(connection.getNode(), "DISCONNECT: failed " + action + " request");
+            }
+            connection.sendRequest(requestId, action, request, options);
+        });
+
+        // Hold the primary context handoff of the retried relocation, so that the replacement shard copy is still
+        // peer-recovering when the stale prewarm request is handled.
+        final var replacementHandoffHeld = new CountDownLatch(1);
+        final var releaseReplacementHandoff = new SubscribableListener<Void>();
+        internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, targetNode).setNewDelegate(new IndexEventListener() {
+            @Override
+            public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                if (indexShard.shardId().getIndex().equals(index)
+                    && staleAllocationId.get() != null
+                    && indexShard.routingEntry().allocationId().getId().equals(staleAllocationId.get()) == false) {
+                    replacementHandoffHeld.countDown();
+                    releaseReplacementHandoff.addListener(listener);
+                } else {
+                    listener.onResponse(null);
+                }
+            }
+        });
 
         try {
             updateIndexSettings(Settings.builder().put(IndexMetadata.INDEX_ROUTING_REQUIRE_GROUP_PREFIX + "._name", targetNode), indexName);
             safeAwait(prewarmReceived);
-            targetTransportService.clearInboundRules();
+            safeAwait(replacementHandoffHeld);
 
-            // Close and reopen the index while the peer relocation prewarm request is still in-flight so that
-            // targetNode replaces the peer-recovering shard copy with a recovering EXISTING_STORE primary copy.
-            assertAcked(admin().indices().prepareClose(indexName));
-
-            targetEventListener.setNewDelegate(new IndexEventListener() {
-                @Override
-                public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
-                    if (indexShard.shardId().getIndexName().equals(indexName)
-                        && indexShard.recoveryState().getRecoverySource().getType() == RecoverySource.Type.EXISTING_STORE) {
-                        existingStoreRecovering.countDown();
-                        releaseExistingStoreRecovery.addListener(listener);
-                    } else {
-                        listener.onResponse(null);
-                    }
-                }
-            });
-
-            assertAcked(admin().indices().prepareOpen(indexName).setWaitForActiveShards(ActiveShardCount.NONE));
-            safeAwait(existingStoreRecovering);
-
-            final var replacementShard = findIndexShard(resolveIndex(indexName), 0, targetNode);
+            assertTrue(handoffFailed.get());
+            final var replacementShard = findIndexShard(index, 0, targetNode);
+            assertThat(replacementShard.routingEntry().allocationId().getId(), not(equalTo(staleAllocationId.get())));
             assertThat(replacementShard.state(), equalTo(IndexShardState.RECOVERING));
-            assertThat(replacementShard.recoveryState().getRecoverySource().getType(), equalTo(RecoverySource.Type.EXISTING_STORE));
 
-            releasePrewarm.countDown();
+            releaseStalePrewarm.onResponse(null);
             final Exception failure = safeGet(stalePrewarmFailure);
             assertThat(failure, instanceOf(ShardNotFoundException.class));
+            // the stale request was handled while the replacement shard copy was still in place
+            assertThat(findIndexShard(index, 0, targetNode), sameInstance(replacementShard));
         } finally {
+            sourceTransportService.clearAllRules();
             targetTransportService.clearAllRules();
-            releaseExistingStoreRecovery.onResponse(null);
-            releasePrewarm.countDown();
+            releaseReplacementHandoff.onResponse(null);
+            releaseStalePrewarm.onResponse(null);
         }
         ensureGreen(indexName);
     }

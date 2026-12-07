@@ -10,6 +10,8 @@
 package org.elasticsearch.index.query;
 
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.mapper.FieldMapper;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
 import org.elasticsearch.index.mapper.OnScriptError;
 import org.elasticsearch.script.CompositeFieldScript;
@@ -102,6 +104,28 @@ public class SearchExecutionContextIsRuntimeFieldTests extends MapperServiceTest
 
     public void testAKeyOfAFlattenedFieldIsNotARuntimeField() throws IOException {
         assertThat(isRuntimeField(context(), "flat.key"), is(false));
+    }
+
+    public void testTheMappingDoesNotTakeAKeyOfAFlattenedFieldForARuntimeField() throws IOException {
+        assertFalse(context().getMappingLookup().isRuntimeField("flat.key"));
+    }
+
+    public void testTheMappingTakesARuntimeFieldNamedLikeAKeyOfAFlattenedFieldForOne() throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext(createMapperService("""
+            { "_doc" : {
+              "runtime" : { "flat.key" : { "type" : "long" } },
+              "properties" : { "flat" : { "type" : "flattened" } }
+            } }
+            """));
+        assertTrue(context.getMappingLookup().isRuntimeField("flat.key"));
+        assertThat(isRuntimeField(context, "flat.key"), is(true));
+    }
+
+    public void testTheConcreteFieldAShadowingRuntimeFieldHidesIsNotARuntimeField() throws IOException {
+        SearchExecutionContext context = context();
+        MappedFieldType concrete = ((FieldMapper) context.getMappingLookup().getMapper("id")).fieldType();
+        assertThat(context.isRuntimeField("id", concrete), is(false));
+        assertThat(context.isRuntimeField("id", context.getFieldType("id")), is(true));
     }
 
     public void testAnUnknownNameIsNotARuntimeField() throws IOException {

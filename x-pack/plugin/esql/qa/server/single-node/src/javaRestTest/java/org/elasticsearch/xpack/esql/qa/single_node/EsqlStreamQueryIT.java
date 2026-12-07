@@ -501,13 +501,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
      * would. With a small page size the result is many pages, so the query is still producing when the limit is reached.
      */
     public void testQueryStopsWhenTheResponseEndsAtALimit() throws Exception {
-        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
-        StringBuilder docs = new StringBuilder();
-        for (int i = 0; i < 5000; i++) {
-            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
-        }
-        bulk.setJsonEntity(docs.toString());
-        assertOK(client().performRequest(bulk));
+        indexManyDocs(5000);
 
         // 5 rows falls inside the first page of 10 rows; 10 rows fills it exactly and the next page shows there is more.
         for (int maxRows : new int[] { 5, 10 }) {
@@ -526,27 +520,65 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     /**
      * The last line of a response that ended inside a page is built while the page is written to the HTTP channel, so it must
-     * still carry the warnings the query raised when it was planned. The query has no LIMIT, which raises the default-limit warning.
+     * still carry the warnings the query raised when it was planned. The query folds a failing conversion while it is planned,
+     * which raises a warning. The same warnings are also sent as HTTP warning headers, which the request allows explicitly.
      */
     @SuppressWarnings("unchecked")
     public void testLimitFooterKeepsWarningsWhenTheLimitIsInsideAPage() throws Exception {
-        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
-        StringBuilder docs = new StringBuilder();
-        for (int i = 0; i < 100; i++) {
-            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
-        }
-        bulk.setJsonEntity(docs.toString());
-        assertOK(client().performRequest(bulk));
+        indexManyDocs(100);
 
-        Streamed streamed = stream(
-            "{\"query\": \"FROM stream-many | KEEP v\", \"max_rows\": 5, \"pragma\": {\"page_size\": 10}, \"accept_pragma_risks\": true}"
+        Response response = EsqlStreamTestUtils.rawStream(
+            client(),
+            "{\"query\": \"FROM stream-many | EVAL x = TO_INT(\\\"a\\\") | KEEP v, x\", \"max_rows\": 5, "
+                + "\"pragma\": {\"page_size\": 10}, \"accept_pragma_risks\": true}",
+            // The header form of a warning escapes the quotes, so the text is matched loosely.
+            warnings -> warnings.stream()
+                .anyMatch(w -> w.contains("evaluation of [TO_INT(") == false && w.contains("Cannot parse number [a]") == false)
         );
+        Streamed streamed = new Streamed(parseNdjson(response));
 
         assertThat(streamed.rows(), hasSize(5));
         assertThat(streamed.footer().get("complete"), equalTo(false));
         assertThat(streamed.footer().get("next_offset"), equalTo(5));
-        assertThat((List<String>) streamed.footer().get("warnings"), hasItem(EsqlStreamTestUtils.DEFAULT_LIMIT_WARNING));
+        assertTrue(
+            "the footer must carry the warning raised while planning: " + streamed.footer().get("warnings"),
+            ((List<String>) streamed.footer().get("warnings")).stream().anyMatch(w -> w.contains("evaluation of [TO_INT(\"a\")] failed"))
+        );
         assertBusy(() -> assertThat("the streaming query must have been cancelled", runningStreamTasks(), equalTo(0)));
+    }
+
+    /**
+     * With {@code store} {@code none} no page is kept, so the query is not capped to the default limit of 1000 rows: every row of
+     * a query with no LIMIT reaches the client, and no default limit warning is raised. The query has no pipeline breaker, so it
+     * must still run as a coordinator plan over a data node plan.
+     */
+    @SuppressWarnings("unchecked")
+    public void testStoreNoneReturnsMoreThanTheDefaultLimit() throws Exception {
+        indexManyDocs(5000);
+
+        Streamed streamed = stream("{\"query\": \"FROM stream-many | KEEP v\"}");
+
+        assertThat(streamed.rows(), hasSize(5000));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+        assertThat((List<String>) streamed.footer().get("warnings"), not(hasItem(EsqlStreamTestUtils.DEFAULT_LIMIT_WARNING)));
+    }
+
+    public void testStoreNoneRejectsAnUnboundedSort() {
+        assertStreamRejected(
+            "{\"query\": \"FROM stream-test | SORT value\"}",
+            "SORT [SORT value] without a LIMIT is not supported by [_query/stream] with [store] set to [none]"
+        );
+    }
+
+    /** Puts {@code count} documents with a single integer field {@code v} into the index {@code stream-many}. */
+    private void indexManyDocs(int count) throws IOException {
+        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
+        StringBuilder docs = new StringBuilder();
+        for (int i = 0; i < count; i++) {
+            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
+        }
+        bulk.setJsonEntity(docs.toString());
+        assertOK(client().performRequest(bulk));
     }
 
     @SuppressWarnings("unchecked")
@@ -908,7 +940,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     public void testSubqueryIn() throws IOException {
-        String esql = "FROM stream-test | WHERE value IN (FROM stream-test | KEEP value | WHERE value > 2) | SORT value";
+        String esql = "FROM stream-test | WHERE value IN (FROM stream-test | KEEP value | WHERE value > 2) | SORT value | LIMIT 100";
         assertStreamAgreesWithQuery(esql);
 
         Streamed streamed = stream(streamBody(esql), "drop_null_columns=true");
@@ -931,7 +963,8 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     public void testBucketColumnMetadataAgreesWithQueryEndpoint() throws IOException {
         initBucketIndex();
-        String esql = "SET column_metadata=true; FROM stream-bucket-test | STATS c = COUNT(*) BY b = BUCKET(date, 1 month) | SORT b";
+        String esql =
+            "SET column_metadata=true; FROM stream-bucket-test | STATS c = COUNT(*) BY b = BUCKET(date, 1 month) | SORT b | LIMIT 100";
 
         // Guard: confirm /_query actually emits _meta for the BUCKET column before comparing with the stream
         Map<String, Object> queryResponse = query(esql);
@@ -962,7 +995,7 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     public void testTimeZoneAgreesWithQueryEndpoint() throws IOException {
         initTimeZoneIndex();
-        assertStreamAgreesWithQuery("SET time_zone=\"Europe/Paris\"; FROM stream-tz-test | SORT date | KEEP date, date_ns");
+        assertStreamAgreesWithQuery("SET time_zone=\"Europe/Paris\"; FROM stream-tz-test | SORT date | LIMIT 100 | KEEP date, date_ns");
     }
 
     private void initTimeZoneIndex() throws IOException {

@@ -868,7 +868,8 @@ public class EsqlSession {
             analyzerSettings.timeseriesResultTruncationDefaultSize(),
             resolved,
             viewResolution.viewQueries()
-        ).withFlattenedKeys(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled());
+        ).withFlattenedKeys(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG.isEnabled() && indexResolver.flattenedDataTypeEnabled())
+            .withUnlimitedResults(request.unlimitedResults());
 
         // Pre-analysis pass over the uncompacted plan from ViewResolver: reshape user-written
         // Subquery/UnionAll structures into BranchPlan. ViewShadowRelation siblings and nested
@@ -3919,6 +3920,11 @@ public class EsqlSession {
         // surfaces it in the failure log.
         planSnapshot = planSnapshot.withOptimized(optimizedPlan);
         PhysicalPlan physicalPlan = optimizedPhysicalPlan(optimizedPlan, phase, physicalPlanOptimizer, planTimeProfile);
+        if (physicalPlanOptimizer.context().configuration().unlimitedResults()) {
+            // No implicit Limit was added, so a plan without a pipeline breaker maps to a bare FragmentExec. Give it the exchange
+            // that a Limit would have made, so that it still splits into a coordinator plan and a data node plan.
+            physicalPlan = Mapper.ensureExchangeForSubPlan(physicalPlan);
+        }
         physicalPlan = PlannerUtils.integrateEsFilterIntoFragment(
             physicalPlan,
             request.filter(),

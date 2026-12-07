@@ -183,7 +183,7 @@ public class Into extends UnaryPlan
      * "not supported yet", and an index will never keep the order it is written in.
      */
     @Nullable
-    private static OrderBy unboundedSort(LogicalPlan child) {
+    public static OrderBy unboundedSort(LogicalPlan child) {
         Deque<LogicalPlan> toCheck = new ArrayDeque<>();
         toCheck.push(child);
         while (toCheck.isEmpty() == false) {

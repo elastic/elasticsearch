@@ -4165,10 +4165,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     }
 
     private static class AddImplicitLimit extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
+        static final String UNBOUNDED_SORT_WITHOUT_LIMIT =
+            "SORT [{}] without a LIMIT is not supported by [_query/stream] with [store] set to [none], please add a LIMIT";
+
         @Override
         public LogicalPlan apply(LogicalPlan logicalPlan, AnalyzerContext context) {
             if (logicalPlan instanceof Into) {
                 // INTO returns one stats row, so the default 1000 cap must not truncate the rows it writes.
+                return logicalPlan;
+            }
+            if (context.configuration().unlimitedResults()) {
+                // A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and
+                // max_bytes, so neither the default limit nor the max-size cap applies to it.
+                OrderBy sort = Into.unboundedSort(logicalPlan);
+                if (sort != null) {
+                    throw new VerificationException(List.of(Failure.fail(sort, UNBOUNDED_SORT_WITHOUT_LIMIT, sort.sourceText())));
+                }
                 return logicalPlan;
             }
             Describe describe = boundingDescribe(logicalPlan);
@@ -4210,15 +4222,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * For TS queries without explicit SORT or STATS, inject an implicit SORT by @timestamp DESC
      * so that the most recent points are returned first, instead of physical index order.
      */
-    private static class AddImplicitTimestampSort extends Rule<LogicalPlan, LogicalPlan> {
+    private static class AddImplicitTimestampSort extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
         @Override
-        public LogicalPlan apply(LogicalPlan plan) {
+        public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
             if (plan instanceof Into) {
                 // INTO writes the rows as produced, so the implicit @timestamp sort must not be injected under it.
                 return plan;
             }
             if (plan instanceof Limit limit) {
                 return injectTimestampSort(limit);
+            }
+            if (context.configuration().unlimitedResults()) {
+                // AddImplicitLimit added no Limit to this unlimited query and the user wrote none last, so there is nothing to
+                // inject the sort under.
+                return plan;
             }
             throw new IllegalStateException(
                 "Rule " + AddImplicitTimestampSort.class.getName() + " should run after " + AddImplicitLimit.class.getName()

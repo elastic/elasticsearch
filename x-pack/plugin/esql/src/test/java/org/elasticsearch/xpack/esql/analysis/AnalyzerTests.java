@@ -1449,6 +1449,66 @@ public class AnalyzerTests extends AnalyzerTestCase {
         }
     }
 
+    private TestAnalyzer withUnlimitedResults(TestAnalyzer analyzer, String query) {
+        return analyzer.configuration(configuration(query).withUnlimitedResults(true));
+    }
+
+    public void testUnlimitedResultsAddsNoImplicitLimit() {
+        String query = "from test";
+        var plan = withUnlimitedResults(basic(), query).query(query);
+        as(plan, EsRelation.class);
+
+        query = "from test | where emp_no > 10 | keep emp_no";
+        var keep = as(withUnlimitedResults(basic(), query).query(query), Project.class);
+        var filter = as(keep.child(), Filter.class);
+        as(filter.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsDoesNotCapAnExplicitLimit() {
+        String query = "from test | limit " + (MAX_LIMIT + 1);
+        var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(MAX_LIMIT + 1));
+        as(limit.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsRejectsAnUnboundedSort() {
+        for (var queryAndSort : List.of(
+            Map.entry("from test | sort salary", "sort salary"),
+            Map.entry("from test | sort salary | keep salary", "sort salary"),
+            Map.entry("from test | sort salary | limit 5 | sort emp_no", "sort emp_no")
+        )) {
+            String query = queryAndSort.getKey();
+            withUnlimitedResults(basic(), query).error(
+                query,
+                containsString("SORT [" + queryAndSort.getValue() + "] without a LIMIT is not supported by [_query/stream]")
+            );
+        }
+    }
+
+    public void testUnlimitedResultsAcceptsASortThatIsBoundedOrRedundant() {
+        String query = "from test | sort salary | limit 10";
+        var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+        as(limit.child(), OrderBy.class);
+
+        query = "from test | sort salary | stats c = count(*) by gender";
+        as(withUnlimitedResults(basic(), query).query(query), Aggregate.class);
+    }
+
+    public void testUnlimitedResultsTimeSeriesWithoutLimitHasNoImplicitTimestampSort() {
+        String query = "TS test | KEEP @timestamp, host";
+        var keep = as(withUnlimitedResults(tsdb(), query).query(query), Project.class);
+        as(keep.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsTimeSeriesKeepsImplicitTimestampSortUnderTheUsersLimit() {
+        String query = "TS test | KEEP @timestamp, host | LIMIT 5";
+        var limit = as(withUnlimitedResults(tsdb(), query).query(query), Limit.class);
+        var orderBy = as(limit.child(), OrderBy.class);
+        assertThat(orderBy.order(), hasSize(1));
+        assertThat(orderBy.order().get(0).direction(), equalTo(Order.OrderDirection.DESC));
+        assertThat(as(orderBy.order().get(0).child(), FieldAttribute.class).name(), equalTo("@timestamp"));
+    }
+
     public void testImplicitDefaultLimitAfterLimitBy() {
         var plan = basic().query("from test | limit 1 by emp_no");
 

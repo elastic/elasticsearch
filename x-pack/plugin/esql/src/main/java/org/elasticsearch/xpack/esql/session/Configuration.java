@@ -84,6 +84,11 @@ public class Configuration implements Writeable {
     private final boolean allowPartialResults;
     private final boolean explainOnly;
     private final boolean flattenedKeys;
+    /**
+     * Whether the query returns every row it produces, so the analyzer adds neither the default limit nor the max-size cap.
+     * Not serialized: only the coordinator analyzes the query, so data nodes never read it.
+     */
+    private final boolean unlimitedResults;
 
     private final Map<String, Map<String, Column>> tables;
     private final long queryStartTimeNanos;
@@ -142,6 +147,49 @@ public class Configuration implements Writeable {
         );
     }
 
+    public Configuration(
+        Instant now,
+        Locale locale,
+        String username,
+        String clusterName,
+        QueryPragmas pragmas,
+        int resultTruncationMaxSizeRegular,
+        int resultTruncationDefaultSizeRegular,
+        @Nullable String query,
+        boolean profile,
+        Map<String, Map<String, Column>> tables,
+        long queryStartTimeNanos,
+        boolean allowPartialResults,
+        int resultTruncationMaxSizeTimeseries,
+        int resultTruncationDefaultSizeTimeseries,
+        ResolvedSettings resolvedSettings,
+        Map<String, String> viewQueries,
+        boolean explainOnly,
+        boolean flattenedKeys
+    ) {
+        this(
+            now,
+            locale,
+            username,
+            clusterName,
+            pragmas,
+            resultTruncationMaxSizeRegular,
+            resultTruncationDefaultSizeRegular,
+            query,
+            profile,
+            tables,
+            queryStartTimeNanos,
+            allowPartialResults,
+            resultTruncationMaxSizeTimeseries,
+            resultTruncationDefaultSizeTimeseries,
+            resolvedSettings,
+            viewQueries,
+            explainOnly,
+            flattenedKeys,
+            false
+        );
+    }
+
     /**
      * Canonical constructor — every field is a parameter. {@link ConfigurationBuilder#build()} calls this
      * directly, so any new field added here must also be added to {@link ConfigurationBuilder}.
@@ -164,7 +212,8 @@ public class Configuration implements Writeable {
         ResolvedSettings resolvedSettings,
         Map<String, String> viewQueries,
         boolean explainOnly,
-        boolean flattenedKeys
+        boolean flattenedKeys,
+        boolean unlimitedResults
     ) {
         this.now = now;
         this.username = username;
@@ -186,6 +235,7 @@ public class Configuration implements Writeable {
         assert viewQueries != null;
         this.explainOnly = explainOnly;
         this.flattenedKeys = flattenedKeys;
+        this.unlimitedResults = unlimitedResults;
     }
 
     public Configuration(BlockStreamInput in) throws IOException {
@@ -235,6 +285,7 @@ public class Configuration implements Writeable {
             this.explainOnly = false;
         }
         this.flattenedKeys = in.getTransportVersion().supports(ESQL_FLATTENED_KEYS) && in.readBoolean();
+        this.unlimitedResults = false;
         if (readLegacySettings) {
             // project_routing is intentionally not synthesized here — data nodes never had it on the wire.
             this.resolvedSettings = synthesizeResolvedFromLegacy(zi, legacyApproximation);
@@ -436,6 +487,22 @@ public class Configuration implements Writeable {
     }
 
     /**
+     * Whether the query returns every row it produces: the analyzer adds no default limit and does not cap an explicit one to
+     * the max result size. Set for {@code POST /_query/stream} with {@code store} {@code none}, which streams pages out as they are
+     * produced instead of holding them.
+     */
+    public boolean unlimitedResults() {
+        return unlimitedResults;
+    }
+
+    /**
+     * Returns a new Configuration that returns every row of the query or not.
+     */
+    public Configuration withUnlimitedResults(boolean unlimitedResults) {
+        return new ConfigurationBuilder(this).unlimitedResults(unlimitedResults).build();
+    }
+
+    /**
      * Returns the map of view names to their query strings.
      */
     public Map<String, String> viewQueries() {
@@ -501,7 +568,8 @@ public class Configuration implements Writeable {
             && Objects.equals(resolvedSettings, that.resolvedSettings)
             && viewQueries.equals(that.viewQueries)
             && explainOnly == that.explainOnly
-            && flattenedKeys == that.flattenedKeys;
+            && flattenedKeys == that.flattenedKeys
+            && unlimitedResults == that.unlimitedResults;
     }
 
     @Override
@@ -523,7 +591,8 @@ public class Configuration implements Writeable {
             resolvedSettings,
             viewQueries,
             explainOnly,
-            flattenedKeys
+            flattenedKeys,
+            unlimitedResults
         );
     }
 
@@ -561,6 +630,8 @@ public class Configuration implements Writeable {
             + explainOnly
             + ", flattenedKeys="
             + flattenedKeys
+            + ", unlimitedResults="
+            + unlimitedResults
             + '}';
     }
 

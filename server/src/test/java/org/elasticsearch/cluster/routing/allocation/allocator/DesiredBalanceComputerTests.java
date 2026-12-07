@@ -867,9 +867,48 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
                 .nodeUsageStatsForThreadPools(threadPools)
                 .build();
         };
-        final var input = drainInput(dataNodes, shards, shards, Decision.NO, clusterInfo);
+        final var clusterState = drainClusterState(dataNodes, shards, shards, false);
+        // Once the shards are started inline, the simulated cluster info a decider sees after a move, and before the next one in the same
+        // call of the allocator, matches the placement of the shards then.
+        final var checkAfterEachMove = new AtomicBoolean();
+        final var input = DesiredBalanceInput.create(
+            randomInt(),
+            TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
+                @Override
+                public Decision canRemain(
+                    IndexMetadata indexMetadata,
+                    ShardRouting shardRouting,
+                    RoutingNode node,
+                    RoutingAllocation allocation
+                ) {
+                    assertSimulatedClusterInfoMatchesPlacement(allocation);
+                    return node.nodeId().equals("node-0") ? Decision.NO : Decision.YES;
+                }
+
+                @Override
+                public Decision canAllocate(ShardRouting shardRouting, RoutingNode node, RoutingAllocation allocation) {
+                    assertSimulatedClusterInfoMatchesPlacement(allocation);
+                    return node.nodeId().equals("node-0") ? Decision.NO : Decision.YES;
+                }
+
+                private void assertSimulatedClusterInfoMatchesPlacement(RoutingAllocation allocation) {
+                    if (checkAfterEachMove.get()) {
+                        final var usedBytes = new HashMap<String, Long>();
+                        final var writeLoad = new HashMap<String, Double>();
+                        for (RoutingNode routingNode : allocation.routingNodes()) {
+                            for (ShardRouting shard : routingNode) {
+                                usedBytes.merge(routingNode.nodeId(), sizes.get(shard.shardId()), Long::sum);
+                                writeLoad.merge(routingNode.nodeId(), writeLoads.get(shard.shardId()), Double::sum);
+                            }
+                        }
+                        assertSimulatedClusterInfo(allocation.clusterInfo(), dataNodes, diskSize, writeThreads, usedBytes, writeLoad);
+                    }
+                }
+            }).clusterInfo(clusterInfo.apply(clusterState)).build()
+        );
 
         for (boolean startShardsInline : new boolean[] { false, true }) {
+            checkAfterEachMove.set(startShardsInline);
             final var simulated = new AtomicReference<ClusterInfo>();
             final var desiredBalance = computeDrain(
                 input,
@@ -888,24 +927,34 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
                     expectedWriteLoad.merge(nodeId, writeLoads.get(entry.getKey()), Double::sum);
                 }
             }
-            for (int node = 0; node < dataNodes; node++) {
-                final String nodeId = "node-" + node;
-                assertThat(
-                    "free disk on " + nodeId,
-                    simulated.get().getNodeMostAvailableDiskUsages().get(nodeId).freeBytes(),
-                    equalTo(diskSize - expectedUsedBytes.getOrDefault(nodeId, 0L))
-                );
-                assertThat(
-                    "write utilization on " + nodeId,
-                    (double) simulated.get()
-                        .getNodeUsageStatsForThreadPools()
-                        .get(nodeId)
-                        .threadPoolUsageStatsMap()
-                        .get(ThreadPool.Names.WRITE)
-                        .averageThreadPoolUtilization(),
-                    closeTo(expectedWriteLoad.getOrDefault(nodeId, 0.0) / writeThreads, 1e-6)
-                );
-            }
+            assertSimulatedClusterInfo(simulated.get(), dataNodes, diskSize, writeThreads, expectedUsedBytes, expectedWriteLoad);
+        }
+    }
+
+    private static void assertSimulatedClusterInfo(
+        ClusterInfo clusterInfo,
+        int dataNodes,
+        long diskSize,
+        int writeThreads,
+        Map<String, Long> expectedUsedBytes,
+        Map<String, Double> expectedWriteLoad
+    ) {
+        for (int node = 0; node < dataNodes; node++) {
+            final String nodeId = "node-" + node;
+            assertThat(
+                "free disk on " + nodeId,
+                clusterInfo.getNodeMostAvailableDiskUsages().get(nodeId).freeBytes(),
+                equalTo(diskSize - expectedUsedBytes.getOrDefault(nodeId, 0L))
+            );
+            assertThat(
+                "write utilization on " + nodeId,
+                (double) clusterInfo.getNodeUsageStatsForThreadPools()
+                    .get(nodeId)
+                    .threadPoolUsageStatsMap()
+                    .get(ThreadPool.Names.WRITE)
+                    .averageThreadPoolUtilization(),
+                closeTo(expectedWriteLoad.getOrDefault(nodeId, 0.0) / writeThreads, 1e-6)
+            );
         }
     }
 

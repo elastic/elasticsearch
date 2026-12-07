@@ -163,6 +163,9 @@ public class AsyncExternalSourceOperator extends SourceOperator {
     private void notifyPendingPagePolled() {
         if (pendingPagePolled) {
             pendingPagePolled = false;
+            // Drop the uncharged-poll bit before the ramp reads it. LimitOperator charged this page on the
+            // previous driver iteration, which is why the hook is deferred one poll.
+            buffer.pageNotified();
             if (onPagePolled != null) {
                 onPagePolled.run();
             }
@@ -176,6 +179,11 @@ public class AsyncExternalSourceOperator extends SourceOperator {
             notifyPendingPagePolled();
             final var page = buffer.pollPage();
             if (page != null) {
+                if (onPagePolled != null && page.getPositionCount() > 0) {
+                    // Before any other work, so a producer EOF cannot observe a polled page as a miss.
+                    buffer.pageReturnedToDriver();
+                    pendingPagePolled = true;
+                }
                 if (pagesEmitted == 0) {
                     // First page delivered: record time-to-first-row once. The record method self-guards (best-effort).
                     externalSourceMetrics.recordTimeToFirstRow((startNanos - operatorStartNanos) / 1_000_000, scheme, format);
@@ -186,9 +194,6 @@ public class AsyncExternalSourceOperator extends SourceOperator {
                 // buffer ran on another thread, so this is the first place on the driver's that sees it.
                 for (int channel = 0; channel < page.getBlockCount(); channel++) {
                     bytesDecoded += ValueBytes.of(page.getBlock(channel));
-                }
-                if (onPagePolled != null && page.getPositionCount() > 0) {
-                    pendingPagePolled = true;
                 }
                 return page;
             }
@@ -274,6 +279,10 @@ public class AsyncExternalSourceOperator extends SourceOperator {
 
     @Override
     public void close() {
+        if (pendingPagePolled) {
+            pendingPagePolled = false;
+            buffer.pageNotified();
+        }
         try {
             emitPendingWarnings();
             driverContext.waitForAsyncActions(ActionListener.running(this::recordParseAndSplits));

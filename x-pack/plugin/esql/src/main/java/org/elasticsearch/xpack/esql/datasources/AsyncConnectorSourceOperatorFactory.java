@@ -79,8 +79,14 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
     private final AtomicInteger operatorRefCount = new AtomicInteger();
     private final FilteredLimitReaderRamp<ParkedProducer> readerRamp = new FilteredLimitReaderRamp<>(
         this::noFurtherCandidates,
-        parked -> parked.state().buffer.noMoreInputs()
+        parked -> parked.state().buffer.noMoreInputs(),
+        this::rampLimit,
+        this::rampRemaining,
+        () -> false,
+        this::rampHasUnchargedPoll
     );
+    /** Positive pages polled by any driver of this factory and not yet notified to the ramp. */
+    private final AtomicInteger unchargedPolls = new AtomicInteger();
 
     public AsyncConnectorSourceOperatorFactory(
         Connector connector,
@@ -175,6 +181,9 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
                 completionListener.onFailure(e);
             }
             producerOwnsHold = true;
+            if (filteredLimitRamp()) {
+                buffer.trackUnchargedPolls(unchargedPolls);
+            }
             SourceOperator operator = new AsyncExternalSourceOperator(
                 buffer,
                 driverContext,
@@ -249,12 +258,26 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
         dispatchParked(drain.toStart(), drain.toSkip());
     }
 
-    private void maybeRampAfterUnit() {
+    private void maybeRampAfterUnit(ProducerState state) {
         if (filteredLimitRamp() == false || noFurtherCandidates()) {
             return;
         }
-        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.doubleCap();
+        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onUnitEof(state.buffer.size() > 0);
         dispatchParked(drain.toStart(), drain.toSkip());
+    }
+
+    private int rampLimit() {
+        Limiter limiter = observedLimiter;
+        return limiter == null ? Integer.MAX_VALUE : limiter.limit();
+    }
+
+    private int rampRemaining() {
+        Limiter limiter = observedLimiter;
+        return limiter == null ? Integer.MAX_VALUE : limiter.remaining();
+    }
+
+    private boolean rampHasUnchargedPoll() {
+        return unchargedPolls.get() > 0;
     }
 
     private void onFilteredLimitPagePolled() {
@@ -402,7 +425,7 @@ public class AsyncConnectorSourceOperatorFactory implements SourceOperator.Sourc
             state.cursor = null;
         }
         if (result == DrainResult.EOF) {
-            maybeRampAfterUnit();
+            maybeRampAfterUnit(state);
         }
         return result;
     }

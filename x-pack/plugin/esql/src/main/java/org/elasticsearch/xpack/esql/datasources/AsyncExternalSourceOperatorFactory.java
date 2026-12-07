@@ -245,16 +245,23 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * {@code task_concurrency}; this ramps start inside {@link #startSliceQueueRead}. A
      * match on the first split must not open one reader per driver. The cap doubles when a
      * unit finishes or after {@link FilteredLimitReaderRamp#PROGRESS_PAGES} processed pages,
-     * while the LIMIT (observed or pushed) still has remaining rows, so a filter that matches
-     * nothing early still reaches full parallelism. A pushed LIMIT behind a pushed filter starts
+     * while the LIMIT (observed or pushed) still has remaining rows. Two widenings that accept
+     * no new hits start the parked producers together, so a needle is not scanned in doubling
+     * waves. A hit keeps the doubling. A pushed LIMIT behind a pushed filter starts
      * at the readers the same LIMIT would start without the filter (see
      * {@link Builder#filteredLimitRampStart}), never below this.
      */
     static final int FILTERED_LIMIT_READER_RAMP = 1;
     private final FilteredLimitReaderRamp<ParkedProducer> readerRamp = new FilteredLimitReaderRamp<>(
         this::noFurtherCandidates,
-        parked -> parked.state().buffer.noMoreInputs()
+        parked -> parked.state().buffer.noMoreInputs(),
+        this::rampLimit,
+        this::rampRemaining,
+        this::rampChargedAtSource,
+        this::rampHasUnchargedPoll
     );
+    /** Positive pages polled by any driver of this factory and not yet notified to the ramp. */
+    private final AtomicInteger unchargedPolls = new AtomicInteger();
     private final int maxRecordBytes;
     /** Canonical-stripe grid for per-stripe stats accounting; {@code <= 0} disables. Accounting overlay only. */
     private final long statsStripeSize;
@@ -1026,6 +1033,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 }
             }
             producerOwnsHold = true;
+            if (filteredLimitRamp()) {
+                buffer.trackUnchargedPolls(unchargedPolls);
+            }
 
             SourceOperator operator = new AsyncExternalSourceOperator(
                 buffer,
@@ -1861,14 +1871,40 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     /**
      * A unit finished and the LIMIT (observed, or pushed behind a pushed filter) still wants rows,
      * so open more of the parked drivers. Doubling (rather than +1) is what lets a selective filter reach
-     * {@code task_concurrency} without waiting out one split per extra reader.
+     * {@code task_concurrency} without waiting out one split per extra reader. Two such widenings that
+     * accept no new hits start the rest at once.
      */
-    private void maybeRampAfterUnit() {
+    private void maybeRampAfterUnit(ProducerState state) {
         if (filteredLimitRamp() == false || noFurtherCandidates()) {
             return;
         }
-        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.doubleCap();
+        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onUnitEof(state.buffer.size() > 0);
         dispatchParked(drain.toStart(), drain.toSkip());
+    }
+
+    /** Limiter the ramp watches. Pushed LIMIT wins over the downstream observed one. */
+    @Nullable
+    private Limiter activeRampLimiter() {
+        return sourceLimiter != null ? sourceLimiter : observedLimiter;
+    }
+
+    private int rampLimit() {
+        Limiter limiter = activeRampLimiter();
+        return limiter == null ? Integer.MAX_VALUE : limiter.limit();
+    }
+
+    private int rampRemaining() {
+        Limiter limiter = activeRampLimiter();
+        return limiter == null ? Integer.MAX_VALUE : limiter.remaining();
+    }
+
+    /** Pushed LIMIT is charged in {@link #deliverPage}; an observed limiter is charged downstream. */
+    private boolean rampChargedAtSource() {
+        return sourceLimiter != null;
+    }
+
+    private boolean rampHasUnchargedPoll() {
+        return unchargedPolls.get() > 0;
     }
 
     private void onFilteredLimitPagePolled() {
@@ -2240,7 +2276,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     snapshotFormatReaderStatus(state);
                     state.buffer.incSplitsProcessed();
                     closeCurrentIteratorAndFinishBytes(state);
-                    maybeRampAfterUnit();
+                    maybeRampAfterUnit(state);
                     runProducerLoop(state, completionListener);
                 }
                 case BLOCKED -> {

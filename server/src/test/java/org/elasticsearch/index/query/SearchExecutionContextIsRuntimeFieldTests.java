@@ -11,6 +11,10 @@ package org.elasticsearch.index.query;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.mapper.MapperServiceTestCase;
+import org.elasticsearch.index.mapper.OnScriptError;
+import org.elasticsearch.script.CompositeFieldScript;
+import org.elasticsearch.script.Script;
+import org.elasticsearch.script.ScriptContext;
 
 import java.io.IOException;
 import java.util.Map;
@@ -18,6 +22,24 @@ import java.util.Map;
 import static org.hamcrest.Matchers.is;
 
 public class SearchExecutionContextIsRuntimeFieldTests extends MapperServiceTestCase {
+
+    @Override
+    @SuppressWarnings("unchecked")
+    protected <T> T compileScript(Script script, ScriptContext<T> context) {
+        if (context == CompositeFieldScript.CONTEXT) {
+            return (T) (CompositeFieldScript.Factory) (fieldName, params, searchLookup, onScriptError) -> ctx -> new CompositeFieldScript(
+                fieldName,
+                params,
+                searchLookup,
+                OnScriptError.FAIL,
+                ctx
+            ) {
+                @Override
+                public void execute() {}
+            };
+        }
+        throw new UnsupportedOperationException("Unknown context " + context.name);
+    }
 
     private SearchExecutionContext context() throws IOException {
         return createSearchExecutionContext(createMapperService("""
@@ -117,5 +139,24 @@ public class SearchExecutionContextIsRuntimeFieldTests extends MapperServiceTest
               }
             } }
             """), null, Settings.EMPTY, runtimeMappings);
+    }
+
+    public void testTheSubFieldsOfACompositeRuntimeFieldAreRuntimeFields() throws IOException {
+        SearchExecutionContext context = createSearchExecutionContext(createMapperService("""
+            { "_doc" : {
+              "runtime" : {
+                "items.rec" : {
+                  "type" : "composite",
+                  "script" : { "source" : "dummy" },
+                  "fields" : { "x" : { "type" : "long" } }
+                }
+              },
+              "properties" : {
+                "items" : { "type" : "nested", "dynamic" : false, "properties" : { "qty" : { "type" : "long" } } }
+              }
+            } }
+            """));
+        assertThat(isRuntimeField(context, "items.rec.x"), is(true));
+        assertThat(isRuntimeField(context, "items.qty"), is(false));
     }
 }

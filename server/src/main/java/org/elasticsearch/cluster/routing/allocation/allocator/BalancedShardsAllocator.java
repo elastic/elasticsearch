@@ -216,7 +216,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 if (balancer.movesApplied() == movesAppliedBefore && balancer.shouldContinue()) {
                     shardBalanced |= balancer.balance();
                 }
-            } while (balancer.movesApplied() > movesAppliedBefore && balancer.shouldContinue() && balancer.modelDiverged() == false);
+            } while (balancer.shouldExecuteAnotherPass(movesAppliedBefore));
         } finally {
             if (logger.isDebugEnabled()) {
                 logger.debug(
@@ -906,11 +906,13 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         }
 
         /**
-         * Whether the model has a shard on a node that the routing table does not, because a rebalance was throttled. The model is then
-         * wrong for any decision about that shard, so the allocator must not make another pass with this balancer.
+         * Whether the allocator should make another pass after one that began with {@code movesAppliedBefore} moves applied: only if that
+         * pass applied a move, the simulation has not said to stop, and the model still matches the routing table. It does not once a
+         * throttled rebalance has moved a shard in the model but not in the routing table, and the model is then wrong for any decision
+         * about that shard.
          */
-        boolean modelDiverged() {
-            return modelDiverged;
+        boolean shouldExecuteAnotherPass(int movesAppliedBefore) {
+            return movesApplied() > movesAppliedBefore && shouldContinue() && modelDiverged == false;
         }
 
         /**

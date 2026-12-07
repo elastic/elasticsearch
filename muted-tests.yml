@@ -516,11 +516,6 @@ tests:
   - :server:test
   method: testQuantizeForQuery
   issue: https://github.com/elastic/elasticsearch/issues/167018
-- class: org.elasticsearch.xpack.esql.action.FetchContextsIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testCancellingTheQueryFreesTheContextsOfTheRowsInTheSinks
-  issue: https://github.com/elastic/elasticsearch/issues/167058
 - class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecEqlIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
@@ -561,31 +556,6 @@ tests:
   - :x-pack:plugin:stateless:test
   method: testSnapshotPrimaryRelocations
   issue: https://github.com/elastic/elasticsearch/issues/167626
-- class: org.elasticsearch.xpack.esql.action.EsqlFetchFailuresIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testStopFetchesTheRowsSelectedSoFar
-  issue: https://github.com/elastic/elasticsearch/issues/167692
-- class: org.elasticsearch.xpack.esql.action.EsqlFetchCancellationIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testCancelWhileAShardStillSearches
-  issue: https://github.com/elastic/elasticsearch/issues/167733
-- class: org.elasticsearch.xpack.esql.action.EsqlFetchCancellationIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testCancelAtARandomMoment
-  issue: https://github.com/elastic/elasticsearch/issues/167735
-- class: org.elasticsearch.xpack.esql.action.EsqlFetchCancellationIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testCancelBetweenTheQueryPhaseAndTheFetch
-  issue: https://github.com/elastic/elasticsearch/issues/167737
-- class: org.elasticsearch.xpack.esql.action.EsqlFetchCancellationIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testCancelWhileANodeLoadsTheWinners
-  issue: https://github.com/elastic/elasticsearch/issues/167739
 - class: org.elasticsearch.xpack.stateless.commits.UploadQueueControllerServiceIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -753,3 +723,13 @@ tests:
   - :server:internalClusterTest
   method: testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting
   issue: https://github.com/elastic/elasticsearch/issues/168962
+- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
+  tasks:
+  - :server:internalClusterTest
+  method: testSourceIsReleasedWhenShardFailsAfterCharging
+  issue: https://github.com/elastic/elasticsearch/issues/168997
+- class: org.elasticsearch.xpack.stateless.shutdown.SigtermTerminationHandlerTests
+  tasks:
+  - :x-pack:plugin:stateless-sigterm:test
+  method: testMissingShutdownRecordOnFirstPollIsNotReady
+  issue: https://github.com/elastic/elasticsearch/issues/168999

@@ -1159,18 +1159,36 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
                 newTask(),
                 List.of(targetShard(shard1, node1), targetShard(shard2, node2)),
                 shardIds -> Map.of(shard1.shardId(), List.of(node3), shard2.shardId(), List.of(node4)),
-                (node, shardIds, aliasFilters, listener) -> runWithDelay(
-                    () -> listener.onResponse(
-                        new DataNodeComputeResponse(
-                            DriverCompletionInfo.EMPTY,
-                            shardIds.stream().collect(toMap(DataNodeRequest.Shard::shardId, s -> new ShardNotFoundException(s.shardId())))
-                        )
-                    )
-                )
+                allShardsNotFound()
             )
         );
         assertThat(response.failedShards, equalTo(2));
         assertThat(attemptsExhausted(registry), equalTo(1L));
+    }
+
+    /**
+     * A sender with no resolution attempts is counted at its first stranded shard, without resolving it again, and only once.
+     */
+    public void testZeroAttemptsAreCountedOnFirstStrandedShard() {
+        var registry = new RecordingMeterRegistry();
+        var response = safeGet(
+            sendRequestsRecording(registry, 0, newTask(), List.of(targetShard(shard1, node1), targetShard(shard2, node2)), shardIds -> {
+                throw new AssertionError("no attempts to resolve again");
+            }, allShardsNotFound())
+        );
+        assertThat(response.failedShards, equalTo(2));
+        assertThat(attemptsExhausted(registry), equalTo(1L));
+    }
+
+    private Sender allShardsNotFound() {
+        return (node, shardIds, aliasFilters, listener) -> runWithDelay(
+            () -> listener.onResponse(
+                new DataNodeComputeResponse(
+                    DriverCompletionInfo.EMPTY,
+                    shardIds.stream().collect(toMap(DataNodeRequest.Shard::shardId, s -> new ShardNotFoundException(s.shardId())))
+                )
+            )
+        );
     }
 
     /**

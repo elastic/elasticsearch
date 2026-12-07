@@ -60,11 +60,12 @@ import java.util.function.Supplier;
  *
  * <p><b>Fail-closed.</b> Returning {@code null} means "use the flat listing", a superset, used when the walk cannot
  * prove a narrowing: the provider cannot enumerate directories (or a directory exceeds {@link #MAX_LISTED_CHILDREN}),
- * once that probe finds no hinted level (typically a data-column filter). A bare {@code **} may
+ * or no hinted level is found (typically a data-column filter). A bare {@code **} may
  * cross up to {@link #MAX_UNHINTED_GLOBSTAR_LEVELS} leading unhinted {@code key=value} levels — the AWS
  * account, service, and region prefix in front of {@code year} — while a hint is pending, then prunes at the
- * first hinted key. A hint that never appears as a folder stops there and flat-lists, so a data-column filter
- * does not walk every day. A keyed glob ({@code key=*} / {@code key=literal} segments) may descend an unhinted
+ * first hinted key. A hint that never appears as a folder flat-lists past that cap. On a tree no deeper than the
+ * cap (e.g. {@code year/month/day}) a data-column filter therefore lists every folder, up to the listing budget,
+ * before flat-listing. A keyed glob ({@code key=*} / {@code key=literal} segments) may descend an unhinted
  * leading identity key when a hinted key of that glob is still pending, with no such cap. A TEMPLATE layout has
  * known depth, so leftover pending after the last glob-directory level finishes survivors instead of listing past
  * the layout and withdrawing. A mid-walk store {@link IOException} is not a withdraw: it fails the listing rather
@@ -119,7 +120,8 @@ final class PartitionPruningWalk {
     /**
      * Leading unhinted {@code key=value} levels a bare {@code **} may cross before a hint has to match.
      * Three is the AWS flow-log identity prefix ({@code aws-account-id}, {@code aws-service},
-     * {@code aws-region}) in front of {@code year}. A hint that is not a folder key stops here.
+     * {@code aws-region}) in front of {@code year}. A hint that is not a folder key stops here, after
+     * listing every folder of those levels (up to the listing budget).
      */
     static final int MAX_UNHINTED_GLOBSTAR_LEVELS = 3;
 
@@ -703,7 +705,8 @@ final class PartitionPruningWalk {
         int maxDirectoryListings,
         BooleanSupplier cancelled,
         @Nullable WalkLayout templateLayout,
-        int walkLevel
+        int walkLevel,
+        int childLimit
     ) throws IOException {
         if (cancelled.getAsBoolean()) {
             throw new TaskCancelledException("listing cancelled");
@@ -717,7 +720,7 @@ final class PartitionPruningWalk {
                 throw new TaskCancelledException("listing cancelled");
             }
             listings.incrementAndGet();
-            StorageChildren children = provider.listChildren(dir, MAX_LISTED_CHILDREN);
+            StorageChildren children = provider.listChildren(dir, childLimit);
             if (cancelled.getAsBoolean()) {
                 throw new TaskCancelledException("listing cancelled");
             }
@@ -818,32 +821,6 @@ final class PartitionPruningWalk {
         Map<String, DataType> columnFullTypes,
         double estimatedPrefixWidth,
         List<StoragePath> prunedDirs,
-        FinishMode mode
-    ) throws IOException {
-        return finishSurvivors(
-            collector,
-            provider,
-            dirs,
-            prunedColumns,
-            columnFullTypes,
-            estimatedPrefixWidth,
-            prunedDirs,
-            mode,
-            false,
-            false,
-            0
-        );
-    }
-
-    @Nullable
-    private static WalkResult finishSurvivors(
-        Collector collector,
-        StorageProvider provider,
-        List<StoragePath> dirs,
-        Set<String> prunedColumns,
-        Map<String, DataType> columnFullTypes,
-        double estimatedPrefixWidth,
-        List<StoragePath> prunedDirs,
         FinishMode mode,
         boolean templateFrontier,
         boolean forceFinish,
@@ -862,7 +839,7 @@ final class PartitionPruningWalk {
             return collector.result(prunedColumns, columnFullTypes, prunedDirs);
         }
         try (FinishProbe probe = probeFinish(provider, dirs, estimatedPrefixWidth, mode, templateFrontier)) {
-            if (flattenDespiteIdentityCrossing(probe, forceFinish, listingsSpent)) {
+            if (shouldFlatten(probe, forceFinish, listingsSpent)) {
                 return null;
             }
             applyFinishProbe(collector, probe);
@@ -934,7 +911,7 @@ final class PartitionPruningWalk {
                 return;
             }
             probe = probeFinish(provider, dirs, estimatedPrefixWidth, mode, templateFrontier);
-            if (flattenDespiteIdentityCrossing(probe, forceFinish, listingsSpent)) {
+            if (shouldFlatten(probe, forceFinish, listingsSpent)) {
                 once.onResponse(null);
                 return;
             }
@@ -1007,7 +984,7 @@ final class PartitionPruningWalk {
             double pageGap = mode == FinishMode.RULE
                 ? finishPageGap(dirs.size(), firstBatch.size(), estimatedPrefixWidth, LIST_PAGE_SIZE, floorPrefix)
                 : 0;
-            return new FinishProbe(measure, second, firstBatch, secondSample, pageGap > 0, pageGap);
+            return new FinishProbe(measure, second, firstBatch, secondSample, pageGap);
         } catch (Exception e) {
             closeDirSample(secondSample);
             throw e;
@@ -1032,23 +1009,14 @@ final class PartitionPruningWalk {
         final List<StorageEntry> firstBatch;
         @Nullable
         DirSample secondSample;
-        final boolean flatten;
-        /** Positive when finishing costs more LIST pages than flattening. Meaningful when {@link #flatten} is set. */
+        /** Positive when finishing costs more LIST pages than flattening. */
         final double pageGap;
 
-        FinishProbe(
-            int measure,
-            int second,
-            List<StorageEntry> firstBatch,
-            @Nullable DirSample secondSample,
-            boolean flatten,
-            double pageGap
-        ) {
+        FinishProbe(int measure, int second, List<StorageEntry> firstBatch, @Nullable DirSample secondSample, double pageGap) {
             this.measure = measure;
             this.second = second;
             this.firstBatch = firstBatch;
             this.secondSample = secondSample;
-            this.flatten = flatten;
             this.pageGap = pageGap;
         }
 
@@ -1064,11 +1032,8 @@ final class PartitionPruningWalk {
      * still finishes when that page gap is within the {@code listChildren} calls already issued, so a
      * single day is not put back by flattening. A weak prune, whose gap exceeds that spend, still flattens.
      */
-    private static boolean flattenDespiteIdentityCrossing(FinishProbe probe, boolean forceFinish, int listingsSpent) {
-        if (probe.flatten == false) {
-            return false;
-        }
-        return forceFinish == false || probe.pageGap > listingsSpent;
+    private static boolean shouldFlatten(FinishProbe probe, boolean forceFinish, int listingsSpent) {
+        return probe.pageGap > 0 && (forceFinish == false || probe.pageGap > listingsSpent);
     }
 
     private static void closeDirSample(@Nullable DirSample sample) throws IOException {
@@ -2135,7 +2100,8 @@ final class PartitionPruningWalk {
                     maxDirectoryListings,
                     cancelled,
                     templateLayout,
-                    walkLevel
+                    walkLevel,
+                    MAX_LISTED_CHILDREN
                 );
                 if (fail != null) {
                     return fail;
@@ -2421,17 +2387,29 @@ final class PartitionPruningWalk {
 
         /**
          * No hint remains, so the next key level never runs. One pruned directory is peeked for a
-         * type-widening child ({@code month=abc} under the dropped year). A wider prune is not peeked.
-         * Children over {@link #MAX_LISTED_CHILDREN}, or a peek past the listing budget, do not withdraw:
-         * that folder is already outside the listing, and a leaf day of flow logs must not flat-list the
-         * prefix. A level that already held files is not peeked — its pruned sibling is objects, not a
-         * deeper key, and a layout bug only inside a pruned folder stays unverifiable.
+         * type-widening child ({@code month=abc} under the dropped year). A wider prune is not peeked: its
+         * types stay unverified, as under a keyed glob. The peek reads one LIST page (a limit below
+         * {@link #LIST_PAGE_SIZE}, which providers check per page); more children, or a peek past the listing
+         * budget, do not withdraw: that folder is already
+         * outside the listing, and a leaf day of flow logs must not flat-list the prefix. A level that
+         * already held files is not peeked — its pruned sibling is objects, not a deeper key, and a layout
+         * bug only inside a pruned folder stays unverifiable.
          */
         private void peekLonePrunedDir() throws IOException {
             if (forceFinishPrunedFrontier == false || pendingPeeks.size() != 1 || levelHadFiles) {
                 return;
             }
-            processPendingPeeks(provider, pendingPeeks, seenValues, listings, maxDirectoryListings, cancelled, templateLayout, walkLevel);
+            processPendingPeeks(
+                provider,
+                pendingPeeks,
+                seenValues,
+                listings,
+                maxDirectoryListings,
+                cancelled,
+                templateLayout,
+                walkLevel,
+                LIST_PAGE_SIZE - 1
+            );
             pendingPeeks = List.of();
         }
 
@@ -2658,9 +2636,7 @@ final class PartitionPruningWalk {
             levelHadFiles = level.levelFiles.isEmpty() == false;
             if (level.hintedLevel == false) {
                 boolean globstarIdentity = descendUnhintedGlobstarLevel(level.levelKeys, pending, keyedGlobKeys, anyLevelHinted, walkLevel);
-                if (globstarIdentity) {
-                    forceFinishPrunedFrontier = true;
-                }
+                forceFinishPrunedFrontier |= globstarIdentity;
                 if (descendUnhintedKeyedLevel(level.levelKeys, pending, keyedGlobKeys) || globstarIdentity) {
                     WalkResult truncated = addLevelFiles(level.levelFiles);
                     if (truncated != null) {

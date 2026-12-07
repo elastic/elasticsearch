@@ -2227,15 +2227,14 @@ public final class GlobExpander {
             drain.excludedExampleEntry,
             truncated,
             drain.reserved,
-            hints,
+            suppressValueFilter ? null : hints,
             partitionConfig,
             maxDiscoveredFiles,
             fileOrder,
             memory,
             cancelled,
             walkDiagnostics,
-            extents.maxFiles(),
-            suppressValueFilter
+            extents.maxFiles()
         );
     }
 
@@ -2249,7 +2248,7 @@ public final class GlobExpander {
      * @param maxFiles the file-set bound the drain ran under; {@code matched} may still hold files the folder
      *                 post-filter drops, which the drain counted against neither the bound nor {@code maxDiscoveredFiles}
      * @param drainTruncated whether the drain stopped at the bound rather than reading to the end of the pattern
-     * @param skipFolderPostFilter a rejected walk already re-listed the superset; the closed-range pass would prune it again
+     * @param hints {@code null} after a rejected walk: its re-list is the superset, which the closed-range pass would prune again
      */
     private static FileList finishListing(
         String pattern,
@@ -2273,8 +2272,7 @@ public final class GlobExpander {
         PlanningMemory memory,
         BooleanSupplier cancelled,
         @Nullable WalkDiagnostics walk,
-        int maxFiles,
-        boolean skipFolderPostFilter
+        int maxFiles
     ) {
         boolean truncated = drainTruncated;
         // The exclusion notice rides the listing only when this segment lists nothing, where the resolver's
@@ -2375,9 +2373,8 @@ public final class GlobExpander {
             return emptyListing(pattern, exclusionNotice, truncated);
         }
 
-        // The put-back restored files the closed-range pass would drop again. A rejected walk's re-list is the same
-        // superset: the post-filter would undo it.
-        if (restoredUntrusted == false && skipFolderPostFilter == false) {
+        // The put-back restored files the closed-range pass would drop again.
+        if (restoredUntrusted == false) {
             List<StorageEntry> inRange = withoutFoldersOutsideClosedRange(matched, hints, partitionConfig, glob);
             if (inRange.isEmpty() && truncated == false && maxDiscoveredFiles > 0) {
                 // The whole pattern was read and the post-filter kept none of it. Same answer as a value filter
@@ -3430,8 +3427,7 @@ public final class GlobExpander {
                         memory,
                         isCancelled,
                         null,
-                        Integer.MAX_VALUE,
-                        false
+                        Integer.MAX_VALUE
                     )
                 );
             } catch (Exception finishFailure) {

@@ -33,14 +33,10 @@ public class CrankyCircuitBreakerService extends CircuitBreakerService {
         private final AtomicLong used = new AtomicLong();
         private final int failOneIn;
 
-        /** Fails one call in twenty, as {@link CrankyCircuitBreakerService} does. */
         public CrankyCircuitBreaker() {
             this(20);
         }
 
-        /**
-         * @param failOneIn fail one {@link #addEstimateBytesAndMaybeBreak} call in this many
-         */
         public CrankyCircuitBreaker(int failOneIn) {
             if (failOneIn < 1) {
                 throw new IllegalArgumentException("failOneIn must be at least 1 but was [" + failOneIn + "]");

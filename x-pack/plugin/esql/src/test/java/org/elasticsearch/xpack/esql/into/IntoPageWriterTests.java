@@ -256,7 +256,6 @@ public class IntoPageWriterTests extends ComputeTestCase {
     }
 
     public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
-        // The writer retries once, so the usual one-in-twenty cranky breaker rarely fails two calls in a row.
         CircuitBreaker breaker = new CrankyCircuitBreakerService.CrankyCircuitBreaker(2);
         var crankySink = newSink(breaker);
         IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), factory, null));

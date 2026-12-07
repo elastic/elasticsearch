@@ -731,6 +731,59 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         assertThat(shardsOnNode0(desiredBalance), lessThan(shards));
     }
 
+    /**
+     * The time allowed for assigning new shards also ends a later call of the allocator, not only the call that assigned them. The first
+     * call assigns the new shards and has nothing else to do, as nothing can yet be moved off node-0, so it returns within the time
+     * allowed. By the second call every shard on node-0 has to move, which is far more than fits in the time that is left.
+     */
+    public void testNewShardsDeadlineEndsALaterCallOfTheAllocator() {
+        final int dataNodes = between(3, 6);
+        final int shards = between(200, 260);
+        final int startedShards = shards / 2;
+        final var clusterState = drainClusterState(dataNodes, shards, startedShards, true);
+        final var allocateCalls = new AtomicInteger();
+        final var input = DesiredBalanceInput.create(
+            randomInt(),
+            TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
+                @Override
+                public Decision canRemain(
+                    IndexMetadata indexMetadata,
+                    ShardRouting shardRouting,
+                    RoutingNode node,
+                    RoutingAllocation allocation
+                ) {
+                    // the first call of the allocator is the one that has already started when this is asked, so it keeps every shard
+                    return node.nodeId().equals("node-0") && allocateCalls.get() > 1 ? Decision.NO : Decision.YES;
+                }
+
+                @Override
+                public Decision canAllocate(ShardRouting shardRouting, RoutingNode node, RoutingAllocation allocation) {
+                    return node.nodeId().equals("node-0") ? Decision.NO : Decision.YES;
+                }
+
+                @Override
+                public Decision canRebalance(RoutingAllocation allocation) {
+                    // so that the first call has nothing to move
+                    return Decision.NO;
+                }
+            }).build()
+        );
+        // every reading of the clock advances it by a millisecond
+        final var clock = new AtomicLong();
+        final var settings = Settings.builder()
+            .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "40ms")
+            .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
+            .build();
+
+        final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(clock::incrementAndGet), allocateCalls);
+
+        assertThat(desiredBalance.finishReason(), equalTo(DesiredBalance.ComputationFinishReason.STOP_EARLY));
+        // the first call returned within the time allowed, and the time ran out in the second
+        assertThat(allocateCalls.get(), equalTo(2));
+        // the clock allows only a few moves, and node-0 started with many more shards than that
+        assertThat(shardsOnNode0(desiredBalance), greaterThan(0));
+    }
+
     private static int shardsOnNode0(DesiredBalance desiredBalance) {
         return (int) desiredBalance.assignments().values().stream().filter(assignment -> assignment.nodeIds().contains("node-0")).count();
     }
@@ -885,18 +938,7 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         Function<ClusterState, ClusterInfo> clusterInfo,
         boolean allOnDrainedNode
     ) {
-        var clusterState = createInitialClusterState(dataNodes, shards, 0);
-
-        final var changes = new RoutingChangesObserver.DelegatingRoutingChangesObserver();
-        final var routingNodes = clusterState.mutableRoutingNodes();
-        int started = 0;
-        for (var iterator = routingNodes.unassigned().iterator(); iterator.hasNext() && started < startedShards;) {
-            iterator.next();
-            final String node = allOnDrainedNode ? "node-0" : randomFrom("node-0", "node-1");
-            routingNodes.startShard(iterator.initialize(node, null, 0L, changes), changes, 0L);
-            started++;
-        }
-        clusterState = rebuildRoutingTable(clusterState, routingNodes);
+        final var clusterState = drainClusterState(dataNodes, shards, startedShards, allOnDrainedNode);
 
         return DesiredBalanceInput.create(
             randomInt(),
@@ -917,6 +959,25 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
                 }
             }).clusterInfo(clusterInfo.apply(clusterState)).build()
         );
+    }
+
+    /**
+     * @param allOnDrainedNode whether every started shard starts on node-0, which is then drained, and not on node-0 or node-1; the shards
+     *                         that are not started are unassigned
+     */
+    private static ClusterState drainClusterState(int dataNodes, int shards, int startedShards, boolean allOnDrainedNode) {
+        var clusterState = createInitialClusterState(dataNodes, shards, 0);
+
+        final var changes = new RoutingChangesObserver.DelegatingRoutingChangesObserver();
+        final var routingNodes = clusterState.mutableRoutingNodes();
+        int started = 0;
+        for (var iterator = routingNodes.unassigned().iterator(); iterator.hasNext() && started < startedShards;) {
+            iterator.next();
+            final String node = allOnDrainedNode ? "node-0" : randomFrom("node-0", "node-1");
+            routingNodes.startShard(iterator.initialize(node, null, 0L, changes), changes, 0L);
+            started++;
+        }
+        return rebuildRoutingTable(clusterState, routingNodes);
     }
 
     private static void assertDrained(DesiredBalance desiredBalance, int shards, int dataNodes) {

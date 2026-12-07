@@ -52,7 +52,7 @@ final class ChunkedTextWriter extends Writer {
         ensureOpen();
         Objects.checkFromIndexSize(off, len, cbuf.length);
         while (len > 0) {
-            int n = Math.min(len, room());
+            int n = Math.min(len, ensureRoom());
             System.arraycopy(cbuf, off, buffer, bufferLength, n);
             append(n);
             off += n;
@@ -65,7 +65,7 @@ final class ChunkedTextWriter extends Writer {
         ensureOpen();
         Objects.checkFromIndexSize(off, len, str.length());
         while (len > 0) {
-            int n = Math.min(len, room());
+            int n = Math.min(len, ensureRoom());
             str.getChars(off, off + n, buffer, bufferLength);
             append(n);
             off += n;
@@ -76,13 +76,13 @@ final class ChunkedTextWriter extends Writer {
     @Override
     public void write(int c) {
         ensureOpen();
-        room();
+        ensureRoom();
         buffer[bufferLength] = (char) c;
         append(1);
     }
 
-    /** Free space in the buffer, growing it (up to the chunk size) if it is full. */
-    private int room() {
+    /** Makes room for at least one char, growing the buffer (up to the chunk size) if it is full, and returns the free space. */
+    private int ensureRoom() {
         if (bufferLength == buffer.length) {
             assert buffer.length < chunkSize : "a full chunk is sealed right away";
             buffer = Arrays.copyOf(buffer, Math.min(chunkSize, buffer.length * 2));

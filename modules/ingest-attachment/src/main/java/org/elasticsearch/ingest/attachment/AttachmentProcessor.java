@@ -271,15 +271,14 @@ public final class AttachmentProcessor extends AbstractProcessor {
         try {
             TikaImpl.parse(input, metadata, indexedCharsValue, text);
         } catch (ZeroByteFileException e) {
-            // tika 1.17 throws an exception when the InputStream has 0 bytes.
+            // tika 1.17 throws an exception when the InputStream has 0 bytes.q
             // previously, it did not mind. This is here to preserve that behavior.
             text = new ChunkedTextWriter();
         } catch (Exception e) {
             throw new ElasticsearchParseException("Error parsing document in field [{}]", e, field);
         }
-        // No longer needed; drop so the decoded bytes can be reclaimed before the text is joined (the interpreter keeps them alive).
+        // drop the decoded bytes so they can be reclaimed before the text is joined
         input = null;
-        fieldValue = null;
 
         // Untrimmed length: the content_length fallback, and whether there is any content at all.
         final long untrimmedLength = text.length();

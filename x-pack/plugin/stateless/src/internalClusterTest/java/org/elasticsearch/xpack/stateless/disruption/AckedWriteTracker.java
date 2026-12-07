@@ -81,7 +81,8 @@ public final class AckedWriteTracker {
     private final Map<String, AckedDoc> ackedDocs = new ConcurrentHashMap<>();
     private final Map<String, Integer> failuresByType = new ConcurrentHashMap<>();
 
-    /// @param index      the index to write to, which must exist
+    /// @param index      the index to write to, which must exist. The tracker's ids are only new while nothing else writes to the
+    ///                   index, so use one tracker per index and no other writers.
     /// @param createOnly whether to send writes as create operations, which fail rather than overwrite an existing document
     public AckedWriteTracker(String index, boolean createOnly) {
         this.index = index;
@@ -179,8 +180,8 @@ public final class AckedWriteTracker {
     /// A real-time get is routed to a search shard, which reads the document from the indexing shard's translog if it is there, and
     /// otherwise reads it locally once it has the commit that contains it, so it checks the write path. The search checks what the
     /// search shards read from the object store: it runs on each node with the `_local` preference, so that every search shard copy
-    /// is read through the node that holds it. If a copy fails the search, the search reads another copy instead, but the check then
-    /// fails on the shard failure.
+    /// is read through the node that holds it. If a copy fails the search, the search falls back to another copy without reporting a
+    /// failure, so the failed copy goes unchecked; a copy that is missing documents does not fail the search, so it is still caught.
     public void assertAckedDocsReadable(List<String> viaNodes) throws Exception {
         if (ackedDocs.isEmpty()) {
             return;

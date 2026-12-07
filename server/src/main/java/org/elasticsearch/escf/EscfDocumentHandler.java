@@ -218,12 +218,10 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             kvWriter.writeStringField(fieldName, kvStringScratch, 0, value.copyTo(kvStringScratch, 0));
             return;
         }
+        int colIdx = row.utf8StringField(fieldName, value);
         if (firePathSink) {
-            // The sink receives the value's bytes during the walk, so they are copied out now rather than on commit.
-            JsonDocumentHandler.super.rawStringField(fieldName, value);
-            return;
+            sink.onTextPrimitive(colIdx, backend.columnPath(colIdx), SourceValueType.STRING, value);
         }
-        row.utf8StringField(fieldName, value);
     }
 
     @Override

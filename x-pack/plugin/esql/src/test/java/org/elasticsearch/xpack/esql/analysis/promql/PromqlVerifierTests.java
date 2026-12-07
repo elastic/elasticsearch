@@ -115,7 +115,39 @@ public class PromqlVerifierTests extends ESTestCase {
 
     public void testPromqlIllegalNameLabelMatcher() {
         tsdb.error(
-            "PROMQL index=test step=5m (avg({__name__=~\"*.foo.*\"}))",
+            "PROMQL index=test step=5m (avg({__name__=~\".*foo.*\"}))",
+            containsString("regex label selectors on __name__ are not supported at this time")
+        );
+    }
+
+    /**
+     * Prometheus reads {@code {__name__!="m"}} as every metric but {@code m}; a selector here reads one metric field, so
+     * the shape is rejected rather than silently read as the metric it excludes.
+     */
+    public void testPromqlNegativeNameLabelMatcher() {
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__!=\"network.bytes_in\",pod=\"p1\"})",
+            containsString(
+                "negative label selectors on __name__ are not supported at this time [{__name__!=\"network.bytes_in\",pod=\"p1\"}]"
+            )
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m (sum_over_time({__name__!=\"network.bytes_in\",pod=\"p1\"}[5m] offset 1m))",
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
+    }
+
+    /**
+     * The parser takes the metric from the first {@code __name__} matcher, so every one is checked, not only the last: a
+     * negative or regex name matcher before a plain one would otherwise pass and be read as the metric.
+     */
+    public void testPromqlEveryNameLabelMatcherIsChecked() {
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__!=\"network.bytes_out\",__name__=\"network.bytes_in\"})",
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__=~\"network.*\",__name__=\"network.bytes_in\"})",
             containsString("regex label selectors on __name__ are not supported at this time")
         );
     }
@@ -225,6 +257,29 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /**
+     * An {@code or} below a function is nested, even when it equals one of the top-level chain: the chain is a set of nodes,
+     * not of equal expressions. Accepting it failed the translation with a 500.
+     */
+    public void testNestedUnionEqualToTopLevelUnionIsRejected() {
+        String ab = "network.bytes_in or network.connections";
+        String sumAb = "sum by (host) (network.bytes_in) or sum by (host) (network.connections)";
+        String abc = "network.bytes_in or network.connections or network.bytes_out";
+        for (String query : List.of(
+            "(" + ab + ") or abs(" + ab + ")",
+            "(" + ab + ") or ceil(" + ab + ")",
+            "(" + ab + ") or -(" + ab + ")",
+            ab + " or abs(" + ab + ")",
+            "(" + sumAb + ") or abs(" + sumAb + ")",
+            "(" + abc + ") or abs(" + abc + ")"
+        )) {
+            tsdb.error(
+                "PROMQL index=test step=5m " + query,
+                containsString("set operator [or] is only supported at the top-level at this time")
+            );
+        }
+    }
+
     public void testUnionBranchLimit() {
         // A union chain becomes one UnionAll, capped by the cluster max_branch_count_per_merge when no pragma is set.
         int maxOperands = EsqlFlags.ESQL_MAX_BRANCH_COUNT_PER_MERGE.getDefault(Settings.EMPTY);
@@ -261,6 +316,21 @@ public class PromqlVerifierTests extends ESTestCase {
                 containsString("PromQL set operator [or] supports up to [" + cap + "] operands, got [" + (cap + 1) + "]"),
                 containsString("[max_branch_count_per_merge] query pragma")
             )
+        );
+    }
+
+    /** Two equal {@code or}s of the chain are two nodes, and both count toward the operand limit. */
+    public void testUnionBranchLimitCountsEqualUnions() {
+        int cap = 3;
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .configuration(
+                configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAX_BRANCH_COUNT_PER_MERGE.getKey(), cap).build()))
+            );
+        analyzer.error(
+            "PROMQL index=test step=5m (network.bytes_in or network.connections) or (network.bytes_in or network.connections)",
+            containsString("PromQL set operator [or] supports up to [" + cap + "] operands, got [4]")
         );
     }
 

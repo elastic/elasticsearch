@@ -99,6 +99,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -187,6 +188,13 @@ public class PersistedClusterStateService {
         Setting.Property.NodeScope
     );
 
+    private static final Comparator<OnDiskState> ON_DISK_STATE_ORDER = Comparator
+        // last-accepted term/version, then current term, then cluster-UUID-committed flag
+        .<OnDiskState>comparingLong(state -> state.metadata.coordinationMetadata().term())
+        .thenComparingLong(state -> state.lastAcceptedVersion)
+        .thenComparingLong(state -> state.currentTerm)
+        .thenComparing(state -> state.metadata.clusterUUIDCommitted());
+
     private final Path[] dataPaths;
     private final String nodeId;
     private final XContentParserConfiguration parserConfig;
@@ -273,6 +281,17 @@ public class PersistedClusterStateService {
         );
     }
 
+    void writeFullStateAndLegacyNodeMetadata(long currentTerm, ClusterState clusterState) throws IOException {
+        try (var writer = createWriter()) {
+            writer.writeFullStateAndCommit(currentTerm, clusterState);
+        }
+        // A path must have the coordination state before its legacy file can let it recover this node ID on its own.
+        NodeMetadata.FORMAT.writeAndCleanup(
+            new NodeMetadata(nodeId, BuildVersion.current(), clusterState.metadata().oldestIndexVersionAllProjects()),
+            dataPaths
+        );
+    }
+
     CheckedBiConsumer<Path, DirectoryReader, IOException> getAssertOnCommit() {
         return Assertions.ENABLED ? this::loadOnDiskState : null;
     }
@@ -328,7 +347,7 @@ public class PersistedClusterStateService {
         public final Boolean clusterUUIDCommitted;
         public final Metadata metadata;
 
-        private OnDiskState(
+        OnDiskState(
             String nodeId,
             Path dataPath,
             long currentTerm,
@@ -556,14 +575,7 @@ public class PersistedClusterStateService {
                             maxCurrentTermOnDiskState = onDiskState;
                         }
 
-                        long acceptedTerm = onDiskState.metadata.coordinationMetadata().term();
-                        long maxAcceptedTerm = bestOnDiskState.metadata.coordinationMetadata().term();
-                        if (bestOnDiskState.empty()
-                            || acceptedTerm > maxAcceptedTerm
-                            || (acceptedTerm == maxAcceptedTerm
-                                && (onDiskState.lastAcceptedVersion > bestOnDiskState.lastAcceptedVersion
-                                    || (onDiskState.lastAcceptedVersion == bestOnDiskState.lastAcceptedVersion)
-                                        && onDiskState.currentTerm > bestOnDiskState.currentTerm))) {
+                        if (bestOnDiskState.empty() || ON_DISK_STATE_ORDER.compare(onDiskState, bestOnDiskState) > 0) {
                             bestOnDiskState = onDiskState;
                         }
                     }
@@ -587,6 +599,11 @@ public class PersistedClusterStateService {
             );
         }
 
+        // Note that `bestOnDiskState` includes a possibly-uncommitted cluster UUID. With sufficiently complicated multiple-data-paths
+        // gymnastics you can technically get a node into a state where the chosen path has an uncommitted cluster UUID while some other
+        // path saw a different cluster UUID having been committed. We decide to ignore this possibility: it doesn't have any significant
+        // impact (neither state can contain anything interesting) and you really can't get into this state without actively trying to seek
+        // it out.
         return bestOnDiskState;
     }
 

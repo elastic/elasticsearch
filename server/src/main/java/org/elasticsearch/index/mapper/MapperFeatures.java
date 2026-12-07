@@ -222,6 +222,9 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE = new NodeFeature(
         "mapper.exclude_source_vectors_from_ignored_source"
     );
+    public static final NodeFeature DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS = new NodeFeature(
+        "mapper.dense_vector.encoded_vector_requires_dims"
+    );
 
     @Override
     public Set<NodeFeature> getFeatures() {
@@ -352,7 +355,8 @@ public class MapperFeatures implements FeatureSpecification {
             RANGE_DOCVALUE_FIELDS_FIX,
             TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG,
             OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
-            EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE
+            EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE,
+            DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS
         );
     }
 }

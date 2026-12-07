@@ -261,8 +261,9 @@ public class TransportEsqlStreamQueryAction extends TransportAction<EsqlStreamQu
         ActionListener<ActionResponse.Empty> streamListener
     ) {
         // The coordination part lives until the query completes, so planning charges the query's breaker too.
+        // Close it before the caller listener, so work that listener starts does not observe this part as still open.
         QueryScheduler.QueryPart coordination = computeService.coordinate(task);
-        ActionListener<ActionResponse.Empty> listener = ActionListener.releaseAfter(streamListener, coordination);
+        ActionListener<ActionResponse.Empty> listener = ActionListener.releaseBefore(coordination, streamListener);
         EsqlFlags flags = computeService.createFlags();
         String sessionId = getOrCreateSessionID(task);
         AtomicBoolean streamStarted = new AtomicBoolean(false);

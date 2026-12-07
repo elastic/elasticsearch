@@ -4464,6 +4464,12 @@ public class EsqlCapabilities {
         FIX_PROMQL_CLAMP_UNMAPPED_METRIC(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * Fix PromQL {@code offset 0s}, {@code offset 0m} and the like: like Prometheus, a zero offset is no offset, rather than
+         * being rejected as a zero duration. A range or a subquery resolution of zero is still rejected.
+         */
+        FIX_PROMQL_ZERO_OFFSET(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
          * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
          * by every label of a series but the listed ones and the metric name. It takes the label container functions, so it is
          * on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
@@ -5336,6 +5342,14 @@ public class EsqlCapabilities {
          * original field is not returned.
          */
         SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
+
+        /**
+         * Fix PromQL {@code timestamp()} over anything but a plain instant selector. Like Prometheus, it returns the evaluation
+         * time for each sample of a function, an operator or an aggregation, and the sample's own time for a selector with an
+         * {@code offset}. Before, {@code timestamp(rate(x[5m]))} failed or returned one row per step, a series without a sample
+         * got a timestamp, {@code timestamp(abs(x))} read the scrape time, and an {@code offset} shifted the result.
+         */
+        FIX_PROMQL_TIMESTAMP_OVER_FUNCTIONS,
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

@@ -356,11 +356,6 @@ tests:
   - :x-pack:qa:multi-project:xpack-rest-tests-with-multiple-projects:yamlRestTest
   method: "test {yaml=security/authz/90_tsdb_fls_hidden_timestamp_id/GET with the _id returned by search when field level security hides @timestamp}"
   issue: https://github.com/elastic/elasticsearch/issues/163725
-- class: org.elasticsearch.index.mapper.UnmappedFieldsTests
-  tasks:
-  - :server:test
-  method: testAllFieldsLoaderReleasesItsReservationWhenItFails
-  issue: https://github.com/elastic/elasticsearch/issues/163868
 - class: org.elasticsearch.multi_cluster.MultiClusterYamlTestSuiteIT
   tasks:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
@@ -501,31 +496,16 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testUnpromotableRegisterCommitForRecoveryTracksAllBlobsPessimisticallyAndWaitsUntilShardStarts
   issue: https://github.com/elastic/elasticsearch/issues/166734
-- class: org.elasticsearch.xpack.esql.into.IntoPageWriterTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testCrankyBreakerReleasesAndStatsMatchWrittenRows
-  issue: https://github.com/elastic/elasticsearch/issues/166741
 - class: org.elasticsearch.xpack.esql.action.ExternalSerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/166996
-- class: org.elasticsearch.index.codec.vectors.es816.BinaryQuantizationTests
-  tasks:
-  - :server:test
-  method: testQuantizeForQuery
-  issue: https://github.com/elastic/elasticsearch/issues/167018
 - class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecEqlIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:eql.sampleSimpleIpAsKey}
   issue: https://github.com/elastic/elasticsearch/issues/167064
-- class: org.elasticsearch.xpack.esql.action.IntoIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testShardFailureAfterBulkIsNotRetried
-  issue: https://github.com/elastic/elasticsearch/issues/167131
 - class: org.elasticsearch.xpack.esql.action.IntoIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -561,11 +541,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDisableThrottlingUsingTheSetting
   issue: https://github.com/elastic/elasticsearch/issues/163114
-- class: org.elasticsearch.xpack.security.SecurityPluginTests
-  tasks:
-  - :x-pack:plugin:security:internalClusterTest
-  method: testThatPluginIsLoaded
-  issue: https://github.com/elastic/elasticsearch/issues/167800
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test
@@ -586,11 +561,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:subquery_with_ts_source.subqueryInFromWithTsSubqueryAndInlineStatsInSubquery}
   issue: https://github.com/elastic/elasticsearch/issues/168280
-- class: org.elasticsearch.xpack.security.transport.CrossClusterSigningConfigReloaderIntegTests
-  tasks:
-  - :x-pack:plugin:security:internalClusterTest
-  method: testAddSecureSettingsConfigRuntime
-  issue: https://github.com/elastic/elasticsearch/issues/168282
 - class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
   tasks:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
@@ -634,21 +604,11 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testILMDownsampleMasterFailover
   issue: https://github.com/elastic/elasticsearch/issues/168697
-- class: org.elasticsearch.index.SliceRoutingRequiredIT
-  tasks:
-  - :server:internalClusterTest
-  method: testPlainIndexCreatedAfterSliceEnabledIndexDoesNotRequireRouting
-  issue: https://github.com/elastic/elasticsearch/issues/168714
 - class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDataVisibility
   issue: https://github.com/elastic/elasticsearch/issues/168731
-- class: org.elasticsearch.xpack.esql.action.EsqlNodeShutdownIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery
-  issue: https://github.com/elastic/elasticsearch/issues/168737
 - class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleDisruptionIT
   tasks:
   - :x-pack:plugin:downsample:internalClusterTest
@@ -659,11 +619,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testReadChargesRequestBreaker
   issue: https://github.com/elastic/elasticsearch/issues/168834
-- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/167507
 - class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
   tasks:
   - :x-pack:plugin:esql:test
@@ -728,13 +683,34 @@ tests:
   - :server:internalClusterTest
   method: testSourceIsReleasedWhenShardFailsAfterCharging
   issue: https://github.com/elastic/elasticsearch/issues/168997
-- class: org.elasticsearch.xpack.stateless.shutdown.SigtermTerminationHandlerTests
-  tasks:
-  - :x-pack:plugin:stateless-sigterm:test
-  method: testMissingShutdownRecordOnFirstPollIsNotReady
-  issue: https://github.com/elastic/elasticsearch/issues/168999
 - class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/169008
+- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testDownsamplingTriggersOnlyUpToMaxIndices
+  issue: https://github.com/elastic/elasticsearch/issues/169027
+- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testUpdateDownsampleSamplingMode
+  issue: https://github.com/elastic/elasticsearch/issues/169031
+- class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
+  tasks:
+  - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
+  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
+    ignore_dynamic_beyond_limit}"
+  issue: https://github.com/elastic/elasticsearch/issues/169047
+- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#yamlRestTest
+  method: test {yaml=esql/230_folding/MV_SORT with invalid non-foldable order}
+  issue: https://github.com/elastic/elasticsearch/issues/169075
+- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testLargeStreamIsDeletedInSeveralBulks
+  issue: https://github.com/elastic/elasticsearch/issues/169087

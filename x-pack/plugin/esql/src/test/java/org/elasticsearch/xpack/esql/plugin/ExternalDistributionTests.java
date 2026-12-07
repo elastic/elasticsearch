@@ -274,19 +274,20 @@ public class ExternalDistributionTests extends ESTestCase {
         assertFalse(ComputeService.requestPagedListing(limitThenStats, QueryPragmas.EMPTY));
     }
 
-    public void testRequestPagedListingFilterStaysEager() {
+    public void testRequestPagedListingFilterThenLimitPages() {
         FieldAttribute field = new FieldAttribute(
             SRC,
             "x",
             new EsField("x", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
         );
-        PhysicalPlan filterThenLimit = new LimitExec(
+        PhysicalPlan filter = new FilterExec(
             SRC,
-            new FilterExec(SRC, createExternalSourceExec(), new GreaterThan(SRC, field, new Literal(SRC, 0, DataType.INTEGER))),
-            new Literal(SRC, 10, DataType.INTEGER),
-            null
+            createExternalSourceExec(),
+            new GreaterThan(SRC, field, new Literal(SRC, 0, DataType.INTEGER))
         );
-        assertFalse(ComputeService.requestPagedListing(filterThenLimit, QueryPragmas.EMPTY));
+        assertFalse(ComputeService.requestPagedListing(filter, QueryPragmas.EMPTY));
+        PhysicalPlan filterThenLimit = new LimitExec(SRC, filter, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertTrue(ComputeService.requestPagedListing(filterThenLimit, QueryPragmas.EMPTY));
     }
 
     // --- Exchange collapsing tests (safety net for PR5) ---

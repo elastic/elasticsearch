@@ -126,7 +126,6 @@ import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
-import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
@@ -136,7 +135,6 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
-import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
@@ -669,16 +667,17 @@ public class ComputeService {
     }
 
     /**
-     * Whether Phase-2 should list one page and return a resume. LIMIT-only queries that stay on the
-     * coordinator (adaptive or {@code coordinator_only}) can page. A reducing operator, a Filter, or
-     * a distributing pragma stays eager: STATS must not stream, and WHERE wait for PR 2.
+     * Whether Phase-2 should list one page and return a resume. LIMIT queries that stay on the
+     * coordinator (adaptive or {@code coordinator_only}) can page, including {@code WHERE | LIMIT}.
+     * A reducing operator ({@code STATS}, {@code SORT}/{@code TopN}, {@code LIMIT BY}) or a
+     * distributing pragma stays eager.
      */
     static boolean requestPagedListing(PhysicalPlan plan, QueryPragmas pragmas) {
         String value = pragmas.externalDistribution();
         if ("round_robin".equals(value) || "weighted_round_robin".equals(value)) {
             return false;
         }
-        if (hasFilter(plan) || ExternalDistributionStrategy.hasReducingOperator(plan)) {
+        if (ExternalDistributionStrategy.hasReducingOperator(plan)) {
             return false;
         }
         return hasLimit(plan);
@@ -687,12 +686,6 @@ public class ComputeService {
     private static boolean hasLimit(PhysicalPlan plan) {
         return plan.anyMatch(
             n -> n instanceof LimitExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Limit.class::isInstance))
-        );
-    }
-
-    private static boolean hasFilter(PhysicalPlan plan) {
-        return plan.anyMatch(
-            n -> n instanceof FilterExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Filter.class::isInstance))
         );
     }
 

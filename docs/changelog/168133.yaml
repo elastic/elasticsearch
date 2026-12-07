@@ -1,0 +1,6 @@
+area: Vector Search
+issues:
+ - 166472
+pr: 168133
+summary: Propagate abort signal to DiskBBQ merges
+type: bug

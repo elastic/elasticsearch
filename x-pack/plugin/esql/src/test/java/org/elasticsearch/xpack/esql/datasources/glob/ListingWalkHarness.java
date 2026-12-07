@@ -993,6 +993,9 @@ public final class ListingWalkHarness implements StorageProvider {
         }
     }
 
+    /**
+     * Unlike {@link #listObjects}, a non-recursive page keeps only immediate children of {@code dir}.
+     */
     @Override
     public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
         String p = withTrailingSlash(dir.toString());
@@ -1023,11 +1026,12 @@ public final class ListingWalkHarness implements StorageProvider {
             if (path.startsWith(p) == false) {
                 continue;
             }
-            if (nameLead.isEmpty() == false) {
-                String relative = path.substring(p.length());
-                if (relative.startsWith(nameLead) == false) {
-                    continue;
-                }
+            String relative = path.substring(p.length());
+            if (nameLead.isEmpty() == false && relative.startsWith(nameLead) == false) {
+                continue;
+            }
+            if (recursive == false && relative.indexOf('/') >= 0) {
+                continue;
             }
             under.add(e);
         }

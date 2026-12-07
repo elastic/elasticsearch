@@ -11,6 +11,7 @@ package org.elasticsearch.index.codec.vectors.cluster;
 
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.RandomAccessInput;
+import org.apache.lucene.util.IORunnable;
 import org.elasticsearch.core.Nullable;
 
 import java.io.IOException;
@@ -54,7 +55,29 @@ public final class KMeansByteVectorValues extends ClusteringByteVectorValues {
      * @param dims       Vector dimensions
      */
     public static KMeansByteVectorValues build(IndexInput vectors, @Nullable IndexInput docs, int numVectors, int dims) throws IOException {
-        OffHeapByteSupplier vectorSupplier = new OffHeapByteSupplier(vectors, dims);
+        return build(vectors, docs, numVectors, dims, ClusteringVectorValues.NO_ABORT_CHECK);
+    }
+
+    /**
+     * Like {@link #build(IndexInput, IndexInput, int, int)} but polls {@code abortCheck} while the vectors are read.
+     *
+     * @param vectors    Vectors as bytes concatenated together.
+     * @param docs       Document IDs in ordinal order, as little-endian int32. Null if ordinal == docID.
+     * @param numVectors The number of vectors
+     * @param dims       Vector dimensions
+     * @param abortCheck polled from {@link #vectorValue(int)} every {@link ClusteringVectorValues#ABORT_CHECK_INTERVAL}
+     *                   reads, so that a merge can be abandoned part-way through clustering or quantization (see
+     *                   {@code MergeState#checkAborted()}). Pass {@link ClusteringVectorValues#NO_ABORT_CHECK} outside a
+     *                   merge.
+     */
+    public static KMeansByteVectorValues build(
+        IndexInput vectors,
+        @Nullable IndexInput docs,
+        int numVectors,
+        int dims,
+        IORunnable abortCheck
+    ) throws IOException {
+        OffHeapByteSupplier vectorSupplier = new OffHeapByteSupplier(vectors, dims, abortCheck);
         DocSupplier docSupplier;
         if (docs == null) {
             docSupplier = null;
@@ -121,15 +144,21 @@ public final class KMeansByteVectorValues extends ClusteringByteVectorValues {
         private final IndexInput vectors;
         private final int dims;
         private final byte[] scratch;
+        private final IORunnable abortCheck;
+        private long reads;
 
-        OffHeapByteSupplier(IndexInput vectors, int dims) {
+        OffHeapByteSupplier(IndexInput vectors, int dims, IORunnable abortCheck) {
             this.vectors = vectors;
             this.dims = dims;
             this.scratch = new byte[dims];
+            this.abortCheck = abortCheck;
         }
 
         @Override
         public byte[] vector(int ord) throws IOException {
+            if ((reads++ & (ClusteringVectorValues.ABORT_CHECK_INTERVAL - 1)) == 0) {
+                abortCheck.run();
+            }
             vectors.seek((long) ord * dims);
             vectors.readBytes(scratch, 0, dims);
             return scratch;
@@ -142,7 +171,7 @@ public final class KMeansByteVectorValues extends ClusteringByteVectorValues {
 
         @Override
         public ByteVectorSupplier copy() {
-            return new OffHeapByteSupplier(vectors.clone(), dims);
+            return new OffHeapByteSupplier(vectors.clone(), dims, abortCheck);
         }
     }
 

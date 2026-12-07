@@ -79,6 +79,7 @@ import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.objectstore.ObjectStoreService;
@@ -703,12 +704,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
     }
 
     /**
-     * Reads the {@code @timestamp} field value range for the additional segments in the given commit.
+     * Reads the {@code @timestamp} field value range and the merged segments infos for the additional segments in the given commit.
      * Package protected so that tests can override this to simulate legacy compound commits that lack a timestamp range.
      */
-    @Nullable
-    TimestampFieldValueRange readTimestampFieldValueRange(ShardCommitState commitState, StatelessCommitRef reference) {
-        return commitState.readTimestampFieldValueRangeAcrossAdditionalSegments(reference);
+    LuceneSegmentsMetadata readLuceneSegmentsMetadata(ShardCommitState commitState, StatelessCommitRef reference) {
+        return commitState.readLuceneSegmentsMetadata(reference);
     }
 
     public void onCommitCreation(StatelessCommitRef reference) {
@@ -739,7 +739,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             final VirtualBatchedCompoundCommit virtualBcc;
             final Optional<IndexShardRoutingTable> shardRoutingTable = shardRoutingFinder.apply(shardId);
             // reads the timestamp field value range outside the commit state synchronized block (because this does blocking IO)
-            var timestampFieldValueRange = readTimestampFieldValueRange(commitState, reference);
+            var timestampFieldValueRange = readLuceneSegmentsMetadata(commitState, reference).timestampFieldValueRange();
             synchronized (commitState) {
                 // Have to check under lock before creating vbcc to ensure that the shard has not closed.
                 if (commitState.isClosed()) {
@@ -946,10 +946,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
     ) {
         logger.debug(
             () -> Strings.format(
-                "%s uploading batch compound commit %s: %s",
+                "%s uploading batch compound commit %s with commit generations %s",
                 virtualBcc.getShardId(),
                 virtualBcc.getPrimaryTermAndGeneration(),
-                virtualBcc.getPendingCompoundCommits().stream().map(pc -> pc.getCommitReference().getSegmentsFileName()).toList()
+                virtualBcc.getPendingCompoundCommits().stream().map(pc -> pc.getGeneration()).toList()
             )
         );
         // The CommitUpload listener is called after releasing the reference to the Lucene commit,
@@ -1009,10 +1009,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     // Use the largest translog release file from all CCs to release translog files for cleaning.
                     // markBccUploaded fires the local-upload generation listeners, allowing the next upload to
                     // start immediately without waiting for copies to split targets to complete.
-                    commitState.markBccUploaded(
-                        uploadedBcc,
-                        virtualBcc.getLastPendingCompoundCommit().getCommitReference().getTranslogReleaseEndFile()
-                    );
+                    commitState.markBccUploaded(uploadedBcc, virtualBcc.getLastPendingCompoundCommit().getTranslogReleaseEndFile());
                 } catch (Exception e) {
                     // TODO: we should assert false here once we fix ES-8336
                     logger.warn(
@@ -1709,22 +1706,22 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             assert blobLocations.isEmpty() : blobLocations;
 
             final var recoveredCommit = recoveredBcc.lastCompoundCommit();
-            Map<PrimaryTermAndGeneration, Map<String, BlobLocation>> referencedBlobs = new HashMap<>();
+            final Map<Blob, Map<String, BlobLocation>> referencedBlobs = new HashMap<>();
             final var bccStoredFiles = recoveredBcc.getAllInternalFiles();
             // It's possible that the recovered commit uses files from a different commit stored
             // in the same BCC, hence we need to ensure that those are also present in the recovered BCC BlobReference
             final var recoveredBCCFilesUsedByRecoveredCommit = new HashSet<String>();
             for (Map.Entry<String, BlobLocation> referencedBlob : recoveredCommit.commitFiles().entrySet()) {
+                final var fileName = referencedBlob.getKey();
+                final var blobLocation = referencedBlob.getValue();
+
                 // The recoveredCommit may contain non-internal files that belong to the same BCC,
                 // that's why we consider all the BCC internal files when we check if we need to
                 // create an BlobReference for a commit file that is stored in a different BCC
-                if (bccStoredFiles.contains(referencedBlob.getKey()) == false) {
-                    referencedBlobs.computeIfAbsent(
-                        referencedBlob.getValue().getBatchedCompoundCommitTermAndGeneration(),
-                        primaryTermAndGeneration -> new HashMap<>()
-                    ).put(referencedBlob.getKey(), referencedBlob.getValue());
+                if (bccStoredFiles.contains(fileName) == false) {
+                    referencedBlobs.computeIfAbsent(blobLocation.blob(), blob -> new HashMap<>()).put(fileName, blobLocation);
                 } else {
-                    recoveredBCCFilesUsedByRecoveredCommit.add(referencedBlob.getKey());
+                    recoveredBCCFilesUsedByRecoveredCommit.add(fileName);
                 }
             }
 
@@ -1734,22 +1731,26 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 if (BccBlob.startsWithBlobPrefix(nonRecoveredBlob.blobName())) {
                     PrimaryTermAndGeneration nonRecoveredTermGen = nonRecoveredBlob.termAndGeneration();
 
-                    Map<String, BlobLocation> internalFiles = referencedBlobs.getOrDefault(nonRecoveredTermGen, Collections.emptyMap());
+                    Map<String, BlobLocation> internalFiles = referencedBlobs.getOrDefault(nonRecoveredBlob, Collections.emptyMap());
                     // We don't know which CCs are included in the non-recovered BCCs,
                     // hence the empty set for the included commits in the blob reference
                     BlobReference nonRecoveredBlobReference = new BlobReference(
-                        nonRecoveredTermGen,
+                        nonRecoveredBlob,
                         internalFiles.keySet(),
                         Set.of(),
                         Set.of(),
                         // The blob might contain generational files, but these will be read from the recovered commit
                         // (as they're copied over to new blobs), that's why we consider that the blob does not contain
                         // any generational file.
+                        Set.of(),
+                        // No search node is registered at creation: the search nodes assigned to the shard (and, on a relocation target,
+                        // the ones that were reading from the relocating shard) are registered on all the blob references once they are all
+                        // created
                         Set.of()
                     );
-                    internalFiles.forEach((key, value) -> {
-                        var previous = blobLocations.put(key, new CommitAndBlobLocation(nonRecoveredBlobReference, value));
-                        assert previous == null : key + ':' + previous;
+                    internalFiles.forEach((fileName, blobLocation) -> {
+                        var previous = blobLocations.put(fileName, new CommitAndBlobLocation(nonRecoveredBlobReference, blobLocation));
+                        assert previous == null : fileName + ':' + previous;
                     });
                     primaryTermAndGenToBlobReference.put(nonRecoveredTermGen, nonRecoveredBlobReference);
                     previousBCCBlobs.add(nonRecoveredBlobReference);
@@ -1765,7 +1766,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             }
 
             var referencedBCCsForRecoveryCommit = previousBCCBlobs.stream()
-                .filter(bccBlobReference -> referencedBlobs.containsKey(bccBlobReference.getPrimaryTermAndGeneration()))
+                .filter(bccBlobReference -> referencedBlobs.containsKey(bccBlobReference.blob()))
                 .collect(Collectors.toUnmodifiableSet());
 
             final Set<String> includedGenerationalFiles = recoveredCommit.commitFiles()
@@ -1775,13 +1776,14 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 .collect(Collectors.toSet());
 
             var recoveryBCCBlob = new BlobReference(
-                recoveredBcc.primaryTermAndGeneration(),
+                recoveredBcc.toBccBlob(),
                 recoveredBCCFilesUsedByRecoveredCommit,
                 referencedBCCsForRecoveryCommit,
                 // During recovery we only read the latest stored commit,
                 // hence we consider that the recovered blob reference contains only that commit
                 Set.of(recoveredCommit.primaryTermAndGeneration()),
-                includedGenerationalFiles
+                includedGenerationalFiles,
+                Set.of()
             );
 
             assert primaryTermAndGenToBlobReference.containsKey(recoveredCommit.primaryTermAndGeneration()) == false;
@@ -2005,10 +2007,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         }
 
         /**
-         * Reads the value range for the `@timestamp` field, for the commit's new additional segments,
-         * from the underlying lucene directory of the passed-in commit.
+         * Reads the value range for the `@timestamp` field, and the sizes of the merged segments, for the commit's new additional
+         * segments, from the underlying lucene directory of the passed-in commit.
          */
-        private @Nullable TimestampFieldValueRange readTimestampFieldValueRangeAcrossAdditionalSegments(StatelessCommitRef reference) {
+        private LuceneSegmentsMetadata readLuceneSegmentsMetadata(StatelessCommitRef reference) {
             assert Thread.holdsLock(this) == false : "This method does file IO so better avoid holding locks";
             var additionalSegmentNames = reference.getAdditionalFiles()
                 .stream()
@@ -2016,7 +2018,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 .map(IndexFileNames::stripExtension)
                 .collect(Collectors.toUnmodifiableSet());
             try {
-                return IndexEngine.readTimestampFieldValueRangeAcrossSegments(
+                return IndexEngine.readLuceneSegmentsMetadata(
                     reference.getIndexCommit(),
                     additionalSegmentNames,
                     mappingLookupSupplier.get().getTimestampFieldType()
@@ -2044,6 +2046,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             if (currentVirtualBcc == null) {
                 final var newVirtualBcc = new VirtualBatchedCompoundCommit(
                     shardId,
+                    reference.getDirectory(),
                     nodeEphemeralId,
                     reference.getPrimaryTerm(),
                     reference.getGeneration(),
@@ -2212,21 +2215,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             assert isDeleted == false : "shard " + shardId + " is deleted when trying to add commit data";
             assert commitReferencesInfos.keySet().containsAll(virtualBcc.getPendingCompoundCommitGenerations())
                 : "Commit references infos should be populated when new commits are appended";
-            final var commitFiles = virtualBcc.getPendingCompoundCommits()
+            final var internalFilesExcludingCopies = virtualBcc.getPendingCompoundCommits()
                 .stream()
-                .flatMap(pc -> pc.getCommitReference().getCommitFiles().stream())
+                .flatMap(pc -> pc.getInternalFilesExcludingCopies().stream())
                 .collect(Collectors.toUnmodifiableSet());
-            final var additionalFiles = virtualBcc.getPendingCompoundCommits()
-                .stream()
-                .flatMap(pc -> pc.getCommitReference().getAdditionalFiles().stream())
-                .collect(Collectors.toUnmodifiableSet());
-
-            var internalFiles = virtualBcc.getPendingCompoundCommits()
-                .stream()
-                // StatelessCompoundCommit#internalFiles contains additionalFiles + copied generational files
-                .flatMap(pendingCompoundCommit -> pendingCompoundCommit.getStatelessCompoundCommit().internalFiles().stream())
-                .collect(Collectors.toSet());
-            final Set<String> trackedGenerationalFiles = additionalFiles.stream()
+            final Set<String> trackedGenerationalFiles = internalFilesExcludingCopies.stream()
                 .filter(StatelessCompoundCommit::isGenerationalFile)
                 .collect(Collectors.toUnmodifiableSet());
 
@@ -2235,33 +2228,38 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // dependencies as we had to do before such tracking was introduced. Additionally, if a VBCC that's being uploaded needs
             // to read a generational file to copy it into the new blob, the VBCC holds a Lucene commit reference that guarantees that
             // the file won't be deleted until the upload finishes.
-            var referencedBCCs = commitFiles.stream().filter(fileName -> internalFiles.contains(fileName) == false).peek(fileName -> {
-                assert StatelessCompoundCommit.isGenerationalFile(fileName) == false;
-            }).map(fileName -> {
-                final var commitAndBlobLocation = blobLocations.get(fileName);
-                if (commitAndBlobLocation == null) {
-                    final var message = Strings.format(
-                        """
-                            [%s] blobLocations missing [%s]; \
-                            primaryTerm=%d, generation=%d, commitFiles=%s, additionalFiles=%s, blobLocations=%s""",
-                        shardId,
-                        fileName,
-                        virtualBcc.getPrimaryTermAndGeneration().primaryTerm(),
-                        virtualBcc.getPrimaryTermAndGeneration().generation(),
-                        commitFiles,
-                        additionalFiles,
-                        blobLocations.keySet()
-                    );
-                    assert false : message;
-                    throw new IllegalStateException(message);
-                }
-                return commitAndBlobLocation.blobReference;
-            }).collect(Collectors.toUnmodifiableSet());
+            var referencedBCCs = virtualBcc.getPendingCompoundCommits()
+                .stream()
+                .flatMap(pc -> pc.getStatelessCompoundCommit().commitFiles().entrySet().stream())
+                // the files that are not stored in the new BCC are referenced from another blob
+                .filter(commitFile -> virtualBcc.blob().equals(commitFile.getValue().blob()) == false)
+                .map(Map.Entry::getKey)
+                .map(fileName -> {
+                    assert StatelessCompoundCommit.isGenerationalFile(fileName) == false : fileName;
+                    final var commitAndBlobLocation = blobLocations.get(fileName);
+                    if (commitAndBlobLocation == null) {
+                        final var message = Strings.format(
+                            """
+                                [%s] blobLocations missing [%s]; \
+                                primaryTerm=%d, generation=%d, internalFilesExcludingCopies=%s, blobLocations=%s""",
+                            shardId,
+                            fileName,
+                            virtualBcc.getPrimaryTermAndGeneration().primaryTerm(),
+                            virtualBcc.getPrimaryTermAndGeneration().generation(),
+                            internalFilesExcludingCopies,
+                            blobLocations.keySet()
+                        );
+                        assert false : message;
+                        throw new IllegalStateException(message);
+                    }
+                    return commitAndBlobLocation.blobReference;
+                })
+                .collect(Collectors.toUnmodifiableSet());
 
             // create a compound commit blob instance for the new BCC
             var blobReference = new BlobReference(
-                virtualBcc.getPrimaryTermAndGeneration(),
-                additionalFiles,
+                virtualBcc.blob(),
+                internalFilesExcludingCopies,
                 referencedBCCs,
                 virtualBcc.getPendingCompoundCommitGenerations(),
                 trackedGenerationalFiles,
@@ -2278,7 +2276,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 final BlobLocation blobLocation = virtualBcc.getBlobLocation(fileName);
                 blobLocations.compute(fileName, (ignored, existing) -> {
                     if (existing == null) {
-                        logger.trace("registering [{}]->[{}}]", fileName, blobReference.primaryTermAndGeneration);
+                        logger.trace("registering [{}]->[{}]", fileName, blobReference.blob());
                         return new CommitAndBlobLocation(blobReference, blobLocation);
                     } else {
                         assert StatelessCompoundCommit.isGenerationalFile(fileName)
@@ -2820,7 +2818,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             final boolean anyOldBlobReferencesStillInUse = primaryTermAndGenToBlobReference.values()
                 .stream()
                 .anyMatch(
-                    blobReference -> latestCommitReferencesInfo.referencesBCC(blobReference.primaryTermAndGeneration) == false
+                    blobReference -> latestCommitReferencesInfo.referencesBCC(blobReference.getPrimaryTermAndGeneration()) == false
                         && blobReference.isExternalReadersClosed() == false
                 );
 
@@ -3638,12 +3636,13 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         }
 
         /**
-         * A ref counted instance representing a (BCC) blob reference to the object store.
+         * A ref counted instance representing a blob reference to the object store.
          */
         final class BlobReference extends AbstractRefCounted {
-            private final PrimaryTermAndGeneration primaryTermAndGeneration;
+            private final Blob blob;
             private final Set<PrimaryTermAndGeneration> includedCommitGenerations;
-            private final Set<String> internalFiles;
+            // The files whose blob location belongs to this blob reference: they are removed from blobLocations when it is released
+            private final Set<String> ownedFiles;
             private volatile Set<BlobReference> references;
             private final AtomicBoolean readersClosed = new AtomicBoolean();
             /**
@@ -3704,25 +3703,15 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             private final AtomicReference<Set<String>> generationalFilesRef;
 
             BlobReference(
-                PrimaryTermAndGeneration primaryTermAndGeneration,
-                Set<String> internalFiles,
-                Set<BlobReference> references,
-                Set<PrimaryTermAndGeneration> includedCommitGenerations,
-                Set<String> trackedGenerationalFiles
-            ) {
-                this(primaryTermAndGeneration, internalFiles, references, includedCommitGenerations, trackedGenerationalFiles, Set.of());
-            }
-
-            BlobReference(
-                PrimaryTermAndGeneration primaryTermAndGeneration,
-                Set<String> internalFiles,
+                Blob blob,
+                Set<String> ownedFiles,
                 Set<BlobReference> references,
                 Set<PrimaryTermAndGeneration> includedCommitGenerations,
                 Set<String> trackedGenerationalFiles,
                 Set<String> searchNodes
             ) {
-                this.primaryTermAndGeneration = primaryTermAndGeneration;
-                this.internalFiles = Set.copyOf(internalFiles);
+                this.blob = Objects.requireNonNull(blob);
+                this.ownedFiles = Set.copyOf(ownedFiles);
                 this.references = references;
                 this.includedCommitGenerations = Set.copyOf(includedCommitGenerations);
                 this.localCommitsRef = new AtomicReference<>(Set.copyOf(includedCommitGenerations));
@@ -3735,12 +3724,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 if (trackedGenerationalFiles.isEmpty() == false) {
                     logger.trace(
                         () -> format(
-                            format(
-                                "%s blob reference for %s is tracking generational files %s",
-                                shardId,
-                                primaryTermAndGeneration,
-                                trackedGenerationalFiles
-                            )
+                            format("%s blob reference for %s is tracking generational files %s", shardId, blob, trackedGenerationalFiles)
                         )
                     );
                     this.generationalFilesRef = new AtomicReference<>(this.trackedGenerationalFiles);
@@ -3752,14 +3736,29 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 references.forEach(AbstractRefCounted::incRef);
             }
 
+            /**
+             * @return the term and generation of the BCC blob.
+             * @throws IllegalStateException if the blob is not a BCC blob, as other blobs (e.g. merge blobs) have no generation
+             */
             public PrimaryTermAndGeneration getPrimaryTermAndGeneration() {
-                return primaryTermAndGeneration;
+                return switch (blob) {
+                    case BccBlob bccBlob -> bccBlob.termAndGeneration();
+                    case MergeBlob mergeBlob -> {
+                        final var exception = new IllegalStateException("merge blob [" + mergeBlob + "] has no generation");
+                        assert false : exception;
+                        throw exception;
+                    }
+                };
+            }
+
+            public Blob blob() {
+                return blob;
             }
 
             public void closedLocalReaders() {
                 // be idempotent.
                 if (readersClosed.compareAndSet(false, true)) {
-                    logger.trace(() -> format("%s closed local reader %s", shardId, primaryTermAndGeneration));
+                    logger.trace(() -> format("%s closed local reader %s", shardId, blob));
                     decRef();
                 }
             }
@@ -3788,9 +3787,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     var previousGenerationalFileRefs = generationalFilesRef.getAndUpdate(existing -> null);
                     assert previousGenerationalFileRefs == null || previousGenerationalFileRefs.isEmpty();
                     if (previousGenerationalFileRefs != null) {
-                        logger.trace(
-                            () -> format("%s all containing generational files deleted for %s", shardId, primaryTermAndGeneration)
-                        );
+                        logger.trace(() -> format("%s all containing generational files deleted for %s", shardId, blob));
                         decRef();
                     }
                 }
@@ -3821,7 +3818,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                             () -> format(
                                 "%s locally deleted %s, also releases %s",
                                 shardId,
-                                primaryTermAndGeneration,
+                                blob,
                                 references.stream().map(BlobReference::getPrimaryTermAndGeneration).sorted().toList()
                             )
                         );
@@ -3845,11 +3842,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 if (remainingSearchNodes != null && remainingSearchNodes.isEmpty()
                 // only mark it closed for readers if it is not the newest commit, since we want a new search shard to be able to use at
                 // least that commit (relevant only in case there are no search shards currently).
-                    && bccNotificationGeneration > primaryTermAndGeneration.generation()
+                    && bccNotificationGeneration > getPrimaryTermAndGeneration().generation()
                     // This prevents closing the external readers reference for a blob when the notificationGeneration
                     // commit uses files from a prior BCC reference, and no search nodes are available
                     // (e.g., when all replicas are down due to a transient issue)
-                    && notificationGenerationBCCDependencies.contains(primaryTermAndGeneration) == false) {
+                    && notificationGenerationBCCDependencies.contains(getPrimaryTermAndGeneration()) == false) {
                     final Set<String> previousSearchNodes = searchNodesRef.getAndUpdate(existing -> {
                         if (existing == null) {
                             // a concurrent thread already updated it to null. that's ok. assume the other thread handles it
@@ -3864,7 +3861,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     });
                     if (previousSearchNodes != null && previousSearchNodes.isEmpty()) {
                         assert searchNodesRef.get() == null;
-                        logger.trace(() -> Strings.format("[%s] closing external readers [%s]", shardId, primaryTermAndGeneration));
+                        logger.trace(() -> Strings.format("[%s] closing external readers [%s]", shardId, blob));
                         decRef();
                     }
                 }
@@ -3943,7 +3940,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 });
 
                 if (deferred != null) {
-                    logger.trace(() -> format("[%s] deferring stale blob deletion for %s", shardId, primaryTermAndGeneration));
+                    logger.trace(() -> format("[%s] deferring stale blob deletion for %s", shardId, blob));
                     return;
                 }
 
@@ -3958,24 +3955,24 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             }
 
             private void clearResources() {
-                logger.trace(() -> format("%s cleared all references to %s", shardId, primaryTermAndGeneration));
+                logger.trace(() -> format("%s cleared all references to %s", shardId, blob));
                 final BlobReference released = this;
-                internalFiles.forEach(fileName -> {
+                ownedFiles.forEach(fileName -> {
                     blobLocations.compute(fileName, (file, commitAndBlobLocation) -> {
                         var existing = commitAndBlobLocation.blobReference();
                         if (released != existing) {
                             assert StatelessCompoundCommit.isGenerationalFile(file) : file;
-                            assert released.primaryTermAndGeneration.generation() > existing.primaryTermAndGeneration.generation()
+                            assert released.getPrimaryTermAndGeneration().generation() > existing.getPrimaryTermAndGeneration().generation()
                                 : fileName + ':' + released + " vs " + existing;
                             logger.trace(
                                 "not removing [{}] -> [{}] in [{}]",
                                 fileName,
-                                existing.primaryTermAndGeneration,
-                                released.primaryTermAndGeneration
+                                existing.getPrimaryTermAndGeneration(),
+                                released.getPrimaryTermAndGeneration()
                             );
                             return commitAndBlobLocation;
                         }
-                        logger.trace("removing [{}] -> [{}]", fileName, released.primaryTermAndGeneration);
+                        logger.trace("removing [{}] -> [{}]", fileName, released.getPrimaryTermAndGeneration());
                         return null;
                     });
                 });
@@ -3984,6 +3981,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     assert commitReferencesInfo != null : commitPrimaryTermAndGeneration + " " + commitReferencesInfos;
                 });
 
+                final var primaryTermAndGeneration = getPrimaryTermAndGeneration();
                 commitCleaner.deleteCommit(new StaleCompoundCommit(shardId, primaryTermAndGeneration, allocationPrimaryTerm));
                 var removed = primaryTermAndGenToBlobReference.remove(primaryTermAndGeneration);
                 assert removed == this;
@@ -3994,20 +3992,20 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 if (this == o) return true;
                 if (o == null || getClass() != o.getClass()) return false;
                 BlobReference that = (BlobReference) o;
-                return Objects.equals(primaryTermAndGeneration, that.primaryTermAndGeneration);
+                return Objects.equals(blob, that.blob);
             }
 
             @Override
             public int hashCode() {
-                return Objects.hash(primaryTermAndGeneration);
+                return Objects.hash(blob);
             }
 
             @Override
             public String toString() {
                 final Set<String> searchNodes = searchNodesRef.get();
                 final boolean externalReaderClosed = searchNodes == null;
-                return "Batched compound commit blob "
-                    + primaryTermAndGeneration
+                return "BlobReference "
+                    + blob
                     + " ["
                     + localCommitsRef.get()
                     + ","
@@ -4040,7 +4038,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                 return format(
                     "%s refCount=%s localCommitsRemaining=%s localReadersClosed=%s searchNodes=%s generationalFilesRemaining=%s "
                         + "dependsOn=%s referencedByBlobs=%s",
-                    primaryTermAndGeneration,
+                    blob,
                     refCount(),
                     localCommits == null ? "RELEASED" : new TreeSet<>(localCommits),
                     readersClosed.get(),

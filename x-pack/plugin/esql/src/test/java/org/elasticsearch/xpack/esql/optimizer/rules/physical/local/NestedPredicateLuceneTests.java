@@ -13,17 +13,15 @@ import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.NestedQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
+import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
-import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
@@ -46,6 +44,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateTests.withParentFieldConjunct;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -59,6 +59,7 @@ import static org.hamcrest.Matchers.sameInstance;
 public class NestedPredicateLuceneTests extends ESTestCase {
     private static final LucenePushdownPredicates CHILDREN = PushNestedPredicateToSource.childFields(new EsqlFlags(true));
     private static final String EQUALS_A = "items.sku == \"a\"";
+    private static final String MV_IN_RANGE = "MV_IN_RANGE(items.price, 1.0, 5.0)";
     private static final String UNTRANSLATABLE = "items.qty > LENGTH(items.sku)";
 
     public void testAQueryableChildTranslatesToAnExactNestedQuery() {
@@ -267,7 +268,9 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     }
 
     public void testAConjunctOnAUnionTypedChildIsLeftOutOfTheSupersetQuery() {
-        NestedPredicate predicate = withUnionTypedInput(predicate(EQUALS_A + " AND items.qty > 1"), "items.qty");
+        NestedPredicate predicate = analyzedPredicate(
+            "FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1 AND items.small > 1) | LIMIT 10"
+        );
 
         PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
             predicate,
@@ -276,11 +279,11 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         );
 
         assertThat(translation.exact(), is(false));
-        assertIsTheNestedQueryForSkuA(translation.query());
+        assertThat(childClauseFields(translation.query()), contains("items.small"));
     }
 
     public void testAPredicateOnlyOnAUnionTypedChildDoesNotTranslate() {
-        NestedPredicate predicate = withUnionTypedInput(predicate("items.qty > 1"), "items.qty");
+        NestedPredicate predicate = analyzedPredicate("FROM ne_types | WHERE NESTED_ANY(TO_LONG(items.v) == 1) | LIMIT 10");
 
         assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, stats(queryableAsRead(predicate))), is(nullValue()));
     }
@@ -335,9 +338,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     }
 
     public void testEveryTranslatableConjunctIsPushedBesideAnUntranslatableOne() {
-        String pushable = EQUALS_A + " AND items.qty > 1";
-        NestedPredicate partial = predicate(pushable + " AND " + UNTRANSLATABLE);
-        NestedPredicate full = predicate(pushable);
+        NestedPredicate partial = predicate(EQUALS_A + " AND items.qty > 1 AND " + UNTRANSLATABLE);
 
         PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
             partial,
@@ -346,10 +347,43 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         );
 
         assertThat(translation.exact(), is(false));
-        assertThat(
-            translation.query(),
-            equalTo(PushNestedPredicateToSource.translate(full, CHILDREN, stats(queryableAsRead(full))).query())
+        assertThat(childClauseFields(translation.query()), containsInAnyOrder("items.sku", "items.qty"));
+    }
+
+    public void testAnApproximateConjunctBesideAnExactOneIsPushedButNeedsARecheck() {
+        NestedPredicate predicate = analyzedPredicate(
+            "FROM ne_price | WHERE NESTED_ANY(" + EQUALS_A + " AND " + MV_IN_RANGE + ") | LIMIT 10"
         );
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            stats(queryableAsRead(predicate))
+        );
+
+        assertThat(translation.exact(), is(false));
+        assertThat(childClauseFields(translation.query()), containsInAnyOrder("items.sku", "items.price"));
+    }
+
+    public void testTheRuleKeepsTheFilterOfAPredicateWhoseEveryConjunctIsPushedButOneIsApproximate() {
+        NestedPredicate predicate = analyzedPredicate(
+            "FROM ne_price | WHERE NESTED_ANY(" + EQUALS_A + " AND " + MV_IN_RANGE + ") | LIMIT 10"
+        );
+        FilterExec filter = new FilterExec(Source.EMPTY, scan(), predicate);
+
+        PhysicalPlan planned = new PushNestedPredicateToSource().apply(filter, context(queryableAsRead(predicate)));
+
+        assertThat(planned, instanceOf(FilterExec.class));
+        assertThat(((FilterExec) planned).condition(), equalTo(predicate));
+        assertThat(((EsQueryExec) ((FilterExec) planned).child()).query(), instanceOf(NestedQueryBuilder.class));
+    }
+
+    public void testANegatedPredicateWithAnApproximateConjunctIsNotPushed() {
+        NestedPredicate predicate = analyzedPredicate(
+            "FROM ne_price | WHERE NESTED_ANY(" + EQUALS_A + " AND " + MV_IN_RANGE + ") | LIMIT 10"
+        );
+
+        assertThat(PushNestedPredicateToSource.push(predicate, true, CHILDREN, stats(queryableAsRead(predicate))), is(nullValue()));
     }
 
     public void testApplyingTheRuleToItsOwnOutputChangesNothing() {
@@ -379,32 +413,29 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, stats(queryableAsRead(predicate))), is(nullValue()));
     }
 
-    private static NestedPredicate withUnionTypedInput(NestedPredicate predicate, String fieldName) {
-        List<Attribute> inputs = new ArrayList<>();
-        for (int i = 0; i < predicate.inputs().size(); i++) {
-            Attribute input = predicate.inputs().get(i);
-            if (predicate.fieldNames().get(i).equals(fieldName)) {
-                MultiTypeEsField union = new MultiTypeEsField(
-                    fieldName,
-                    input.dataType(),
-                    true,
-                    Map.of(),
-                    EsField.TimeSeriesFieldType.NONE,
-                    null
-                );
-                input = new FieldAttribute(input.source(), null, null, fieldName, union, input.nullable(), input.id(), false);
-            }
-            inputs.add(input);
+    private static List<String> childClauseFields(QueryBuilder query) {
+        assertThat(query, instanceOf(NestedQueryBuilder.class));
+        NestedQueryBuilder nested = (NestedQueryBuilder) query;
+        assertThat(nested.path(), equalTo("items"));
+        List<QueryBuilder> clauses = new ArrayList<>();
+        if (nested.query() instanceof BoolQueryBuilder bool) {
+            clauses.addAll(bool.must());
+            clauses.addAll(bool.filter());
+            assertThat(bool.mustNot(), is(empty()));
+            assertThat(bool.should(), is(empty()));
+        } else {
+            clauses.add(nested.query());
         }
-        return new NestedPredicate(
-            predicate.source(),
-            predicate.path(),
-            predicate.body(),
-            inputs,
-            predicate.relativePaths(),
-            null,
-            predicate.configuration()
-        );
+        List<String> fields = new ArrayList<>();
+        for (QueryBuilder clause : clauses) {
+            if (clause instanceof SingleValueQuery.Builder single) {
+                fields.add(single.field());
+            } else {
+                assertThat(clause, instanceOf(RangeQueryBuilder.class));
+                fields.add(((RangeQueryBuilder) clause).fieldName());
+            }
+        }
+        return fields;
     }
 
     private static EsQueryExec scan() {

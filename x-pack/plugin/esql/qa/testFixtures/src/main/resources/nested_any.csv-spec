@@ -142,7 +142,7 @@ aNegatedPartiallyPushableConditionKeepsEveryParentWithoutAMatchingChild
 required_capability: fn_nested_any
 
 FROM nested_orders
-| WHERE NOT NESTED_ANY(items.sku == "a" AND items.qty > LENGTH(items.sku))
+| WHERE NOT NESTED_ANY(items.sku IN ("a", "c") AND items.qty > LENGTH(items.sku))
 | KEEP id
 | SORT id
 ;
@@ -150,7 +150,6 @@ FROM nested_orders
 id:keyword
 1
 2
-3
 ;
 
 stackedFiltersEachReadTheChildren

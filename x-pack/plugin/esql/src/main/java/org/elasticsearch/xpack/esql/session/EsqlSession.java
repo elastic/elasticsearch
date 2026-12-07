@@ -892,8 +892,8 @@ public class EsqlSession {
         request.setRequestedTimeRange(
             QueryTimeRangeExtractor.requestedTimeRange(plan, timestampBounds, finalConfiguration, functionRegistry)
         );
-        // The time range of a WHERE ahead of METRICS_INFO and TS_INFO, which is read from the plan before it is analyzed
-        final QueryTimeRangeExtractor.TimeRange infoCommandsTimeRange = MetricsInfoTimeRangeRewriter.queryTimeRange(
+        // The time range of a WHERE ahead of each METRICS_INFO and TS_INFO, which is read from the plan before it is analyzed
+        final MetricsInfoTimeRangeRewriter.QueryTimeRanges infoCommandsTimeRanges = MetricsInfoTimeRangeRewriter.queryTimeRanges(
             plan,
             flags.metricsInfoMaxTimeRange(),
             finalConfiguration,
@@ -979,7 +979,7 @@ public class EsqlSession {
                             afterViewFilter,
                             flags.metricsInfoMaxTimeRange(),
                             request.filter(),
-                            infoCommandsTimeRange,
+                            infoCommandsTimeRanges,
                             finalConfiguration.now()
                         );
                     } catch (Exception e) {

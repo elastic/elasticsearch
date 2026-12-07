@@ -55,44 +55,29 @@ public abstract class IntervalBuilder {
     protected abstract IntervalsSource termIntervals(BytesRef term);
 
     public IntervalsSource analyzeText(String query, int maxGaps, boolean ordered) throws IOException {
-        return analyzeTextWithWidth(query, maxGaps, ordered).source();
-    }
-
-    /**
-     * Like {@link #analyzeText(String, int, boolean)}, but also reports the width of every interval the
-     * returned source can produce, so that callers can avoid expanding disjunctions of alternatives that
-     * all have the same width. See {@link IntervalsSourceProvider.SizedSource}.
-     */
-    IntervalsSourceProvider.SizedSource analyzeTextWithWidth(String query, int maxGaps, boolean ordered) throws IOException {
         try (
             TokenStream ts = analyzer.tokenStream(field, query);
             CachingTokenFilter stream = new CachingTokenFilter(new QueryTokenCacheAccountingFilter(ts, breaker, field))
         ) {
-            return analyzeTextWithWidth(stream, maxGaps, ordered);
+            return analyzeText(stream, maxGaps, ordered);
         }
     }
 
     protected IntervalsSource analyzeText(CachingTokenFilter stream, int maxGaps, boolean ordered) throws IOException {
-        return analyzeTextWithWidth(stream, maxGaps, ordered).source();
-    }
-
-    IntervalsSourceProvider.SizedSource analyzeTextWithWidth(CachingTokenFilter stream, int maxGaps, boolean ordered) throws IOException {
 
         TermToBytesRefAttribute termAtt = stream.getAttribute(TermToBytesRefAttribute.class);
         PositionIncrementAttribute posIncAtt = stream.addAttribute(PositionIncrementAttribute.class);
         PositionLengthAttribute posLenAtt = stream.addAttribute(PositionLengthAttribute.class);
 
         if (termAtt == null) {
-            return IntervalsSourceProvider.SizedSource.variable(NO_INTERVALS);
+            return NO_INTERVALS;
         }
 
         // phase 1: read through the stream and assess the situation:
         // counting the number of tokens/positions and marking if we have any synonyms.
 
         int numTokens = 0;
-        int numPositions = 0;
         boolean hasSynonyms = false;
-        boolean hasGaps = false;
         boolean isGraph = false;
 
         stream.reset();
@@ -101,13 +86,6 @@ public abstract class IntervalBuilder {
             int positionIncrement = posIncAtt.getPositionIncrement();
             if (positionIncrement == 0) {
                 hasSynonyms = true;
-            }
-            if (numPositions == 0 || positionIncrement > 0) {
-                numPositions++;
-            }
-            if (positionIncrement > 1) {
-                // removed tokens (e.g. stop words) make us extend the following term, which is not fixed-width
-                hasGaps = true;
             }
             int positionLength = posLenAtt.getPositionLength();
             if (positionLength > 1) {
@@ -119,23 +97,21 @@ public abstract class IntervalBuilder {
         // formulate a single term, boolean, or phrase.
 
         if (numTokens == 0) {
-            return IntervalsSourceProvider.SizedSource.variable(NO_INTERVALS);
+            return NO_INTERVALS;
         } else if (numTokens == 1) {
             // single term
-            return new IntervalsSourceProvider.SizedSource(analyzeTerm(stream), 1);
+            return analyzeTerm(stream);
         } else if (isGraph) {
             // graph
-            return IntervalsSourceProvider.SizedSource.variable(combineSources(analyzeGraph(stream), maxGaps, ordered));
+            return combineSources(analyzeGraph(stream), maxGaps, ordered);
         } else {
-            // a phrase without gaps is a block of consecutive positions, each holding a single term or
-            // a disjunction of single-term synonyms, so all of its intervals span exactly numPositions
-            int width = ordered && maxGaps == 0 && hasGaps == false ? numPositions : IntervalsSourceProvider.SizedSource.VARIABLE_WIDTH;
+            // phrase
             if (hasSynonyms) {
                 // phrase with single-term synonyms
-                return new IntervalsSourceProvider.SizedSource(analyzeSynonyms(stream, maxGaps, ordered), width);
+                return analyzeSynonyms(stream, maxGaps, ordered);
             } else {
                 // simple phrase
-                return new IntervalsSourceProvider.SizedSource(combineSources(analyzeTerms(stream), maxGaps, ordered), width);
+                return combineSources(analyzeTerms(stream), maxGaps, ordered);
             }
         }
 

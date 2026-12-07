@@ -16,40 +16,10 @@ import java.util.List;
 import static org.elasticsearch.lucene.LuceneForks.checkForksAreValid;
 import static org.elasticsearch.lucene.LuceneForks.checkForksForExpiry;
 import static org.elasticsearch.lucene.LuceneForks.permanent;
-import static org.elasticsearch.lucene.LuceneForks.workaround;
 
 public class ServerLuceneForkTests extends ESTestCase {
 
     public static final List<LuceneForks.Fork> SERVER_FORKS = List.of(
-        workaround(
-            "org.elasticsearch.index.store.FsDirectoryFactory",
-            "apache/lucene#16970",
-            10,
-            6,
-            1,
-            "Remove FsDirectoryFactory.HybridDirectory#confineTempStoredFieldsIndex and its test."
-        ),
-        workaround(
-            "org.elasticsearch.index.search.QueryTokenCacheAccountingFilter",
-            "apache/lucene#17020",
-            11,
-            0,
-            0,
-            "Stop counting the term bytes of CharTermAttributeImpl, whose clone no longer copies them, "
-                + "and drop the stale-bytes paragraph from the class Javadoc."
-        ),
-        workaround(
-            "org.elasticsearch.index.query.IntervalsSourceProvider",
-            "apache/lucene#17084",
-            11,
-            0,
-            0,
-            "Remove SizedSource, getSizedSource and Disjunction#groupByWidth, IntervalBuilder#analyzeTextWithWidth, "
-                + "DisjunctionWidthGroupingTests, and the width tests in IntervalBuilderTests and IntervalQueryBuilderTests. "
-                + "Only once Lucene also stops grouping where it can change matches (filters, and combinations with a "
-                + "variable-width or repeated sub-source), otherwise keep getUngroupedSource and the rules in "
-                + "Combine#getSizedSource."
-        ),
         permanent("org.elasticsearch.lucene.comparators.XNumericComparator", "Elasticsearch-specific sort skipping behaviour"),
         permanent("org.elasticsearch.lucene.comparators.XLongComparator", "Elasticsearch-specific sort skipping behaviour"),
         permanent("org.elasticsearch.lucene.comparators.XUpdateableDocIdSetIterator", "Elasticsearch-specific sort skipping behaviour"),

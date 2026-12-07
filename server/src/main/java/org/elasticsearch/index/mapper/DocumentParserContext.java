@@ -386,6 +386,11 @@ public abstract class DocumentParserContext {
             new HashMap<>(),
             ParseFieldLimits.forDocument(mappingLookup, mappingParserContext.getIndexSettings())
         );
+        if (source.ignoredFields() != null) {
+            for (String ignoredField : source.ignoredFields()) {
+                addIgnoredField(ignoredField);
+            }
+        }
     }
 
     public final IndexSettings indexSettings() {

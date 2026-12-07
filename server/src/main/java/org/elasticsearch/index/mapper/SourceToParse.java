@@ -40,6 +40,8 @@ public class SourceToParse {
 
     private final XContentMeteringParserDecorator meteringParserDecorator;
 
+    private final @Nullable String[] ignoredFields;
+
     public SourceToParse(
         @Nullable String id,
         DocumentSource source,
@@ -49,6 +51,20 @@ public class SourceToParse {
         XContentMeteringParserDecorator meteringParserDecorator,
         @Nullable BytesRef tsid
     ) {
+        this(id, source, routing, dynamicTemplates, dynamicTemplateParams, meteringParserDecorator, tsid, null);
+    }
+
+    private SourceToParse(
+        @Nullable String id,
+        DocumentSource source,
+        @Nullable String routing,
+        Map<String, String> dynamicTemplates,
+        Map<String, Map<String, String>> dynamicTemplateParams,
+        XContentMeteringParserDecorator meteringParserDecorator,
+        @Nullable BytesRef tsid,
+        @Nullable String[] ignoredFields
+    ) {
+        this.ignoredFields = ignoredFields;
         this.id = id;
         this.source = Objects.requireNonNull(source);
         this.routing = routing;
@@ -116,5 +132,20 @@ public class SourceToParse {
 
     public BytesRef tsid() {
         return tsid;
+    }
+
+    /**
+     * Returns a copy that adds {@code ignoredFields} to the {@code _ignored} field of the parsed document, on top of the ones found while
+     * parsing. For an operation replayed from a source that cannot reproduce them, see {@link org.elasticsearch.index.translog.Translog.Index}.
+     */
+    public SourceToParse withIgnoredFields(@Nullable String[] ignoredFields) {
+        return ignoredFields == null
+            ? this
+            : new SourceToParse(id, source, routing, dynamicTemplates, dynamicTemplateParams, meteringParserDecorator, tsid, ignoredFields);
+    }
+
+    /** The {@code _ignored} values to add besides the ones found while parsing, or {@code null}. */
+    public @Nullable String[] ignoredFields() {
+        return ignoredFields;
     }
 }

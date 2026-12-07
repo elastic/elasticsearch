@@ -29,6 +29,10 @@ setup:
 
 ---
 "logsdb_columnar drops a dynamic field beyond the limit and records it in _ignored by default":
+  - requires:
+      cluster_features: [ "mapper.columnar.ignored_fields_peer_recovery" ]
+      reason: "a replica that recovers while documents are indexed lost _ignored on older nodes"
+
   # "@timestamp" and "known" use up the whole budget of total_fields.limit, so every dynamic field is beyond the limit.
   - do:
       indices.create:

@@ -8,15 +8,18 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-sync-rules.html
 ---
 
-# Connector sync rules [es-sync-rules]
+# Content crawler sync rules [es-sync-rules]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 
-Use connector sync rules to help control which documents are synced between the third-party data source and Elasticsearch.
+Use content crawler sync rules to help control which documents are synced between the third-party data source and Elasticsearch.
 
 ::::{applies-switch}
 
 :::{applies-item} stack: ga
-Define sync rules in the Kibana UI for each connector index, under the **Sync rules** tab.
+Define sync rules in the Kibana UI for each content crawler index, under the **Sync rules** tab.
 :::
 
 :::{applies-item} serverless: ga
@@ -27,16 +30,16 @@ Use the [update connector filtering API]({{es-apis}}operation/operation-connecto
 
 ## Availability and prerequisites [es-sync-rules-availability-prerequisites]
 
-In Elastic versions **8.8.0 and later** all connectors have support for *basic* sync rules.
+In Elastic versions **8.8.0 and later** all content crawlers have support for *basic* sync rules.
 
-Some connectors support *advanced* sync rules. Learn more in the [individual connector’s reference documentation](/reference/search-connectors/index.md).
+Some content crawlers support *advanced* sync rules. Learn more in the [individual content crawler’s reference documentation](/reference/search-connectors/index.md).
 
 
 ## Types of sync rule [es-sync-rules-types]
 
 There are two types of sync rule:
 
-* **Basic sync rules** - these rules are represented in a table-like view. Basic sync rules are identical for all connectors.
+* **Basic sync rules** - these rules are represented in a table-like view. Basic sync rules are identical for all content crawlers.
 * **Advanced sync rules** - these rules cover complex query-and-filter scenarios that cannot be expressed with basic sync rules. Advanced sync rules are defined through a *source-specific* DSL JSON snippet.
 
 :::{image} images/filtering-rules-zero-state.png
@@ -64,7 +67,7 @@ Data might be filtered at its source. We call this **remote filtering**, as the 
 
 ### Integration filtering [es-sync-rules-general-filtering-integration]
 
-**Integration filtering** acts as a bridge between the original data source and Elasticsearch. Filtering that takes place in connectors is an example of integration filtering.
+**Integration filtering** acts as a bridge between the original data source and Elasticsearch. Filtering that takes place in content crawlers is an example of integration filtering.
 
 
 ### Pipeline filtering [es-sync-rules-general-filtering-pipeline]
@@ -72,7 +75,7 @@ Data might be filtered at its source. We call this **remote filtering**, as the 
 Finally, Elasticsearch can filter data right *before persistence* using [ingest pipelines](docs-content://solutions/search/ingest-for-search.md). We will not focus on ingest pipeline filtering in this guide.
 
 ::::{note}
-Currently, basic sync rules are the only way to control *integration filtering* for connectors. Remember that remote filtering extends far beyond the scope of connectors alone. For best results, collaborate with the owners and maintainers of your data source. Ensure the source data is well-organized and optimized for the query types made by the connectors.
+Currently, basic sync rules are the only way to control *integration filtering* for content crawlers. Remember that remote filtering extends far beyond the scope of content crawlers alone. For best results, collaborate with the owners and maintainers of your data source. Ensure the source data is well-organized and optimized for the query types made by the content crawlers.
 
 ::::
 
@@ -84,8 +87,8 @@ In most cases, your data lake will contain far more data than you want to expose
 
 The optimal time to filter data is *early* in the data pipeline. There are two main reasons:
 
-* **Performance**: It’s more efficient to send a query to the backing data source than to obtain all the data and then filter it in the connector. It’s faster to send a smaller dataset over a network and to process it on the connector side.
-* **Security**: Query-time filtering is applied on the data source side, so the data is not sent over the network and into the connector, which limits the exposure of your data.
+* **Performance**: It’s more efficient to send a query to the backing data source than to obtain all the data and then filter it in the content crawler. It’s faster to send a smaller dataset over a network and to process it on the content crawler side.
+* **Security**: Query-time filtering is applied on the data source side, so the data is not sent over the network and into the content crawler, which limits the exposure of your data.
 
 In a perfect world, all filtering would be done as remote filtering.
 
@@ -163,14 +166,14 @@ Exclude all documents that have a `state` field that matches a specified regex.
 
 ### Performance implications [es-sync-rules-performance-implications]
 
-* If you’re relying solely on basic sync rules in the integration filtering phase the connector will fetch **all** the data from the data source
+* If you’re relying solely on basic sync rules in the integration filtering phase the content crawler will fetch **all** the data from the data source
 * For data sources without automatic pagination, or similar optimizations, fetching all the data can lead to memory issues. For example, loading datasets which are too big to fit in memory at once.
 
 ::::{note}
-The MongoDB connector provided by Elastic uses pagination and therefore has optimized performance. Keep in mind that custom community-built self-managed connectors may not have these performance optimizations.
+The MongoDB content crawler provided by Elastic uses pagination and therefore has optimized performance. Keep in mind that custom community-built self-managed content crawlers may not have these performance optimizations.
 ::::
 
-The following diagrams illustrate the concept of pagination. A huge data set may not fit into a connector instance’s memory. Splitting data into smaller chunks reduces the risk of out-of-memory errors.
+The following diagrams illustrate the concept of pagination. A huge data set may not fit into a content crawler instance’s memory. Splitting data into smaller chunks reduces the risk of out-of-memory errors.
 
 This diagram illustrates an entire dataset being extracted at once:
 
@@ -197,7 +200,7 @@ Advanced sync rules overwrite any remote filtering query that could have been in
 
 Advanced sync rules are only used in remote filtering. You can think of advanced sync rules as a language-agnostic way to represent queries to the data source. Therefore, these rules are highly **source-specific**.
 
-The following connectors support advanced sync rules:
+The following content crawlers support advanced sync rules:
 
 * [Confluence Online & Server](/reference/search-connectors/es-connectors-confluence.md)
 * [Dropbox](/reference/search-connectors/es-connectors-dropbox.md)
@@ -214,7 +217,7 @@ The following connectors support advanced sync rules:
 * [ServiceNow](/reference/search-connectors/es-connectors-servicenow.md)
 * [SharePoint Online](/reference/search-connectors/es-connectors-sharepoint-online.md)
 
-Each connector supporting advanced sync rules provides its own DSL to specify rules. Refer to the documentation for [each connector](/reference/search-connectors/index.md) for details.
+Each content crawler supporting advanced sync rules provides its own DSL to specify rules. Refer to the documentation for [each content crawler](/reference/search-connectors/index.md) for details.
 
 
 ## Combining basic and advanced sync rules [es-interplay-basic-rules-advanced-rules]

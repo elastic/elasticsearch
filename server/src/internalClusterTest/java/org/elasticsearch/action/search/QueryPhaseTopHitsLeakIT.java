@@ -110,10 +110,12 @@ public class QueryPhaseTopHitsLeakIT extends ESSingleNodeTestCase {
         for (SearchHits hits : reducedHits) {
             assertTrue(hits.isPooled());
         }
-        // The action releases its own response reference only after completing the future, so the release can trail the client's decRef.
         assertBusy(() -> {
             for (SearchHits hits : reducedHits) {
-                assertFalse("top_hits must be released after search completes (failHighlight=" + failHighlight + ")", hits.hasReferences());
+                assertFalse(
+                    "top_hits must eventually be released after search completes (failHighlight=" + failHighlight + ")",
+                    hits.hasReferences()
+                );
             }
         });
     }

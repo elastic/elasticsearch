@@ -118,6 +118,40 @@ tx:double | step:datetime            | cluster:keyword
 4.0       | 2024-05-10T00:20:00.000Z | staging
 ;
 
+// The difference of two aggregates carries their values through its plan, which are no labels of the result: it drops
+// the vector(42) beside it. Expected rows are Prometheus' for the same samples; cluster="prod" is left out, as the
+// fixture keeps its region multi-valued.
+instant_or_keeps_aggregate_arithmetic
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_set_operator_union
+required_capability: fix_promql_or_matches_on_result_labels
+
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(
+  sum(network.eth0.tx{cluster!="prod"}) - sum(network.eth0.rx{cluster!="prod"}) or vector(42)
+);
+
+result:double | step:datetime
+-142.0        | 2024-05-10T00:10:00.000Z
+;
+
+instant_or_keeps_aggregate_beside_aggregate_arithmetic
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: promql_set_operator_union
+required_capability: fix_promql_or_matches_on_result_labels
+
+PROMQL index=k8s time="2024-05-10T00:20:00.000Z" result=(
+  sum by (cluster) (network.eth0.tx{cluster!="prod"})
+  or sum by (cluster) (network.eth0.tx{cluster!="prod"}) - sum by (cluster) (network.eth0.rx{cluster!="prod"})
+)
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+4157.0        | 2024-05-10T00:20:00.000Z | qa
+2516.0        | 2024-05-10T00:20:00.000Z | staging
+;
+
 instant_scalar_constant_literal
 required_capability: promql_command_v0
 required_capability: promql_instant_query
@@ -325,6 +359,51 @@ PROMQL index=k8s time="2024-05-10T00:03:00.000Z" result=(timestamp(network.cost{
 
 result:double    | step:datetime
 1.715299373E9    | 2024-05-10T00:03:00.000Z
+;
+
+instant_timestamp_of_range_function
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: promql_instant_query
+required_capability: fix_promql_timestamp_over_functions
+// Range functions stamp results at evaluation time, one for each series with a sample in the window.
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(timestamp(max_over_time(network.eth0.tx{cluster="qa"}[5m])))
+| KEEP result, step;
+
+result:double | step:datetime
+1.7152998E9   | 2024-05-10T00:10:00.000Z
+1.7152998E9   | 2024-05-10T00:10:00.000Z
+1.7152998E9   | 2024-05-10T00:10:00.000Z
+;
+
+instant_timestamp_of_aggregate_by
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: promql_instant_query
+required_capability: fix_promql_timestamp_over_functions
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(timestamp(sum by (cluster) (network.eth0.tx{cluster!="prod"})))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+1.7152998E9   | 2024-05-10T00:10:00.000Z | qa
+1.7152998E9   | 2024-05-10T00:10:00.000Z | staging
+;
+
+instant_timestamp_of_selector_with_offset
+required_capability: promql_command_v0
+required_capability: promql_timestamp
+required_capability: promql_instant_query
+required_capability: promql_offset_modifier
+required_capability: fix_promql_timestamp_over_functions
+// An offset does not shift the scrape timestamp: 00:03:53 for qa/three, 00:04:49 for qa/one and qa/two.
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(timestamp(network.eth0.tx{cluster="qa"} offset 5m))
+| KEEP result, step
+| SORT result;
+
+result:double | step:datetime
+1.715299433E9 | 2024-05-10T00:10:00.000Z
+1.715299489E9 | 2024-05-10T00:10:00.000Z
+1.715299489E9 | 2024-05-10T00:10:00.000Z
 ;
 
 instant_empty_result_outside_window
@@ -608,4 +687,90 @@ PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(sort(absent(no_such_met
 
 result:double | step:datetime
 1.0           | 2024-05-10T00:10:00.000Z
+;
+
+// A metric no index maps has no samples, so a clamp of it has no element, as in Prometheus. Rows from Prometheus.
+clamp_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_clamp_unmapped_metric
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(clamp(nosuchmetric, 0, 1));
+
+result:double | step:datetime | _timeseries:keyword
+;
+
+clamp_min_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_clamp_unmapped_metric
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(clamp_min(nosuchmetric, 0));
+
+result:double | step:datetime | _timeseries:keyword
+;
+
+clamp_max_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_clamp_unmapped_metric
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(clamp_max(nosuchmetric, 1));
+
+result:double | step:datetime | _timeseries:keyword
+;
+
+clamp_of_unmapped_metric_with_computed_bounds
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_clamp_unmapped_metric
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(clamp(nosuchmetric, -(1), 2 * 3));
+
+result:double | step:datetime | _timeseries:keyword
+;
+
+sum_of_clamp_of_unmapped_metric
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_clamp_unmapped_metric
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(sum(clamp(nosuchmetric, 0, 1)));
+
+result:double | step:datetime
+;
+
+// A zero offset is no offset, as in Prometheus. Rows from Prometheus.
+zero_offset_selector
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_zero_offset
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(max by (cluster) (network.eth0.tx offset 0h))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+472.0         | 2024-05-10T00:10:00.000Z | staging
+;
+
+zero_offset_range_function
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_zero_offset
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(max by (cluster) (max_over_time(network.eth0.tx[10m] offset 0m)))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+472.0         | 2024-05-10T00:10:00.000Z | staging
+;
+
+negative_zero_offset_beside_no_offset
+required_capability: promql_command_v0
+required_capability: promql_instant_query
+required_capability: fix_promql_zero_offset
+PROMQL index=k8s time="2024-05-10T00:10:00.000Z" result=(max by (cluster) (network.eth0.tx offset -0s) - max by (cluster) (network.eth0.tx))
+| SORT cluster;
+
+result:double | step:datetime            | cluster:keyword
+0.0           | 2024-05-10T00:10:00.000Z | prod
+0.0           | 2024-05-10T00:10:00.000Z | qa
+0.0           | 2024-05-10T00:10:00.000Z | staging
 ;

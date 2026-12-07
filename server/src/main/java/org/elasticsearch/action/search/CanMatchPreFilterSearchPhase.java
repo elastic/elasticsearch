@@ -105,8 +105,8 @@ final class CanMatchPreFilterSearchPhase {
      */
     @Nullable
     private final ClusterState clusterState;
-    private final LongAdder canMatchResultBytesRead = new LongAdder();
-    private final LongAdder canMatchRequestBytesWritten = new LongAdder();
+    private final LongAdder canMatchResultBytesRead;
+    private final LongAdder canMatchRequestBytesWritten;
 
     private CanMatchPreFilterSearchPhase(
         Logger logger,
@@ -123,9 +123,13 @@ final class CanMatchPreFilterSearchPhase {
         CoordinatorRewriteContextProvider coordinatorRewriteContextProvider,
         boolean includeSkippedShardsInIterators,
         @Nullable ClusterState clusterState,
+        LongAdder canMatchResultBytesRead,
+        LongAdder canMatchRequestBytesWritten,
         ActionListener<CanMatchResult> listener
     ) {
         this.clusterState = clusterState;
+        this.canMatchResultBytesRead = canMatchResultBytesRead;
+        this.canMatchRequestBytesWritten = canMatchRequestBytesWritten;
         this.logger = logger;
         this.searchTransportService = searchTransportService;
         this.nodeIdToConnection = nodeIdToConnection;
@@ -181,7 +185,11 @@ final class CanMatchPreFilterSearchPhase {
         }
         final SubscribableListener<CanMatchResult> listener = new SubscribableListener<>();
         long phaseStartTimeInNanos = System.nanoTime();
+        final LongAdder canMatchResultBytesRead = new LongAdder();
+        final LongAdder canMatchRequestBytesWritten = new LongAdder();
 
+        // Register the metrics listener before returning, so it is notified before the caller's continuation (the next search
+        // phase): the metrics must be recorded by the time the search response is sent.
         listener.addListener(new ActionListener<>() {
             @Override
             public void onResponse(CanMatchResult canMatchResult) {
@@ -190,11 +198,20 @@ final class CanMatchPreFilterSearchPhase {
                     System.nanoTime() - phaseStartTimeInNanos,
                     searchRequestAttributes
                 );
+                long resultBytes = canMatchResultBytesRead.sumThenReset();
+                long requestBytes = canMatchRequestBytesWritten.sumThenReset();
+                if (resultBytes > 0) {
+                    assert requestBytes > 0 : "successful responses from remote nodes must have corresponding request bytes set";
+                    searchResponseMetrics.recordSearchPhaseShardResultBytes(PHASE_NAME, resultBytes, searchRequestAttributes);
+                }
+                if (requestBytes > 0) {
+                    searchResponseMetrics.recordSearchPhaseShardRequestBytes(PHASE_NAME, requestBytes, searchRequestAttributes);
+                }
             }
 
             @Override
             public void onFailure(Exception e) {
-                // do not record duration of failed phases
+                // do not record duration or bytes of failed phases
             }
         });
 
@@ -226,27 +243,10 @@ final class CanMatchPreFilterSearchPhase {
                     coordinatorRewriteContextProvider,
                     includeSkippedShardsInIterators,
                     clusterState,
+                    canMatchResultBytesRead,
+                    canMatchRequestBytesWritten,
                     listener
                 );
-                listener.addListener(new ActionListener<>() {
-                    @Override
-                    public void onResponse(CanMatchResult canMatchResult) {
-                        long resultBytes = phase.canMatchResultBytesRead.sumThenReset();
-                        long requestBytes = phase.canMatchRequestBytesWritten.sumThenReset();
-                        if (resultBytes > 0) {
-                            assert requestBytes > 0 : "successful responses from remote nodes must have corresponding request bytes set";
-                            searchResponseMetrics.recordSearchPhaseShardResultBytes(PHASE_NAME, resultBytes, searchRequestAttributes);
-                        }
-                        if (requestBytes > 0) {
-                            searchResponseMetrics.recordSearchPhaseShardRequestBytes(PHASE_NAME, requestBytes, searchRequestAttributes);
-                        }
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        // do not record bytes of failed phases
-                    }
-                });
                 phase.runCoordinatorRewritePhase();
             }
         });

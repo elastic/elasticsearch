@@ -60,6 +60,9 @@ import org.elasticsearch.search.sort.SortOrder;
 import org.elasticsearch.search.suggest.SuggestBuilder;
 import org.elasticsearch.snapshots.RestoringShardTestState;
 import org.elasticsearch.snapshots.ShardRestoringException;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -253,6 +256,125 @@ public class CanMatchPreFilterSearchPhaseTests extends ESTestCase {
         Map<String, Integer> incomingSkips = Map.of("remote_a", 3, LOCAL_CLUSTER_GROUP_KEY, 0);
         incomingSkips.forEach((cluster, count) -> result.get().skippedByClusterAlias().merge(cluster, count, Integer::sum));
         assertEquals(Map.of("remote_a", 3, LOCAL_CLUSTER_GROUP_KEY, 0), result.get().skippedByClusterAlias());
+    }
+
+    /**
+     * Checks that the can_match byte metrics are recorded before the search can respond (#168647). In production:
+     * <ul>
+     *     <li>t1: {@link TransportSearchAction} calls {@code execute()}. It subscribes the listener that records the can_match
+     *     duration and bytes, hands the phase's first task to the {@code SEARCH_COORDINATION} pool and returns.</li>
+     *     <li>t2: {@link TransportSearchAction} subscribes the listener that starts the query phase.</li>
+     *     <li>t3: A {@code SEARCH_COORDINATION} thread runs the phase's first task, which sends the can_match requests to the data
+     *     nodes.</li>
+     *     <li>t4: All data nodes have answered and can_match completes. Its listeners are notified in the order they subscribed:
+     *     first the one from t1, which records the metrics, then the one from t2, which starts the query phase.</li>
+     *     <li>t5: The query phase and the rest of the search run on other threads, and the search responds.</li>
+     * </ul>
+     * So the metrics must be recorded by a listener that subscribes before {@code execute()} returns. A listener that subscribes
+     * later, for example from the phase's first task at t3, is only notified after the query phase has started at t4, and the
+     * search can respond at t5 before it has recorded anything.
+     * <p>
+     * t2 usually comes before t3, but nothing guarantees it. This test plays the part of {@link TransportSearchAction} and makes
+     * t2 come before t3 every time. At t4, instead of starting the query phase, it checks that the bytes are already recorded.
+     */
+    public void testShardBytesRecordedBeforeCallerIsNotified() {
+        final TransportSearchAction.SearchTimeProvider timeProvider = new TransportSearchAction.SearchTimeProvider(
+            0,
+            System.nanoTime(),
+            System::nanoTime
+        );
+        final long canMatchResultBytesRead = randomLongBetween(1, 1000);
+        final long canMatchRequestBytesWritten = randomLongBetween(1, 1000);
+        final DiscoveryNode dataNode = DiscoveryNodeUtils.create("node_1");
+        final Transport.Connection dataNodeConnection = new SearchAsyncActionTests.MockConnection(dataNode);
+        // Stands in for the network and the remote data node between t3 and t4. The real transport counts the bytes of the serialized
+        // request when it sends it at t3, and the bytes of the response when it reads it, before handing the response over. The
+        // remote node answers that every shard can match, on another thread, like a network response would arrive. Handling that
+        // answer completes can_match (t4).
+        final SearchTransportService searchTransportService = new SearchTransportService(null, null, null) {
+            @Override
+            public void sendCanMatch(
+                Transport.Connection connection,
+                CanMatchNodeRequest request,
+                SearchTask task,
+                ActionListener<CanMatchNodeResponse> listener,
+                LongConsumer resultBytesConsumer,
+                LongConsumer requestBytesConsumer
+            ) {
+                requestBytesConsumer.accept(canMatchRequestBytesWritten);
+                final List<ResponseOrFailure> responses = new ArrayList<>();
+                for (CanMatchNodeRequest.Shard ignored : request.getShardLevelRequests()) {
+                    responses.add(new ResponseOrFailure(new CanMatchShardResponse(true, null)));
+                }
+                resultBytesConsumer.accept(canMatchResultBytesRead);
+                new Thread(() -> listener.onResponse(new CanMatchNodeResponse(responses))).start();
+            }
+        };
+
+        // The SEARCH_COORDINATION pool, as in production, except that it holds back the phase's first task until the test has
+        // subscribed below (t2). So t3 always comes after t2.
+        final SubscribableListener<Void> searchActionSubscribed = new SubscribableListener<>();
+        final Executor searchCoordinationExecutor = threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION);
+        final Executor gatedSearchCoordinationExecutor = command -> searchActionSubscribed.addListener(
+            ActionListener.running(() -> searchCoordinationExecutor.execute(command))
+        );
+
+        // t1: like TransportSearchAction, call execute(), here for a search over 1-3 shards on a single remote node. The metrics go to
+        // a registry the test can read.
+        final RecordingMeterRegistry meterRegistry = new RecordingMeterRegistry();
+        final SubscribableListener<CanMatchPreFilterSearchPhase.CanMatchResult> canMatchListener = CanMatchPreFilterSearchPhase.execute(
+            logger,
+            searchTransportService,
+            (clusterAlias, nodeId) -> dataNodeConnection,
+            Collections.singletonMap("_na_", AliasFilter.EMPTY),
+            Collections.emptyMap(),
+            gatedSearchCoordinationExecutor,
+            new SearchRequest().allowPartialSearchResults(true),
+            getShardsIter(
+                "idx",
+                new OriginalIndices(new String[] { "idx" }, SearchRequest.DEFAULT_INDICES_OPTIONS),
+                between(1, 3),
+                false,
+                dataNode,
+                null
+            ),
+            timeProvider,
+            null,
+            false,
+            EMPTY_CONTEXT_PROVIDER,
+            new SearchResponseMetrics(meterRegistry),
+            Map.of(),
+            false,
+            null
+        );
+        // t2: like TransportSearchAction, subscribe to the phase. At t4, TransportSearchAction's listener starts the query phase. This
+        // one takes a snapshot of the can_match byte histograms instead: anything recorded only after that could be recorded after
+        // the search has responded at t5.
+        final SubscribableListener<List<List<Long>>> bytesRecordedWhenQueryPhaseStarts = canMatchListener.andThenApply(
+            canMatchResult -> List.of(
+                recordedHistogramValues(meterRegistry, SearchResponseMetrics.CAN_MATCH_SHARD_RESULT_BYTES_HISTOGRAM_NAME),
+                recordedHistogramValues(meterRegistry, SearchResponseMetrics.CAN_MATCH_SHARD_REQUEST_BYTES_HISTOGRAM_NAME)
+            )
+        );
+        // Release the phase's first task to the SEARCH_COORDINATION pool, which runs it (t3).
+        searchActionSubscribed.onResponse(null);
+
+        // Wait for the snapshot taken at t4.
+        final List<List<Long>> recordedBytes = safeAwait(bytesRecordedWhenQueryPhaseStarts);
+        assertEquals(
+            "can_match result bytes recorded before the query phase starts",
+            List.of(canMatchResultBytesRead),
+            recordedBytes.get(0)
+        );
+        assertEquals(
+            "can_match request bytes recorded before the query phase starts",
+            List.of(canMatchRequestBytesWritten),
+            recordedBytes.get(1)
+        );
+    }
+
+    private static List<Long> recordedHistogramValues(RecordingMeterRegistry meterRegistry, String name) {
+        return meterRegistry.getRecorder().getMeasurements(InstrumentType.LONG_HISTOGRAM, name).stream().map(Measurement::getLong).toList();
     }
 
     /**

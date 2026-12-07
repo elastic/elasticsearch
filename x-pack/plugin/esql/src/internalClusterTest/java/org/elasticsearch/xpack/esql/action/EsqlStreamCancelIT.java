@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.NoShardAvailableActionException;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.BulkShardRequest;
@@ -74,12 +75,13 @@ import static org.hamcrest.Matchers.nullValue;
  * happens to the writer of the stored stream. This is the cancel step of deleting a running stream; deleting the stored documents is not
  * tested here yet.
  * <p>
- * The {@code testTaskManagerCancel*} tests cancel the task with the task manager and not with {@code CancelStreamTaskService}, so a
- * {@code CANCELED} status in the index was stored by the writer. The {@code testServiceCancel*} tests cancel with the service. A runtime
- * field that blocks the query after its first page keeps the task running, see {@link AbstractPausableIntegTestCase}.
+ * The {@code testTaskManagerCancel*} tests cancel the task with the task manager and not with {@code CancelStreamTaskService}, the
+ * {@code testServiceCancel*} tests cancel with the service. Neither writes the status of the stream: a {@code CANCELED} status in the
+ * index was stored by the writer. A runtime field that blocks the query after its first page keeps the task running, see
+ * {@link AbstractPausableIntegTestCase}.
  */
 @ESIntegTestCase.ClusterScope(scope = TEST, numDataNodes = 1, numClientNodes = 0)
-public class EsqlStreamDeleteIT extends AbstractPausableIntegTestCase {
+public class EsqlStreamCancelIT extends AbstractPausableIntegTestCase {
 
     @BeforeClass
     public static void disableForReleaseBuilds() {
@@ -170,7 +172,7 @@ public class EsqlStreamDeleteIT extends AbstractPausableIntegTestCase {
         assertWriterStoppedEarly(stream.streamId());
     }
 
-    public void testServiceCancelStopsTheWriterAndMarksTheStreamCanceled() throws Exception {
+    public void testServiceCancelStopsTheWriter() throws Exception {
         RunningStream stream = startRunningStream(null);
         assertThat(cancelWithService(stream), equalTo(true));
         assertWriterStoppedEarly(stream.streamId());
@@ -331,14 +333,12 @@ public class EsqlStreamDeleteIT extends AbstractPausableIntegTestCase {
     }
 
     private StreamMetadata.Status status(StreamId streamId) {
-        PlainActionFuture<SystemIndexStreamReader.VersionedStreamMetadata> future = new PlainActionFuture<>();
-        new SystemIndexStreamReader(createSystemIndexClient(client(), ProjectId.DEFAULT)).findVersionedStreamMetadata(
-            streamId.encoded(),
-            future
-        );
+        PlainActionFuture<StreamMetadata> future = new PlainActionFuture<>();
+        new SystemIndexStreamReader(createSystemIndexClient(client(), ProjectId.DEFAULT)).getStreamMetadata(streamId.encoded(), future);
         try {
-            SystemIndexStreamReader.VersionedStreamMetadata found = future.actionGet();
-            return found == null ? null : found.metadata().status();
+            return future.actionGet().status();
+        } catch (ResourceNotFoundException e) {
+            return null;
         } catch (NoShardAvailableActionException e) {
             // the index is created by the first write, and its shard may not be started yet: callers retry
             throw new AssertionError("the results index is not ready yet", e);

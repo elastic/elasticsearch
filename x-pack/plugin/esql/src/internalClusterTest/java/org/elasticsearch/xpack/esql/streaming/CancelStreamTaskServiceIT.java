@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.streaming;
 
-import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
@@ -15,17 +14,14 @@ import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.index.IndexRequest;
-import org.elasticsearch.action.index.TransportIndexAction;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.UUIDs;
-import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexNotFoundException;
-import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskAwareRequest;
 import org.elasticsearch.tasks.TaskId;
@@ -44,8 +40,6 @@ import java.io.IOException;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.IntPredicate;
 
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
@@ -53,12 +47,12 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 
 /**
- * What {@link CancelStreamTaskService} does to the stored stream, against the real stream index: a {@code RUNNING} stream is marked
- * {@code CANCELED}, a final status is kept, and a failure of the store is passed on after the task was cancelled. Finding the task is
- * tested in {@code CancelStreamTaskServiceTests}.
+ * How {@link CancelStreamTaskService} uses the stored stream, against the real stream index: the task of a {@code RUNNING} stream is
+ * cancelled, the task of a stream with a final status is not, and a status that cannot be read counts as {@code RUNNING}. The service
+ * never writes to the index. Finding the task is tested in {@code CancelStreamTaskServiceTests}.
  * <p>
- * The stream tasks are only registered with the task manager, with no writer: the tests store the metadata, and the final status of a
- * writer, themselves. A real writer is in {@code EsqlStreamDeleteIT}.
+ * The stream tasks are only registered with the task manager, with no writer, so nothing stores a final status after the cancel: the
+ * tests store the metadata themselves. A real writer is in {@code EsqlStreamCancelIT}.
  */
 public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
 
@@ -86,11 +80,11 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
         }
     }
 
-    public void testRunningStreamIsMarkedCanceled() throws IOException {
+    public void testTaskOfARunningStreamIsCancelledAndTheStoredStatusIsNotWritten() throws IOException {
         StoredStream stream = registerStoredStream();
         assertThat(cancel(nodeClient, stream.task()), is(true));
         assertThat(stream.task().isCancelled(), is(true));
-        assertThat(stored(stream.started()), equalTo(stream.started().canceled()));
+        assertThat(stored(stream.started()), equalTo(stream.started()));
     }
 
     public void testTaskOfAStreamWithAFinalStatusIsNotCancelled() throws IOException {
@@ -115,69 +109,28 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
         assertThat(isStored(task.streamId().encoded()), is(false));
     }
 
-    public void testFinalStatusOfTheWriterStoredBeforeTheSecondReadIsKept() throws IOException {
+    public void testTaskIsCancelledWhenTheReadFails() throws IOException {
         StoredStream stream = registerStoredStream();
-        StreamMetadata ofTheWriter = stream.started().complete(false, 5, 1, 10);
-        assertThat(cancel(writerStoresBeforeTheSecondRead(ofTheWriter), stream.task()), is(true));
+        assertThat(cancel(failingReads(new IllegalStateException("simulated failure of the read")), stream.task()), is(true));
         assertThat(stream.task().isCancelled(), is(true));
-        assertThat(stored(stream.started()), equalTo(ofTheWriter));
+        assertThat(stored(stream.started()), equalTo(stream.started()));
     }
 
-    public void testFinalStatusOfTheWriterStoredBetweenTheReadAndTheMarkIsKept() throws IOException {
-        StoredStream stream = registerStoredStream();
-        StreamMetadata ofTheWriter = stream.started().complete(false, 5, 1, 10);
-        assertThat(cancel(writerStoresAfterTheSecondRead(ofTheWriter), stream.task()), is(true));
-        assertThat(stream.task().isCancelled(), is(true));
-        assertThat(stored(stream.started()), equalTo(ofTheWriter));
-    }
-
-    public void testTaskIsCancelledWhenTheFirstReadFails() throws IOException {
-        StoredStream stream = registerStoredStream();
-        Client firstGetFails = failingCalls(
-            TransportGetAction.TYPE,
-            call -> call == 1,
-            new IllegalStateException("simulated failure of the read")
-        );
-        assertThat(cancel(firstGetFails, stream.task()), is(true));
-        assertThat(stream.task().isCancelled(), is(true));
-        assertThat(stored(stream.started()), equalTo(stream.started().canceled()));
-    }
-
-    public void testFailureOfTheReadBeforeTheMarkIsPassedOnAfterTheTaskWasCancelled() throws IOException {
-        StoredStream stream = registerStoredStream();
-        Exception failure = new IllegalStateException("simulated failure of the second read");
-        assertCancelledButNotMarked(failingCalls(TransportGetAction.TYPE, call -> call >= 2, failure), stream, failure);
-    }
-
-    public void testFailureOfBothReadsIsPassedOnAfterTheTaskWasCancelled() throws IOException {
-        StoredStream stream = registerStoredStream();
-        Exception failure = new IllegalStateException("simulated failure of every read");
-        assertCancelledButNotMarked(failingCalls(TransportGetAction.TYPE, call -> true, failure), stream, failure);
-    }
-
-    public void testFailureOfTheMarkIsPassedOnAfterTheTaskWasCancelled() throws IOException {
-        StoredStream stream = registerStoredStream();
-        Exception failure = new EsRejectedExecutionException("simulated rejection of the index request");
-        Exception thrown = assertCancelledButNotMarked(failingCalls(TransportIndexAction.TYPE, call -> true, failure), stream, failure);
-        assertThat(ExceptionsHelper.status(thrown), equalTo(RestStatus.TOO_MANY_REQUESTS));
-    }
-
-    public void testFailureToParseTheStoredMetadataIsPassedOnAfterTheTaskWasCancelled() throws IOException {
+    public void testTaskIsCancelledWhenTheStoredMetadataCannotBeParsed() throws IOException {
         EsqlStreamQueryRequestTask task = registerStreamTask();
         storeUnparsableMetadata(started(task));
-        // the first read fails, so the task is cancelled; the read to mark the stream fails too, and nothing is marked
-        expectThrows(IllegalArgumentException.class, () -> cancel(nodeClient, task));
+        assertThat(cancel(nodeClient, task), is(true));
         assertThat(task.isCancelled(), is(true));
         assertThat(rawGet(task.streamId().encoded()).getSourceAsMap().get(STREAM_STATUS), equalTo(UNKNOWN_STATUS));
     }
 
     public void testNoStreamTaskRunningDoesNotReadTheStoredMetadata() throws IOException {
         StreamId streamId = StreamId.newStreamId(new TaskId(nodeId, randomNonNegativeLong()));
-        storeUnparsableMetadata(started(streamId));
-        assertThat(cancel(nodeClient, streamId), is(false));
+        store(started(streamId));
+        assertThat(cancel(failingReads(new AssertionError("the stored metadata must not be read")), streamId), is(false));
     }
 
-    // helpers
+    // ---- helpers ----
 
     private record StoredStream(EsqlStreamQueryRequestTask task, StreamMetadata started) {}
 
@@ -278,9 +231,7 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
         return nodeClient.prepareGet(INDEX, streamId).setRouting(streamId).get();
     }
 
-    /** A client where the writer stores its final status after the task was cancelled and before the cancel reads the metadata again. */
-    private Client writerStoresBeforeTheSecondRead(StreamMetadata ofTheWriter) {
-        AtomicInteger gets = new AtomicInteger();
+    private Client failingReads(Throwable failure) {
         return new FilterClient(nodeClient) {
             @Override
             protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
@@ -288,73 +239,15 @@ public class CancelStreamTaskServiceIT extends AbstractEsqlIntegTestCase {
                 Request request,
                 ActionListener<Response> listener
             ) {
-                if (action == TransportGetAction.TYPE && gets.incrementAndGet() == 2) {
-                    try {
-                        nodeClient.index(StreamMetadataDocument.indexRequest(ofTheWriter)).actionGet();
-                    } catch (IOException e) {
-                        throw new AssertionError(e);
-                    }
-                }
-                super.doExecute(action, request, listener);
-            }
-        };
-    }
-
-    /** A client where the writer stores its final status after the cancel has read the metadata and before it replaces it. */
-    private Client writerStoresAfterTheSecondRead(StreamMetadata ofTheWriter) {
-        AtomicInteger gets = new AtomicInteger();
-        return new FilterClient(nodeClient) {
-            @Override
-            @SuppressWarnings("unchecked") // the response type of a get is GetResponse
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                // the first read is the one of the status before the cancel, the second the one before the replacement
-                if (action == TransportGetAction.TYPE && gets.incrementAndGet() == 2) {
-                    super.doExecute(action, request, listener.delegateFailureAndWrap((l, response) -> {
-                        try {
-                            // the index request is sent on, and answered, before the cancel goes on with the response of the read
-                            nodeClient.index(
-                                StreamMetadataDocument.indexRequest(ofTheWriter),
-                                l.delegateFailureAndWrap((l2, indexed) -> l2.onResponse(response))
-                            );
-                        } catch (IOException e) {
-                            l.onFailure(e);
-                        }
-                    }));
-                } else {
+                if (action != TransportGetAction.TYPE) {
                     super.doExecute(action, request, listener);
-                }
-            }
-        };
-    }
-
-    private Client failingCalls(ActionType<?> type, IntPredicate failsOn, Exception failure) {
-        AtomicInteger calls = new AtomicInteger();
-        return new FilterClient(nodeClient) {
-            @Override
-            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
-                ActionType<Response> action,
-                Request request,
-                ActionListener<Response> listener
-            ) {
-                if (action == type && failsOn.test(calls.incrementAndGet())) {
-                    listener.onFailure(failure);
+                } else if (failure instanceof Exception e) {
+                    listener.onFailure(e);
                 } else {
-                    super.doExecute(action, request, listener);
+                    throw (Error) failure;
                 }
             }
         };
-    }
-
-    private Exception assertCancelledButNotMarked(Client storeClient, StoredStream stream, Exception failure) throws IOException {
-        Exception thrown = expectThrows(failure.getClass(), equalTo(failure.getMessage()), () -> cancel(storeClient, stream.task()));
-        assertThat(stream.task().isCancelled(), is(true));
-        // nothing was marked: the stream still has the status it had
-        assertThat(stored(stream.started()), equalTo(stream.started()));
-        return thrown;
     }
 
     private void storeUnparsableMetadata(StreamMetadata metadata) throws IOException {

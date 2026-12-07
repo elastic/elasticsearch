@@ -64,8 +64,8 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 
 /**
- * Cancelling the stream task of a stream, against the real {@link TaskManager} and tasks that stand for running stream tasks, without
- * the stream index.
+ * Cancelling the stream task of a stream, against the real {@link TaskManager} and tasks that stand for running stream tasks. A client
+ * stands for the stream index; the real one is in {@code CancelStreamTaskServiceIT}.
  */
 public class CancelStreamTaskServiceTests extends ESTestCase {
 
@@ -159,6 +159,24 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertThat(cancel(task.streamId()), is(false));
     }
 
+    public void testTaskOfAStreamWithAFinalStatusIsNotCancelledWhenTheListenerThrows() {
+        EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), true);
+        storedStream = runningStreamWithoutTask().canceled();
+        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
+        service.cancel(task.streamId(), new ActionListener<>() {
+            @Override
+            public void onResponse(Boolean cancelled) {
+                result.onResponse(cancelled);
+                throw new IllegalStateException("the listener of the caller throws");
+            }
+
+            @Override
+            public void onFailure(Exception e) {}
+        });
+        assertThat(result.actionGet(), is(false));
+        assertThat(task.isCancelled(), is(false));
+    }
+
     // ---- waiting for the task to end ----
 
     public void testWaitsForTheTaskToEnd() throws Exception {
@@ -201,15 +219,6 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertThat(task.isCancelled(), is(false));
     }
 
-    public void testStoredStreamIsReadAgainInTheProjectOfTheCallerAfterTheTaskEnded() throws Exception {
-        EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), false, "project-a");
-        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        startCancelInProject("project-a", task.streamId(), result);
-        endTaskOnAThreadWith(task, context -> context.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, "project-of-another-request"));
-        assertThat(result.actionGet(), is(true));
-        assertThat(readInProjects, equalTo(List.of("project-a", "project-a")));
-    }
-
     public void testStreamTaskWithoutProjectBelongsToTheDefaultProject() {
         EsqlStreamQueryRequestTask ofAnotherProject = registerStreamTaskInProject(null);
         assertThat(cancelInProject("project-b", ofAnotherProject.streamId()), is(false));
@@ -225,10 +234,6 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
 
     // ---- helpers ----
 
-    /**
-     * A client for the stream index that holds {@link #storedStream}, or nothing: a get finds that document, and a stream task that is
-     * running has none, so nothing is marked. What the cancel does to a stored stream is tested in {@code CancelStreamTaskServiceIT}.
-     */
     private Client storeClient(ProjectResolver resolver) {
         return new NoOpClient(threadPool, resolver) {
             @Override
@@ -374,21 +379,17 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
     }
 
     private boolean cancelInProject(@Nullable String project, StreamId streamId) {
-        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
-        startCancelInProject(project, streamId, result);
-        return result.actionGet();
-    }
-
-    private void startCancelInProject(@Nullable String project, StreamId streamId, ActionListener<Boolean> result) {
         ThreadContext threadContext = threadPool.getThreadContext();
         ProjectResolver resolver = projectOfTheRequestHeader(threadContext);
         CancelStreamTaskService multiProject = new CancelStreamTaskService(taskManager, storeClient(resolver), resolver);
+        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
         try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
             if (project != null) {
                 threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, project);
             }
             multiProject.cancel(streamId, result);
         }
+        return result.actionGet();
     }
 
     /**

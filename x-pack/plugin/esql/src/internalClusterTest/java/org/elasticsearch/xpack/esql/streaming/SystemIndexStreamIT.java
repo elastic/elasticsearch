@@ -13,10 +13,8 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ActionType;
-import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
-import org.elasticsearch.action.get.GetResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.FilterClient;
@@ -27,7 +25,6 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
-import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -52,9 +49,7 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
-import static org.hamcrest.Matchers.nullValue;
 
 public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
@@ -174,80 +169,6 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         expectThrows(ResourceNotFoundException.class, equalTo(streamId), () -> readMetadata(streamId));
     }
 
-    public void testFindMissingStreamWhenIndexDoesNotExist() {
-        assertThat(findVersionedMetadata(randomIdentifier()), nullValue());
-    }
-
-    public void testFindMissingStreamWhenIndexExists() throws Exception {
-        var writer = newWriter(TransportVersion.current());
-        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
-        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
-        ZoneId zoneId = randomZone();
-        String storedStreamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, List.of(), Map.of(), List.of());
-        awaitCapacity(writer);
-        assertMetadata(storedStreamId, StreamMetadata.started(storedStreamId, taskId, expiration, zoneId, List.of(), Map.of(), List.of()));
-
-        assertThat(findVersionedMetadata(randomIdentifier()), nullValue());
-    }
-
-    public void testFindStreamGivesTheVersionOfTheDocument() throws Exception {
-        var writer = newWriter(TransportVersion.current());
-        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
-        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
-        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
-        ZoneId zoneId = randomZone();
-        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, Map.of(), List.of());
-        awaitCapacity(writer);
-        StreamMetadata started = StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, Map.of(), List.of());
-        assertMetadata(streamId, started);
-
-        SystemIndexStreamReader.VersionedStreamMetadata first = findVersionedMetadata(streamId);
-        assertThat(first.metadata(), equalTo(started));
-        assertVersionOfTheStoredDocument(streamId, first);
-
-        // the writer stores pages, which take sequence numbers of the shard, and then rewrites the metadata with its final status
-        TestPage[] pages = new TestPage[randomIntBetween(1, 5)];
-        try {
-            long rows = 0;
-            for (int i = 0; i < pages.length; i++) {
-                int positions = randomIntBetween(1, 5);
-                pages[i] = new TestPage(i + 1, rows, positions);
-                rows += positions;
-            }
-            var complete = new CountDownLatch(1);
-            appendPages(writer, pages, 0, rows, complete);
-            safeAwait(complete);
-
-            StreamMetadata completed = started.complete(false, 10, pages.length, rows);
-            assertMetadata(streamId, completed);
-            SystemIndexStreamReader.VersionedStreamMetadata last = findVersionedMetadata(streamId);
-            assertThat(last.metadata(), equalTo(completed));
-            assertVersionOfTheStoredDocument(streamId, last);
-            assertThat(last.seqNo(), greaterThan(first.seqNo()));
-            // the shard has had the same primary all along
-            assertThat(last.primaryTerm(), equalTo(first.primaryTerm()));
-
-            // a write conditional on the version read before the rewrite fails, and one on the current version replaces the document
-            expectThrows(VersionConflictEngineException.class, () -> replaceIfVersionIs(completed, first));
-            assertThat(replaceIfVersionIs(completed, last).getResult(), equalTo(DocWriteResponse.Result.UPDATED));
-        } finally {
-            Releasables.close(pages);
-        }
-    }
-
-    private void assertVersionOfTheStoredDocument(String streamId, SystemIndexStreamReader.VersionedStreamMetadata found) {
-        GetResponse get = client().prepareGet(INDEX, streamId).setRouting(streamId).get();
-        assertThat(found.seqNo(), equalTo(get.getSeqNo()));
-        assertThat(found.primaryTerm(), equalTo(get.getPrimaryTerm()));
-    }
-
-    private DocWriteResponse replaceIfVersionIs(StreamMetadata metadata, SystemIndexStreamReader.VersionedStreamMetadata version)
-        throws IOException {
-        return client().index(
-            StreamMetadataDocument.indexRequest(metadata).setIfSeqNo(version.seqNo()).setIfPrimaryTerm(version.primaryTerm())
-        ).actionGet();
-    }
-
     private SystemIndexStreamWriter newWriter(TransportVersion transportVersion) {
         return newWriter(client(), transportVersion, failure -> { throw new AssertionError("unexpected failure", failure); });
     }
@@ -324,13 +245,6 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         var reader = new SystemIndexStreamReader(createSystemIndexClient(client(), ProjectId.DEFAULT));
         PlainActionFuture<StreamMetadata> future = new PlainActionFuture<>();
         reader.getStreamMetadata(streamId, future);
-        return future.actionGet();
-    }
-
-    private SystemIndexStreamReader.VersionedStreamMetadata findVersionedMetadata(String streamId) {
-        var reader = new SystemIndexStreamReader(createSystemIndexClient(client(), ProjectId.DEFAULT));
-        PlainActionFuture<SystemIndexStreamReader.VersionedStreamMetadata> future = new PlainActionFuture<>();
-        reader.findVersionedStreamMetadata(streamId, future);
         return future.actionGet();
     }
 

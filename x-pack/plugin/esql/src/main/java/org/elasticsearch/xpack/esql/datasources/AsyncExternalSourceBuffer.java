@@ -709,7 +709,10 @@ public final class AsyncExternalSourceBuffer {
         }
     }
 
-    /** Sets the total number of splits the producer expects to process; callable once when known. */
+    /**
+     * Sets the number of splits the producer has discovered so far. Paged listing bumps this as
+     * later pages append; the last value is the final total when the listing is exhausted.
+     */
     public void setSplitsTotal(int total) {
         this.splitsTotal = total;
     }

@@ -107,6 +107,94 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
     }
 
     /**
+     * An operand's plan may carry more than its result: the values of the operands of a binary operator between two
+     * aggregates, the labels a {@code topk by} ranks within. No other operand has those columns, so a dedup keyed on them
+     * would never meet a row of another branch and the right operand's series would stay beside the left operand's. Each
+     * branch outputs the columns of the result and the branch tag alone, and the dedup keys on the step and the labels.
+     */
+    public void testUnionDedupsOnTheStepAndTheLabelsOfTheResult() {
+        String tx = "network.eth0.tx";
+        String rx = "network.eth0.rx";
+        assertUnionKeys("sum(" + tx + ") - sum(" + rx + ") or vector(42)", "step");
+        assertUnionKeys("vector(0) or sum(" + tx + ") - sum(" + rx + ")", "step");
+        assertUnionKeys("sum(rate(network.total_bytes_in[5m])) / sum(rate(network.total_bytes_in[5m])) or vector(0)", "step");
+        assertUnionKeys("abs(sum(" + tx + ") + sum(" + rx + ") + sum(network.cost)) * 2 or sum(" + tx + ")", "step");
+        assertUnionKeys(
+            "sum by (cluster) (" + tx + ") - sum by (cluster) (" + rx + ") or sum by (cluster) (" + tx + ")",
+            "cluster",
+            "step"
+        );
+        assertUnionKeys(
+            "sum by (cluster) (" + tx + ") or sum by (cluster) (" + tx + ") / sum by (cluster) (" + rx + ")",
+            "cluster",
+            "step"
+        );
+        assertUnionKeys("topk by (cluster) (1, " + tx + ") or " + tx, "_timeseries", "step");
+        assertUnionKeys(tx + " or bottomk by (cluster, pod) (1, " + tx + ")", "_timeseries", "step");
+        // A label the command outputs stays a column of the branch that carries it, and a key.
+        assertUnionKeys("topk by (cluster) (1, " + tx + ") or sum by (cluster) (" + tx + ")", "_timeseries", "cluster", "step");
+    }
+
+    /**
+     * Two operands that are each a binary operator between two aggregates carry their operands' values under the same
+     * names, long sums in one and double averages in the other. The union takes neither, so their types never meet.
+     */
+    public void testUnionOfBinaryOperatorsBetweenAggregatesOfDifferentTypes() {
+        String tx = "network.eth0.tx";
+        String rx = "network.eth0.rx";
+        assertUnionKeys("avg(" + tx + ") - avg(" + rx + ") or sum(" + tx + ") - sum(" + rx + ")", "step");
+        String sums = "sum by (cluster) (" + tx + ") - sum by (cluster) (" + rx + ")";
+        String averages = "avg by (cluster) (" + tx + ") - avg by (cluster) (" + rx + ")";
+        assertUnionKeys(sums + " or " + averages, "cluster", "step");
+    }
+
+    /**
+     * Over the Prometheus layout a label travels as its {@code labels.*} field, and with the label container functions the
+     * dedup keys on the series' labels without the metric name in place of {@code _timeseries}.
+     */
+    public void testUnionDedupsOnTheStepAndTheLabelsOverThePrometheusLayout() {
+        TransportVersion current = TransportVersion.current();
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        String total = "node_memory_MemTotal_bytes";
+        String available = "node_memory_MemAvailable_bytes";
+        String series = PromqlCommand.enableTsMetaFunctions(current) ? "$prom_sig" : "_timeseries";
+        String arithmetic = "sum by (job) (" + total + ") - sum by (job) (" + available + ") or sum by (job) (" + total + ")";
+        String reduction = "topk by (job) (1, " + total + ") or " + total;
+        assertThat(unionKeys(planPrometheusLayout(arithmetic, current)), equalTo(List.of("labels.job", "step")));
+        assertThat(unionKeys(planPrometheusLayout(arithmetic, old)), equalTo(List.of("labels.job", "step")));
+        assertThat(unionKeys(planPrometheusLayout(reduction, current)), equalTo(List.of(series, "step")));
+        assertThat(unionKeys(planPrometheusLayout(reduction, old)), equalTo(List.of("_timeseries", "step")));
+    }
+
+    /**
+     * Asserts, with and without the label container functions, that each branch of the union outputs no column but the
+     * value, {@code keys} and the branch tag, and that the dedup groups on exactly {@code keys}, given in their order.
+     */
+    private void assertUnionKeys(String promql, String... keys) {
+        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+        for (TransportVersion version : List.of(TransportVersion.current(), old)) {
+            LogicalPlan plan = tsAnalyzer().minimumTransportVersion(version).query("PROMQL index=k8s step=1m v=(" + promql + ")");
+            List<UnionAll> unions = plan.collect(UnionAll.class);
+            assertThat(promql, unions, hasSize(1));
+            for (LogicalPlan branch : unions.getFirst().children()) {
+                for (Attribute column : branch.output()) {
+                    String name = column.name();
+                    boolean result = name.equals("v") || List.of(keys).contains(name);
+                    assertTrue(promql + " carries [" + name + "]", result || name.equals("_branch"));
+                }
+            }
+            assertThat(promql, unionKeys(plan), equalTo(List.of(keys)));
+        }
+    }
+
+    /** The names of the columns the dedup of the union groups on, in their order. */
+    private static List<String> unionKeys(LogicalPlan plan) {
+        List<TopNBy> dedups = plan.collect(TopNBy.class).stream().filter(topN -> topN.anyMatch(UnionAll.class::isInstance)).toList();
+        assertThat(dedups, hasSize(1));
+        return dedups.getFirst().groupings().stream().map(e -> as(e, NamedExpression.class).name()).sorted().toList();
+    }
+
+    /**
      * Each union branch must drop rows whose value is null before the dedup, so an absent left side does not
      * shadow a present right side (the {@code rate(...) or irate(...)} fallback idiom). This pins the filter to
      * the value column - it is not the first output column of an un-projected branch, so a positional filter

@@ -35,7 +35,9 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
+import java.util.function.LongSupplier;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -52,37 +54,72 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     private static final String QUERY = "FROM x";
 
     public void testRowsPostedInBucketOrder() throws IOException {
-        // Bucket 0 is empty, so the second window spans buckets 1 to 3 and its rows arrive shuffled.
+        // The summary counts 1 row, so the first window spans the whole range and its rows arrive shuffled.
         FakeEsql esql = new FakeEsql((start, end) -> List.of(3 * SPAN, SPAN, 2 * SPAN, SPAN + 5, 2 * SPAN + 5));
         EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
 
         EsqlResult result = (EsqlResult) extractor.next();
 
-        // The empty first window is skipped, so the first result already has rows.
-        assertThat(result.searchInterval(), equalTo(new SearchInterval(SPAN, 4 * SPAN)));
+        assertThat(result.searchInterval(), equalTo(new SearchInterval(0, 4 * SPAN)));
         assertThat(times(result), contains(SPAN, SPAN + 5, 2 * SPAN, 2 * SPAN + 5, 3 * SPAN));
         assertThat(result.rowCount(), equalTo(5L));
         assertThat(extractor.hasNext(), equalTo(false));
     }
 
-    public void testCapExceededFallsBackToSingleBuckets() throws IOException {
-        // The first bucket is empty, so the planner then grows the window to three buckets.
-        FakeEsql esql = new FakeEsql((start, end) -> {
-            if (start < SPAN) {
-                return List.of();
-            }
-            return end - start > SPAN ? manyRows(start, 10_000) : List.of(start);
-        });
-        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
+    public void testMultiBucketWindowOverRowLimitShouldBeReadAgainWithHalfItsBuckets() throws IOException {
+        // 3 rows in each of 8 buckets and a limit of 10: 8 and 4 buckets reach the limit, 2 buckets do not.
+        List<Long> times = new ArrayList<>();
+        for (long bucket = 0; bucket < 8; bucket++) {
+            times.addAll(List.of(bucket * SPAN, bucket * SPAN + 1, bucket * SPAN + 2));
+        }
+        FakeEsql esql = rawRows(times);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 8 * SPAN, 10);
 
-        Result result = extractor.next();
-
+        assertThat(readAllTimes(extractor), equalTo(times));
         assertThat(
-            esql.reads,
-            contains(new SearchInterval(0, SPAN), new SearchInterval(SPAN, 4 * SPAN), new SearchInterval(SPAN, 2 * SPAN))
+            esql.reads.subList(0, 4),
+            contains(
+                new SearchInterval(0, 8 * SPAN),
+                new SearchInterval(0, 4 * SPAN),
+                new SearchInterval(0, 2 * SPAN),
+                new SearchInterval(2 * SPAN, 3 * SPAN)
+            )
         );
-        assertThat(times(result), contains(SPAN));
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testLookbackSummaryShouldSizeTheFirstWindowToHalfTheRowLimit() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(start));
+        // 10 rows per bucket and a limit of 1000: the first window covers 50 buckets.
+        esql.summary = new DataSummary(0L, 100 * SPAN - 1, 1000);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 100 * SPAN, 1000);
+
+        extractor.next();
+
+        assertThat(esql.reads, contains(new SearchInterval(0, 50 * SPAN)));
+    }
+
+    public void testRaisedRowLimitShouldApplyToTheNextWindow() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> manyRows(start, 5));
+        AtomicLong rowLimit = new AtomicLong(2);
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, SPAN, rowLimit::get);
+        rowLimit.set(10);
+
+        EsqlResult result = (EsqlResult) extractor.next();
+
+        assertThat(result.rowCount(), equalTo(5L));
+        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
+    }
+
+    public void testRowsAboveTheRowLimitShouldBePosted() throws IOException {
+        // ES|QL returned more rows than the limit read before the query, so the limit was raised in between.
+        FakeEsql esql = new FakeEsql((start, end) -> manyRows(start, 5));
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, 2);
+
+        EsqlResult result = (EsqlResult) extractor.next();
+
+        assertThat(result.rowCount(), equalTo(5L));
+        assertThat(extractor.getIncompleteSearchInterval().get(), equalTo(new SearchInterval(0, SPAN)));
     }
 
     public void testTruncatedSingleBucketIsIncomplete() throws IOException {
@@ -93,8 +130,8 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         extractor.next();
 
         assertThat(first.rowCount(), equalTo(5_000L));
-        // An aggregated bucket is not split, because its rows must come from one query.
-        assertThat(esql.reads, contains(new SearchInterval(0, SPAN), new SearchInterval(SPAN, 2 * SPAN)));
+        // A bucket at the minimum window length is not split, because its rows must come from one query.
+        assertThat(esql.reads, contains(new SearchInterval(0, 2 * SPAN), new SearchInterval(0, SPAN), new SearchInterval(SPAN, 2 * SPAN)));
         assertThat(extractor.getIncompleteSearchInterval().get(), equalTo(new SearchInterval(0, SPAN)));
     }
 
@@ -121,6 +158,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     public void testRawRowsAtOneMillisecondOverRowLimitShouldBePostedInPartAndBeIncomplete() throws IOException {
         // 3 rows share one timestamp and the limit is 2, so halving stops at a 1 ms window.
         FakeEsql esql = rawRows(List.of(100L, 100L, 100L));
+        esql.esqlRowLimit = 2;
         EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, 1, 2);
 
         assertThat(readAllTimes(extractor), equalTo(List.of(100L, 100L)));
@@ -143,6 +181,8 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     public void testSkippedClusterFailsTheWindowAndKeepsItsState() throws IOException {
         FakeEsql esql = new FakeEsql((start, end) -> List.of(start));
         esql.skippedOnRead = 2;
+        // The summary counts 10000 rows per bucket, so each window is one bucket.
+        esql.summary = new DataSummary(0L, 2 * SPAN - 1, 20_000);
         EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * SPAN, 10_000);
 
         Result first = extractor.next();
@@ -188,7 +228,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             false,
             1000 * SPAN,
             SPAN,
-            10_000
+            () -> 10_000L
         );
 
         assertThat(times(extractor.next()), contains(0L));
@@ -211,15 +251,12 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     }
 
     public void testBreakerOnMultiBucketWindowFallsBack() throws IOException {
-        // The first bucket is empty, so the planner then grows the window to three buckets.
+        // The summary sizes the first window to the whole range, which trips the breaker. The empty bucket 0 is skipped.
         FakeEsql esql = new FakeEsql((start, end) -> {
-            if (start < SPAN) {
-                return List.of();
-            }
             if (end - start > SPAN) {
                 throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
             }
-            return List.of(start);
+            return start < SPAN ? List.of() : List.of(start);
         });
         EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
 
@@ -230,8 +267,8 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(
             esql.reads,
             contains(
+                new SearchInterval(0, 4 * SPAN),
                 new SearchInterval(0, SPAN),
-                new SearchInterval(SPAN, 4 * SPAN),
                 new SearchInterval(SPAN, 2 * SPAN),
                 new SearchInterval(2 * SPAN, 3 * SPAN),
                 new SearchInterval(3 * SPAN, 4 * SPAN)
@@ -275,7 +312,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             e.getMessage(),
             equalTo(Messages.getMessage(Messages.DATAFEED_ESQL_WINDOW_MEMORY, Instant.ofEpochMilli(0), Instant.ofEpochMilli(SPAN)))
         );
-        assertThat(esql.reads, contains(new SearchInterval(0, SPAN)));
+        assertThat(esql.reads, contains(new SearchInterval(0, 2 * SPAN), new SearchInterval(0, SPAN)));
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
     }
 
@@ -295,8 +332,12 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
     }
 
     private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long minWindowMs, long effectiveRowLimit) {
+        return extractor(esql, start, end, minWindowMs, () -> effectiveRowLimit);
+    }
+
+    private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long minWindowMs, LongSupplier rowLimit) {
         boolean multiBucket = end - start > SPAN;
-        return new EsqlWindowedDataExtractor(esql.newQueries(start, end), SPAN, multiBucket, 1000 * SPAN, minWindowMs, effectiveRowLimit);
+        return new EsqlWindowedDataExtractor(esql.newQueries(start, end), SPAN, multiBucket, 1000 * SPAN, minWindowMs, rowLimit);
     }
 
     /** Answers each window with the rows of {@code times} inside it, like a raw query filtered on the time field. */
@@ -345,6 +386,8 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         boolean noSummary;
         RuntimeException summaryFailure;
         int skippedOnRead = -1;
+        /** ES|QL returns at most this many rows for a window query. */
+        int esqlRowLimit = Integer.MAX_VALUE;
         Runnable beforeResponse = () -> {};
         EsqlDataExtractor queries;
 
@@ -372,7 +415,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
                     : List.of();
                 List<List<Object>> rows = new ArrayList<>();
                 for (long time : timesForWindow.apply(from, to)) {
-                    if (time >= from && time < to) {
+                    if (time >= from && time < to && rows.size() < esqlRowLimit) {
                         String iso = Instant.ofEpochMilli(time).toString();
                         rows.add(List.of(iso, 1L));
                     }

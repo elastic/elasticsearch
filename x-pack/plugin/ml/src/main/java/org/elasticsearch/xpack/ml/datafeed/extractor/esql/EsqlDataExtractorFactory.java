@@ -96,15 +96,15 @@ public record EsqlDataExtractorFactory(
 
     @Override
     public DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
-        // Aggregated rows of one bucket must come from one query. Raw rows may be read in windows down to 1 ms.
-        long minWindowMs = timeColumn.bucketMillis() > 0 ? bucketSpanMs : 1L;
+        // The rows of one ES|QL time bucket must come from one query. Raw rows may be read in windows down to 1 ms.
+        long minWindowMs = timeColumn.bucketMillis() > 0 ? timeColumn.bucketMillis() : 1L;
         return new EsqlWindowedDataExtractor(
             newEsqlExtractor(start, end),
             bucketSpanMs,
             multiBucket,
             maxSpanMs,
             minWindowMs,
-            esqlRowLimit()
+            this::esqlRowLimit
         );
     }
 

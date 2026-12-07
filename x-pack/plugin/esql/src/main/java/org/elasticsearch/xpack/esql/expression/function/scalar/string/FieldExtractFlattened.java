@@ -26,6 +26,7 @@ import org.elasticsearch.xcontent.XContentUtils;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expression.TypeResolution;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -159,7 +160,41 @@ public class FieldExtractFlattened extends EsqlScalarFunction implements Optiona
                 return resolution;
             }
         }
+        // A literal path is checked once, here. A path that is null or has several values is left to the evaluator, which turns it into
+        // null with a warning, so only a single literal value is checked.
+        if (foldedBytesRef(path, FoldContext.small()) instanceof BytesRef literalPath) {
+            try {
+                validatePath(literalPath.utf8ToString());
+            } catch (IllegalArgumentException e) {
+                return new TypeResolution(e.getMessage());
+            }
+        }
         return TypeResolution.TYPE_RESOLVED;
+    }
+
+    /**
+     * Verifies that {@code path} is a usable flattened sub-field prefix: non-empty and free of JSONPath syntax. The {@code [} and
+     * {@code ]} characters are rejected to catch both array indices ({@code tags[0]}) and quoted bracket keys ({@code ['host.name']}).
+     * Neither has any meaning for flattened storage, where every leaf is addressed by its dotted key, and either would only ever
+     * match nothing and give null.
+     */
+    static void validatePath(String path) {
+        if (path.isEmpty()) {
+            throw new IllegalArgumentException("field_extract_flattened path must not be empty");
+        }
+        if (path.indexOf('[') >= 0 || path.indexOf(']') >= 0) {
+            throw new IllegalArgumentException(
+                "field_extract_flattened path must be a literal flattened sub-field prefix. Brackets and array indices are not supported"
+            );
+        }
+    }
+
+    /**
+     * The single value that {@code expression} folds to, or {@code null} if it is not foldable, or folds to null or to several values:
+     * the constant evaluators take one string, and the others handle the rest of these, with a warning for a multivalue.
+     */
+    private static BytesRef foldedBytesRef(Expression expression, FoldContext foldContext) {
+        return expression.foldable() && expression.fold(foldContext) instanceof BytesRef value ? value : null;
     }
 
     @Override
@@ -167,18 +202,22 @@ public class FieldExtractFlattened extends EsqlScalarFunction implements Optiona
         ExpressionEvaluator.Factory fieldEval = toEvaluator.apply(field);
         ExpressionEvaluator.Factory pathEval = toEvaluator.apply(path);
 
+        BytesRef constantPath = foldedBytesRef(path, toEvaluator.foldCtx());
         if (injectedKey == null) {
-            if (path.foldable()) {
-                String pathString = ((BytesRef) path.fold(toEvaluator.foldCtx())).utf8ToString();
-                return new FieldExtractFlattenedNoKeyConstantEvaluator.Factory(source(), fieldEval, pathString);
+            if (constantPath != null) {
+                return new FieldExtractFlattenedNoKeyConstantEvaluator.Factory(source(), fieldEval, constantPath.utf8ToString());
             }
             return new FieldExtractFlattenedNoKeyEvaluator.Factory(source(), fieldEval, pathEval);
         } else {
             ExpressionEvaluator.Factory keyEval = toEvaluator.apply(injectedKey);
-            if (path.foldable() && injectedKey.foldable()) {
-                String pathString = ((BytesRef) path.fold(toEvaluator.foldCtx())).utf8ToString();
-                String keyString = ((BytesRef) injectedKey.fold(toEvaluator.foldCtx())).utf8ToString();
-                return new FieldExtractFlattenedConstantEvaluator.Factory(source(), fieldEval, pathString, keyString);
+            BytesRef constantKey = foldedBytesRef(injectedKey, toEvaluator.foldCtx());
+            if (constantPath != null && constantKey != null) {
+                return new FieldExtractFlattenedConstantEvaluator.Factory(
+                    source(),
+                    fieldEval,
+                    constantPath.utf8ToString(),
+                    constantKey.utf8ToString()
+                );
             }
             return new FieldExtractFlattenedEvaluator.Factory(source(), fieldEval, pathEval, keyEval);
         }
@@ -186,7 +225,9 @@ public class FieldExtractFlattened extends EsqlScalarFunction implements Optiona
 
     @Evaluator(extraName = "NoKey", warnExceptions = IllegalArgumentException.class)
     public static void process(BytesRefBlock.Builder builder, BytesRef flattenedJson, BytesRef path) {
-        extract(builder, flattenedJson, path.utf8ToString(), null);
+        String prefix = path.utf8ToString();
+        validatePath(prefix);
+        extract(builder, flattenedJson, prefix, null);
     }
 
     @Evaluator(extraName = "NoKeyConstant", warnExceptions = IllegalArgumentException.class)
@@ -196,7 +237,9 @@ public class FieldExtractFlattened extends EsqlScalarFunction implements Optiona
 
     @Evaluator(warnExceptions = IllegalArgumentException.class)
     public static void process(BytesRefBlock.Builder builder, BytesRef flattenedJson, BytesRef path, BytesRef injectedKey) {
-        extract(builder, flattenedJson, path.utf8ToString(), injectedKey.utf8ToString());
+        String prefix = path.utf8ToString();
+        validatePath(prefix);
+        extract(builder, flattenedJson, prefix, injectedKey.utf8ToString());
     }
 
     @Evaluator(extraName = "Constant", warnExceptions = IllegalArgumentException.class)

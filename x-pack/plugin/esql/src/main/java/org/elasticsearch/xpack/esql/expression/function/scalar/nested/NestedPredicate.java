@@ -43,10 +43,10 @@ import java.util.Map;
 import java.util.Objects;
 
 /**
- * A {@link NestedAny} lowered to one boolean per parent. Its only child is the predicate body, whose child fields are loaded
- * from the child documents. The parent {@code _doc} stays on the page through
- * {@link org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex} rather than as a column the
- * query names.
+ * A {@link NestedAny} lowered to one boolean per parent, {@code null} where no child is {@code true} and one is {@code null}. Its
+ * only child is the predicate body, whose child fields are loaded from the child documents. The parent {@code _doc} stays on the
+ * page through {@link org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LoadNestedFromIndex} rather than as a column
+ * the query names.
  */
 public final class NestedPredicate extends EsqlConfigurationFunction {
     public static final TransportVersion VERSION = TransportVersion.fromName("esql_nested_any");
@@ -64,7 +64,8 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     /**
      * The nested query this predicate is exactly equivalent to on the shards of the node that plans it, or {@code null}.
      * With it the predicate is evaluated by Lucene, which stops at a parent's first matching child, instead of reading the
-     * children. It is not serialized: each node decides from its own shards.
+     * children. Lucene cannot tell a parent whose children are all {@code false} from one with a {@code null} child, so it is only
+     * set where that makes no difference to the result. It is not serialized: each node decides from its own shards.
      */
     @Nullable
     private final QueryBuilder queryBuilder;
@@ -185,7 +186,7 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
 
     @Override
     public Nullability nullable() {
-        return Nullability.FALSE;
+        return body.nullable();
     }
 
     @Override

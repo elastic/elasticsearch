@@ -49,6 +49,11 @@ abstract class NestedPredicateOperatorTestCase extends NestedIndexOperatorTestCa
         return highestPrice(parent) > THRESHOLD;
     }
 
+    /** What the predicate gives for {@code parent}, where {@code null} is unknown. */
+    Boolean expected(int parent) {
+        return matches(parent);
+    }
+
     static Expression priceAbove(Expression bound) {
         return new GreaterThan(Source.EMPTY, PRICE, bound);
     }
@@ -81,11 +86,8 @@ abstract class NestedPredicateOperatorTestCase extends NestedIndexOperatorTestCa
         for (Page result : results) {
             BooleanBlock flags = result.getBlock(result.getBlockCount() - 1);
             for (int p = 0; p < result.getPositionCount(); p++) {
-                assertThat(
-                    "parent " + parent(result, p),
-                    flags.getBoolean(flags.getFirstValueIndex(p)),
-                    equalTo(matches(parent(result, p)))
-                );
+                Boolean actual = flags.isNull(p) ? null : flags.getBoolean(flags.getFirstValueIndex(p));
+                assertThat("parent " + parent(result, p), actual, equalTo(expected(parent(result, p))));
                 position++;
             }
         }

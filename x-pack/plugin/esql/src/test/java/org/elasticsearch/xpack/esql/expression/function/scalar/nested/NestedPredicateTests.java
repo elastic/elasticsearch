@@ -17,6 +17,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
@@ -69,6 +70,15 @@ public class NestedPredicateTests extends ESTestCase {
         NestedPredicate predicate = analyzedPredicate(QUERY);
         assertThat(predicate.body().references(), is(not(empty())));
         assertThat(predicate.references(), is(empty()));
+    }
+
+    public void testAPredicateOverAChildFieldCanBeNull() {
+        assertThat(analyzedPredicate(EVALUABLE_QUERY).nullable(), is(Nullability.TRUE));
+    }
+
+    public void testAPredicateThatIsNeverNullIsNeverNull() {
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items.qty IS NULL) | LIMIT 10").nullable(), is(Nullability.FALSE));
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, true) | LIMIT 10").nullable(), is(Nullability.FALSE));
     }
 
     public void testReplacingTheChildKeepsEveryOtherArgument() {

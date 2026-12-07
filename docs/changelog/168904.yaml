@@ -1,5 +1,5 @@
 area: PromQL
 issues: []
 pr: 168904
-summary: PromQL: reject reserved label names such as `_timeseries` with a clear error message instead of returning HTTP 500.
+summary: "PromQL: reject reserved label names such as `_timeseries` with a clear error message instead of returning HTTP 500."
 type: bug

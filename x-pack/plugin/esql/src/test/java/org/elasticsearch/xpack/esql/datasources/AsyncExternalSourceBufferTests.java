@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -90,6 +91,21 @@ public class AsyncExternalSourceBufferTests extends ESTestCase {
         buffer.pollPage().releaseBlocks();
         assertTrue("waitForSpace should complete after pollPage frees space", space.isDone());
 
+        buffer.finish(true);
+    }
+
+    public void testPollPageCallbackRunsBeforeSizeDrops() {
+        AsyncExternalSourceBuffer buffer = new AsyncExternalSourceBuffer(1024 * 1024);
+        buffer.addPage(createTestPage(2, 10));
+        assertEquals(1, buffer.size());
+        AtomicBoolean sawPageWhileSized = new AtomicBoolean();
+        Page polled = buffer.pollPage(page -> {
+            assertEquals(1, buffer.size());
+            sawPageWhileSized.set(true);
+        });
+        assertTrue(sawPageWhileSized.get());
+        assertEquals(0, buffer.size());
+        polled.releaseBlocks();
         buffer.finish(true);
     }
 

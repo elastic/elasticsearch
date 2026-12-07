@@ -19,6 +19,7 @@ import org.elasticsearch.cluster.ClusterStateApplier;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.component.AbstractLifecycleComponent;
 import org.elasticsearch.common.settings.ProjectSecrets;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
@@ -36,12 +37,13 @@ import java.util.stream.Collectors;
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.core.Strings.format;
 
-public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
+public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent implements ClusterStateApplier {
     private static final Logger logger = LogManager.getLogger(GoogleCloudStorageClientsManager.class);
 
     private static final String GCS_SETTING_PREFIX = "gcs.";
 
     private final Settings nodeGcsSettings;
+    private final ClusterService clusterService;
     private final GoogleCloudStorageClientBuilder clientBuilder;
     private final Executor closeExecutor;
 
@@ -49,8 +51,6 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
     private final Map<ProjectId, PerProjectClientsHolder> perProjectClientsHolders;
     private final ClusterClientsHolder clusterClientsHolder;
 
-    // The applier is registered last, once the manager is fully initialized.
-    @SuppressWarnings("this-escape")
     public GoogleCloudStorageClientsManager(
         ClusterService clusterService,
         GoogleCloudStorageClientBuilder clientBuilder,
@@ -62,6 +62,8 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
             .put(nodeSettings.getByPrefix(GCS_SETTING_PREFIX), false) // not rely on any cluster scoped secrets
             .normalizePrefix(GCS_SETTING_PREFIX)
             .build();
+
+        this.clusterService = clusterService;
         this.clientBuilder = clientBuilder;
         this.closeExecutor = closeExecutor;
         if (supportsMultipleProjects) {
@@ -70,9 +72,6 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
             this.perProjectClientsHolders = null;
         }
         this.clusterClientsHolder = new ClusterClientsHolder();
-        if (supportsMultipleProjects) {
-            clusterService.addHighPriorityApplier(this);
-        }
     }
 
     @Override
@@ -218,6 +217,26 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
             throw new IllegalArgumentException("No GCS client is configured for project [" + projectId + "]");
         }
         return clientsHolder;
+    }
+
+    @Override
+    protected void doStart() {
+        if (perProjectClientsHolders != null) {
+            clusterService.addHighPriorityApplier(this);
+        }
+    }
+
+    @Override
+    protected void doStop() {
+
+    }
+
+    @Override
+    protected void doClose() {
+        if (perProjectClientsHolders != null) {
+            perProjectClientsHolders.values().forEach(ClientsHolder::close);
+        }
+        this.clusterClientsHolder.close();
     }
 
     abstract class ClientsHolder implements Releasable {

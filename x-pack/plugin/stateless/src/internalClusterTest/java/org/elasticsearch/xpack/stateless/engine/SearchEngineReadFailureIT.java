@@ -12,7 +12,6 @@ import org.apache.logging.log4j.core.LogEvent;
 import org.apache.lucene.index.CorruptIndexException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
-import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.allocation.decider.MaxRetryAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.CheckedSupplier;
@@ -23,6 +22,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.plugins.Plugin;
@@ -61,7 +61,6 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItemInArray;
-import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
@@ -209,20 +208,21 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
             assertReadFailureReported(engineFailure.failure());
 
             logger.info("--> waiting for the search shard to exhaust its [{}] allocation retries", maxRetries);
-            assertBusy(() -> {
-                final var shardRoutingTable = internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
-                    .state()
-                    .routingTable()
-                    .index(indexName)
-                    .shard(0);
-                assertThat(shardRoutingTable.primaryShard().started(), is(true));
-                final var searchShards = shardRoutingTable.allShards().filter(s -> s.role() == ShardRouting.Role.SEARCH_ONLY).toList();
-                assertThat(searchShards, hasSize(1));
-                final var searchShard = searchShards.get(0);
-                assertThat(searchShard.unassigned(), is(true));
-                assertThat(searchShard.unassignedInfo().failedAllocations(), greaterThanOrEqualTo(maxRetries));
-                assertThat(searchShard.unassignedInfo().details(), containsString("simulated missing blob"));
+            awaitClusterState(state -> {
+                final var shardRoutingTable = state.routingTable().index(indexName).shard(0);
+                final var searchShard = shardRoutingTable.unpromotableShards().getFirst();
+                return shardRoutingTable.primaryShard().started()
+                    && searchShard.unassigned()
+                    && searchShard.unassignedInfo().failedAllocations() >= maxRetries;
             });
+            final var searchShard = internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
+                .state()
+                .routingTable()
+                .index(indexName)
+                .shard(0)
+                .unpromotableShards()
+                .getFirst();
+            assertThat(searchShard.unassignedInfo().details(), containsString("simulated missing blob"));
 
             logger.info("--> blob is back, retrying failed allocations");
             setNodeRepositoryStrategy(cluster.searchNode, StatelessMockRepositoryStrategy.DEFAULT);
@@ -269,9 +269,11 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
 
     private String createIndexWithSearchShard() throws Exception {
         final var indexName = randomIdentifier();
-        createIndex(indexName, indexSettings(1, 1).build());
+        // no scheduled refreshes, so that the tests only create the commits they expect
+        createIndex(indexName, indexSettings(1, 1).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE).build());
         ensureGreen(indexName);
-        indexDocsAndRefresh(indexName, 10);
+        indexDocs(indexName, 10);
+        refresh(indexName);
         return indexName;
     }
 
@@ -316,6 +318,7 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
                 final long generation = asInstanceOf(NewCommitNotificationRequest.class, request).getCompoundCommit().generation();
                 if (held.holding.get() || generation <= held.holdUpToGeneration.get()) {
                     held.held.add(() -> handler.messageReceived(request, channel, task));
+                    held.anyHeld.countDown();
                 } else {
                     handler.messageReceived(request, channel, task);
                 }
@@ -326,11 +329,12 @@ public class SearchEngineReadFailureIT extends AbstractStatelessPluginIntegTestC
     private static class HeldNotifications {
         private final AtomicBoolean holding = new AtomicBoolean(true);
         private final List<CheckedRunnable<Exception>> held = new CopyOnWriteArrayList<>();
+        private final CountDownLatch anyHeld = new CountDownLatch(1);
         // e.g. the upload notification of commit A, which may arrive after commit B was created
         private final AtomicLong holdUpToGeneration = new AtomicLong(-1L);
 
-        void awaitHeld() throws Exception {
-            assertBusy(() -> assertThat("expected commit A's notification to be held", held.isEmpty(), is(false)));
+        void awaitHeld() {
+            safeAwait(anyHeld);
         }
 
         void stopHolding() {

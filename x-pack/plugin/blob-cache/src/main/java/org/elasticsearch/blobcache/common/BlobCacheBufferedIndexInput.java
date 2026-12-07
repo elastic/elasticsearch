@@ -47,6 +47,7 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
 
     private final int bufferSize;
 
+    // EMPTY_BYTEBUFFER means that nothing is buffered and that the next read must first call seekInternal (see readInternal)
     protected ByteBuffer buffer = EMPTY_BYTEBUFFER;
 
     private long bufferStart = 0; // position in file of buffer
@@ -130,7 +131,17 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
 
                 long after = bufferStart + buffer.position() + len;
                 if (after > length()) throw new EOFException("read past EOF: " + this);
-                readInternal(ByteBuffer.wrap(b, offset, len));
+                boolean success = false;
+                try {
+                    readInternal(ByteBuffer.wrap(b, offset, len));
+                    success = true;
+                } finally {
+                    if (success == false) {
+                        // stay where the failed read started and seek again on the next read (see readInternal)
+                        bufferStart = getFilePointer();
+                        buffer = EMPTY_BYTEBUFFER;
+                    }
+                }
                 bufferStart = after;
                 buffer.limit(0); // trigger refill() on read
             }
@@ -307,9 +318,10 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
             success = true;
         } finally {
             if (success == false) {
-                // Leave the buffer empty rather than looking filled with unread bytes: callers may keep reading after a failure (e.g.
-                // Lucene's CodecUtil#checkFooter(ChecksumIndexInput, Throwable)) and must hit the read failure again, not stale content.
-                buffer.limit(0);
+                // Leave no buffered bytes rather than a buffer looking filled with unread bytes: callers may keep reading after a failure
+                // (e.g. Lucene's CodecUtil#checkFooter(ChecksumIndexInput, Throwable)) and must hit the read failure again, not stale
+                // content. The empty buffer also makes the next read seek again (see readInternal).
+                buffer = EMPTY_BYTEBUFFER;
             }
         }
         // Make sure sub classes don't mess up with the buffer.
@@ -320,7 +332,9 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
     }
 
     /**
-     * Expert: implements buffer refill. Reads bytes from the current position in the input.
+     * Expert: implements buffer refill. Reads {@code b.remaining()} bytes from the current read position, which {@link #seekInternal}
+     * sets and each read advances. Implementations may track this position themselves: this class calls {@link #seekInternal} whenever
+     * it may differ from the file pointer, including after this method fails.
      *
      * @param b the buffer to read bytes into
      */
@@ -382,7 +396,7 @@ public abstract class BlobCacheBufferedIndexInput extends IndexInput implements 
 
     /**
      * Expert: implements seek. Sets current position in this file, where the next {@link
-     * #readInternal(ByteBuffer)} will occur.
+     * #readInternal(ByteBuffer)} will occur. See {@link #readInternal(ByteBuffer)} for when this is called.
      *
      * @see #readInternal(ByteBuffer)
      */

@@ -2827,6 +2827,112 @@ public class AuthorizationServiceTests extends ESTestCase {
         assertThat(completions.failures().get(0), instanceOf(ElasticsearchParseException.class));
     }
 
+    public void testModifyDataStreamsAuthorizesTheDataStreamInASecondPass() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", true, "manage");
+    }
+
+    public void testModifyDataStreamsDeniesWhenOnlyTheBackingIndexIsAuthorized() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", false);
+    }
+
+    public void testModifyDataStreamsAuthorizesAFailureStoreActionUnderTheFailuresSelector() {
+        assertModifyDataStreamsAuthorization(
+            DataStreamAction.addFailureStoreIndex("ds", "my-index"),
+            "ds::failures",
+            true,
+            "manage_failure_store"
+        );
+    }
+
+    public void testModifyDataStreamsDeniesADataActionWhenOnlyTheFailureStoreIsAuthorized() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", false, "manage_failure_store");
+    }
+
+    private void assertModifyDataStreamsAuthorization(
+        DataStreamAction action,
+        String expectedDataStreamName,
+        boolean granted,
+        String... dataStreamPrivileges
+    ) {
+        mockMetadataWithIndex("my-index");
+        final List<IndicesPrivileges> privileges = new ArrayList<>();
+        privileges.add(IndicesPrivileges.builder().indices("my-index").privileges("manage").build());
+        if (dataStreamPrivileges.length > 0) {
+            privileges.add(IndicesPrivileges.builder().indices(action.getDataStream()).privileges(dataStreamPrivileges).build());
+        }
+        final RoleDescriptor role = new RoleDescriptor("modify_ds", null, privileges.toArray(IndicesPrivileges[]::new), null);
+        roleMap.put(role.getName(), role);
+        final Authentication authentication = createAuthentication(new User("test user", role.getName()));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final ModifyDataStreamsAction.Request request = new ModifyDataStreamsAction.Request(
+            TEST_REQUEST_TIMEOUT,
+            TEST_REQUEST_TIMEOUT,
+            List.of(action)
+        );
+
+        if (granted) {
+            authorize(authentication, ModifyDataStreamsAction.NAME, request);
+        } else {
+            final ElasticsearchSecurityException e = expectThrows(
+                ElasticsearchSecurityException.class,
+                () -> authorize(authentication, ModifyDataStreamsAction.NAME, request)
+            );
+            assertThat(e, throwableWithMessage(containsString("on indices [" + expectedDataStreamName + "]")));
+        }
+
+        final String[] roles = { role.getName() };
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(ModifyDataStreamsAction.NAME),
+            eq(request),
+            authzInfoRoles(roles)
+        );
+        if (granted) {
+            verify(auditTrail).accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq(ModifyDataStreamsAction.NAME),
+                requestNamedWithIndices("DataStreamAuthorizationRequest", expectedDataStreamName),
+                authzInfoRoles(roles)
+            );
+        } else {
+            verify(auditTrail).accessDenied(
+                eq(requestId),
+                eq(authentication),
+                eq(ModifyDataStreamsAction.NAME),
+                requestNamedWithIndices("DataStreamAuthorizationRequest", expectedDataStreamName),
+                authzInfoRoles(roles)
+            );
+        }
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testCreateIndexWithoutAliasesSkipsTheAliasesPass() {
+        CreateIndexRequest request = new CreateIndexRequest("a");
+        mockEmptyMetadata();
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, TransportCreateIndexAction.TYPE.name(), request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportCreateIndexAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
     public void testCreateIndexWithAlias() {
         CreateIndexRequest request = new CreateIndexRequest("a");
         request.alias(new Alias("a2"));

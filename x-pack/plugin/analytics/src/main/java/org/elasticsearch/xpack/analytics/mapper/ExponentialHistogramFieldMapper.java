@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.analytics.mapper;
 
 import org.apache.lucene.document.BinaryDocValuesField;
 import org.apache.lucene.document.NumericDocValuesField;
+import org.apache.lucene.document.column.LongColumn;
 import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReader;
@@ -26,6 +27,13 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.escf.EscfColumn;
+import org.elasticsearch.escf.EscfColumnBuilder;
+import org.elasticsearch.escf.EscfColumnData;
+import org.elasticsearch.escf.EscfColumnKind;
+import org.elasticsearch.escf.LuceneBinaryColumn;
+import org.elasticsearch.escf.LuceneLongColumn;
+import org.elasticsearch.escf.PresentDocIterator;
 import org.elasticsearch.exponentialhistogram.CompressedExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogram;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramUtils;
@@ -37,6 +45,7 @@ import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.FormattedDocValues;
 import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
+import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.DocumentParserContext;
@@ -50,6 +59,7 @@ import org.elasticsearch.index.mapper.MapperBuilderContext;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TimeSeriesParams;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.blockloader.docvalues.BlockDocValuesReader;
@@ -70,10 +80,13 @@ import org.elasticsearch.xpack.core.exponentialhistogram.fielddata.ExponentialHi
 import org.elasticsearch.xpack.core.exponentialhistogram.fielddata.LeafExponentialHistogramFieldData;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalDouble;
+import java.util.Set;
+import java.util.function.Function;
 
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpectedToken;
 
@@ -581,13 +594,16 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
             try {
                 totalValueCount = getTotalValueCount(parsedHistogram);
             } catch (ArithmeticException e) {
-                throw new IllegalArgumentException(
-                    "Field [" + fullPath() + "] has a total value count exceeding the allowed maximum value of " + Long.MAX_VALUE
-                );
+                throw new IllegalArgumentException(totalValueCountOverflowMessage());
             }
-            double sum = validateOrEstimateSum(parsedHistogram, subParser);
-            double min = validateOrEstimateMin(parsedHistogram, subParser);
-            double max = validateOrEstimateMax(parsedHistogram, subParser);
+            final XContentSubParser histogramParser = subParser;
+            Function<String, DocumentParsingException> invalidValue = message -> new DocumentParsingException(
+                histogramParser.getTokenLocation(),
+                message
+            );
+            double sum = validateOrEstimateSum(parsedHistogram, invalidValue);
+            double min = validateOrEstimateMin(parsedHistogram, invalidValue);
+            double max = validateOrEstimateMax(parsedHistogram, invalidValue);
 
             HistogramDocValueFields docValues = buildDocValueFields(
                 fullPath(),
@@ -629,6 +645,125 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
         }
         context.path().remove();
         return resolveIgnoredResult(context, wasAlreadyIgnored);
+    }
+
+    /** The encoder explodes the histogram object into one leaf per key below the field, such as {@code <field>.positive.indices}. */
+    @Override
+    public ColumnGroup resolvesColumnGroup() {
+        return ColumnGroup.SINGLE_OBJECT;
+    }
+
+    /**
+     * No mapping option changes what {@link #parse} writes for the exponential histogram form. A batch carrying a path that form
+     * does not have, including a dotted one or the {@code values} and {@code counts} of the T-Digest form that {@code coerce}
+     * converts, falls back here, as does a batch without any {@code scale}, which every histogram needs. Other unsupported shapes
+     * are refused per batch in {@link #mapColumnGroupBatch}.
+     */
+    @Override
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        return relativePaths.isEmpty()
+            || (relativePaths.contains(ExponentialHistogramParser.SCALE_PATH)
+                && ExponentialHistogramParser.COLUMN_PATHS.containsAll(relativePaths));
+    }
+
+    /**
+     * Builds the doc-values columns that {@link #parse} writes one document at a time via {@link #buildDocValueFields}: the encoded
+     * buckets, the zero threshold and the value count for every histogram, and the sum, min and max where the row path stores them.
+     *
+     * <p>Any shape {@link ExponentialHistogramParser#parseColumns} cannot reproduce exactly, and any histogram the row path would
+     * reject, raises {@link UnsupportedOperationException}, falling the whole batch back to the row path — the only path that can
+     * record a malformed value in {@code _ignored_source}, or raise the per-document parse error when {@code ignore_malformed} is off.
+     */
+    @Override
+    public void mapColumnGroupBatch(BatchMappingContext ctx, EscfColumn[] columns, SubFieldPath[] relativePaths) {
+        try (
+            EscfColumnBuilder histograms = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, ctx.recycler());
+            EscfColumnBuilder zeroThresholds = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, ctx.recycler());
+            EscfColumnBuilder valueCounts = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, ctx.recycler());
+            EscfColumnBuilder sums = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, ctx.recycler());
+            EscfColumnBuilder minima = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, ctx.recycler());
+            EscfColumnBuilder maxima = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, ctx.recycler());
+            BytesStreamOutput encoded = new BytesStreamOutput()
+        ) {
+            histograms.lockScalar(EscfColumnKind.BINARY);
+            zeroThresholds.lockScalar(EscfColumnKind.LONG);
+            valueCounts.lockScalar(EscfColumnKind.LONG);
+            sums.lockScalar(EscfColumnKind.LONG);
+            minima.lockScalar(EscfColumnKind.LONG);
+            maxima.lockScalar(EscfColumnKind.LONG);
+            ExponentialHistogramParser.parseColumns(fullPath(), columns, relativePaths, this::unsupported, (histogram, row) -> {
+                final long totalValueCount;
+                try {
+                    totalValueCount = getTotalValueCount(histogram);
+                } catch (ArithmeticException e) {
+                    throw unsupported(totalValueCountOverflowMessage());
+                }
+                final double sum = validateOrEstimateSum(histogram, this::unsupported);
+                final double min = validateOrEstimateMin(histogram, this::unsupported);
+                final double max = validateOrEstimateMax(histogram, this::unsupported);
+
+                encoded.reset();
+                try {
+                    CompressedExponentialHistogram.writeHistogramBytes(
+                        encoded,
+                        histogram.scale(),
+                        IndexWithCount.asBuckets(histogram.scale(), histogram.negativeBuckets()).iterator(),
+                        IndexWithCount.asBuckets(histogram.scale(), histogram.positiveBuckets()).iterator()
+                    );
+                } catch (IOException e) {
+                    // BytesStreamOutput does not do I/O; it only grows its in-memory pages.
+                    throw new UncheckedIOException(e);
+                }
+                histograms.setBinary(row, encoded.bytes().toBytesRef());
+                zeroThresholds.setLong(row, NumericUtils.doubleToSortableLong(histogram.zeroThreshold()));
+                valueCounts.setLong(row, totalValueCount);
+                // Mirrors buildDocValueFields, which leaves out the sum of an empty histogram and a min or max it cannot estimate.
+                if (totalValueCount > 0) {
+                    sums.setLong(row, NumericUtils.doubleToSortableLong(sum));
+                }
+                if (Double.isNaN(min) == false) {
+                    minima.setLong(row, NumericUtils.doubleToSortableLong(min));
+                }
+                if (Double.isNaN(max) == false) {
+                    maxima.setLong(row, NumericUtils.doubleToSortableLong(max));
+                }
+            });
+            if (histograms.isEmpty() == false) {
+                final EscfColumnData data = histograms.finish(ctx.docCount());
+                ctx.addColumn(LuceneBinaryColumn.of(data, fullPath(), BinaryDocValuesField.TYPE), data);
+            }
+            addNumericColumn(ctx, zeroThresholds, zeroThresholdSubFieldName(fullPath()));
+            addNumericColumn(ctx, valueCounts, valuesCountSubFieldName(fullPath()));
+            addNumericColumn(ctx, sums, valuesSumSubFieldName(fullPath()));
+            addNumericColumn(ctx, minima, valuesMinSubFieldName(fullPath()));
+            addNumericColumn(ctx, maxima, valuesMaxSubFieldName(fullPath()));
+        }
+    }
+
+    private static void addNumericColumn(BatchMappingContext ctx, EscfColumnBuilder builder, String fieldName) {
+        if (builder.isEmpty() == false) {
+            final EscfColumnData data = builder.finish(ctx.docCount());
+            ctx.addColumn(LuceneLongColumn.of(data, fieldName, NumericDocValuesField.TYPE, LongColumn.NumericKind.LONG), data);
+        }
+    }
+
+    /**
+     * Handles the leaf at the field's own path, which the encoder produces for {@code {"field": null}}. A null histogram indexes
+     * nothing, so an all-null column emits no output column; every other value form there is malformed or multi-valued and belongs
+     * to the row path.
+     */
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn column) {
+        final PresentDocIterator presentDocs = column.presentDocs();
+        for (int row = presentDocs.nextDoc(); row != DocIdSetIterator.NO_MORE_DOCS; row = presentDocs.nextDoc()) {
+            if (column.isNull(row) == false) {
+                throw unsupported("at own path uses an unsupported value form for columnar batch indexing");
+            }
+        }
+    }
+
+    private UnsupportedOperationException unsupported(String message) {
+        return new UnsupportedOperationException(CONTENT_TYPE + " [" + fullPath() + "] " + message);
     }
 
     // Visible for testing, to construct realistic doc values in tests
@@ -730,7 +865,14 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
         return histogram.positiveBuckets().isEmpty() && histogram.negativeBuckets().isEmpty() && histogram.zeroCount() == 0;
     }
 
-    private double validateOrEstimateSum(ExponentialHistogramParser.ParsedExponentialHistogram histogram, XContentSubParser subParser) {
+    private String totalValueCountOverflowMessage() {
+        return "Field [" + fullPath() + "] has a total value count exceeding the allowed maximum value of " + Long.MAX_VALUE;
+    }
+
+    private double validateOrEstimateSum(
+        ExponentialHistogramParser.ParsedExponentialHistogram histogram,
+        Function<String, ? extends RuntimeException> invalidValue
+    ) {
         if (histogram.sum() == null) {
             return ExponentialHistogramUtils.estimateSum(
                 IndexWithCount.asBuckets(histogram.scale(), histogram.negativeBuckets()).iterator(),
@@ -738,15 +880,17 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
             );
         }
         if (isEmpty(histogram) && histogram.sum() != 0.0) {
-            throw new DocumentParsingException(
-                subParser.getTokenLocation(),
+            throw invalidValue.apply(
                 "error parsing field [" + fullPath() + "], sum field must be zero if the histogram is empty, but got " + histogram.sum()
             );
         }
         return histogram.sum();
     }
 
-    private double validateOrEstimateMin(ExponentialHistogramParser.ParsedExponentialHistogram histogram, XContentSubParser subParser) {
+    private double validateOrEstimateMin(
+        ExponentialHistogramParser.ParsedExponentialHistogram histogram,
+        Function<String, ? extends RuntimeException> invalidValue
+    ) {
         if (histogram.min() == null) {
             OptionalDouble estimatedMin = ExponentialHistogramUtils.estimateMin(
                 ZeroBucket.create(histogram.zeroThreshold(), histogram.zeroCount()),
@@ -756,15 +900,17 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
             return estimatedMin.isPresent() ? estimatedMin.getAsDouble() : Double.NaN;
         }
         if (isEmpty(histogram)) {
-            throw new DocumentParsingException(
-                subParser.getTokenLocation(),
+            throw invalidValue.apply(
                 "error parsing field [" + fullPath() + "], min field must be null if the histogram is empty, but got " + histogram.min()
             );
         }
         return histogram.min();
     }
 
-    private double validateOrEstimateMax(ExponentialHistogramParser.ParsedExponentialHistogram histogram, XContentSubParser subParser) {
+    private double validateOrEstimateMax(
+        ExponentialHistogramParser.ParsedExponentialHistogram histogram,
+        Function<String, ? extends RuntimeException> invalidValue
+    ) {
         if (histogram.max() == null) {
             OptionalDouble estimatedMax = ExponentialHistogramUtils.estimateMax(
                 ZeroBucket.create(histogram.zeroThreshold(), histogram.zeroCount()),
@@ -774,8 +920,7 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
             return estimatedMax.isPresent() ? estimatedMax.getAsDouble() : Double.NaN;
         }
         if (isEmpty(histogram)) {
-            throw new DocumentParsingException(
-                subParser.getTokenLocation(),
+            throw invalidValue.apply(
                 "error parsing field [" + fullPath() + "], max field must be null if the histogram is empty, but got " + histogram.max()
             );
         }

@@ -567,10 +567,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         configurePitOrScroll();
         var maxDocs = between(1, 100);
         testRequest.setMaxDocs(maxDocs);
-        testRequest.getSearchRequest().source().size(100);
 
-        // when receiving bulk response for a page that has no hits left
-        var responses = randomArray(0, maxDocs, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
+        // when receiving bulk response for a page that has no hits left, short of max_docs so the max_docs check doesn't finish the job
+        var responses = randomArray(0, maxDocs - 1, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
         var action = new DummyAsyncBulkByPaginatedSearchAction();
         var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {
@@ -648,6 +647,33 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
+     * Assert a no-scroll page that is used up finishes the job with no resume info when relocation is requested and a node is available.
+     */
+    public void testNoScrollPageFinishesInsteadOfRelocatingWhenRelocationIsRequested() {
+        configurePitOrScroll();
+        testTask.requestRelocation();
+        worker.setHasNodeToRelocateToSupplier(() -> true);
+        final var action = actionSkipping(Set.of());
+        final var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
+            new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return createPaginatedResponse(false, false, emptyList(), 0, emptyList(), null, null);
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {
+                    fail("there is no next page to fetch");
+                }
+            }
+        );
+
+        action.notifyDone(System.nanoTime(), usedUpPage, 0);
+
+        assertThat(safeGet(listener).getTaskResumeInfo().isPresent(), equalTo(false));
+    }
+
+    /**
      * A page of hits with a unique id each, whose source has no pagination cursor, and whether the action asked for the next page.
      */
     private record NoScrollPage(
@@ -661,7 +687,15 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         for (int i = 0; i < hitCount; i++) {
             hits.add(new PaginatedHitSource.BasicHit("idx", "id-" + i, -1).setSource(new BytesArray("{}"), XContentType.JSON));
         }
-        final var response = createPaginatedResponse(usePit, false, emptyList(), hitCount, hits, null, null);
+        final var response = createPaginatedResponse(
+            usePit,
+            false,
+            emptyList(),
+            hitCount,
+            hits,
+            null,
+            usePit ? new Object[] { "sa" } : null
+        );
         final var nextPageRequested = new AtomicBoolean();
         final var consumable = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {

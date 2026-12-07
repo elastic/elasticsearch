@@ -13,6 +13,7 @@ import com.google.api.client.http.HttpTransport;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.elasticsearch.cluster.ClusterChangedEvent;
 import org.elasticsearch.cluster.ClusterStateApplier;
 import org.elasticsearch.cluster.metadata.ProjectId;
@@ -211,6 +212,7 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
          * latest settings. Clients are cached by a composite repositoryName key.
          */
         protected volatile Map<String, RefCountedStorage> clientCache = emptyMap();
+        private volatile boolean closed = false;
 
         /**
          * Get the current client settings for all clients in this holder.
@@ -226,8 +228,8 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
          *
          * @param clientName name of the client settings used to create the client
          * @param repositoryName name of the repository that would use the client
-         * @return a cached client storage instance that can be used to manage objects
-         *         (blobs)
+         * @return a reference that can be used to obtain an instance of the client.
+         *         Callers are responsible for releasing this reference after performing an operation using `close()`.
          */
         StorageReference client(final String clientName, final String repositoryName, final GcsRepositoryStatsCollector statsCollector) {
             {
@@ -247,6 +249,12 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
                     assert reference != null;
 
                     return reference;
+                }
+
+                if (closed) {
+                    // Not adding a new client once the clients holder is closed since there won't be anything to close it.
+                    // This only happens on node shutdown or when a project is deleted.
+                    throw new AlreadyClosedException("This clients holder is closed");
                 }
 
                 final GoogleCloudStorageClientSettings settings = clientSettings(clientName);
@@ -278,16 +286,11 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
         }
 
         synchronized void closeRepositoryClients(String repositoryName) {
-            var updatedCache = new HashMap<String, RefCountedStorage>();
-            for (var entry : clientCache.entrySet()) {
-                if (entry.getKey().equals(repositoryName)) {
-                    entry.getValue().close();
-                } else {
-                    updatedCache.put(entry.getKey(), entry.getValue());
-                }
+            var toClose = clientCache.get(repositoryName);
+            clientCache = Maps.copyMapWithRemovedEntry(clientCache, repositoryName);
+            if (toClose != null) {
+                toClose.close();
             }
-
-            clientCache = Map.copyOf(updatedCache);
         }
 
         // package private for tests
@@ -297,10 +300,12 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
 
         @Override
         public synchronized void close() {
-            for (var entry : clientCache.entrySet()) {
-                entry.getValue().close();
+            var toClose = clientCache;
+            clientCache = emptyMap();
+            closed = true;
+            for (var storage : toClose.values()) {
+                storage.close();
             }
-            this.clientCache = emptyMap();
         }
     }
 
@@ -321,9 +326,9 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
          * @param clientsSettings the new settings used for building clients for subsequent requests
          */
         synchronized void refreshAndClearCache(Map<String, GoogleCloudStorageClientSettings> clientsSettings) {
-            var current = this.clientCache;
-            this.clientCache = emptyMap();
-            this.clientSettings = Maps.ofEntries(clientsSettings.entrySet());
+            var current = clientCache;
+            clientCache = emptyMap();
+            clientSettings = Maps.ofEntries(clientsSettings.entrySet());
 
             for (var refCountedStorage : current.values()) {
                 refCountedStorage.close();

@@ -97,6 +97,8 @@ public class GoogleCloudStorageClientBuilderTests extends ESTestCase {
             Matchers.is(GoogleCloudStorageClientBuilder.toTimeout(readTimeValue))
         );
         assertThat(proxy.get().toString(), equalTo("HTTP @ /192.168.52.15:8080"));
+
+        transport.shutdown();
     }
 
     private static TimeValue randomTimeout() {

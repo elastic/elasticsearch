@@ -472,94 +472,88 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
         StorageException storageException = null;
 
-        try (var storageRef = client()) {
-            for (int retry = 0; retry < 3; ++retry) {
-                // we start out by buffering the write to a buffer, if it exceeds the large blob threshold we start a resumable upload,
-                // flush
-                // the buffer to it and keep writing to the resumable upload. If we never exceed the large blob threshold we just write the
-                // buffer via a standard blob write
-                try (ReleasableBytesStreamOutput buffer = new ReleasableBytesStreamOutput(bigArrays)) {
-                    final AtomicReference<WriteChannel> channelRef = new AtomicReference<>();
-                    writer.accept(new OutputStream() {
+        for (int retry = 0; retry < 3; ++retry) {
+            // we start out by buffering the write to a buffer, if it exceeds the large blob threshold we start a resumable upload,
+            // flush the buffer to it and keep writing to the resumable upload.
+            // If we never exceed the large blob threshold we just write the buffer via a standard blob write.
+            try (var storageRef = client(); ReleasableBytesStreamOutput buffer = new ReleasableBytesStreamOutput(bigArrays)) {
+                final AtomicReference<WriteChannel> channelRef = new AtomicReference<>();
+                writer.accept(new OutputStream() {
 
-                        private OutputStream resumableStream;
+                    private OutputStream resumableStream;
 
-                        @Override
-                        public void write(int b) throws IOException {
-                            if (resumableStream != null) {
+                    @Override
+                    public void write(int b) throws IOException {
+                        if (resumableStream != null) {
+                            resumableStream.write(b);
+                        } else {
+                            if (buffer.size() + 1 > getLargeBlobThresholdInBytes()) {
+                                initResumableStream();
                                 resumableStream.write(b);
                             } else {
-                                if (buffer.size() + 1 > getLargeBlobThresholdInBytes()) {
-                                    initResumableStream();
-                                    resumableStream.write(b);
-                                } else {
-                                    buffer.write(b);
-                                }
+                                buffer.write(b);
                             }
                         }
+                    }
 
-                        @Override
-                        public void write(byte[] b, int off, int len) throws IOException {
-                            if (resumableStream != null) {
+                    @Override
+                    public void write(byte[] b, int off, int len) throws IOException {
+                        if (resumableStream != null) {
+                            resumableStream.write(b, off, len);
+                        } else {
+                            if (buffer.size() + len > getLargeBlobThresholdInBytes()) {
+                                initResumableStream();
                                 resumableStream.write(b, off, len);
                             } else {
-                                if (buffer.size() + len > getLargeBlobThresholdInBytes()) {
-                                    initResumableStream();
-                                    resumableStream.write(b, off, len);
-                                } else {
-                                    buffer.write(b, off, len);
-                                }
+                                buffer.write(b, off, len);
                             }
                         }
+                    }
 
-                        private void initResumableStream() throws IOException {
-                            final OptionalInt resumableWriteBufferSize = getResumableWriteBufferSize();
-                            final var writeChannel = storageRef.storage()
-                                .meteredWriter(purpose, blobInfo, resumableWriteBufferSize, writeOptions);
-                            channelRef.set(writeChannel);
-                            resumableStream = new FilterOutputStream(Channels.newOutputStream(new WritableBlobChannel(writeChannel))) {
-                                @Override
-                                public void write(byte[] b, int off, int len) throws IOException {
-                                    int written = 0;
-                                    while (written < len) {
-                                        final int toWrite = Math.min(
-                                            len - written,
-                                            resumableWriteBufferSize.orElse(SDK_DEFAULT_CHUNK_SIZE)
-                                        );
-                                        out.write(b, off + written, toWrite);
-                                        written += toWrite;
-                                    }
+                    private void initResumableStream() throws IOException {
+                        final OptionalInt resumableWriteBufferSize = getResumableWriteBufferSize();
+                        final var writeChannel = storageRef.storage()
+                            .meteredWriter(purpose, blobInfo, resumableWriteBufferSize, writeOptions);
+                        channelRef.set(writeChannel);
+                        resumableStream = new FilterOutputStream(Channels.newOutputStream(new WritableBlobChannel(writeChannel))) {
+                            @Override
+                            public void write(byte[] b, int off, int len) throws IOException {
+                                int written = 0;
+                                while (written < len) {
+                                    final int toWrite = Math.min(len - written, resumableWriteBufferSize.orElse(SDK_DEFAULT_CHUNK_SIZE));
+                                    out.write(b, off + written, toWrite);
+                                    written += toWrite;
                                 }
-                            };
-                            buffer.bytes().writeTo(resumableStream);
-                            buffer.close();
-                        }
-                    });
-                    final WritableByteChannel writeChannel = channelRef.get();
-                    if (writeChannel != null) {
-                        writeChannel.close();
-                    } else {
-                        writeBlob(purpose, blobName, buffer.bytes(), failIfAlreadyExists);
+                            }
+                        };
+                        buffer.bytes().writeTo(resumableStream);
+                        buffer.close();
                     }
-                    return;
-                } catch (final StorageException se) {
-                    final int errorCode = se.getCode();
-                    if (errorCode == HTTP_GONE) {
-                        logger.warn(() -> format("Retrying broken resumable upload session for blob %s", blobInfo), se);
-                        storageException = ExceptionsHelper.useOrSuppress(storageException, se);
-                        continue;
-                    } else if (failIfAlreadyExists && errorCode == HTTP_PRECON_FAILED) {
-                        throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
-                    }
-                    if (storageException != null) {
-                        se.addSuppressed(storageException);
-                    }
-                    throw se;
+                });
+                final WritableByteChannel writeChannel = channelRef.get();
+                if (writeChannel != null) {
+                    writeChannel.close();
+                } else {
+                    writeBlob(purpose, blobName, buffer.bytes(), failIfAlreadyExists);
                 }
+                return;
+            } catch (final StorageException se) {
+                final int errorCode = se.getCode();
+                if (errorCode == HTTP_GONE) {
+                    logger.warn(() -> format("Retrying broken resumable upload session for blob %s", blobInfo), se);
+                    storageException = ExceptionsHelper.useOrSuppress(storageException, se);
+                    continue;
+                } else if (failIfAlreadyExists && errorCode == HTTP_PRECON_FAILED) {
+                    throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
+                }
+                if (storageException != null) {
+                    se.addSuppressed(storageException);
+                }
+                throw se;
             }
-            assert storageException != null;
-            throw storageException;
         }
+        assert storageException != null;
+        throw storageException;
     }
 
     /**
@@ -593,41 +587,35 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             // md5 value is set so we use it by enabling checksum validation
             writeOptions = failIfAlreadyExists ? NO_OVERWRITE_CHECK_MD5 : OVERWRITE_CHECK_MD5;
         }
-        try (var storageRef = client()) {
-            for (int retry = 0; retry < 3; ++retry) {
-                try {
-                    final WriteChannel writeChannel = storageRef.storage()
-                        .meteredWriter(purpose, blobInfo, getResumableWriteBufferSize(), writeOptions);
-                    /*
-                     * It is not enough to wrap the call to Streams#copy, we have to wrap the privileged calls too; this is because
-                     * Streams#copy is in the stacktrace and is not granted the permissions needed to close and write the channel.
-                     */
-                    org.elasticsearch.core.Streams.copy(
-                        inputStream,
-                        Channels.newOutputStream(new WritableBlobChannel(writeChannel)),
-                        buffer
-                    );
-                    writeChannel.close();
-                    return;
-                } catch (final StorageException se) {
-                    final int errorCode = se.getCode();
-                    if (errorCode == HTTP_GONE) {
-                        logger.warn(() -> format("Retrying broken resumable upload session for blob %s", blobInfo), se);
-                        storageException = ExceptionsHelper.useOrSuppress(storageException, se);
-                        inputStream.reset();
-                        continue;
-                    } else if (failIfAlreadyExists && errorCode == HTTP_PRECON_FAILED) {
-                        throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
-                    }
-                    if (storageException != null) {
-                        se.addSuppressed(storageException);
-                    }
-                    throw se;
+        for (int retry = 0; retry < 3; ++retry) {
+            try (var storageRef = client()) {
+                final WriteChannel writeChannel = storageRef.storage()
+                    .meteredWriter(purpose, blobInfo, getResumableWriteBufferSize(), writeOptions);
+                /*
+                 * It is not enough to wrap the call to Streams#copy, we have to wrap the privileged calls too; this is because
+                 * Streams#copy is in the stacktrace and is not granted the permissions needed to close and write the channel.
+                 */
+                org.elasticsearch.core.Streams.copy(inputStream, Channels.newOutputStream(new WritableBlobChannel(writeChannel)), buffer);
+                writeChannel.close();
+                return;
+            } catch (final StorageException se) {
+                final int errorCode = se.getCode();
+                if (errorCode == HTTP_GONE) {
+                    logger.warn(() -> format("Retrying broken resumable upload session for blob %s", blobInfo), se);
+                    storageException = ExceptionsHelper.useOrSuppress(storageException, se);
+                    inputStream.reset();
+                    continue;
+                } else if (failIfAlreadyExists && errorCode == HTTP_PRECON_FAILED) {
+                    throw new FileAlreadyExistsException(blobInfo.getBlobId().getName(), null, se.getMessage());
                 }
+                if (storageException != null) {
+                    se.addSuppressed(storageException);
+                }
+                throw se;
             }
-            assert storageException != null;
-            throw storageException;
         }
+        assert storageException != null;
+        throw storageException;
     }
 
     /**
@@ -836,22 +824,21 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
     OptionalBytesReference getRegister(OperationPurpose purpose, String blobName, String container, String key) throws IOException {
         final var blobId = BlobId.of(bucketName, blobName);
-        try (var storageRef = client()) {
-            try (
-                var meteredReadChannel = storageRef.storage().meteredReader(purpose, blobId);
-                var stream = Channels.newInputStream(meteredReadChannel)
-            ) {
-                return OptionalBytesReference.of(BlobContainerUtils.getRegisterUsingConsistentRead(stream, container, key));
-            } catch (Exception e) {
-                final var serviceException = unwrapServiceException(e);
-                if (serviceException != null) {
-                    final var statusCode = serviceException.getCode();
-                    if (statusCode == RestStatus.NOT_FOUND.getStatus()) {
-                        return OptionalBytesReference.EMPTY;
-                    }
+        try (
+            var storageRef = client();
+            var meteredReadChannel = storageRef.storage().meteredReader(purpose, blobId);
+            var stream = Channels.newInputStream(meteredReadChannel)
+        ) {
+            return OptionalBytesReference.of(BlobContainerUtils.getRegisterUsingConsistentRead(stream, container, key));
+        } catch (Exception e) {
+            final var serviceException = unwrapServiceException(e);
+            if (serviceException != null) {
+                final var statusCode = serviceException.getCode();
+                if (statusCode == RestStatus.NOT_FOUND.getStatus()) {
+                    return OptionalBytesReference.EMPTY;
                 }
-                throw e;
             }
+            throw e;
         }
     }
 
@@ -863,9 +850,9 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         BytesReference expected,
         BytesReference updated
     ) throws IOException {
-        try (var storageRef = client()) {
-            BlobContainerUtils.ensureValidRegisterContent(updated);
+        BlobContainerUtils.ensureValidRegisterContent(updated);
 
+        try (var storageRef = client()) {
             final var blobId = BlobId.of(bucketName, blobName);
             final var blob = storageRef.storage().meteredGet(purpose, blobId);
             final long generation;
@@ -907,41 +894,43 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             ).build();
             final var bytesRef = updated.toBytesRef();
 
-        final Iterator<TimeValue> retries = casBackoffPolicy.iterator();
-        BaseServiceException finalException = null;
-        while (true) {
-            try {
-                storageRef.storage().meteredCreate(
-                    purpose,
-                    blobInfo,
-                    bytesRef.bytes,
-                    bytesRef.offset,
-                    bytesRef.length,
-                    Storage.BlobTargetOption.generationMatch(),
-                    Storage.BlobTargetOption.disableGzipContent()
-                );
-                return OptionalBytesReference.of(expected);
-            } catch (Exception e) {
-                final var serviceException = unwrapServiceException(e);
-                if (serviceException == null) {
-                    throw e;
-                }
-                final var statusCode = serviceException.getCode();
-                if (statusCode == RestStatus.PRECONDITION_FAILED.getStatus()) {
-                    return OptionalBytesReference.MISSING;
-                }
-                if (statusCode == TOO_MANY_REQUESTS.getStatus()) {
-                    finalException = ExceptionsHelper.useOrSuppress(finalException, serviceException);
-                    if (retries.hasNext()) {
-                        try {
-                            // noinspection BusyWait
-                            Thread.sleep(retries.next().millis());
-                        } catch (InterruptedException iex) {
-                            Thread.currentThread().interrupt();
-                            finalException.addSuppressed(iex);
+            final Iterator<TimeValue> retries = casBackoffPolicy.iterator();
+            BaseServiceException finalException = null;
+            while (true) {
+                try {
+                    storageRef.storage()
+                        .meteredCreate(
+                            purpose,
+                            blobInfo,
+                            bytesRef.bytes,
+                            bytesRef.offset,
+                            bytesRef.length,
+                            Storage.BlobTargetOption.generationMatch(),
+                            Storage.BlobTargetOption.disableGzipContent()
+                        );
+                    return OptionalBytesReference.of(expected);
+                } catch (Exception e) {
+                    final var serviceException = unwrapServiceException(e);
+                    if (serviceException == null) {
+                        throw e;
+                    }
+                    final var statusCode = serviceException.getCode();
+                    if (statusCode == RestStatus.PRECONDITION_FAILED.getStatus()) {
+                        return OptionalBytesReference.MISSING;
+                    }
+                    if (statusCode == TOO_MANY_REQUESTS.getStatus()) {
+                        finalException = ExceptionsHelper.useOrSuppress(finalException, serviceException);
+                        if (retries.hasNext()) {
+                            try {
+                                // noinspection BusyWait
+                                Thread.sleep(retries.next().millis());
+                            } catch (InterruptedException iex) {
+                                Thread.currentThread().interrupt();
+                                finalException.addSuppressed(iex);
+                            }
+                        } else {
+                            throw finalException;
                         }
-                    } else {
-                        throw finalException;
                     }
                 }
             }
@@ -989,9 +978,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
         final var batchResults = new ArrayList<DeleteResult>(MAX_DELETES_PER_BATCH);
         final var batchFailures = new ArrayList<DeleteFailure>(MAX_DELETES_PER_BATCH);
-        try (var storageRef = client()) {
-            while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
-
+        while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
+            try (var storageRef = client()) {
                 // create a new batch from failed and new items, failed first
                 final var batch = storageRef.storage().batch();
                 for (var failure : batchFailures) {
@@ -1047,6 +1035,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                 }
             }
         }
+
     }
 
     private static BaseServiceException unwrapServiceException(Throwable t) {

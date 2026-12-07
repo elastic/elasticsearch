@@ -429,10 +429,11 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
     private record BuiltBulk(BulkRequest request, int hitsTaken) {}
 
     /**
-     * Builds a bulk from the front of {@code docs}, stopping before it grows past {@code budgetInBytes}. A doc is left for the next bulk
-     * when adding its request would pass the budget, except when it would be the bulk's only entry, so every bulk makes progress and
-     * a doc over the budget goes in a bulk of its own. The size of a request is checked before the script runs, using the source
-     * size of the request it starts from, and again once the script has changed it.
+     * Builds a bulk from the front of {@code docs}, stopping at about {@code budgetInBytes}. A doc is left for the next bulk when its
+     * source would take the bulk past the budget, except when it would be the bulk's only entry, so every bulk makes progress and a
+     * doc over the budget goes in a bulk of its own. The check runs before the script, using the source size of the request the
+     * script starts from, and leaves out the per-entry overhead. The bulk stops once it reaches the budget, so it can pass it by that
+     * overhead, or by however much a script grows a doc.
      *
      * @param bulkReservedBytes bytes reserved on the breaker for the bulk being built, added to as the bulk grows. The caller
      *                          releases them once the bulk completes or is abandoned.
@@ -668,6 +669,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         // so oversized batches are rejected before all their source bytes land in memory. The reservation
         // is released (via cleanup) when the bulk listener completes or if we return early for any reason.
         final AtomicLong bulkReservedBytes = new AtomicLong(0);
+        final Releasable releaseBulkBytes = () -> {
+            long reserved = bulkReservedBytes.getAndSet(0);
+            if (reserved > 0) circuitBreaker.addWithoutBreaking(-reserved);
+        };
         final BuiltBulk built;
         try {
             built = buildBulk(
@@ -677,11 +682,13 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 asyncResponse.response().hasReservation()
             );
         } catch (CircuitBreakingException e) {
-            abandonUnbuiltPage(bulkReservedBytes, asyncResponse);
+            releaseBulkBytes.close();
+            asyncResponse.releaseRemainingHits();
             finishHim(e);
             return;
         } catch (RuntimeException e) {
-            abandonUnbuiltPage(bulkReservedBytes, asyncResponse);
+            releaseBulkBytes.close();
+            asyncResponse.releaseRemainingHits();
             throw e;
         }
         final BulkRequest request = built.request();
@@ -694,11 +701,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         }
 
         final Releasable releaseBatchHits = Releasables.releaseOnce(() -> releaseHits(hits));
-        final Releasable cleanup = Releasables.wrap(releaseBatchHits, () -> {
-            long r = bulkReservedBytes.getAndSet(0);
-            if (r > 0) circuitBreaker.addWithoutBreaking(-r);
-            asyncResponse.releaseChargeIfConsumed();
-        });
+        final Releasable cleanup = Releasables.wrap(releaseBatchHits, releaseBulkBytes, asyncResponse::releaseChargeIfConsumed);
         boolean cleanupHandedOff = false;
         try {
             if (requestFinishing.get()) {
@@ -726,18 +729,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 cleanup.close();
             }
         }
-    }
-
-    /**
-     * Gives up on a page whose bulk could not be built. The breaker bytes reserved so far are returned, and every unconsumed hit is
-     * released together with the page, because {@link #prepareBulkRequest} holds the only reference to the page at this point.
-     */
-    private void abandonUnbuiltPage(AtomicLong bulkReservedBytes, PaginatedSearchConsumableHitsResponse asyncResponse) {
-        long reserved = bulkReservedBytes.getAndSet(0);
-        if (reserved > 0) {
-            circuitBreaker.addWithoutBreaking(-reserved);
-        }
-        asyncResponse.releaseRemainingHits();
     }
 
     /**

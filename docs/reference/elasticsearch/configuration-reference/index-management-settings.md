@@ -124,7 +124,7 @@ $$$cluster-reindex-pit-keep-alive$$$
 $$$cluster-reindex-bulk-max-size$$$
 
 `cluster.reindex.bulk_max_size` {applies_to}`stack: ga 9.7+`
-:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) The most bytes each reindex, update by query or delete by query worker puts into a single bulk request. A page of search results that would build a larger bulk is split into several bulks. The value is capped at half of the coordinating indexing pressure limit, so every bulk can be accepted. A single document larger than this is still sent in a bulk of its own. Defaults to `32mb`. Minimum `1b`.
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Roughly the most bytes each reindex, update by query or delete by query worker puts into a single bulk request. A page of search results that would build a larger bulk is split into several bulks. A bulk can pass the value by the overhead of one request, or by however much a script grows a document. The value is capped at half of the coordinating indexing pressure limit, which keeps each bulk well within what the coordinating node accepts. A single document larger than this is still sent in a bulk of its own. Defaults to `32mb`. Minimum `1b`.
 
 $$$reindex-ssl$$$
 

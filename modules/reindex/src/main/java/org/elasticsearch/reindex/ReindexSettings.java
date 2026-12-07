@@ -56,10 +56,11 @@ public final class ReindexSettings {
     );
 
     /**
-     * The most bytes a single worker puts into one bulk request. A search page that would build a bigger bulk is split into several
-     * bulks, so none of them is larger than the coordinating node will admit. The value is capped at half of the coordinating
-     * indexing pressure limit, because a bulk is admitted on its real memory use, which is larger than the estimate used here.
-     * A single document over the limit still goes in a bulk of its own.
+     * Roughly the most bytes a single worker puts into one bulk request. A search page that would build a bigger bulk is split into
+     * several bulks, so each stays well within what the coordinating node will admit. A bulk can pass the value by the per-entry
+     * overhead, or by however much a script grows a document. The value is capped at half of the coordinating indexing pressure
+     * limit, because a bulk is admitted on its real memory use, which is larger than the estimate used here. A single document over
+     * the value still goes in a bulk of its own.
      */
     public static final Setting<ByteSizeValue> REINDEX_BULK_MAX_SIZE_SETTING = Setting.byteSizeSetting(
         "cluster.reindex.bulk_max_size",
@@ -76,7 +77,9 @@ public final class ReindexSettings {
     private volatile long bulkBudgetInBytes;
 
     /**
-     * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated
+     * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
+     * The bulk size is a fixed 32mb with no ceiling and no watch, so enrich reindex ({@code TransportEnrichReindexAction}) splits
+     * pages at 32mb and ignores {@link #REINDEX_BULK_MAX_SIZE_SETTING}.
      */
     public ReindexSettings() {
         // For nodes that do not load ReindexPlugin, the TransportEnrichReindexAction constructor, and some tests,
@@ -89,7 +92,8 @@ public final class ReindexSettings {
     }
 
     /**
-     * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated
+     * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated.
+     * The bulk size is a fixed 32mb with no ceiling and no watch, like {@link #ReindexSettings()}.
      */
     public ReindexSettings(ClusterSettings clusterSettings) {
         this.ceilingInBytes = Long.MAX_VALUE;

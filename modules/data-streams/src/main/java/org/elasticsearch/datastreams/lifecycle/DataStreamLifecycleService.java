@@ -548,8 +548,9 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
             );
             IndexMetadata targetDownsampleIndexMeta = metadata.index(downsampleIndexName);
             boolean targetDownsampleIndexExists = targetDownsampleIndexMeta != null;
-
-            if (targetDownsampleIndexExists) {
+            boolean roundInProgress = targetDownsampleIndexExists
+                && DownsampleConfig.isTargetOfSource(targetDownsampleIndexMeta, backingIndex.getIndex());
+            if (roundInProgress) {
                 Set<Index> downsamplingNotComplete = evaluateDownsampleStatus(
                     dataStream,
                     INDEX_DOWNSAMPLE_STATUS.get(targetDownsampleIndexMeta.getSettings()),
@@ -562,13 +563,34 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                     affectedIndices.addAll(downsamplingNotComplete);
                     break;
                 }
-            } else {
-                if (round.equals(lastRound)) {
-                    // no maintenance needed for previously started downsampling actions and we are on the last matching round so it's time
-                    // to kick off downsampling
-                    affectedIndices.add(index);
-                    downsampleIndexOnce(round, indexName, downsampleIndexName);
+            } else if (round.equals(lastRound)) {
+                if (targetDownsampleIndexExists) {
+                    // target downsampling index exists and is not a downsampling index (name clash?)
+                    // we fail now but perhaps we should just randomise the name?
+                    recordAndLogError(
+                        indexName,
+                        errorStore,
+                        new ResourceAlreadyExistsException(
+                            "Downsampling target {} already exists",
+                            targetDownsampleIndexMeta.getIndex().toString()
+                        ),
+                        String.format(
+                            Locale.ROOT,
+                            "Data stream lifecycle service is unable to downsample backing index [%s] for data "
+                                + "stream [%s] and donwsampling round [%s] because the target downsample index [%s] already exists",
+                            indexName,
+                            dataStream.getName(),
+                            round,
+                            downsampleIndexName
+                        ),
+                        signallingErrorRetryInterval
+                    );
+                    break;
                 }
+                // no maintenance needed for previously started downsampling actions and we are on the last matching round so it's time
+                // to kick off downsampling
+                affectedIndices.add(index);
+                downsampleIndexOnce(round, indexName, downsampleIndexName);
             }
         }
         return affectedIndices;
@@ -619,29 +641,6 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
         String indexName = backingIndex.getName();
         String downsampleIndexName = downsampleIndex.getName();
         return switch (downsampleStatus) {
-            case UNKNOWN -> {
-                if (currentRound.equals(lastRound)) {
-                    // target downsampling index exists and is not a downsampling index (name clash?)
-                    // we fail now but perhaps we should just randomise the name?
-
-                    recordAndLogError(
-                        indexName,
-                        errorStore,
-                        new ResourceAlreadyExistsException(downsampleIndexName),
-                        String.format(
-                            Locale.ROOT,
-                            "Data stream lifecycle service is unable to downsample backing index [%s] for data "
-                                + "stream [%s] and donwsampling round [%s] because the target downsample index [%s] already exists",
-                            indexName,
-                            dataStream.getName(),
-                            currentRound,
-                            downsampleIndexName
-                        ),
-                        signallingErrorRetryInterval
-                    );
-                }
-                yield affectedIndices;
-            }
             case STARTED -> {
                 // we'll wait for this round to complete
                 // TODO add support for cancelling a current in-progress operation if another, later, round matches
@@ -673,6 +672,10 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                     affectedIndices.add(backingIndex);
                     replaceBackingIndexWithDownsampleIndexOnce(dataStream, indexName, downsampleIndexName);
                 }
+                yield affectedIndices;
+            }
+            case UNKNOWN -> {
+                assert false : "An non valid downsampling target for the source index has been handled already";
                 yield affectedIndices;
             }
         };

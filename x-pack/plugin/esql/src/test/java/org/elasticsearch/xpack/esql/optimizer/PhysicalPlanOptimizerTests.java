@@ -2012,7 +2012,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
      *     \_ExchangeExec[]
      *       \_ProjectExec[[languages{f}#10, salary{f}#12]]
      *         \_FieldExtractExec[languages{f}#10]
-     *           \_EsQueryExec[test], query[][_doc{f}#14], limit[1], sort[[salary]]
+     *           \_EsQueryExec[test], query[][_doc{f}#14, salary{f}#12], limit[1], sort[[salary]]
      */
     public void testDoNotAliasesDefinedAfterTheExchange() throws Exception {
         var optimized = optimizedPlan(physicalPlan("""
@@ -2031,8 +2031,10 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         project = as(exchange.child(), ProjectExec.class);
         assertThat(names(project.projections()), contains("languages", "salary"));
         var extract = as(project.child(), FieldExtractExec.class);
-        assertThat(names(extract.attributesToExtract()), contains("languages", "salary"));
+        assertThat(names(extract.attributesToExtract()), contains("languages"));
         var source = source(extract.child());
+        // the source copies the values of the sort key from Lucene
+        assertThat(names(source.sortValues()), contains("salary"));
         assertThat(source.limit(), is(topN.limit()));
         assertThat(source.sorts(), is(fieldSorts(topN.order())));
 
@@ -7879,10 +7881,10 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
      * \_TopNExec[[Order[salary{f}#10,DESC,FIRST]],10[INTEGER],0]
      *   \_ExchangeExec[[languages{f}#8, salary{f}#10],false]
      *     \_ProjectExec[[languages{f}#8, salary{f}#10]]
-     *       \_FieldExtractExec[languages{f}#8, salary{f}#10][]
+     *       \_FieldExtractExec[languages{f}#8][]
      *         \_EsQueryExec[test],
      *           indexMode[standard],
-     *           query[][_doc{f}#25],
+     *           query[][_doc{f}#25, salary{f}#10],
      *           limit[10],
      *           sort[[FieldSort[field=salary{f}#10, direction=DESC, nulls=FIRST]]] estimatedRowSize[24]
      */
@@ -7901,8 +7903,10 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         project = as(exchange.child(), ProjectExec.class);
         assertThat(names(project.projections()), contains("languages", "salary"));
         var extract = as(project.child(), FieldExtractExec.class);
-        assertThat(names(extract.attributesToExtract()), contains("languages", "salary"));
+        assertThat(names(extract.attributesToExtract()), contains("languages"));
         var source = source(extract.child());
+        // the source copies the values of the sort key from Lucene
+        assertThat(names(source.sortValues()), contains("salary"));
         assertThat(source.limit(), is(topN.limit()));
         assertThat(source.sorts(), is(fieldSorts(topN.order())));
 
@@ -7920,14 +7924,14 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
      * \_TopNExec[[Order[salary{f}#11,DESC,FIRST]],10[INTEGER],0]
      *   \_ExchangeExec[[languages{f}#9, salary{f}#11],false]
      *     \_ProjectExec[[languages{f}#9, salary{f}#11]]
-     *       \_FieldExtractExec[languages{f}#9, salary{f}#11][]
+     *       \_FieldExtractExec[languages{f}#9][]
      *         \_EsQueryExec[test],
      *           indexMode[standard],
      *           query[{"esql_single_value":{
      *             "field":"salary",
      *             "next":{"range":{"salary":{"gt":50000,"boost":1.0}}},
      *             "source":"salary > 50000@2:9"
-     *           }}][_doc{f}#26],
+     *           }}][_doc{f}#26, salary{f}#11],
      *           limit[10],
      *           sort[[FieldSort[field=salary{f}#11, direction=DESC, nulls=FIRST]]] estimatedRowSize[24]
      */
@@ -7947,8 +7951,9 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         project = as(exchange.child(), ProjectExec.class);
         assertThat(names(project.projections()), contains("languages", "salary"));
         var extract = as(project.child(), FieldExtractExec.class);
-        assertThat(names(extract.attributesToExtract()), contains("languages", "salary"));
+        assertThat(names(extract.attributesToExtract()), contains("languages"));
         var source = source(extract.child());
+        assertThat(names(source.sortValues()), contains("salary"));
         assertThat(source.limit(), is(topN.limit()));
         assertThat(source.sorts(), is(fieldSorts(topN.order())));
 
@@ -8647,7 +8652,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
      *             {"geo_shape":{"location":{"relation":"DISJOINT","shape":
      *             {"type":"Circle","radius":"10000.000000000002m","coordinates":[12.565,55.673]}}}}
      *             ],"boost":1.0}}],"boost":1.0}}
-     *             ][_doc{f}#6107], limit[15], sort[
+     *             ][_doc{f}#6107, scalerank{f}#6092], limit[15], sort[
      *             [FieldSort[field=scalerank{f}#6092, direction=ASC, nulls=LAST],
      *             GeoDistanceSort[field=location{f}#6094, direction=ASC, lat=55.673, lon=12.565]]] estimatedRowSize[249]
      * </code>
@@ -8670,7 +8675,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         project = as(exchange.child(), ProjectExec.class);
         assertThat(names(project.projections()), contains("abbrev", "city", "country", "location", "name", "scalerank", "distance"));
         var extract = as(project.child(), FieldExtractExec.class);
-        assertThat(names(extract.attributesToExtract()), contains("abbrev", "city", "country", "name", "scalerank"));
+        assertThat(names(extract.attributesToExtract()), contains("abbrev", "city", "country", "name"));
         var evalExec = as(extract.child(), EvalExec.class);
         var alias = as(evalExec.fields().get(0), Alias.class);
         assertThat(alias.name(), is("distance"));
@@ -8679,6 +8684,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         extract = as(evalExec.child(), FieldExtractExec.class);
         assertThat(names(extract.attributesToExtract()), contains("location"));
         var source = source(extract.child());
+        assertThat(names(source.sortValues()), contains("scalerank"));
 
         // Assert that the TopN(distance) is pushed down as geo-sort(location)
         assertThat(source.limit(), is(topN.limit()));
@@ -8732,7 +8738,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
      *                 ],"boost":1.0}}
      *               ],"boost":1.0
      *             }
-     *           }][_doc{f}#31], limit[15], sort[[
+     *           }][_doc{f}#31, scalerank{f}#15], limit[15], sort[[
      *             FieldSort[field=scalerank{f}#15, direction=ASC, nulls=LAST],
      *             GeoDistanceSort[field=location{f}#17, direction=ASC, lat=55.673, lon=12.565]
      *           ]] estimatedRowSize[341]
@@ -8757,10 +8763,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
             containsInAnyOrder("abbrev", "name", "type", "location", "country", "city", "city_location", "scalerank", "poi", "distance")
         );
         var extract = as(project.child(), FieldExtractExec.class);
-        assertThat(
-            names(extract.attributesToExtract()),
-            containsInAnyOrder("abbrev", "name", "type", "country", "city", "city_location", "scalerank")
-        );
+        assertThat(names(extract.attributesToExtract()), containsInAnyOrder("abbrev", "name", "type", "country", "city", "city_location"));
         var evalExec = as(extract.child(), EvalExec.class);
         assertThat(evalExec.fields().size(), is(2));
         var alias1 = as(evalExec.fields().get(0), Alias.class);
@@ -8778,6 +8781,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         extract = as(evalExec.child(), FieldExtractExec.class);
         assertThat(names(extract.attributesToExtract()), contains("location"));
         var source = source(extract.child());
+        assertThat(names(source.sortValues()), contains("scalerank"));
 
         // Assert that the TopN(distance) is pushed down as geo-sort(location)
         assertThat(source.limit(), is(topN.limit()));
@@ -8846,10 +8850,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
             )
         );
         var extract = as(project.child(), FieldExtractExec.class);
-        assertThat(
-            names(extract.attributesToExtract()),
-            containsInAnyOrder("abbrev", "name", "type", "country", "city", "city_location", "scalerank")
-        );
+        assertThat(names(extract.attributesToExtract()), containsInAnyOrder("abbrev", "name", "type", "country", "city", "city_location"));
         var evalExec = as(extract.child(), EvalExec.class);
         assertThat(evalExec.fields().size(), is(7));
         var alias1 = as(evalExec.fields().get(0), Alias.class);
@@ -8876,6 +8877,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         extract = as(evalExec.child(), FieldExtractExec.class);
         assertThat(names(extract.attributesToExtract()), contains("location"));
         var source = source(extract.child());
+        assertThat(names(source.sortValues()), contains("scalerank"));
 
         // Assert that the TopN(distance) is pushed down as geo-sort(location)
         assertThat(source.limit(), is(topN.limit()));
@@ -8919,7 +8921,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
      *                 {"geo_shape":{"location":{"relation":"DISJOINT","shape":{...}}}}
      *               ],"boost":1.0}}
      *             ],"boost":1.0
-     *           }}][_doc{f}#31], limit[15], sort[[
+     *           }}][_doc{f}#31, scalerank{f}#15], limit[15], sort[[
      *             FieldSort[field=scalerank{f}#15, direction=ASC, nulls=LAST],
      *             GeoDistanceSort[field=location{f}#17, direction=ASC, lat=55.673, lon=12.565]
      *           ]] estimatedRowSize[341]
@@ -8943,10 +8945,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
             containsInAnyOrder("abbrev", "name", "type", "location", "country", "city", "city_location", "scalerank", "poi", "distance")
         );
         var extract = as(project.child(), FieldExtractExec.class);
-        assertThat(
-            names(extract.attributesToExtract()),
-            containsInAnyOrder("abbrev", "name", "type", "country", "city", "city_location", "scalerank")
-        );
+        assertThat(names(extract.attributesToExtract()), containsInAnyOrder("abbrev", "name", "type", "country", "city", "city_location"));
         var evalExec = as(extract.child(), EvalExec.class);
         assertThat(evalExec.fields().size(), is(2));
         var alias1 = as(evalExec.fields().get(0), Alias.class);
@@ -8964,6 +8963,7 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         extract = as(evalExec.child(), FieldExtractExec.class);
         assertThat(names(extract.attributesToExtract()), contains("location"));
         var source = source(extract.child());
+        assertThat(names(source.sortValues()), contains("scalerank"));
 
         // Assert that the TopN(distance) is pushed down as geo-sort(location)
         assertThat(source.limit(), is(topN.limit()));
@@ -11463,10 +11463,9 @@ public class PhysicalPlanOptimizerTests extends ESTestCase {
         var secondBranchExchange = as(secondBranchTopN.child(), ExchangeExec.class);
         secondBranchProject = as(secondBranchExchange.child(), ProjectExec.class);
         assertThat(names(secondBranchProject.projections()), equalTo(List.of("emp_no")));
-        var secondBranchFieldExtract = as(secondBranchProject.child(), FieldExtractExec.class);
-        assertThat(Expressions.names(secondBranchFieldExtract.attributesToExtract()), equalTo(List.of("emp_no")));
-        var secondBranchEsQuery = as(secondBranchFieldExtract.child(), EsQueryExec.class);
-        assertThat(names(secondBranchEsQuery.output()), contains("_doc"));
+        // the source copies the values of the sort key from Lucene, so nothing is extracted
+        var secondBranchEsQuery = as(secondBranchProject.child(), EsQueryExec.class);
+        assertThat(names(secondBranchEsQuery.output()), contains("_doc", "emp_no"));
         assertThat(secondBranchEsQuery.sorts().size(), equalTo(1));
         assertThat(secondBranchEsQuery.sorts().getFirst().field().name(), equalTo("emp_no"));
 

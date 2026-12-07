@@ -28,7 +28,9 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.MultiTypeEsField;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.StDistance;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
@@ -60,6 +62,9 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.optimizer.rules.physical.local.PushTopNToSourceTests.TestPhysicalPlanBuilder.from;
 import static org.elasticsearch.xpack.esql.plan.physical.AbstractPhysicalPlanSerializationTests.randomEstimatedRowSize;
 import static org.elasticsearch.xpack.esql.plugin.QueryPragmas.MAX_KEYWORD_SORT_FIELDS;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -511,6 +516,67 @@ public class PushTopNToSourceTests extends ESTestCase {
         assertNoPushdownSort(result, "planner setting limits keyword sorts to less than 10");
     }
 
+    /**
+     * The source adds the single valued fields of the types that Lucene sorts as the values they load to its output,
+     * after {@code _doc} and {@code _score}.
+     */
+    public void testSortValues() {
+        // FROM index METADATA _score | SORT date, keyword, long, _score, double, integer, date_nanos | LIMIT 10
+        var query = from("index").sourceOutputsDocAndMetadata()
+            .metadata("_score", DOUBLE, false)
+            .sort("date")
+            .sort("keyword")
+            .sort("long")
+            .scoreSort()
+            .sort("double")
+            .sort("integer")
+            .sort("date_nanos")
+            .limit(10);
+        var esQueryExec = findEsQueryExec(pushTopNToSource(query.build()));
+        assertThat(names(esQueryExec.output()), contains("_doc", "_score", "date", "long", "integer", "date_nanos"));
+        assertThat(names(esQueryExec.sortValues()), contains("date", "long", "integer", "date_nanos"));
+    }
+
+    public void testSortValuesThroughEval() {
+        // FROM index | EVAL d = date, x = 1 | SORT d, long | LIMIT 10
+        var query = from("index").sourceOutputsDocAndMetadata()
+            .eval("d", b -> b.field("date"))
+            .eval("x", b -> b.i(1))
+            .sort("d")
+            .sort("long")
+            .limit(10);
+        var result = pushTopNToSource(query.build());
+        assertThat(result, instanceOf(EvalExec.class));
+        assertThat(names(findEsQueryExec(result).output()), contains("_doc", "date", "long"));
+    }
+
+    /**
+     * Lucene keeps the smallest or the largest value of a multivalued field, not the field.
+     */
+    public void testNoSortValuesOfMultivaluedFields() {
+        // FROM index | SORT date, long | LIMIT 10
+        var query = from("index").sourceOutputsDocAndMetadata().sort("date").sort("long").limit(10);
+        var esQueryExec = findEsQueryExec(pushTopNToSource(query.build(), new EsqlTestUtils.TestSearchStats(true, true)));
+        assertThat(esQueryExec.sorts().size(), is(2));
+        assertThat(names(esQueryExec.output()), contains("_doc"));
+        assertThat(esQueryExec.sortValues(), empty());
+    }
+
+    /**
+     * The shards sort a union type by the values of the type each index maps, not by the values it converts them to.
+     */
+    public void testNoSortValuesOfUnionTypes() {
+        // FROM index1,index2 | SORT union | LIMIT 10
+        var query = from("index").sourceOutputsDocAndMetadata().sort("union").limit(10);
+        var esQueryExec = findEsQueryExec(pushTopNToSource(query.build()));
+        assertThat(esQueryExec.sorts().size(), is(1));
+        assertThat(names(esQueryExec.output()), contains("_doc"));
+    }
+
+    private static List<String> names(List<Attribute> attributes) {
+        return attributes.stream().map(Attribute::name).toList();
+    }
+
     private static void assertPushdownSort(TestPhysicalPlanBuilder builder) {
         assertPushdownSort(builder, null, List.of(EsQueryExec.class));
     }
@@ -555,14 +621,21 @@ public class PushTopNToSourceTests extends ESTestCase {
     }
 
     private static PhysicalPlan pushTopNToSource(TopNExec topNExec, QueryPragmas pragmas, PlannerSettings plannerSettings) {
+        return pushTopNToSource(topNExec, pragmas, plannerSettings, SearchStats.EMPTY);
+    }
+
+    private static PhysicalPlan pushTopNToSource(TopNExec topNExec, SearchStats searchStats) {
+        return pushTopNToSource(topNExec, QueryPragmas.EMPTY, PlannerSettings.DEFAULTS, searchStats);
+    }
+
+    private static PhysicalPlan pushTopNToSource(
+        TopNExec topNExec,
+        QueryPragmas pragmas,
+        PlannerSettings plannerSettings,
+        SearchStats searchStats
+    ) {
         var configuration = EsqlTestUtils.configuration(pragmas, "from test");
-        var ctx = new LocalPhysicalOptimizerContext(
-            plannerSettings,
-            new EsqlFlags(true),
-            configuration,
-            FoldContext.small(),
-            SearchStats.EMPTY
-        );
+        var ctx = new LocalPhysicalOptimizerContext(plannerSettings, new EsqlFlags(true), configuration, FoldContext.small(), searchStats);
         var pushTopNToSource = new PushTopNToSource();
         return pushTopNToSource.rule(topNExec, ctx);
     }
@@ -633,6 +706,7 @@ public class PushTopNToSourceTests extends ESTestCase {
         private final List<Alias> aliases = new ArrayList<>();
         private final List<Order> orders = new ArrayList<>();
         private int limit = Integer.MAX_VALUE;
+        private boolean sourceOutputsDocAndMetadata;
 
         private TestPhysicalPlanBuilder(String index, IndexMode indexMode) {
             this.index = index;
@@ -649,6 +723,24 @@ public class PushTopNToSourceTests extends ESTestCase {
             addFieldAttribute(fields, "double", DOUBLE);
             addFieldAttribute(fields, "keyword", KEYWORD);
             addFieldAttribute(fields, "location", GEO_POINT);
+            addFieldAttribute(fields, "long", DataType.LONG);
+            addFieldAttribute(fields, "date_nanos", DataType.DATE_NANOS);
+            fields.put(
+                "date",
+                new FieldAttribute(
+                    Source.EMPTY,
+                    "date",
+                    DateEsField.dateEsField("date", new HashMap<>(), true, EsField.TimeSeriesFieldType.NONE)
+                )
+            );
+            fields.put(
+                "union",
+                new FieldAttribute(
+                    Source.EMPTY,
+                    "union",
+                    new MultiTypeEsField("union", DataType.LONG, true, Map.of(), EsField.TimeSeriesFieldType.NONE, null)
+                )
+            );
             for (int i = 0; i < 20; i++) {
                 addFieldAttribute(fields, "kw" + i, KEYWORD);
             }
@@ -741,8 +833,22 @@ public class PushTopNToSourceTests extends ESTestCase {
             return this;
         }
 
+        /**
+         * Has the source output {@code _doc} and the metadata attributes, as on a data node, rather than every field.
+         */
+        public TestPhysicalPlanBuilder sourceOutputsDocAndMetadata() {
+            this.sourceOutputsDocAndMetadata = true;
+            return this;
+        }
+
         public TopNExec build() {
-            List<Attribute> attributes = new ArrayList<>(fields.values());
+            List<Attribute> attributes = new ArrayList<>();
+            if (sourceOutputsDocAndMetadata) {
+                attributes.add(new FieldAttribute(Source.EMPTY, null, null, EsQueryExec.DOC_ID_FIELD.getName(), EsQueryExec.DOC_ID_FIELD));
+                attributes.addAll(metadata.values());
+            } else {
+                attributes.addAll(fields.values());
+            }
             PhysicalPlan child = new EsQueryExec(
                 Source.EMPTY,
                 this.index,

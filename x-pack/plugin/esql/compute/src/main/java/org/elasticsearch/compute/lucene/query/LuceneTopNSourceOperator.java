@@ -8,12 +8,14 @@
 package org.elasticsearch.compute.lucene.query;
 
 import org.apache.lucene.document.LongPoint;
+import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.ReaderUtil;
+import org.apache.lucene.index.SortedNumericDocValues;
 import org.apache.lucene.search.CollectionTerminatedException;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.FieldDoc;
@@ -32,11 +34,15 @@ import org.apache.lucene.search.TopScoreDocCollectorManager;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.DoubleBlock;
 import org.elasticsearch.compute.data.DoubleVector;
+import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.IntVector;
+import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.ShardContext;
@@ -47,6 +53,7 @@ import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.search.sort.FieldSortBuilder;
 import org.elasticsearch.search.sort.SortAndFormats;
 import org.elasticsearch.search.sort.SortBuilder;
@@ -65,11 +72,32 @@ import java.util.stream.Collectors;
 /**
  * Source operator that builds Pages out of the output of a TopFieldCollector (aka TopN).
  * <p>
- *     Makes {@link Page}s of the shape {@code (docBlock)} or {@code (docBlock, score)}.
- *     Lucene loads the sort keys, but we don't read them from lucene. Yet. We should.
+ *     Makes {@link Page}s of the shape {@code (docBlock)} or {@code (docBlock, score)}, followed by a block for each
+ *     {@link SortValueColumn}. Lucene loads the sort keys to sort the documents. The operator copies the ones the plan
+ *     asks for into blocks, so the plan doesn't load those fields again.
  * </p>
  */
 public final class LuceneTopNSourceOperator extends LuceneOperator {
+
+    /**
+     * A sort key whose values the operator copies from the collector into a block of its pages.
+     * <p>
+     *     The collector keeps one value per document: the smallest for an ascending sort and the largest for a descending
+     *     one. That is the value of the field only when the field holds at most one value per document, so the planner
+     *     asks for a column only then. A document without a value sorts with the smallest or the largest value of the
+     *     type. A field can hold those values too, so the operator reads the doc values of the documents that have them.
+     * </p>
+     *
+     * @param sortIndex   the position of the key in the sorts
+     * @param elementType the type of the block, {@link ElementType#LONG} or {@link ElementType#INT}
+     */
+    public record SortValueColumn(int sortIndex, ElementType elementType) {
+        public SortValueColumn {
+            if (elementType != ElementType.LONG && elementType != ElementType.INT) {
+                throw new IllegalArgumentException("can't read sort values into blocks of type [" + elementType + "]");
+            }
+        }
+    }
 
     /**
      * {@link DataPartitioning#AUTO} strategy for a field-sorted TopN. {@link LuceneSliceQueue.PartitioningStrategy#DOC}
@@ -146,6 +174,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         final PerShardCollectorProvider perShardCollectorProvider;
         @Nullable
         private final SharedSortBound sortBound;
+        private final List<SortValueColumn> sortValueColumns;
 
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
@@ -174,12 +203,15 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 needsScore,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                null
+                null,
+                List.of()
             );
         }
 
         /**
-         * @param sortBound the bound shared by the operators of the request, used when the first sort key is a field, or {@code null}
+         * @param sortBound        the bound shared by the operators of the request, used when the first sort key is a field,
+         *                         or {@code null}
+         * @param sortValueColumns the sort keys whose values the pages carry after the doc block and the scores
          */
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
@@ -194,7 +226,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             boolean needsScore,
             LongSupplier directoryBytesRead,
             QueryWarnings singleValueQueryWarnings,
-            @Nullable SharedSortBound sortBound
+            @Nullable SharedSortBound sortBound,
+            List<SortValueColumn> sortValueColumns
         ) {
             super(
                 contexts,
@@ -218,6 +251,14 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             // Create provider once - will be shared across all operators
             this.perShardCollectorProvider = new PerShardCollectorProvider(limit, needsScore, sorts);
             this.sortBound = sortBound;
+            for (SortValueColumn column : sortValueColumns) {
+                SortBuilder<?> sort = sorts.get(column.sortIndex());
+                boolean readable = sort instanceof FieldSortBuilder field && missingSortsAtTheEnds(field);
+                if (readable == false) {
+                    throw new IllegalArgumentException("can't read the values of sort [" + sort + "]");
+                }
+            }
+            this.sortValueColumns = List.copyOf(sortValueColumns);
         }
 
         @Override
@@ -234,7 +275,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 perShardCollectorProvider,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                sortBound
+                sortBound,
+                sortValueColumns
             );
         }
 
@@ -255,8 +297,23 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 + needsScore
                 + ", sorts = ["
                 + notPrettySorts
-                + "]]";
+                + "]"
+                + describeSortValueColumns(sortValueColumns)
+                + "]";
         }
+    }
+
+    /**
+     * Whether a document without a value of the field sorts with the smallest or the largest value of the type, rather
+     * than with a value the request picked. Only then the operator can tell the documents without a value.
+     */
+    private static boolean missingSortsAtTheEnds(FieldSortBuilder field) {
+        return field.missing() == null || "_last".equals(field.missing()) || "_first".equals(field.missing());
+    }
+
+    private static String describeSortValueColumns(List<SortValueColumn> sortValueColumns) {
+        // Only the plans that read sort values name them, which keeps the description of the others unchanged
+        return sortValueColumns.isEmpty() ? "" : ", sortValueColumns = " + sortValueColumns;
     }
 
     // We use the same value as the INITIAL_INTERVAL from CancellableBulkScorer
@@ -268,6 +325,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     private final int limit;
     private final boolean needsScore;
     final PerShardCollectorProvider perShardCollectorProvider;
+    private final List<SortValueColumn> sortValueColumns;
 
     /**
      * Collected docs. {@code null} until we're ready to {@link #emit()}.
@@ -330,7 +388,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             perShardCollectorProvider,
             directoryBytesRead,
             singleValueQueryWarnings,
-            null
+            null,
+            List.of()
         );
     }
 
@@ -346,7 +405,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         PerShardCollectorProvider perShardCollectorProvider,
         LongSupplier directoryBytesRead,
         QueryWarnings singleValueQueryWarnings,
-        @Nullable SharedSortBound sortBound
+        @Nullable SharedSortBound sortBound,
+        List<SortValueColumn> sortValueColumns
     ) {
         super(contexts, driverContext, maxPageSize, sliceQueue, directoryBytesRead, singleValueQueryWarnings, false);
         this.driverContext = driverContext;
@@ -355,11 +415,12 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         this.limit = limit;
         this.needsScore = needsScore;
         this.perShardCollectorProvider = perShardCollectorProvider;
+        this.sortValueColumns = sortValueColumns;
         // The other sort keys only order the rows that tie on the first one, so the bound only needs the first key
         if (sortBound != null
             && sortBound.sharedWith(sorts.size())
             && sorts.getFirst() instanceof FieldSortBuilder field
-            && (field.missing() == null || "_last".equals(field.missing()) || "_first".equals(field.missing()))) {
+            && missingSortsAtTheEnds(field)) {
             this.boundField = field.getFieldName();
             this.boundAscending = field.order() == SortOrder.ASC;
             this.boundMissingFirst = "_first".equals(field.missing());
@@ -491,7 +552,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         topDocs = null;
     }
 
-    private Page emit() {
+    private Page emit() throws IOException {
         if (offset >= topDocs.length) {
             stopEmitting();
             return null;
@@ -502,6 +563,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         IntVector docs = null;
         DocBlock docBlock = null;
         DoubleBlock scores = null;
+        Block[] sortValues = new Block[sortValueColumns.size()];
         Page page = null;
         try (
             IntVector.Builder currentSegmentBuilder = blockFactory.newIntVectorFixedBuilder(size);
@@ -512,6 +574,9 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             offset += size;
             ShardContext shardContext = perShardCollector.shardContext;
             List<LeafReaderContext> leafContexts = shardContext.searcher().getLeafContexts();
+            for (int c = 0; c < sortValues.length; c++) {
+                sortValues[c] = sortValueBlock(sortValueColumns.get(c), start, offset, shardContext, leafContexts);
+            }
             for (int i = start; i < offset; i++) {
                 int doc = topDocs[i].doc;
                 int segment = ReaderUtil.subIndex(doc, leafContexts);
@@ -534,18 +599,75 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             shard = null;
             segments = null;
             docs = null;
-            if (currentScoresBuilder == null) {
-                page = new Page(size, docBlock);
-            } else {
+            if (currentScoresBuilder != null) {
                 scores = currentScoresBuilder.build().asBlock();
-                page = new Page(size, docBlock, scores);
             }
+            Block[] blocks = new Block[1 + (scores == null ? 0 : 1) + sortValues.length];
+            int channel = 0;
+            blocks[channel++] = docBlock;
+            if (scores != null) {
+                blocks[channel++] = scores;
+            }
+            System.arraycopy(sortValues, 0, blocks, channel, sortValues.length);
+            page = new Page(size, blocks);
         } finally {
             if (page == null) {
                 Releasables.closeExpectNoException(shard, segments, docs, docBlock, scores);
+                Releasables.closeExpectNoException(sortValues);
             }
         }
         return page;
+    }
+
+    /**
+     * Copies the values of a sort key of the documents {@code [start, end)} of {@link #topDocs} into a block.
+     */
+    private Block sortValueBlock(SortValueColumn column, int start, int end, ShardContext shardContext, List<LeafReaderContext> leaves)
+        throws IOException {
+        String field = ((FieldSortBuilder) sorts.get(column.sortIndex())).getFieldName();
+        try (Block.Builder builder = column.elementType().newBlockBuilder(end - start, blockFactory)) {
+            for (int i = start; i < end; i++) {
+                FieldDoc doc = (FieldDoc) topDocs[i];
+                Object value = doc.fields[column.sortIndex()];
+                if (value == null || (isMissingSentinel(value) && hasValue(shardContext, field, doc.doc, leaves) == false)) {
+                    builder.appendNull();
+                    continue;
+                }
+                switch (column.elementType()) {
+                    case LONG -> ((LongBlock.Builder) builder).appendLong(((Number) value).longValue());
+                    // Indices created before 8.19 and in 9.0 sort integer fields as longs
+                    case INT -> ((IntBlock.Builder) builder).appendInt(Math.toIntExact(((Number) value).longValue()));
+                    default -> throw new IllegalStateException("unexpected element type [" + column.elementType() + "]");
+                }
+            }
+            return builder.build();
+        }
+    }
+
+    /**
+     * Whether a sort value is the one of a document without a value, the smallest or the largest value of its type.
+     */
+    private static boolean isMissingSentinel(Object value) {
+        return switch (value) {
+            case Long l -> l == Long.MIN_VALUE || l == Long.MAX_VALUE;
+            case Integer i -> i == Integer.MIN_VALUE || i == Integer.MAX_VALUE;
+            default -> throw new IllegalStateException("unexpected sort value [" + value + "] of type [" + value.getClass() + "]");
+        };
+    }
+
+    /**
+     * Whether a document has a value of a field. The doc values only need checking for the rare documents whose sort value
+     * is a sentinel, so this reads them without reusing anything.
+     */
+    private static boolean hasValue(ShardContext shardContext, String field, int doc, List<LeafReaderContext> leaves) throws IOException {
+        MappedFieldType fieldType = shardContext.fieldType(field);
+        if (fieldType == null) {
+            // The shard doesn't map the field and sorts it as missing
+            return false;
+        }
+        LeafReaderContext leaf = leaves.get(ReaderUtil.subIndex(doc, leaves));
+        SortedNumericDocValues values = DocValues.getSortedNumeric(leaf.reader(), fieldType.name());
+        return values.advanceExact(doc - leaf.docBase);
     }
 
     private float getScore(ScoreDoc scoreDoc) {
@@ -578,6 +700,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         sb.append(", needsScore = ").append(needsScore);
         String notPrettySorts = sorts.stream().map(Strings::toString).collect(Collectors.joining(","));
         sb.append(", sorts = [").append(notPrettySorts).append("]");
+        sb.append(describeSortValueColumns(sortValueColumns));
     }
 
     @Override

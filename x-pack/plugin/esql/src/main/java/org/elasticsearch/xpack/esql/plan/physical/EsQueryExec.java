@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.Order;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -239,6 +240,7 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
         } else {
             // track doc ids and segment ids
             state.add(false, Integer.BYTES * 2);
+            state.add(false, sortValues());
             size = state.consumeAllFields(true);
         }
         return Objects.equals(this.estimatedRowSize, size)
@@ -268,6 +270,41 @@ public class EsQueryExec extends LeafExec implements EstimatesRowSize, DataSourc
             : passIdentityTo(
                 new EsQueryExec(source(), indexPattern, indexMode, attrs, limit, sorts, estimatedRowSize, queryBuilderAndTags)
             );
+    }
+
+    /**
+     * Adds sorted fields to the output, after {@code _doc} and {@code _score}. Lucene reads their values to sort the
+     * documents, and the source copies them into the page, so the plan doesn't load these fields again.
+     */
+    public EsQueryExec withSortValues(List<FieldAttribute> sortedFields) {
+        if (sortedFields.isEmpty()) {
+            return this;
+        }
+        List<Attribute> output = new ArrayList<>(attrs.size() + sortedFields.size());
+        output.addAll(attrs);
+        output.addAll(sortedFields);
+        return passIdentityTo(
+            new EsQueryExec(source(), indexPattern, indexMode, output, limit, sorts, estimatedRowSize, queryBuilderAndTags)
+        );
+    }
+
+    /**
+     * The sorted fields that the source copies from Lucene into its pages, see {@link #withSortValues}.
+     */
+    public List<Attribute> sortValues() {
+        if (sorts == null || sorts.isEmpty()) {
+            return List.of();
+        }
+        List<Attribute> sortValues = new ArrayList<>();
+        for (Attribute attr : attrs) {
+            for (Sort sort : sorts) {
+                if (sort instanceof FieldSort fieldSort && fieldSort.field().id().equals(attr.id())) {
+                    sortValues.add(attr);
+                    break;
+                }
+            }
+        }
+        return sortValues;
     }
 
     /**

@@ -637,7 +637,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 scoring,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                context.sortBound()
+                context.sortBound(),
+                sortValueColumns(esQueryExec)
             );
         } else if (esQueryExec.indexMode().isTsdb()) {
             luceneFactory = new TimeSeriesSourceOperator.Factory(
@@ -679,6 +680,33 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         int instanceCount = Math.max(1, luceneFactory.taskConcurrency());
         context.driverParallelism(new DriverParallelism(DriverParallelism.Type.DATA_PARALLELISM, instanceCount));
         return PhysicalOperation.fromSource(luceneFactory, layout.build());
+    }
+
+    /**
+     * The position in the sorts of each field that {@link EsQueryExec#withSortValues} added to the output. The source
+     * emits their blocks last, in the order of the output.
+     */
+    private static List<LuceneTopNSourceOperator.SortValueColumn> sortValueColumns(EsQueryExec esQueryExec) {
+        List<Sort> sorts = esQueryExec.sorts();
+        List<Attribute> sortValues = esQueryExec.sortValues();
+        List<Attribute> output = esQueryExec.output();
+        // The source emits the blocks of the sort values after _doc and _score
+        assert output.subList(output.size() - sortValues.size(), output.size()).equals(sortValues)
+            : "sort values " + sortValues + " must come last in " + output;
+        List<LuceneTopNSourceOperator.SortValueColumn> columns = new ArrayList<>(sortValues.size());
+        for (Attribute sortValue : sortValues) {
+            int sortIndex = -1;
+            for (int i = 0; i < sorts.size() && sortIndex < 0; i++) {
+                if (sorts.get(i) instanceof EsQueryExec.FieldSort fieldSort && fieldSort.field().id().equals(sortValue.id())) {
+                    sortIndex = i;
+                }
+            }
+            if (sortIndex < 0) {
+                throw new IllegalStateException("[" + sortValue + "] is not a sorted field of " + sorts);
+            }
+            columns.add(new LuceneTopNSourceOperator.SortValueColumn(sortIndex, PlannerUtils.toElementType(sortValue.dataType())));
+        }
+        return columns;
     }
 
     List<ValuesSourceReaderOperator.FieldInfo> extractFields(FieldExtractExec fieldExtractExec) {

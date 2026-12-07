@@ -69,6 +69,31 @@ public class CsvAssertTests extends ESTestCase {
         CsvAssert.assertData(expected, actual, true, false, null);
     }
 
+    /**
+     * A column that expects {@code {any}} in only some rows still has concrete values to pair the rows by: a keyword column that
+     * expects {@code a, b, {any}} accepts {@code b, a, z}, and the {@code {any}} cell goes with the value left over.
+     */
+    public void testIgnoreOrderPairsByTheConcreteValuesOfAColumnThatAlsoExpectsAnyValue() {
+        TestResults expected = new TestResults(
+            List.of("k"),
+            List.of(Type.KEYWORD),
+            new ArrayList<>(List.of(List.of("a"), List.of("b"), List.of(CsvTestUtils.ANY)))
+        );
+
+        CsvAssert.assertData(expected, new ArrayList<>(List.of(List.of("b"), List.of("a"), List.of("z"))), true, false, null);
+    }
+
+    public void testIgnoreOrderStillFindsAConcreteValueMissingFromAColumnThatAlsoExpectsAnyValue() {
+        TestResults expected = new TestResults(
+            List.of("k"),
+            List.of(Type.KEYWORD),
+            new ArrayList<>(List.of(List.of("a"), List.of("b"), List.of(CsvTestUtils.ANY)))
+        );
+        List<List<Object>> actual = new ArrayList<>(List.of(List.of("b"), List.of("c"), List.of("z")));
+
+        expectThrows(AssertionError.class, () -> CsvAssert.assertData(expected, actual, true, false, null));
+    }
+
     public void testIgnoreOrderStillFindsAValueOutsideTheRange() {
         TestResults expected = results(new Range(0.166579, 0.166583), 0.0);
         List<List<Object>> actual = rows(0.0, 0.2);

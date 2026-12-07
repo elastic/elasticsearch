@@ -45,6 +45,7 @@ import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -562,8 +563,9 @@ public final class CsvAssert {
      * range and pair the wrong rows, e.g. {@code [(1..5, a), (1..5, b)]} against {@code [(4, a), (2, b)]}: the first sorts by the group
      * key to {@code [a, b]} while the second sorts by the number to {@code [2, 4]}, i.e. {@code [b, a]}.
      * <p>
-     * A column that expects {@link CsvTestUtils#ANY} in some row is no group key: any actual value is right, so the actual rows must not
-     * be ordered by it. It is left out of the comparison altogether.
+     * A column that expects {@link CsvTestUtils#ANY} in every row is no group key: any actual value is right, so the actual rows must
+     * not be ordered by it, and it is left out of the comparison. In a column that expects {@code ANY} in only some rows, the concrete
+     * values still pair the rows up and the {@code ANY} cells sort after them.
      */
     private static Comparator<List<Object>> resultRowComparator(List<Type> types, boolean[] rangeColumns, boolean[] wildcardColumns) {
         List<Integer> fieldOrder = new ArrayList<>(types.size());
@@ -603,6 +605,14 @@ public final class CsvAssert {
                     if (i >= rightList.size()) {
                         return -1;
                     }
+                    boolean leftAny = CsvTestUtils.ANY.equals(leftList.get(i));
+                    boolean rightAny = CsvTestUtils.ANY.equals(rightList.get(i));
+                    if (leftAny || rightAny) {
+                        if (leftAny != rightAny) {
+                            return leftAny ? 1 : -1;
+                        }
+                        continue;
+                    }
                     int result = types.get(field).comparator().compare(sortKey(leftList.get(i)), sortKey(rightList.get(i)));
                     if (result != 0) {
                         return result;
@@ -635,14 +645,20 @@ public final class CsvAssert {
         return rangeColumns;
     }
 
-    /** Flags every column that expects {@link CsvTestUtils#ANY} in any expected row: the actual rows must not be ordered by these. */
+    /**
+     * Flags every column that expects {@link CsvTestUtils#ANY} in every expected row: it says nothing about which actual row goes with
+     * which, so the actual rows must not be ordered by it. A column with {@code ANY} in only some rows is not flagged.
+     */
     private static boolean[] wildcardColumns(List<List<Object>> expectedRows, int columns) {
         boolean[] wildcardColumns = new boolean[columns];
+        if (expectedRows.isEmpty()) {
+            return wildcardColumns;
+        }
+        Arrays.fill(wildcardColumns, true);
         for (List<Object> row : expectedRows) {
-            for (int column = 0; column < row.size() && column < columns; column++) {
-                Object cell = row.get(column);
-                if (CsvTestUtils.ANY.equals(cell) || (cell instanceof List<?> list && list.contains(CsvTestUtils.ANY))) {
-                    wildcardColumns[column] = true;
+            for (int column = 0; column < columns; column++) {
+                if (column >= row.size() || CsvTestUtils.ANY.equals(row.get(column)) == false) {
+                    wildcardColumns[column] = false;
                 }
             }
         }

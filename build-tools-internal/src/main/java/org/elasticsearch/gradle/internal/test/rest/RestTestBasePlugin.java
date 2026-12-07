@@ -27,6 +27,8 @@ import org.elasticsearch.gradle.plugin.BasePluginBuildPlugin;
 import org.elasticsearch.gradle.plugin.PluginBuildPlugin;
 import org.elasticsearch.gradle.plugin.PluginPropertiesExtension;
 import org.elasticsearch.gradle.test.SystemPropertyCommandLineArgumentProvider;
+import org.elasticsearch.gradle.testclusters.TestClustersPlugin;
+import org.elasticsearch.gradle.testclusters.TestClustersThrottle;
 import org.elasticsearch.gradle.transform.UnzipTransform;
 import org.elasticsearch.gradle.util.GradleUtils;
 import org.gradle.api.Action;
@@ -46,6 +48,7 @@ import org.gradle.api.file.FileCollection;
 import org.gradle.api.file.FileTree;
 import org.gradle.api.internal.artifacts.dependencies.ProjectDependencyInternal;
 import org.gradle.api.plugins.JvmToolchainsPlugin;
+import org.gradle.api.provider.Provider;
 import org.gradle.api.provider.ProviderFactory;
 import org.gradle.api.tasks.ClasspathNormalizer;
 import org.gradle.api.tasks.Input;
@@ -185,6 +188,7 @@ public class RestTestBasePlugin implements Plugin<Project> {
 
         // Register the restTests project extension
         RestIntegTestsExtension restTests = project.getExtensions().create("restTests", RestIntegTestsExtension.class, project);
+        Provider<TestClustersThrottle> testClustersThrottle = TestClustersPlugin.registerThrottle(project);
         // Apply standard REST integ-test configuration to all REST integ test tasks (plain Test tasks registered
         // via restTests.register). restTests.configureEach uses a plain
         // withType(Test).configureEach internally, registered here at apply time so it runs before the task's own
@@ -195,6 +199,9 @@ public class RestTestBasePlugin implements Plugin<Project> {
 
             task.dependsOn(integTestDistro, modulesConfiguration);
             registerDistributionInputs(task, integTestDistro);
+
+            // Each task starts its own clusters; the configuration cache runs tasks of the same project in parallel
+            task.usesService(testClustersThrottle);
 
             // Pass feature metadata on to tests
             task.getInputs().files(featureMetadataConfig).withPathSensitivity(PathSensitivity.NONE);

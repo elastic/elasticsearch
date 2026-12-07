@@ -139,13 +139,7 @@ public class TestClustersPlugin implements Plugin<Project> {
         createListClustersTask(project, container);
 
         // register throttle so we only run at most max-workers/2 nodes concurrently
-        Provider<TestClustersThrottle> testClustersThrottleProvider = project.getGradle()
-            .getSharedServices()
-            .registerIfAbsent(
-                THROTTLE_SERVICE_NAME,
-                TestClustersThrottle.class,
-                spec -> spec.getMaxParallelUsages().set(Math.max(1, project.getGradle().getStartParameter().getMaxWorkerCount() / 2))
-            );
+        Provider<TestClustersThrottle> testClustersThrottleProvider = registerThrottle(project);
 
         project.getTasks().withType(TestClustersAware.class).configureEach(task -> { task.usesService(testClustersThrottleProvider); });
         project.getPluginManager().apply(TestClustersHookPlugin.class);
@@ -164,6 +158,19 @@ public class TestClustersPlugin implements Plugin<Project> {
                 .attribute(BUNDLE_ATTRIBUTE, true);
             transformSpec.getParameters().setAsFiletreeOutput(true);
         });
+    }
+
+    /**
+     * Registers the build-wide throttle shared by all tasks that start test clusters.
+     */
+    public static Provider<TestClustersThrottle> registerThrottle(Project project) {
+        return project.getGradle()
+            .getSharedServices()
+            .registerIfAbsent(
+                THROTTLE_SERVICE_NAME,
+                TestClustersThrottle.class,
+                spec -> spec.getMaxParallelUsages().set(Math.max(1, project.getGradle().getStartParameter().getMaxWorkerCount() / 2))
+            );
     }
 
     private NamedDomainObjectContainer<ElasticsearchCluster> createTestClustersContainerExtension(

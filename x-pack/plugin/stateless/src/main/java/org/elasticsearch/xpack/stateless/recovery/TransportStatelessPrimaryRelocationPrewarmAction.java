@@ -174,24 +174,5 @@ public class TransportStatelessPrimaryRelocationPrewarmAction extends TransportA
         public boolean hasRecentIdLookup() {
             return hasRecentIdLookup;
         }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (o instanceof Request that) {
-                return hasRecentIdLookup == that.hasRecentIdLookup
-                    && Objects.equals(shardId, that.shardId)
-                    && Objects.equals(targetAllocationId, that.targetAllocationId)
-                    && Objects.equals(latestBccBlob, that.latestBccBlob);
-            }
-            return false;
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(shardId, targetAllocationId, latestBccBlob, hasRecentIdLookup);
-        }
     }
 }

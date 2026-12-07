@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.stateless.recovery;
 
 import org.elasticsearch.common.UUIDs;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
@@ -17,62 +19,65 @@ import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationPrewarmAction.Request;
 
 import java.io.IOException;
+import java.util.Objects;
 
 import static org.elasticsearch.xpack.stateless.commits.BccBlob.blobNameFromGeneration;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommitTestUtils.randomNonZeroPositiveLong;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
-public class PrimaryRelocationPrewarmRequestSerializationTests extends AbstractWireSerializingTestCase<Request> {
+public class PrimaryRelocationPrewarmRequestSerializationTests extends AbstractWireSerializingTestCase<
+    PrimaryRelocationPrewarmRequestSerializationTests.Wrapper> {
 
     @Override
-    protected Writeable.Reader<Request> instanceReader() {
-        return Request::new;
+    protected Writeable.Reader<Wrapper> instanceReader() {
+        return Wrapper::new;
     }
 
     @Override
-    protected Request createTestInstance() {
-        return new Request(randomShardId(), UUIDs.randomBase64UUID(), randomBlobFileWithLength(), randomBoolean());
+    protected Wrapper createTestInstance() {
+        return new Wrapper(new Request(randomShardId(), UUIDs.randomBase64UUID(), randomBlobFileWithLength(), randomBoolean()));
     }
 
     @Override
-    protected Request mutateInstance(Request instance) throws IOException {
+    protected Wrapper mutateInstance(Wrapper instance) throws IOException {
+        final var request = instance.request;
         int i = randomIntBetween(0, 3);
-        return switch (i) {
+        return new Wrapper(switch (i) {
             case 0 -> new Request(
-                randomValueOtherThan(instance.shardId(), PrimaryRelocationPrewarmRequestSerializationTests::randomShardId),
-                instance.targetAllocationId(),
-                instance.latestBccBlob(),
-                instance.hasRecentIdLookup()
+                randomValueOtherThan(request.shardId(), PrimaryRelocationPrewarmRequestSerializationTests::randomShardId),
+                request.targetAllocationId(),
+                request.latestBccBlob(),
+                request.hasRecentIdLookup()
             );
             case 1 -> new Request(
-                instance.shardId(),
-                randomValueOtherThan(instance.targetAllocationId(), UUIDs::randomBase64UUID),
-                instance.latestBccBlob(),
-                instance.hasRecentIdLookup()
+                request.shardId(),
+                randomValueOtherThan(request.targetAllocationId(), UUIDs::randomBase64UUID),
+                request.latestBccBlob(),
+                request.hasRecentIdLookup()
             );
             case 2 -> new Request(
-                instance.shardId(),
-                instance.targetAllocationId(),
-                randomValueOtherThan(instance.latestBccBlob(), PrimaryRelocationPrewarmRequestSerializationTests::randomBlobFileWithLength),
-                instance.hasRecentIdLookup()
+                request.shardId(),
+                request.targetAllocationId(),
+                randomValueOtherThan(request.latestBccBlob(), PrimaryRelocationPrewarmRequestSerializationTests::randomBlobFileWithLength),
+                request.hasRecentIdLookup()
             );
             case 3 -> new Request(
-                instance.shardId(),
-                instance.targetAllocationId(),
-                instance.latestBccBlob(),
-                instance.hasRecentIdLookup() == false
+                request.shardId(),
+                request.targetAllocationId(),
+                request.latestBccBlob(),
+                request.hasRecentIdLookup() == false
             );
             default -> throw new IllegalStateException("Unexpected value " + i);
-        };
+        });
     }
 
     public void testBackwardsCompatibilityWithoutTargetAllocationId() throws IOException {
-        final var request = createTestInstance();
+        final var request = createTestInstance().request;
         final var previousVersion = TransportVersionUtils.getPreviousVersion(
             TransportStatelessPrimaryRelocationPrewarmAction.STATELESS_PRIMARY_PREWARM_TARGET_ALLOCATION_ID
         );
-        final var deserialized = copyInstance(request, previousVersion);
+        final var deserialized = copyInstance(new Wrapper(request), previousVersion).request;
         assertThat(deserialized.targetAllocationId(), nullValue());
         assertThat(deserialized.shardId(), equalTo(request.shardId()));
         assertThat(deserialized.latestBccBlob(), equalTo(request.latestBccBlob()));
@@ -89,5 +94,51 @@ public class PrimaryRelocationPrewarmRequestSerializationTests extends AbstractW
             new BccBlob(blobNameFromGeneration(termAndGeneration.generation()), termAndGeneration),
             randomNonNegativeLong()
         );
+    }
+
+    static final class Wrapper implements Writeable {
+        private final Request request;
+
+        Wrapper(Request request) {
+            this.request = request;
+        }
+
+        Wrapper(StreamInput in) throws IOException {
+            this.request = new Request(in);
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            request.writeTo(out);
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) return true;
+            if (other == null || getClass() != other.getClass()) return false;
+            final var otherRequest = ((Wrapper) other).request;
+            return Objects.equals(request.shardId(), otherRequest.shardId())
+                && Objects.equals(request.targetAllocationId(), otherRequest.targetAllocationId())
+                && Objects.equals(request.latestBccBlob(), otherRequest.latestBccBlob())
+                && request.hasRecentIdLookup() == otherRequest.hasRecentIdLookup();
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(request.shardId(), request.targetAllocationId(), request.latestBccBlob(), request.hasRecentIdLookup());
+        }
+
+        @Override
+        public String toString() {
+            return "Request[shardId="
+                + request.shardId()
+                + ", targetAllocationId="
+                + request.targetAllocationId()
+                + ", latestBccBlob="
+                + request.latestBccBlob()
+                + ", hasRecentIdLookup="
+                + request.hasRecentIdLookup()
+                + ']';
+        }
     }
 }

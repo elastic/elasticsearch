@@ -11,6 +11,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.compute.data.BatchMetadata;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
@@ -38,7 +39,7 @@ public class ExchangeBufferTests extends ESTestCase {
             producers[t] = new Thread(() -> {
                 safeAwait(latch);
                 while (stopped.get() == false && addedPages.incrementAndGet() < 10_000) {
-                    buffer.addPage(randomPage(blockFactory));
+                    buffer.addPage(randomBoolean() ? randomPage(blockFactory) : randomBatchPage(blockFactory));
                 }
             });
             producers[t].start();
@@ -84,6 +85,44 @@ public class ExchangeBufferTests extends ESTestCase {
         blockFactory.ensureAllBlocksAreReleased();
     }
 
+    /**
+     * A batch page added after a finish that keeps the pages stays for its reader, which still needs every page of the batch.
+     */
+    public void testBatchPageOutlivesFinish() {
+        ExchangeBuffer buffer = new ExchangeBuffer(randomIntBetween(1, 1000));
+        var blockFactory = blockFactory();
+        Page page = randomPage(blockFactory);
+        buffer.addPage(page);
+        buffer.finish(false);
+        Page batchPage = randomBatchPage(blockFactory);
+        buffer.addPage(batchPage);
+        assertThat(buffer.size(), equalTo(2));
+        assertSame(page, buffer.pollPage());
+        page.releaseBlocks();
+        assertSame(batchPage, buffer.pollPage());
+        batchPage.releaseBlocks();
+        assertFalse(buffer.isFinished());
+        assertNull(buffer.pollPage());
+        assertTrue(buffer.isFinished());
+        blockFactory.ensureAllBlocksAreReleased();
+    }
+
+    /**
+     * A drained buffer has no reader left, so it releases a batch page that is added later, as it does any other page.
+     */
+    public void testDrainedBufferReleasesBatchPage() {
+        ExchangeBuffer buffer = new ExchangeBuffer(randomIntBetween(1, 1000));
+        var blockFactory = blockFactory();
+        if (randomBoolean()) {
+            buffer.finish(false);
+        }
+        buffer.finish(true);
+        buffer.addPage(randomBatchPage(blockFactory));
+        assertThat(buffer.size(), equalTo(0));
+        assertTrue(buffer.isFinished());
+        blockFactory.ensureAllBlocksAreReleased();
+    }
+
     private static MockBlockFactory blockFactory() {
         BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofGb(1)).withCircuitBreaking();
         return new MockBlockFactory(BlockFactory.builder(bigArrays));
@@ -101,5 +140,12 @@ public class ExchangeBufferTests extends ESTestCase {
             between(1, 2)
         ).block();
         return new Page(block);
+    }
+
+    private static Page randomBatchPage(BlockFactory blockFactory) {
+        Page page = randomPage(blockFactory);
+        Page batchPage = page.withBatchMetadata(new BatchMetadata(randomNonNegativeLong(), between(0, 10), randomBoolean()));
+        page.releaseBlocks();
+        return batchPage;
     }
 }

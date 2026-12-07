@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 164484
+pr: 168751
+summary: Ignore leftover empty-polls in streaming parse EOF
+type: enhancement

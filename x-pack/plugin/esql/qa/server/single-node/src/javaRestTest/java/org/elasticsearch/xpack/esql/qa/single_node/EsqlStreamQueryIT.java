@@ -24,6 +24,7 @@ import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.qa.rest.EsqlSpecTestCase;
 import org.junit.After;
 import org.junit.Before;
@@ -39,6 +40,7 @@ import java.util.regex.Pattern;
 
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.parseNdjson;
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.tolerateDefaultLimitWarning;
+import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -835,6 +837,66 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
         assertColumnPopulatedInEveryRow(streamed, trimmedNames.indexOf("unmapped_message"), "unmapped_message");
         assertStreamAgreesWithQuery(query);
+    }
+
+    /**
+     * Field caps never reports the key of a {@code flattened} field, so the emptiness probe flags it. Only the lookup of the
+     * mappings that follows keeps it, so this fails if that lookup is not made or its result is not used.
+     */
+    public void testDropNullColumnsKeepsFlattenedKey() throws IOException {
+        assumeTrue(
+            "a name under a flattened field is a field",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FLATTENED_KEYS.capabilityName()))
+        );
+        Request createIndex = new Request("PUT", "/stream-test-flattened");
+        createIndex.setJsonEntity("""
+            {
+              "mappings": {
+                "properties": {
+                  "value":        { "type": "integer" },
+                  "attributes":   { "type": "flattened" },
+                  "sparse_field": { "type": "keyword" }
+                }
+              }
+            }
+            """);
+        assertOK(client().performRequest(createIndex));
+
+        Request bulk = new Request("POST", "/_bulk?index=stream-test-flattened&refresh=true");
+        bulk.setJsonEntity("""
+            {"index": {"_id": "1"}}
+            {"value": 1, "attributes": {"host": {"name": "host-1"}}}
+            {"index": {"_id": "2"}}
+            {"value": 2, "attributes": {"host": {"name": "host-2"}}}
+            {"index": {"_id": "3"}}
+            {"value": 3, "attributes": {"host": {"name": "host-3"}}}
+            {"index": {"_id": "4"}}
+            {"value": 4, "attributes": {"host": {"name": "host-4"}}}
+            """);
+        assertOK(client().performRequest(bulk));
+
+        Streamed streamed = stream(
+            streamBody("FROM stream-test-flattened | SORT value | LIMIT 100 | KEEP attributes.host.name, sparse_field"),
+            "drop_null_columns=true"
+        );
+
+        Map<String, Object> header = streamed.header();
+        assertThat(
+            "all_columns must list both requested fields",
+            columnNames(header, "all_columns"),
+            equalTo(List.of("attributes.host.name", "sparse_field"))
+        );
+        assertThat(
+            "the flattened key has values and must be kept, while the empty field is still dropped",
+            columnNames(header, "columns"),
+            equalTo(List.of("attributes.host.name"))
+        );
+        assertThat(columnList(header, "columns").get(0).get("type"), equalTo("keyword"));
+        assertThat(
+            "the key must carry its value in every row",
+            streamed.rows(),
+            equalTo(List.of(List.of("host-1"), List.of("host-2"), List.of("host-3"), List.of("host-4")))
+        );
     }
 
     public void testInlineStats() throws IOException {

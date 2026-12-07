@@ -994,7 +994,18 @@ public class CsvFormatReaderTests extends ESTestCase {
         FormatReadContext ctx = FormatReadContext.builder().firstSplit(true).lastSplit(true).recordAligned(true).batchSize(5).build();
 
         // Probe with no limit: the peak while reading, and the bytes held by the delivered page's blocks.
-        LabelTrackingBreaker probe = new LabelTrackingBreaker();
+        // The peak is read when the first block is allocated, so it is the scratch alone: a probe that kept the chunk's slack
+        // (no trimScratchSlack) would otherwise raise the limit for the second run by the very bytes the test is about.
+        long[] scratchPeakBeforeBlocks = { -1 };
+        LabelTrackingBreaker probe = new LabelTrackingBreaker() {
+            @Override
+            public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
+                if (scratchPeakBeforeBlocks[0] < 0 && "csv_batch_rows".equals(label) == false) {
+                    scratchPeakBeforeBlocks[0] = peakUsed.get();
+                }
+                super.addEstimateBytesAndMaybeBreak(bytes, label);
+            }
+        };
         long[] blocksBytes = new long[1];
         CsvFormatReader probeReader = new CsvFormatReader(BlockFactory.builder(BigArrays.NON_RECYCLING_INSTANCE).breaker(probe).build())
             .withDirectBlockEnabled(false);
@@ -1006,8 +1017,9 @@ public class CsvFormatReaderTests extends ESTestCase {
             }
         }
         assertThat(blocksBytes[0], Matchers.greaterThan(0L));
+        assertThat(scratchPeakBeforeBlocks[0], Matchers.greaterThan(0L));
         // Reading reserves one 32 KiB chunk; the limit leaves room for the blocks only if that chunk's slack is returned.
-        long limit = probe.peakUsed.get() + blocksBytes[0] / 2;
+        long limit = scratchPeakBeforeBlocks[0] + blocksBytes[0] / 2;
 
         LabelTrackingBreaker limited = new LabelTrackingBreaker() {
             @Override
@@ -1063,7 +1075,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     private static class LabelTrackingBreaker extends NoopCircuitBreaker {
         private final AtomicLong used = new AtomicLong();
         private final Set<String> labels = ConcurrentHashMap.newKeySet();
-        private final AtomicLong peakUsed = new AtomicLong();
+        final AtomicLong peakUsed = new AtomicLong();
         private final Map<String, Long> chargeCount = new ConcurrentHashMap<>();
 
         LabelTrackingBreaker() {
@@ -6414,6 +6426,85 @@ public class CsvFormatReaderTests extends ESTestCase {
         // parseFixedDigits at offset 0. Either way, BCE-style dates route to Stage 3.
         assertEquals(CsvFormatReader.FAST_PATH_MISS, CsvFormatReader.tryParseSpaceSeparatedDatetimeMillis("-2024-05-12 14:30:45"));
         assertEquals(CsvFormatReader.FAST_PATH_MISS, CsvFormatReader.tryParseSpaceSeparatedDatetimeMillis("-999-05-12 14:30:45"));
+    }
+
+    // tryParseIsoDate is the direct path's allocation-free date parse; a cell it declines takes the String path, so
+    // these pin which cells it takes, and CsvDirectBlockParityTests that both paths agree on them.
+
+    public void testIsoDateFastPathAccepts() {
+        Map<String, String> cells = Map.of(
+            "2024-05-12",
+            "2024-05-12T00:00:00Z",
+            "2024-05-12T14:30:45",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45Z",
+            "2024-05-12T14:30:45.1Z",
+            "2024-05-12T14:30:45.100Z",
+            "2024-05-12T14:30:45,123456-05:30",
+            "2024-05-12T20:00:45.123456Z",
+            "2024-05-12T14:30:45.123456789+02:00",
+            "2024-05-12T12:30:45.123456789Z"
+        );
+        cells.forEach((cell, iso) -> {
+            Instant expected = Instant.parse(iso);
+            assertEquals(cell, expected.toEpochMilli(), tryParseIsoDate(cell, false));
+            assertEquals(cell, expected.getEpochSecond() * 1_000_000_000L + expected.getNano(), tryParseIsoDate(cell, true));
+        });
+        // Datetime only: before the epoch, and the space-separated shapes.
+        assertEquals(-500L, tryParseIsoDate("1969-12-31T23:59:59.5Z", false));
+        assertEquals(Instant.parse("2024-05-12T14:30:45Z").toEpochMilli(), tryParseIsoDate("2024-05-12 14:30:45", false));
+        assertEquals(Instant.parse("2024-05-12T14:30:45.123Z").toEpochMilli(), tryParseIsoDate("2024-05-12 14:30:45.123", false));
+    }
+
+    public void testIsoDateFastPathDeclines() {
+        for (String cell : List.of(
+            "1715524245000",
+            // Space-separated cells outside the two shapes of tryParseSpaceSeparatedDatetimeMillis.
+            "2024-05-12 14:30:45Z",
+            "2024-05-12 14:30:45.12Z",
+            "2024-05-12 14:30:45,123",
+            "2024-05-12 14:30:45.123456",
+            // One of the two shapes, on a day February lacks.
+            "2024-02-30 10:00:00",
+            // A full-width digit.
+            "\uFF12024-05-12T14:30:45Z",
+            "not-a-date",
+            ""
+        )) {
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, false));
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, true));
+        }
+        // date_nanos only: outside its range, and the space-separated shapes its String path refuses.
+        for (String cell : List.of("1969-12-31T23:59:59.5Z", "2262-04-12T00:00:00Z", "2024-05-12 14:30:45", "2024-05-12 14:30:45.123")) {
+            assertEquals(cell, DateFormatter.DECLINED, tryParseIsoDate(cell, true));
+        }
+    }
+
+    private static long tryParseIsoDate(String cell, boolean nanos) {
+        byte[] utf8 = cell.getBytes(StandardCharsets.UTF_8);
+        long epoch = CsvFormatReader.tryParseIsoDate(utf8, utf8.length, nanos);
+        assertEquals("input left as it was", cell, new String(utf8, StandardCharsets.UTF_8));
+        // The pre-check must not turn away a cell the parse takes.
+        assertTrue(cell, epoch == DateFormatter.DECLINED || CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), nanos));
+        return epoch;
+    }
+
+    public void testIsoDateShapeSparesKnownMisses() {
+        for (String cell : List.of(
+            "1715524245000",
+            "2024-05-12 14:30:45.123456",
+            "2024-05-12t14:30:45Z",
+            "2024-05-12T14:30",
+            "2024-05-12T14:30:45.1234567890+02:00",
+            "2024-05",
+            ""
+        )) {
+            assertFalse(cell, CsvFormatReader.isIsoDateShaped(cell.toCharArray(), 0, cell.length(), false));
+        }
+        assertFalse(CsvFormatReader.isIsoDateShaped("2024-05-12 14:30:45".toCharArray(), 0, 19, true));
+        // A range inside a larger buffer.
+        assertTrue(CsvFormatReader.isIsoDateShaped("ab,2024-05-12T14:30:45Z,cd".toCharArray(), 3, 20, true));
     }
 
     public void testDatetimeImpossibleDayUnderFailFastFailsNamingTheValue() throws IOException {

@@ -99,7 +99,6 @@ public class EqlCompositionParsingTests extends AbstractStatementParserTests {
      */
     public void testEqlInWhereInSubquery() {
         assumeTrue("Requires snapshot builds for the EQL command", Build.current().isSnapshot());
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
         assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
         LogicalPlan plan = query("FROM main_index | WHERE x IN (EQL logs-* \"process where true\" | KEEP pid)");
@@ -124,7 +123,6 @@ public class EqlCompositionParsingTests extends AbstractStatementParserTests {
      */
     public void testEqlUpstreamOfFork() {
         assumeTrue("Requires snapshot builds for the EQL command", Build.current().isSnapshot());
-        assumeTrue("Requires FORK support", EsqlCapabilities.Cap.FORK_V9.isEnabled());
         assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 
         LogicalPlan plan = query("""
@@ -165,8 +163,6 @@ public class EqlCompositionParsingTests extends AbstractStatementParserTests {
 
     public void testInvalidEqlQueryInSubqueriesRejected() {
         assumeSnapshotSubquerySupport();
-        assumeTrue("Requires WHERE IN subquery support", EsqlCapabilities.Cap.WHERE_IN_SUBQUERY.isEnabled());
-
         expectError("FROM main_index, (EQL logs-* \"process where\")", "cannot parse EQL query [process where]");
         expectError(
             "FROM main_index | WHERE x IN (EQL logs-* ?q | KEEP pid)",
@@ -177,7 +173,6 @@ public class EqlCompositionParsingTests extends AbstractStatementParserTests {
 
     private void assumeSnapshotSubquerySupport() {
         assumeTrue("Requires snapshot builds for the EQL command", Build.current().isSnapshot());
-        assumeTrue("Requires subquery in FROM command support", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assumeTrue("Requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
     }
 }

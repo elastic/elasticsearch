@@ -35,6 +35,35 @@
             }
           }
         },
+        "log": {
+          "properties": {
+            "file": {
+              "properties": {
+                "path": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
+        "process": {
+          "properties": {
+            "thread": {
+              "properties": {
+                "name": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
+        "service": {
+          "properties": {
+            "name": {
+              "type": "keyword"
+            }
+          }
+        },
         "elasticsearch": {
           "properties": {
             "task": {
@@ -112,6 +141,18 @@
                     "profile": {
                       "dynamic": true,
                       "type": "object"
+                    },
+                    "datasets": {
+                      "type": "keyword",
+                      "ignore_above": 2048
+                    },
+                    "data_sources": {
+                      "type": "keyword",
+                      "ignore_above": 2048
+                    },
+                    "views": {
+                      "type": "keyword",
+                      "ignore_above": 2048
                     }
                   }
                 },
@@ -172,19 +213,23 @@
                     }
                   }
                 },
+                "resources": {
+                  "properties": {
+                    "cpu_ns": {
+                      "type": "long",
+                      "index": false
+                    },
+                    "load_ns": {
+                      "type": "long",
+                      "index": false
+                    },
+                    "wait_ns": {
+                      "type": "long",
+                      "index": false
+                    }
+                  }
+                },
                 "result_count": {
-                  "type": "long",
-                  "index": false
-                },
-                "search_cpu_nanos": {
-                  "type": "long",
-                  "index": false
-                },
-                "search_load_nanos": {
-                  "type": "long",
-                  "index": false
-                },
-                "search_waiting_nanos": {
                   "type": "long",
                   "index": false
                 },

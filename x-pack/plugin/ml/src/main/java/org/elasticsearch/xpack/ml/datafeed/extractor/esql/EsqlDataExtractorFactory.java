@@ -91,15 +91,21 @@ public record EsqlDataExtractorFactory(
 
     @Override
     public long esqlRowLimit() {
-        long requested = timeColumn.bucketMillis() > 0
-            ? EsqlDataExtractorQueryUtils.REQUESTED_ROW_LIMIT
-            : EsqlDataExtractor.INJECTED_ROW_LIMIT;
-        return rowLimit.effective(requested, EsqlRowLimit.isTimeSeriesSource(datafeed.getEsqlQuery()));
+        return rowLimit.effective(EsqlDataExtractor.INJECTED_ROW_LIMIT, EsqlRowLimit.isTimeSeriesSource(datafeed.getEsqlQuery()));
     }
 
     @Override
     public DataExtractor newWindowedExtractor(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs) {
-        return new EsqlWindowedDataExtractor(newEsqlExtractor(start, end), bucketSpanMs, multiBucket, maxSpanMs, esqlRowLimit());
+        // Aggregated rows of one bucket must come from one query. Raw rows may be read in windows down to 1 ms.
+        long minWindowMs = timeColumn.bucketMillis() > 0 ? bucketSpanMs : 1L;
+        return new EsqlWindowedDataExtractor(
+            newEsqlExtractor(start, end),
+            bucketSpanMs,
+            multiBucket,
+            maxSpanMs,
+            minWindowMs,
+            esqlRowLimit()
+        );
     }
 
     @Override

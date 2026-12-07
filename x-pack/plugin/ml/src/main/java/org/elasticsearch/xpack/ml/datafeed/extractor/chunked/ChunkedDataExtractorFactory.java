@@ -49,7 +49,7 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
         // DSL ceils start and floors end, so a window inside one histogram bucket inverts and is treated as empty.
         assert hasEsqlQuery == false || alignedStart <= alignedEnd
             : "window start [" + alignedStart + "] is after end [" + alignedEnd + "]";
-        if (hasEsqlQuery && dataExtractorFactory.timeBucketMillis() > 0) {
+        if (hasEsqlQuery) {
             return newWindowedExtractor(alignedStart, alignedEnd);
         }
         ChunkedDataExtractorContext dataExtractorContext = new ChunkedDataExtractorContext(

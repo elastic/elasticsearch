@@ -11,7 +11,6 @@ import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.WriteRequest;
-import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
@@ -27,15 +26,14 @@ import org.junit.Before;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.not;
 
 public class EsqlDatafeedWindowingIT extends MlNativeAutodetectIntegTestCase {
 
-    private static final String TRUNCATION_SETTING = "esql.query.result_truncation_max_size";
     private static final TimeValue BUCKET_SPAN = TimeValue.timeValueMinutes(15);
-    private static final int HOSTS = 25_000;
+    // The first bucket is sparse, so the next window spans the 7 dense buckets: 28000 groups, over the 10000 row limit.
+    private static final int SPARSE_HOSTS = 100;
+    private static final int DENSE_HOSTS = 4_000;
     private static final int BUCKETS = 8;
     private static final long BASE_TIME = 1_000_000 * BUCKET_SPAN.millis();
 
@@ -46,18 +44,16 @@ public class EsqlDatafeedWindowingIT extends MlNativeAutodetectIntegTestCase {
 
     @After
     public void cleanup() {
-        updateClusterSettings(Settings.builder().putNull(TRUNCATION_SETTING));
         cleanUp();
     }
 
-    public void testAggregatedManyGroupsPerBucket() throws Exception {
+    public void testAggregatedWindowOverRowLimitShouldSplitIntoBucketsAndPostAllRows() throws Exception {
         String index = "esql-windowing-groups";
         String jobId = "esql-windowing-job";
         String datafeedId = jobId + "-datafeed";
-        updateClusterSettings(Settings.builder().put(TRUNCATION_SETTING, 100_000));
         client().admin().indices().prepareCreate(index).setMapping("@timestamp", "type=date", "host", "type=keyword").get();
         for (int bucket = 0; bucket < BUCKETS; bucket++) {
-            indexHosts(index, BASE_TIME + bucket * BUCKET_SPAN.millis() + 1_000L);
+            indexHosts(index, BASE_TIME + bucket * BUCKET_SPAN.millis() + 1_000L, bucket == 0 ? SPARSE_HOSTS : DENSE_HOSTS);
         }
 
         AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(
@@ -78,19 +74,19 @@ public class EsqlDatafeedWindowingIT extends MlNativeAutodetectIntegTestCase {
 
         startDatafeed(datafeedId, BASE_TIME, BASE_TIME + BUCKETS * BUCKET_SPAN.millis());
 
-        long expected = (long) HOSTS * BUCKETS;
+        // Each bucket stays under the row limit, so every group is posted once the window splits.
+        long expected = SPARSE_HOSTS + (long) DENSE_HOSTS * (BUCKETS - 1);
         assertBusy(() -> {
             DataCounts dataCounts = getJobStats(jobId).get(0).getDataCounts();
             assertThat(dataCounts.getProcessedRecordCount(), equalTo(expected));
             assertThat(dataCounts.getOutOfOrderTimeStampCount(), equalTo(0L));
         }, 300, TimeUnit.SECONDS);
         waitUntilJobIsClosed(jobId, TimeValue.timeValueSeconds(60));
-        assertThat(fetchAllAuditMessages(jobId).toString(), not(containsString("which is its row limit")));
     }
 
-    private void indexHosts(String index, long eventTime) {
+    private void indexHosts(String index, long eventTime, int hosts) {
         BulkRequestBuilder bulk = client().prepareBulk();
-        for (int host = 0; host < HOSTS; host++) {
+        for (int host = 0; host < hosts; host++) {
             bulk.add(new IndexRequest(index).source("@timestamp", eventTime, "host", "host-" + host));
         }
         BulkResponse response = bulk.setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE).get();

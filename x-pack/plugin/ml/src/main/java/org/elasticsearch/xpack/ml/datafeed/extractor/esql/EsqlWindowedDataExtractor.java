@@ -30,8 +30,8 @@ import java.util.Optional;
 import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.IDENTIFIER;
 
 /**
- * Reads an aggregated ES|QL datafeed in windows aligned to the job bucket span. Each window query has no {@code SORT}. The rows of a
- * window are posted in bucket order, so a result holds whole buckets only.
+ * Reads an ES|QL datafeed in windows aligned to the job bucket span. Each window query has no {@code SORT}. The rows of a window are
+ * posted in bucket order, because autodetect needs bucket order but accepts any row order inside one bucket.
  */
 final class EsqlWindowedDataExtractor implements DataExtractor {
 
@@ -49,16 +49,31 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     private Optional<SearchInterval> incompleteInterval = Optional.empty();
 
     /**
-     * {@code queries} runs the window and summary queries. Its own {@code next()} is not used. {@code effectiveRowLimit} is the most
-     * rows one window query returns.
+     * {@code queries} runs the window and summary queries. Its own {@code next()} is not used. {@code minWindowMs} is the shortest
+     * window a split creates. {@code effectiveRowLimit} is the most rows one window query returns.
      */
-    EsqlWindowedDataExtractor(EsqlDataExtractor queries, long bucketSpanMs, boolean multiBucket, long maxSpanMs, long effectiveRowLimit) {
+    EsqlWindowedDataExtractor(
+        EsqlDataExtractor queries,
+        long bucketSpanMs,
+        boolean multiBucket,
+        long maxSpanMs,
+        long minWindowMs,
+        long effectiveRowLimit
+    ) {
         this.queries = queries;
         this.context = queries.getContext();
         this.bucketSpanMs = bucketSpanMs;
         this.multiBucket = multiBucket;
         this.maxRowsPerWindow = effectiveRowLimit;
-        this.planner = new EsqlWindowPlanner(context.start(), context.end(), bucketSpanMs, multiBucket, maxSpanMs, maxRowsPerWindow);
+        this.planner = new EsqlWindowPlanner(
+            context.start(),
+            context.end(),
+            bucketSpanMs,
+            multiBucket,
+            maxSpanMs,
+            minWindowMs,
+            maxRowsPerWindow
+        );
     }
 
     @Override
@@ -87,12 +102,16 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
             }
             if (planner.isOverWindowLimit(documents.size())) {
                 LOGGER.debug("[{}] window [{}, {}) reached the row limit, splitting it", context.jobId(), window.startMs(), window.endMs());
-                planner.splitCurrentIntoSingleBuckets();
+                planner.splitCurrent();
                 continue;
             }
             planner.onWindowRead(window, documents.size());
             LOGGER.debug("[{}] read [{}] rows for window [{}, {})", context.jobId(), documents.size(), window.startMs(), window.endMs());
-            // A bucket with more rows than one window holds is posted in part.
+            // Empty windows are skipped, so a caller that reads one result, such as preview, gets rows when the range has any.
+            if (documents.isEmpty() && planner.hasNext()) {
+                continue;
+            }
+            // A window at its minimum length that reaches the row limit is posted in part.
             if (documents.size() >= maxRowsPerWindow && incompleteInterval.isEmpty()) {
                 incompleteInterval = Optional.of(window);
             }

@@ -97,12 +97,12 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(context.extraFilters(), nullValue());
     }
 
-    public void testNewWindowedExtractorShouldCoverTheWindowAndRequestTheWindowRowLimit() {
+    public void testNewWindowedExtractorShouldCoverTheWindowAndUseTheEffectiveRowLimit() {
         Job job = buildJob("job-1", TIME_FIELD, null);
         DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
         TimeColumn bucketed = new TimeColumn(TIME_FIELD, TimeValue.timeValueMinutes(15).millis());
-        Settings raised = Settings.builder().put(EsqlRowLimit.RESULT_TRUNCATION_MAX_SIZE_KEY, 20_000).build();
-        EsqlRowLimit rowLimit = new EsqlRowLimit(() -> Settings.EMPTY, () -> raised);
+        Settings lowered = Settings.builder().put(EsqlRowLimit.RESULT_TRUNCATION_MAX_SIZE_KEY, 5_000).build();
+        EsqlRowLimit rowLimit = new EsqlRowLimit(() -> Settings.EMPTY, () -> lowered);
         EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(
             client,
             datafeed,
@@ -126,9 +126,9 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
 
         assertThat(extractor, instanceOf(EsqlWindowedDataExtractor.class));
         assertThat(extractor.getEndTime(), equalTo(900_000L));
-        // A bucketed query requests 10M rows and gets the raised cluster cap. A raw query stays at the 10000 of its chunks.
-        assertThat(factory.esqlRowLimit(), equalTo(20_000L));
-        assertThat(raw.esqlRowLimit(), equalTo(10_000L));
+        // Both queries request 10000 rows and get the lowered cluster limit.
+        assertThat(factory.esqlRowLimit(), equalTo(5_000L));
+        assertThat(raw.esqlRowLimit(), equalTo(5_000L));
     }
 
     public void testNewExtractorShouldPassTheExtraFilterIntoContext() {

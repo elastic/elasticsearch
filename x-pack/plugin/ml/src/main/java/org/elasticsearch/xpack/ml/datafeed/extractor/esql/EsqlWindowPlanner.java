@@ -14,30 +14,38 @@ import java.util.Deque;
 
 /**
  * Plans consecutive, gap-free windows over [start, end) aligned to multiples of the bucket span. A multi-bucket planner sizes each
- * window from the rows the previous one returned.
+ * window from the rows the previous one returned. A window that reaches the row limit is split, down to the minimum window length.
  */
 final class EsqlWindowPlanner {
-
-    static final int MAX_BUFFERED_ROWS = 100_000;
 
     private final long end;
     private final long bucketSpanMs;
     private final boolean multiBucket;
     private final long maxBuckets;
     private final long maxRowsPerWindow;
+    private final long minWindowMs;
     private final Deque<SearchInterval> requeued = new ArrayDeque<>();
 
     private long cursor;
     private long bucketsPerWindow = 1;
     private SearchInterval current;
 
-    EsqlWindowPlanner(long start, long end, long bucketSpanMs, boolean multiBucket, long maxSpanMs, long maxRowsPerWindow) {
+    EsqlWindowPlanner(
+        long start,
+        long end,
+        long bucketSpanMs,
+        boolean multiBucket,
+        long maxSpanMs,
+        long minWindowMs,
+        long maxRowsPerWindow
+    ) {
         this.cursor = start;
         this.end = end;
         this.bucketSpanMs = bucketSpanMs;
         this.multiBucket = multiBucket;
         this.maxBuckets = Math.max(1, maxSpanMs / bucketSpanMs);
         this.maxRowsPerWindow = maxRowsPerWindow;
+        this.minWindowMs = minWindowMs;
     }
 
     /** Moves the start of the remaining windows forward to {@code startMs}; an earlier time has no effect. */
@@ -69,13 +77,30 @@ final class EsqlWindowPlanner {
         bucketsPerWindow = rowsPerBucket == 0 ? maxBuckets : Math.max(1, Math.min(maxBuckets, maxRowsPerWindow / 2 / rowsPerBucket));
     }
 
-    /** Whether a window that returned {@code rows} may have been cut off: only possible for a multi-bucket window. */
+    /** Whether the last window reached the row limit and can still be split. */
     boolean isOverWindowLimit(long rows) {
-        return current != null && bucketsCovered(current) > 1 && rows >= maxRowsPerWindow;
+        return current != null && rows >= maxRowsPerWindow && (bucketsCovered(current) > 1 || canHalve(current));
+    }
+
+    /** Re-queues the last window as smaller windows: single buckets for a multi-bucket window, two halves otherwise. */
+    void splitCurrent() {
+        if (bucketsCovered(current) > 1) {
+            splitCurrentIntoSingleBuckets();
+            return;
+        }
+        assert canHalve(current) : "the window is at its minimum length";
+        long middle = current.startMs() + (current.endMs() - current.startMs()) / 2;
+        // The halves go before the other re-queued windows, so windows stay in time order.
+        requeued.addFirst(new SearchInterval(middle, current.endMs()));
+        requeued.addFirst(new SearchInterval(current.startMs(), middle));
+    }
+
+    private boolean canHalve(SearchInterval window) {
+        return (window.endMs() - window.startMs()) / 2 >= minWindowMs;
     }
 
     /** Re-queues the last window as single-bucket windows and resumes planning from one bucket per window. */
-    void splitCurrentIntoSingleBuckets() {
+    private void splitCurrentIntoSingleBuckets() {
         assert current != null && bucketsCovered(current) > 1 : "only a multi-bucket window can be split";
         assert requeued.isEmpty() : "the last window must not come from the requeue";
         long from = current.startMs();

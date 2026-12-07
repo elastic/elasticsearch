@@ -502,16 +502,48 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
     }
 
     /**
+     * Returns the template the next backing index of {@code dataStream} is created from on rollover.
+     * <p>
+     * {@code index.slice.enabled} is final per index, and a data stream mixing indices with and without slices breaks slice writes
+     * and searches. So when the template disagrees with the write index, the next backing index keeps the write index's value and
+     * its routing requirement, which slices tie to {@code allow_custom_routing}.
+     */
+    public static ComposableIndexTemplate templateForNextBackingIndex(
+        ProjectMetadata projectMetadata,
+        DataStream dataStream,
+        ComposableIndexTemplate template
+    ) {
+        if (dataStream.isSystem() || dataStream.getIndices().isEmpty() || template.getDataStreamTemplate() == null) {
+            return template;
+        }
+        final IndexMetadata writeIndexMetadata = projectMetadata.index(dataStream.getWriteIndex());
+        if (writeIndexMetadata == null) {
+            return template;
+        }
+        // raw read: the setting rejects true when the slice feature flag is off
+        final String key = IndexSettings.SLICE_ENABLED.getKey();
+        final boolean writeIndexSliceEnabled = writeIndexMetadata.getSettings().getAsBoolean(key, false);
+        final boolean templateSliceEnabled = MetadataIndexTemplateService.resolveSettings(template, projectMetadata.componentTemplates())
+            .getAsBoolean(key, false);
+        if (writeIndexSliceEnabled == templateSliceEnabled) {
+            return template;
+        }
+        final boolean writeIndexRequiresRouting = writeIndexMetadata.isRoutingRequired();
+        final ComposableIndexTemplate.DataStreamTemplate dataStreamTemplate = template.getDataStreamTemplate();
+        return template.mergeSettings(Settings.builder().put(key, writeIndexSliceEnabled).build())
+            .toBuilder()
+            .dataStreamTemplate(new ComposableIndexTemplate.DataStreamTemplate(dataStreamTemplate.isHidden(), writeIndexRequiresRouting))
+            .build();
+    }
+
+    /**
      * Returns the mappings that would be used to create the write index if a data stream with composableTemplate and mappingsOverrides were
      * rolled over right now. This includes the mapping overrides, the mapping from the composable template, and the mappings from all
      * component templates in the composable template.
      * @param projectMetadata
      * @param composableTemplate The composable template that matches the data stream's name
      * @param mappingsOverrides  The mapping overrides to be applied
-     * @param dataStream The data stream whose effective mappings are to be returned. Its write index is used only to determine
-     *                   whether data stream mappings ought to be added when calling collectV2Mappings, and to name the temporary index.
-     *                   The mappings that will be used come from templateWithMergedMappings and from the component templates, and the
-     *                   settings are the ones the next write index gets on rollover, not the write index's settings.
+     * @param dataStream The data stream whose next backing index supplies the settings and mappings for validation.
      * @param indicesService
      * @param indexSettingProviders Used to resolve the index mode of the next write index, as on rollover
      * @return A JSON CompressedXContent representation of the effective mappings for the composableTemplate plus mappingsOverrides
@@ -526,22 +558,27 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
         IndicesService indicesService,
         IndexSettingProviders indexSettingProviders
     ) throws IOException {
-        Index writeIndex = dataStream.getWriteIndex();
-        ComposableIndexTemplate mergedTemplate = composableTemplate.mergeMappings(mappingsOverrides);
+        // validate against what rollover will create
+        ComposableIndexTemplate mergedTemplate = templateForNextBackingIndex(projectMetadata, dataStream, composableTemplate).mergeMappings(
+            mappingsOverrides
+        );
         final String requestMappings = null; // We are not using any request mappings
         final NamedXContentRegistry xContentRegistry = null; // This is only used to parse requestMappings if they are not null
+        // A migrated write index can have a regular index name, which would skip the generated data stream mappings.
+        final String nextBackingIndexName = dataStream.unsafeNextWriteIndexAndGeneration(projectMetadata, dataStream.backingIndices).v1();
         final List<CompressedXContent> mappings = collectV2Mappings(
             requestMappings,
             projectMetadata,
             mergedTemplate,
             xContentRegistry,
-            writeIndex.getName()
+            nextBackingIndexName
         );
 
         // Mapping validation depends on the index settings, ex. the index mode, so the temp index gets the settings the next write index
-        // gets on rollover: the template's, the data stream's, and the index mode from the index setting providers. The write index's
-        // settings are not reused, because the template may have changed since it was created, and index setting providers derived some of
-        // them from the old template (ex. index.routing_path or a source mode), which the new mappings can reject.
+        // gets on rollover: the rollover template's, the data stream's, and the index mode from the index setting providers.
+        // Apart from the inherited slice setting, the write index's settings are not reused, because the template may have changed
+        // since it was created, and index setting providers derived some of them from the old template (ex. index.routing_path or a
+        // source mode), which the new mappings can reject.
         Settings settings = MetadataIndexTemplateService.resolveSettings(mergedTemplate, projectMetadata.componentTemplates())
             .merge(dataStream.getSettings());
 
@@ -570,7 +607,7 @@ public final class DataStream implements SimpleDiffable<DataStream>, ToXContentO
             tempIndexSettings.putList(IndexMetadata.INDEX_ROUTING_PATH.getKey(), List.of("path"));
         }
 
-        IndexMetadata tempIndexMetadata = IndexMetadata.builder(writeIndex.getName())
+        IndexMetadata tempIndexMetadata = IndexMetadata.builder(nextBackingIndexName)
             .settings(MetadataIndexTemplateService.temporaryIndexSettings(tempIndexSettings.build()))
             .build();
 

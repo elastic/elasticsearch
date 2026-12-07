@@ -16,6 +16,9 @@ setup:
         wait_for_events: languid
 
   - do:
+      # otel@mappings sets dynamic: false on the root, which columnar ignores with a warning
+      allowed_warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       cluster.put_component_template:
         name: logs-otel@custom
         body:
@@ -52,6 +55,8 @@ teardown:
 ---
 "otel data stream takes pre-parsed bodies":
   - do:
+      allowed_warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-preparsed.otel-default
         refresh: true
@@ -184,6 +189,8 @@ teardown:
 ---
 "mixed and invalid bulks fall back per document":
   - do:
+      allowed_warnings:
+        - "[dynamic: false] on object [_doc] is ignored in columnar index modes, because unmapped fields can't be kept in _source. The [dynamic] setting the object already has, or inherits, applies instead."
       bulk:
         index: logs-preparsed.otel-default
         refresh: true

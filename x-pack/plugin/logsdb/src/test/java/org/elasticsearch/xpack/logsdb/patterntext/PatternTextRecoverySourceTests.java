@@ -129,15 +129,17 @@ public class PatternTextRecoverySourceTests extends EngineTestCase {
             "kept_field": { "type": "pattern_text", "synthetic_source_keep": "all" },
             "copy_src": { "type": "keyword", "copy_to": "copy_dest" },
             "copy_dest": { "type": "pattern_text" }""";
+        // Columnar indices ignore dynamic: false, with a deprecation warning.
+        String dynamic = layout == Layout.COLUMNAR ? "" : "\"dynamic\": false,";
         return String.format(Locale.ROOT, """
             {
-              "dynamic": false,
+              %s
               %s
               "properties": {
                 %s,
                 "raw": { "type": "pattern_text", "disable_templating": true }%s
               }
-            }""", layout == Layout.SUBOBJECTS_FALSE ? "\"subobjects\": false," : "", body, kept);
+            }""", dynamic, layout == Layout.SUBOBJECTS_FALSE ? "\"subobjects\": false," : "", body, kept);
     }
 
     /**

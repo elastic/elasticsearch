@@ -13,6 +13,7 @@ import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.BytesRefArray;
+import org.elasticsearch.common.util.ObjectArray;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.operator.DriverContext;
@@ -49,33 +50,18 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
     static final String PARTITION_LABEL = "BytesRefArrayState#partition";
 
     private static final boolean[] EMPTY_SEEN = new boolean[0];
-    private static final long[] EMPTY_META = new long[0];
-    private static final int MIN_CHUNK_SIZE = 4 * 1024;
-    private static final int MAX_CHUNK_SIZE = 1024 * 1024;
 
     private final BigArrays bigArrays;
     private final CircuitBreaker breaker;
     private final String breakerLabel;
     private final long pagedPartitionThresholdBytes;
     /**
-     * Two longs per group id, adjacent so that both live in the same cache line:
-     * <ul>
-     *   <li>{@code meta[2g]}: location of the value, {@code chunkIndex << 32 | offsetInChunk}</li>
-     *   <li>{@code meta[2g+1]}: {@code (length + 1) << 32 | capacity}. Zero means "no value".</li>
-     * </ul>
-     * Values live in {@link #chunks}, a bump-allocated arena. This means that looking up a group is two
-     * dependent loads (meta, then value bytes) instead of four (slot, builder, byte[], BytesRef view).
+     * One exactly-sized {@code byte[]} per group, or {@code null} for a group with no value. Storing the bare array
+     * rather than a builder keeps one heap object per group instead of three.
      */
-    private long[] meta = EMPTY_META;
-    private byte[][] chunks = new byte[0][];
-    private int chunkCount;
-    /** Chunk that bump allocation currently happens in, or -1. */
-    private int currentChunk = -1;
-    private int currentChunkUsed;
-    private int nextChunkSize = MIN_CHUNK_SIZE;
-    /** Bytes reserved on the breaker, released on close. */
-    private long reservedBytes;
-    private boolean closed;
+    private ObjectArray<byte[]> values;
+    /** Bytes charged to the breaker for the arrays in {@link #values}, released on close. */
+    private long reservedValueBytes;
     private long totalValueBytes;
     private int totalValueCount;
     /**
@@ -83,7 +69,6 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
      * If true, they may have nulls.
      */
     private boolean groupIdTrackingEnabled;
-    private final BytesRef scratch = new BytesRef();
 
     BytesRefArrayState(BigArrays bigArrays, CircuitBreaker breaker, String breakerLabel) {
         this(bigArrays, breaker, breakerLabel, PAGED_PARTITION_THRESHOLD_BYTES);
@@ -94,116 +79,48 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
         this.breaker = breaker;
         this.breakerLabel = breakerLabel;
         this.pagedPartitionThresholdBytes = pagedPartitionThresholdBytes;
-    }
-
-    private int groupCapacity() {
-        return meta.length >>> 1;
-    }
-
-    /** Length of the value for {@code groupId}, or {@code -1} if there is none. */
-    private int valueLength(int groupId) {
-        if (groupId >= groupCapacity()) {
-            return -1;
-        }
-        return (int) (meta[2 * groupId + 1] >>> 32) - 1;
-    }
-
-    /** Points {@code dest} at the value for {@code groupId}, which must exist. The bytes are not copied. */
-    private BytesRef view(int groupId, BytesRef dest) {
-        final long lenAndCap = meta[2 * groupId + 1];
-        final int len = (int) (lenAndCap >>> 32) - 1;
-        if ((int) lenAndCap == 0) {
-            // Zero-capacity values own no arena space.
-            dest.bytes = BytesRef.EMPTY_BYTES;
-            dest.offset = 0;
-        } else {
-            long loc = meta[2 * groupId];
-            dest.bytes = chunks[(int) (loc >>> 32)];
-            dest.offset = (int) loc;
-        }
-        dest.length = len;
-        return dest;
+        this.values = bigArrays.newObjectArray(0);
     }
 
     BytesRef get(int groupId) {
-        assert hasValue(groupId);
-        return view(groupId, new BytesRef());
+        return new BytesRef(values.get(groupId));
     }
 
     void set(int groupId, BytesRef value) {
         ensureCapacity(groupId + 1);
-        final int slot = 2 * groupId;
-        final long lenAndCap = meta[slot + 1];
-        final int len = value.length;
-        if (lenAndCap == 0) {
+
+        byte[] current = values.get(groupId);
+        if (current == null) {
+            current = allocateValue(value.length);
+            values.set(groupId, current);
             totalValueCount++;
         } else {
-            totalValueBytes -= (int) (lenAndCap >>> 32) - 1;
-        }
-        final int cap = (int) lenAndCap;
-        if (lenAndCap != 0 && len <= cap) {
-            // Overwrite in place.
-            if (len > 0) {
-                long loc = meta[slot];
-                System.arraycopy(value.bytes, value.offset, chunks[(int) (loc >>> 32)], (int) loc, len);
+            totalValueBytes -= current.length;
+            if (current.length != value.length) {
+                releaseValue(current.length);
+                current = allocateValue(value.length);
+                values.set(groupId, current);
             }
-            meta[slot + 1] = ((long) (len + 1) << 32) | cap;
-        } else {
-            // The old region, if any, is abandoned in the arena, so a value that keeps growing must not be given just
-            // the space it needs: a value growing a byte at a time would abandon a region every time. A relocated
-            // value gets half again its length, so each relocation is more than 1.5 times the previous capacity and
-            // the space abandoned by one group is at most twice its final capacity.
-            final int newCap = lenAndCap == 0
-                ? alignedCapacity(len)
-                : alignedCapacity((int) Math.min((long) len + len / 2, MAX_VALUE_LENGTH));
-            final long loc = allocate(newCap);
-            if (len > 0) {
-                System.arraycopy(value.bytes, value.offset, chunks[(int) (loc >>> 32)], (int) loc, len);
-            }
-            meta[slot] = loc;
-            meta[slot + 1] = ((long) (len + 1) << 32) | newCap;
         }
-        totalValueBytes += len;
+        System.arraycopy(value.bytes, value.offset, current, 0, value.length);
+        totalValueBytes += value.length;
     }
 
-    /** Largest value length the arena stores, leaving room to align a capacity up to a multiple of eight. */
-    private static final int MAX_VALUE_LENGTH = Integer.MAX_VALUE - 8;
-
-    private static int alignedCapacity(int length) {
-        return (length + 7) & ~7;
-    }
-
-    private long allocate(int size) {
-        if (size == 0) {
-            return 0;
-        }
-        if (size > MAX_CHUNK_SIZE / 4) {
-            // Large values get their own chunk so they don't waste the tail of the shared one.
-            return ((long) newChunk(size) << 32);
-        }
-        if (currentChunk < 0 || currentChunkUsed + size > chunks[currentChunk].length) {
-            currentChunk = newChunk(Math.max(nextChunkSize, size));
-            currentChunkUsed = 0;
-            nextChunkSize = Math.min(nextChunkSize * 2, MAX_CHUNK_SIZE);
-        }
-        long loc = ((long) currentChunk << 32) | currentChunkUsed;
-        currentChunkUsed += size;
-        return loc;
-    }
-
-    private int newChunk(int size) {
-        long bytes = RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + size);
+    private byte[] allocateValue(int length) {
+        long bytes = bytesUsedByByteArray(length);
         breaker.addEstimateBytesAndMaybeBreak(bytes, breakerLabel);
-        reservedBytes += bytes;
-        if (chunkCount == chunks.length) {
-            long outerOld = bytesUsedByPointerPage(chunks.length);
-            chunks = Arrays.copyOf(chunks, ArrayUtil.oversize(chunkCount + 1, RamUsageEstimator.NUM_BYTES_OBJECT_REF));
-            long outerNew = bytesUsedByPointerPage(chunks.length);
-            breaker.addEstimateBytesAndMaybeBreak(outerNew - outerOld, breakerLabel);
-            reservedBytes += outerNew - outerOld;
-        }
-        chunks[chunkCount] = new byte[size];
-        return chunkCount++;
+        reservedValueBytes += bytes;
+        return new byte[length];
+    }
+
+    private void releaseValue(int length) {
+        long bytes = bytesUsedByByteArray(length);
+        breaker.addWithoutBreaking(-bytes);
+        reservedValueBytes -= bytes;
+    }
+
+    private static long bytesUsedByByteArray(int length) {
+        return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
     Block toValuesBlock(IntVector selected, DriverContext driverContext) {
@@ -211,7 +128,8 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
             try (var builder = driverContext.blockFactory().newBytesRefVectorBuilder(selected.getPositionCount())) {
                 for (int i = 0; i < selected.getPositionCount(); i++) {
                     int group = selected.getInt(i);
-                    builder.appendBytesRef(view(group, scratch));
+                    var value = get(group);
+                    builder.appendBytesRef(value);
                 }
                 return builder.build().asBlock();
             }
@@ -220,7 +138,8 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
             for (int i = 0; i < selected.getPositionCount(); i++) {
                 int group = selected.getInt(i);
                 if (hasValue(group)) {
-                    builder.appendBytesRef(view(group, scratch));
+                    var value = get(group);
+                    builder.appendBytesRef(value);
                 } else {
                     builder.appendNull();
                 }
@@ -230,16 +149,8 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
     }
 
     void ensureCapacity(int minSize) {
-        if (minSize > groupCapacity()) {
-            final int newGroups = ArrayUtil.oversize(minSize, 2 * Long.BYTES);
-            final long[] newMeta = new long[2 * newGroups];
-            final long newBytes = bytesUsedByLongPage(newMeta.length);
-            breaker.addEstimateBytesAndMaybeBreak(newBytes, breakerLabel);
-            System.arraycopy(meta, 0, newMeta, 0, meta.length);
-            final long oldBytes = meta.length == 0 ? 0 : bytesUsedByLongPage(meta.length);
-            meta = newMeta;
-            breaker.addWithoutBreaking(-oldBytes);
-            reservedBytes += newBytes - oldBytes;
+        if (minSize > values.size()) {
+            values = bigArrays.grow(values, minSize);
         }
     }
 
@@ -254,7 +165,8 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
             for (int i = 0; i < selected.getPositionCount(); i++) {
                 int group = selected.getInt(i);
                 if (hasValue(group)) {
-                    valuesBuilder.appendBytesRef(view(group, scratch));
+                    var value = get(group);
+                    valuesBuilder.appendBytesRef(value);
                 } else {
                     valuesBuilder.appendBytesRef(emptyBytesRef); // TODO can we just use null?
                 }
@@ -266,20 +178,7 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
     }
 
     boolean hasValue(int groupId) {
-        return valueLength(groupId) >= 0;
-    }
-
-    /** Returns the value for the given groupId, or null if not present. Allocates. */
-    BytesRef getOrNull(int groupId) {
-        return valueLength(groupId) < 0 ? null : view(groupId, new BytesRef());
-    }
-
-    /**
-     * Returns the value for the given groupId, or null if not present. The result is {@code scratch}
-     * pointed at the state's own bytes: it is invalidated by the next {@link #set}, and does not allocate.
-     */
-    BytesRef getOrNull(int groupId, BytesRef scratch) {
-        return valueLength(groupId) < 0 ? null : view(groupId, scratch);
+        return groupId < values.size() && values.get(groupId) != null;
     }
 
     /**
@@ -299,20 +198,10 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
 
     @Override
     public void close() {
-        if (closed) {
-            return;
-        }
-        closed = true;
-        meta = EMPTY_META;
-        chunks = new byte[0][];
-        chunkCount = 0;
-        currentChunk = -1;
-        breaker.addWithoutBreaking(-reservedBytes);
-        reservedBytes = 0;
-    }
-
-    private static long bytesUsedByLongPage(int length) {
-        return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) length * Long.BYTES);
+        // Releases every group's array in one breaker call, then the values array itself.
+        breaker.addWithoutBreaking(-reservedValueBytes);
+        reservedValueBytes = 0;
+        values.close();
     }
 
     private static long bytesUsedByPointerPage(int length) {
@@ -528,20 +417,16 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
                 for (int i = 0; i < count; i++) {
                     final int id = firstId + shiftedIds[base + i];
                     flatState.partitionOffsets[p][keyBase + i] = flatState.partitionDataUsed[p];
-                    final int valueLen = valueLength(id);
-                    if (valueLen >= 0) {
-                        view(id, scratch);
-                        ensureDataCapacity(p, flatState.partitionDataUsed[p] + valueLen);
-                        System.arraycopy(
-                            scratch.bytes,
-                            scratch.offset,
-                            flatState.partitionData[p],
-                            flatState.partitionDataUsed[p],
-                            valueLen
-                        );
-                        flatState.partitionDataUsed[p] += valueLen;
-                        if (flatState.seen != null) {
-                            flatState.seen[p][keyBase + i] = true;
+                    if (id < values.size()) {
+                        byte[] value = values.get(id);
+                        if (value != null) {
+                            final int valueLen = value.length;
+                            ensureDataCapacity(p, flatState.partitionDataUsed[p] + valueLen);
+                            System.arraycopy(value, 0, flatState.partitionData[p], flatState.partitionDataUsed[p], valueLen);
+                            flatState.partitionDataUsed[p] += valueLen;
+                            if (flatState.seen != null) {
+                                flatState.seen[p][keyBase + i] = true;
+                            }
                         }
                     }
                 }
@@ -552,6 +437,7 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
 
         private void splitPaged(int firstId, short[] shiftedIds, int[] batchPartitionCounts) {
             BytesRef empty = new BytesRef();
+            BytesRef view = new BytesRef();
             for (int p = 0; p < NUM_PARTITIONS; p++) {
                 final int count = batchPartitionCounts[p];
                 if (count == 0) {
@@ -564,8 +450,12 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
                 }
                 for (int i = 0; i < count; i++) {
                     final int id = firstId + shiftedIds[base + i];
-                    if (valueLength(id) >= 0) {
-                        pagedState.partitionArrays[p].append(view(id, scratch));
+                    byte[] value = id < values.size() ? values.get(id) : null;
+                    if (value != null) {
+                        view.bytes = value;
+                        view.offset = 0;
+                        view.length = value.length;
+                        pagedState.partitionArrays[p].append(view);
                         if (pagedState.seen != null) {
                             pagedState.seen[p][currentCount + i] = true;
                         }

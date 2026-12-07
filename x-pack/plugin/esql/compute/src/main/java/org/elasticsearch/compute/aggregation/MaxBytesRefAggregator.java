@@ -68,17 +68,15 @@ class MaxBytesRefAggregator {
         return state.toBlock(selected, ctx.driverContext());
     }
 
-    public static final class GroupingState implements GroupingAggregatorState {
+    public static class GroupingState implements GroupingAggregatorState {
         private final BytesRefArrayState internalState;
-        private final BytesRef scratch = new BytesRef();
 
         private GroupingState(BigArrays bigArrays, CircuitBreaker breaker) {
             this.internalState = new BytesRefArrayState(bigArrays, breaker, "max_bytes_ref_grouping_aggregator");
         }
 
         public void add(int groupId, BytesRef value) {
-            var current = internalState.getOrNull(groupId, scratch);
-            if (current == null || isBetter(value, current)) {
+            if (internalState.hasValue(groupId) == false || isBetter(value, internalState.get(groupId))) {
                 internalState.set(groupId, value);
             }
         }

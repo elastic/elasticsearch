@@ -567,7 +567,7 @@ public class ColumnarStringTermQueryTests extends ESTestCase {
     }
 
     public void testAFieldWithoutBinaryDocValuesIsNotScanned() throws IOException {
-        final ScanBudget refusing = (searcher, leaf, field) -> {
+        final ScanBudget refusing = searcher -> (leaf, values) -> {
             throw new AssertionError("a field without binary doc values has nothing to budget");
         };
         try (Directory dir = newDirectory()) {

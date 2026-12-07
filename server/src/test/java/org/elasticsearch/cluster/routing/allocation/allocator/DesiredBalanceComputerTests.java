@@ -671,6 +671,7 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         final var settings = Settings.builder()
             // do not allow any grace period to finish the computation
             .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "0s")
+            .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
             .build();
 
         final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(() -> 0L), new AtomicInteger());
@@ -694,6 +695,7 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
         final var clock = new AtomicLong();
         final var settings = Settings.builder()
             .put(DesiredBalanceComputer.MAX_BALANCE_COMPUTATION_TIME_DURING_INDEX_CREATION_SETTING.getKey(), "5ms")
+            .put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true)
             .build();
 
         final var desiredBalance = computeDrain(input, settings, TimeProviderUtils.create(clock::incrementAndGet), new AtomicInteger());
@@ -716,7 +718,7 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
 
         final var desiredBalance = computeDrain(
             input,
-            Settings.EMPTY,
+            Settings.builder().put(DesiredBalanceComputer.START_SHARDS_INLINE_SETTING.getKey(), true).build(),
             TimeProviderUtils.create(() -> 0L),
             new AtomicInteger(),
             ignored -> {},

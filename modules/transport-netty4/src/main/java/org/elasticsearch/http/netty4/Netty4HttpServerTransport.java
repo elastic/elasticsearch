@@ -300,6 +300,12 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
         return new HttpChannelHandler(this, handlingSettings, tlsConfig, acceptChannelPredicate, httpValidator);
     }
 
+    /**
+     * A response body that is known to be smaller than this many bytes is sent uncompressed. Such a body usually fits in one TCP
+     * segment with its headers, so compression saves few bytes and no packet, and it can make a body below about 200 bytes larger.
+     */
+    static final int COMPRESSION_SIZE_THRESHOLD = 1024;
+
     static final AttributeKey<Netty4HttpChannel> HTTP_CHANNEL_KEY = AttributeKey.newInstance("es-http-channel");
     static final AttributeKey<Netty4HttpServerChannel> HTTP_SERVER_CHANNEL_KEY = AttributeKey.newInstance("es-http-server-channel");
 
@@ -470,7 +476,7 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                         // Only gzip and deflate are offered; the ES compression level setting is a
                         // gzip/deflate concept and does not apply to snappy, brotli, or zstd.
                         new HttpContentCompressor(
-                            0,
+                            COMPRESSION_SIZE_THRESHOLD,
                             maxPipelineDepth,
                             StandardCompressionOptions.gzip(compressionLevel, 15, 8),
                             StandardCompressionOptions.deflate(compressionLevel, 15, 8)
@@ -478,6 +484,9 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                             @Override
                             protected Result beginEncode(HttpResponse httpResponse, String acceptEncoding) throws Exception {
                                 if (ChunkedZipResponse.ZIP_CONTENT_TYPE.equals(httpResponse.headers().get("content-type"))) {
+                                    return null;
+                                }
+                                if (httpResponse instanceof Netty4ChunkedHttpResponse chunked && chunked.isCompressionDisabled()) {
                                     return null;
                                 }
                                 return super.beginEncode(httpResponse, acceptEncoding);

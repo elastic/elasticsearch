@@ -254,19 +254,25 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
 
     private void doWriteChunkedResponse(ChannelHandlerContext ctx, Netty4ChunkedHttpResponse readyResponse, ChannelPromise promise) {
         final PromiseCombiner combiner = new PromiseCombiner(ctx.executor());
-        final ChannelPromise first = ctx.newPromise();
-        combiner.add((Future<Void>) first);
         final var firstBodyPart = readyResponse.firstBodyPart();
         assert currentChunkedWrite == null;
         currentChunkedWrite = new ChunkedWrite(combiner, promise, firstBodyPart);
-        if (enqueueWrite(ctx, readyResponse, first)) {
-            // We were able to write out the first chunk directly, try writing out subsequent chunks until the channel becomes unwritable.
-            // NB "writable" means there's space in the downstream ChannelOutboundBuffer, we aren't trying to saturate the physical channel.
-            while (ctx.channel().isWritable()) {
-                if (writeChunk(ctx, currentChunkedWrite)) {
-                    finishChunkedWrite();
-                    return;
-                }
+        if (ctx.channel().isWritable() == false || queuedWrites.isEmpty() == false) {
+            // The headers wait for the channel, and no chunk is encoded while they wait. The compressor then gets the headers before
+            // the size of the body is known, so it compresses this response whatever its size.
+            combiner.add(enqueueWrite(ctx, readyResponse));
+            return;
+        }
+        // The headers go out with the first chunk, then we try writing out subsequent chunks until the channel becomes unwritable.
+        // NB "writable" means there's space in the downstream ChannelOutboundBuffer, we aren't trying to saturate the physical channel.
+        if (writeChunk(ctx, currentChunkedWrite, readyResponse)) {
+            finishChunkedWrite();
+            return;
+        }
+        while (ctx.channel().isWritable()) {
+            if (writeChunk(ctx, currentChunkedWrite)) {
+                finishChunkedWrite();
+                return;
             }
         }
     }
@@ -431,6 +437,18 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
     }
 
     private boolean writeChunk(ChannelHandlerContext ctx, ChunkedWrite chunkedWrite) {
+        return writeChunk(ctx, chunkedWrite, null);
+    }
+
+    /**
+     * Encodes the next chunk of the body part and writes it.
+     *
+     * @param unsentResponse the response, if this is its first chunk and its headers are not written yet. The headers go out right
+     *                       before the chunk and not earlier, because the compressor decides whether to compress when it gets them:
+     *                       a body that is complete in this chunk and smaller than the compression threshold is sent uncompressed.
+     * @return whether the body part is complete, which is also the result if the chunk could not be encoded or written
+     */
+    private boolean writeChunk(ChannelHandlerContext ctx, ChunkedWrite chunkedWrite, @Nullable Netty4ChunkedHttpResponse unsentResponse) {
         final var bodyPart = chunkedWrite.responseBodyPart();
         final var combiner = chunkedWrite.combiner();
         assert bodyPart.isPartComplete() == false : "should not continue to try and serialize once done";
@@ -449,7 +467,19 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
             final ByteBuf content = Netty4Utils.toByteBuf(bytes);
             isPartComplete = bodyPart.isPartComplete();
             final boolean isBodyComplete = isPartComplete && bodyPart.isLastPart();
-            ctx.write(isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content), promise);
+            final HttpContent httpContent = isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content);
+            if (unsentResponse == null) {
+                ctx.write(httpContent, promise);
+            } else {
+                if (isBodyComplete && bytes.length() < Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD) {
+                    unsentResponse.disableCompression();
+                }
+                final ChannelPromise headersPromise = ctx.newPromise();
+                ctx.write(unsentResponse, headersPromise);
+                combiner.add((Future<Void>) headersPromise);
+                // The headers can use up the write buffer, and then the chunk has to wait for the channel like any other write.
+                enqueueWrite(ctx, httpContent, promise);
+            }
         } catch (Exception e) {
             promise.tryFailure(e);
             return handleChunkingFailure(ctx, chunkedWrite, e);

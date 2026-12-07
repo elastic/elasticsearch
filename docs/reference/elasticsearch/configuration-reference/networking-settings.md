@@ -218,6 +218,8 @@ $$$http-compression$$$
 
     Disabling compression for HTTPS mitigates potential security risks, such as a [BREACH attack](https://en.wikipedia.org/wiki/BREACH). To compress HTTPS traffic, you must explicitly set `http.compression` to `true`.
 
+    {applies_to}`stack: ga 9.7` {{es}} generally sends a response with a body smaller than 1kb uncompressed, because compressing it costs CPU and saves few or no bytes.
+
 
 `http.compression_level`
 :   ([Static](docs-content://deploy-manage/stack-settings.md#static-cluster-setting), integer) Defines the compression level to use for HTTP responses. Valid values are in the range of 1 (minimum compression) and 9 (maximum compression). Defaults to `3`.

@@ -467,6 +467,44 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
         assertTrue(promise2.isDone());
     }
 
+    /**
+     * The first chunk of a chunked response is encoded before the headers are written. If the headers then use up the write buffer, the
+     * chunk must wait for the channel like any other write.
+     */
+    public void testFirstChunkWaitsIfHeadersMakeChannelUnwritable() {
+        final List<Object> messagesSeen = new ArrayList<>();
+        // stands in for headers that take the last bytes below the high watermark of the write buffer
+        final ChannelDuplexHandler headersFillWriteBuffer = new ChannelDuplexHandler() {
+            @Override
+            public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
+                super.write(ctx, msg, promise);
+                if (msg instanceof Netty4ChunkedHttpResponse) {
+                    ctx.channel().unsafe().outboundBuffer().setUserDefinedWritability(1, false);
+                }
+            }
+        };
+        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(
+            headersFillWriteBuffer,
+            capturingHandler(messagesSeen),
+            getTestHttpHandler()
+        );
+        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
+        final Netty4HttpRequest request = embeddedChannel.readInbound();
+
+        final BytesReference chunk = new BytesArray(randomByteArrayOfLength(between(1, 100)));
+        final ChannelPromise promise = embeddedChannel.newPromise();
+        embeddedChannel.write(request.createResponse(RestStatus.OK, getRepeatedChunkResponseBody(1, chunk)), promise);
+        assertThat("unexpected [" + messagesSeen + "]", messagesSeen, hasSize(1));
+        assertThat(messagesSeen.get(0), instanceOf(Netty4ChunkedHttpResponse.class));
+
+        embeddedChannel.unsafe().outboundBuffer().setUserDefinedWritability(1, true);
+        embeddedChannel.runPendingTasks();
+        embeddedChannel.flush();
+        assertThat("unexpected [" + messagesSeen + "]", messagesSeen, hasSize(2));
+        assertChunkedMessageAtIndex(messagesSeen, 0, 1, chunk);
+        assertTrue(promise.isSuccess());
+    }
+
     public void testPipeliningRequestsAreReleasedAfterFailureOnChunked() {
         final List<Object> messagesSeen = new ArrayList<>();
         final EmbeddedChannel embeddedChannel = new EmbeddedChannel(capturingHandler(messagesSeen), getTestHttpHandler());

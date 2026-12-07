@@ -12,6 +12,7 @@ package org.elasticsearch.http.netty4;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.ByteBufInputStream;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.PoolArenaMetric;
 import io.netty.buffer.PooledByteBufAllocator;
@@ -43,6 +44,7 @@ import io.netty.handler.codec.http.HttpVersion;
 
 import org.apache.http.ConnectionClosedException;
 import org.apache.http.HttpHost;
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchSecurityException;
@@ -54,9 +56,11 @@ import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.ReleasableBytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.common.network.NetworkService;
+import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
@@ -96,6 +100,7 @@ import org.junit.After;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -109,6 +114,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.zip.GZIPInputStream;
 
 import static com.carrotsearch.randomizedtesting.RandomizedTest.getRandom;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_CORS_ALLOW_ORIGIN;
@@ -489,6 +495,123 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
             numOfHugAllocations = metric.heapArenas().stream().mapToLong(PoolArenaMetric::numHugeAllocations).sum();
         }
         return numOfHugAllocations;
+    }
+
+    public void testFullResponseBelowCompressionThresholdIsNotCompressed() throws Exception {
+        final String body = randomAlphaOfLength(Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD - 1);
+        assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body), nullValue());
+    }
+
+    public void testFullResponseAtCompressionThresholdIsCompressed() throws Exception {
+        final String body = randomAlphaOfLength(Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD);
+        assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body), equalTo("gzip"));
+    }
+
+    public void testChunkedResponseBelowCompressionThresholdIsNotCompressed() throws Exception {
+        final String body = randomAlphaOfLength(Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD - 1);
+        assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, textBodyPart(body), null), body), nullValue());
+    }
+
+    public void testChunkedResponseAtCompressionThresholdIsCompressed() throws Exception {
+        final String body = randomAlphaOfLength(Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD);
+        assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, textBodyPart(body), null), body), equalTo("gzip"));
+    }
+
+    /**
+     * The size of a body with more than one part is not known when its first part is complete, so the transport compresses it even
+     * when the first part is small.
+     */
+    public void testChunkedResponseWithSmallFirstPartIsCompressed() throws Exception {
+        final ChunkedRestResponseBodyPart firstPart = textBodyPart("first-");
+        final ChunkedRestResponseBodyPart bodyWithTwoParts = new ChunkedRestResponseBodyPart() {
+            @Override
+            public boolean isPartComplete() {
+                return firstPart.isPartComplete();
+            }
+
+            @Override
+            public boolean isLastPart() {
+                return false;
+            }
+
+            @Override
+            public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+                listener.onResponse(textBodyPart("second"));
+            }
+
+            @Override
+            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) throws IOException {
+                return firstPart.encodeChunk(sizeHint, recycler);
+            }
+
+            @Override
+            public String getResponseContentTypeString() {
+                return firstPart.getResponseContentTypeString();
+            }
+        };
+        assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, bodyWithTwoParts, null), "first-second"), equalTo("gzip"));
+    }
+
+    private static ChunkedRestResponseBodyPart textBodyPart(String text) {
+        return ChunkedRestResponseBodyPart.fromTextChunks(RestResponse.TEXT_CONTENT_TYPE, Iterators.single(writer -> writer.write(text)));
+    }
+
+    /**
+     * Sends one request that accepts gzip to a transport that answers with {@code restResponse}, and checks that the body arrives
+     * intact.
+     *
+     * @return the {@code Content-Encoding} header of the response as it came over the wire, or {@code null} if it has none
+     */
+    private String contentEncodingOfResponse(RestResponse restResponse, String expectedBody) throws Exception {
+        final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
+
+            @Override
+            public void dispatchRequest(final RestRequest request, final RestChannel channel, final ThreadContext threadContext) {
+                channel.sendResponse(restResponse);
+            }
+
+            @Override
+            public void dispatchBadRequest(final RestChannel channel, final ThreadContext threadContext, final Throwable cause) {
+                throw new AssertionError(cause);
+            }
+
+        };
+
+        try (
+            Netty4HttpServerTransport transport = new Netty4HttpServerTransport(
+                Settings.EMPTY,
+                networkService,
+                threadPool,
+                xContentRegistry(),
+                dispatcher,
+                clusterSettings,
+                new SharedGroupFactory(Settings.EMPTY),
+                TelemetryProvider.NOOP,
+                TLSConfig.noTLS(),
+                null,
+                randomFrom((httpPreRequest, channel, listener) -> listener.onResponse(null), null)
+            )
+        ) {
+            transport.start();
+            final TransportAddress remoteAddress = randomFrom(transport.boundAddress().boundAddresses());
+
+            try (Netty4HttpClient client = new Netty4HttpClient(false)) {
+                final FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/thing");
+                request.headers().add(HttpHeaderNames.ACCEPT_ENCODING, "gzip");
+                final FullHttpResponse response = client.send(remoteAddress.address(), request);
+                try {
+                    assertThat(response.status(), equalTo(HttpResponseStatus.OK));
+                    final String contentEncoding = response.headers().get(HttpHeaderNames.CONTENT_ENCODING);
+                    try (InputStream wire = new ByteBufInputStream(response.content())) {
+                        final InputStream body = "gzip".equals(contentEncoding) ? new GZIPInputStream(wire) : wire;
+                        assertThat(new String(body.readAllBytes(), StandardCharsets.UTF_8), equalTo(expectedBody));
+                    }
+                    return contentEncoding;
+                } finally {
+                    response.release();
+                }
+            }
+        }
     }
 
     public void testCorsRequest() throws InterruptedException {

@@ -26,6 +26,8 @@ final class Netty4ChunkedHttpResponse extends DefaultHttpResponse implements Net
 
     private final ChunkedRestResponseBodyPart firstBodyPart;
 
+    private boolean compressionDisabled;
+
     Netty4ChunkedHttpResponse(int sequence, HttpVersion version, RestStatus status, ChunkedRestResponseBodyPart firstBodyPart) {
         super(version, HttpResponseStatus.valueOf(status.getStatus()));
         this.sequence = sequence;
@@ -34,6 +36,18 @@ final class Netty4ChunkedHttpResponse extends DefaultHttpResponse implements Net
 
     public ChunkedRestResponseBodyPart firstBodyPart() {
         return firstBodyPart;
+    }
+
+    /**
+     * Makes the compressor of the pipeline pass this response through. The compressor only gets the headers of a chunked response, so
+     * it cannot see on its own that the body is smaller than {@link Netty4HttpServerTransport#COMPRESSION_SIZE_THRESHOLD}.
+     */
+    void disableCompression() {
+        compressionDisabled = true;
+    }
+
+    boolean isCompressionDisabled() {
+        return compressionDisabled;
     }
 
     @Override

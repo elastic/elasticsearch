@@ -16,6 +16,7 @@ import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Strings;
 import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
@@ -29,13 +30,16 @@ import static org.hamcrest.CoreMatchers.not;
 public class HttpCompressionIT extends AbstractHttpSmokeTestIT {
 
     private static final String GZIP_ENCODING = "gzip";
-    private static final String SAMPLE_DOCUMENT = """
+    // The HTTP transport sends a body smaller than 1kb uncompressed, so the document must be larger than that.
+    private static final String PADDING = "x".repeat(1024);
+    private static final String SAMPLE_DOCUMENT = Strings.format("""
         {
            "name": {
               "first name": "Steve",
               "last name": "Jobs"
-           }
-        }""";
+           },
+           "padding": "%s"
+        }""", PADDING);
 
     public void testCompressesResponseIfRequested() throws IOException {
         Request request = new Request("POST", "/company/_doc/2");
@@ -56,7 +60,10 @@ public class HttpCompressionIT extends AbstractHttpSmokeTestIT {
 
         String body = EntityUtils.toString(response.getEntity());
         Map<String, Object> getResponse = XContentHelper.convertToMap(new BytesArray(body), false, XContentType.JSON).v2();
-        assertThat(getResponse.get("_source"), equalTo(Map.of("name", Map.of("first name", "Steve", "last name", "Jobs"))));
+        assertThat(
+            getResponse.get("_source"),
+            equalTo(Map.of("name", Map.of("first name", "Steve", "last name", "Jobs"), "padding", PADDING))
+        );
     }
 
     public void testUncompressedResponseByDefault() throws IOException {

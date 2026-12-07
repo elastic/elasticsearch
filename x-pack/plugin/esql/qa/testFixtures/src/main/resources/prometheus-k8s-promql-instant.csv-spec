@@ -448,6 +448,9 @@ required_capability: fix_promql_clamp_unmapped_metric
 required_capability: fix_ts_block_loader_passthrough_aliasing
 PROMQL index=prometheus-k8s time="2024-05-10T00:10:00.000Z" result=(sum(clamp(nosuchmetric, 0, 1)));
 
+result:double | step:datetime
+;
+
 // A vector without labels has no buckets: like Prometheus, a histogram function gives no element and warns that the
 // bucket label is missing.
 instant_histogram_quantile_of_vector_has_no_buckets

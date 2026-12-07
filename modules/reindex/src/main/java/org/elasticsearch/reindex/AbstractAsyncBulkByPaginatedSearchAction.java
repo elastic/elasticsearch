@@ -763,12 +763,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 return;
             }
 
-            if (paginatedHitSource.hasMoreBatches() == false) {
-                // Index contains fewer matching docs than max_docs (found < max_docs <= batch size)
-                refreshAndFinish(emptyList(), emptyList(), false);
-                return;
-            }
-
             onSuccess.run();
         } catch (Exception t) {
             finishHim(t);
@@ -787,6 +781,11 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         if (asyncResponse.hasRemainingHits()) {
             // NB this means the next bulk task will be traced as a child of the current one, but it should really be a sibling
             onPaginatedSearchResponse(asyncResponse);
+            return;
+        }
+        if (paginatedHitSource.hasMoreBatches() == false) {
+            // The source has no further pages and this one is used up, so there is nothing left to fetch or relocate.
+            refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }
         if (task.isRelocationRequested()) {

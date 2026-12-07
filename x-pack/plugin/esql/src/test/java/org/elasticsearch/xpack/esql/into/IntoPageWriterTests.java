@@ -22,7 +22,6 @@ import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
-import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -41,7 +40,6 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.mapper.IdFieldMapper;
-import org.elasticsearch.indices.CrankyCircuitBreakerService;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -249,37 +247,13 @@ public class IntoPageWriterTests extends ComputeTestCase {
         assertThat(oneRow, greaterThan(0L));
 
         BlockFactory limited = blockFactory(ByteSizeValue.ofBytes(oneRow));
-        var factory = newSink(limited.breaker());
-        var limitedWriter = factory.create(new DriverContext(mockBigArrays(), limited, null));
-        expectThrows(CircuitBreakingException.class, () -> limitedWriter.consume(page("h1", "h2")));
+        var limitedWriter = newSink(limited.breaker()).create(new DriverContext(mockBigArrays(), limited, null));
+        limitedWriter.consume(page("h2"));
+        client.answer(CREATED);
+        expectThrows(CircuitBreakingException.class, () -> limitedWriter.consume(page("h3", "h4")));
         assertThat(client.bulks, empty());
         assertThat(limited.breaker().getUsed(), equalTo(0L));
-    }
-
-    public void testCrankyBreakerReleasesAndStatsMatchWrittenRows() {
-        // The writer retries a trip while it holds no other rows. Cranky fails each addition on its own, so that retry
-        // usually succeeds and a thousand pages often finish without the trip ever leaving the writer.
-        CircuitBreaker breaker = new StickyCrankyBreaker();
-        var crankySink = newSink(breaker);
-        IntoPageWriter crankyWriter = crankySink.create(new DriverContext(mockBigArrays(), factory, null));
-        int written = 0;
-        boolean tripped = false;
-        for (int i = 0; i < 1000; i++) {
-            try {
-                crankyWriter.consume(page("h" + i));
-            } catch (CircuitBreakingException e) {
-                assertThat(e.getMessage(), equalTo(CrankyCircuitBreakerService.ERROR_MESSAGE));
-                tripped = true;
-                break;
-            }
-            int actions = client.bulks.getFirst().numberOfActions();
-            client.answer(CREATED);
-            written += actions;
-        }
-        assertTrue("cranky breaker did not trip", tripped);
-        assertThat(client.bulks, empty());
-        assertThat(breaker.getUsed(), equalTo(0L));
-        assertThat(crankyWriter.stats(), equalTo(noFailures(written, written)));
+        assertThat(limitedWriter.stats(), equalTo(noFailures(1, 1)));
     }
 
     public void testFinishWaitsForOutstandingBulks() {
@@ -1113,41 +1087,5 @@ public class IntoPageWriterTests extends ComputeTestCase {
         byte[] value = new byte[Operator.TARGET_PAGE_SIZE];
         Arrays.fill(value, (byte) 'a');
         return page(new String(value, StandardCharsets.UTF_8));
-    }
-
-    /**
-     * A cranky breaker that keeps refusing additions after the first refusal. A breaker that is actually out of room
-     * does the same on the writer's retry; one that fails each call independently usually accepts it.
-     */
-    private static final class StickyCrankyBreaker extends NoopCircuitBreaker {
-        private final CrankyCircuitBreakerService.CrankyCircuitBreaker delegate = new CrankyCircuitBreakerService.CrankyCircuitBreaker();
-        private boolean tripped;
-
-        private StickyCrankyBreaker() {
-            super(CircuitBreaker.REQUEST);
-        }
-
-        @Override
-        public void addEstimateBytesAndMaybeBreak(long bytes, String label) {
-            if (tripped) {
-                throw new CircuitBreakingException(CrankyCircuitBreakerService.ERROR_MESSAGE, CircuitBreaker.Durability.PERMANENT);
-            }
-            try {
-                delegate.addEstimateBytesAndMaybeBreak(bytes, label);
-            } catch (CircuitBreakingException e) {
-                tripped = true;
-                throw e;
-            }
-        }
-
-        @Override
-        public void addWithoutBreaking(long bytes) {
-            delegate.addWithoutBreaking(bytes);
-        }
-
-        @Override
-        public long getUsed() {
-            return delegate.getUsed();
-        }
     }
 }

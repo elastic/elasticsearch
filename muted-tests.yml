@@ -556,11 +556,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDisableThrottlingUsingTheSetting
   issue: https://github.com/elastic/elasticsearch/issues/163114
-- class: org.elasticsearch.xpack.security.SecurityPluginTests
-  tasks:
-  - :x-pack:plugin:security:internalClusterTest
-  method: testThatPluginIsLoaded
-  issue: https://github.com/elastic/elasticsearch/issues/167800
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test
@@ -581,11 +576,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:subquery_with_ts_source.subqueryInFromWithTsSubqueryAndInlineStatsInSubquery}
   issue: https://github.com/elastic/elasticsearch/issues/168280
-- class: org.elasticsearch.xpack.security.transport.CrossClusterSigningConfigReloaderIntegTests
-  tasks:
-  - :x-pack:plugin:security:internalClusterTest
-  method: testAddSecureSettingsConfigRuntime
-  issue: https://github.com/elastic/elasticsearch/issues/168282
 - class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
   tasks:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
@@ -639,11 +629,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDataVisibility
   issue: https://github.com/elastic/elasticsearch/issues/168731
-- class: org.elasticsearch.xpack.esql.action.EsqlNodeShutdownIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery
-  issue: https://github.com/elastic/elasticsearch/issues/168737
 - class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleDisruptionIT
   tasks:
   - :x-pack:plugin:downsample:internalClusterTest
@@ -723,11 +708,6 @@ tests:
   - :server:internalClusterTest
   method: testSourceIsReleasedWhenShardFailsAfterCharging
   issue: https://github.com/elastic/elasticsearch/issues/168997
-- class: org.elasticsearch.xpack.stateless.shutdown.SigtermTerminationHandlerTests
-  tasks:
-  - :x-pack:plugin:stateless-sigterm:test
-  method: testMissingShutdownRecordOnFirstPollIsNotReady
-  issue: https://github.com/elastic/elasticsearch/issues/168999
 - class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -743,3 +723,9 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testUpdateDownsampleSamplingMode
   issue: https://github.com/elastic/elasticsearch/issues/169031
+- class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
+  tasks:
+  - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
+  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
+    ignore_dynamic_beyond_limit}"
+  issue: https://github.com/elastic/elasticsearch/issues/169047

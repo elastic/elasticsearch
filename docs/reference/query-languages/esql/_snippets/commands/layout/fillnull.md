@@ -39,7 +39,7 @@ The columns filled by all the `FILLNULL` commands in a single query share a limi
 
 ## Performance [esql-fillnull-performance]
 
-A filled column is computed by {{esql}}, not read from the index as it is. A [`WHERE`](/reference/query-languages/esql/commands/where.md) filter or a [`SORT`](/reference/query-languages/esql/commands/sort.md) on a filled column therefore cannot be pushed down to Lucene, and it can be slower than the same query on the original field.
+A filled column is computed by {{esql}} rather than read from the index. A [`WHERE`](/reference/query-languages/esql/commands/where.md) filter or a [`SORT`](/reference/query-languages/esql/commands/sort.md) on a filled column therefore cannot be pushed down to Lucene, and it can be slower than the same query on the original field.
 
 `FILLNULL ... ON *` does work for every column it targets, up to the `esql.query.max_fillnull_fields` limit. Use [`KEEP`](/reference/query-languages/esql/commands/keep.md) or [`DROP`](/reference/query-languages/esql/commands/drop.md) before it to fill only the columns that you need.
 

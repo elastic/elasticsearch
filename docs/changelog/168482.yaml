@@ -1,0 +1,6 @@
+area: CCS
+issues:
+ - 168474
+pr: 168482
+summary: Fix CB leak in `_msearch` local request part
+type: bug

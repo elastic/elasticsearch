@@ -107,6 +107,7 @@ import static org.hamcrest.Matchers.isIn;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 @TestLogging(
     value = "org.elasticsearch.compute.operator.exchange.BidirectionalBatchExchangeClient:DEBUG,"
@@ -347,6 +348,7 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
         BlockFactory blockFactory = TestBlockFactory.getNonBreakingInstance();
 
         IndicesService indicesService = mock(IndicesService.class);
+        when(indicesService.storeBytesReadSupplier()).thenReturn(() -> 0L);
         IndexNameExpressionResolver indexNameExpressionResolver = TestIndexNameExpressionResolver.newInstance();
 
         // Create LookupFromIndexService on each server to handle incoming requests
@@ -439,6 +441,7 @@ public class StreamingLookupFromIndexOperatorTests extends OperatorTestCase {
         BlockFactory blockFactory = TestBlockFactory.getNonBreakingInstance();
 
         IndicesService indicesService = mock(IndicesService.class);
+        when(indicesService.storeBytesReadSupplier()).thenReturn(() -> 0L);
         IndexNameExpressionResolver indexNameExpressionResolver = TestIndexNameExpressionResolver.newInstance();
 
         // Create ExchangeService and LookupFromIndexService on the local node

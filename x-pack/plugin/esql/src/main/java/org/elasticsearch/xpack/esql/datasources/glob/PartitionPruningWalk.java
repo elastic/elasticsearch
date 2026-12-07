@@ -2389,9 +2389,10 @@ final class PartitionPruningWalk {
          * No hint remains, so the next key level never runs. One pruned directory is peeked for a
          * type-widening child ({@code month=abc} under the dropped year). A wider prune is not peeked: its
          * types stay unverified, as under a keyed glob. The peek reads one LIST page (a limit below
-         * {@link #LIST_PAGE_SIZE}, which providers check per page); more children, or a peek past the listing
-         * budget, do not withdraw: that folder is already
-         * outside the listing, and a leaf day of flow logs must not flat-list the prefix. A level that
+         * {@link #LIST_PAGE_SIZE}, which providers check per page). Past that, or past the listing budget, its types
+         * stay unverified (survivors alone may type a column narrower than a flat listing) and the walk does not
+         * withdraw: that folder is already outside the listing, and a leaf day of flow logs must not flat-list the
+         * prefix. A level that
          * already held files is not peeked — its pruned sibling is objects, not a deeper key, and a layout
          * bug only inside a pruned folder stays unverifiable.
          */

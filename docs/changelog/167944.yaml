@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 167944
+summary: Push the pushable part of a mixed NESTED_ANY to Lucene
+type: feature

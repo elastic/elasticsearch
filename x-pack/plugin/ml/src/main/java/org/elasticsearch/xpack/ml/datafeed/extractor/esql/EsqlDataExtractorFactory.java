@@ -91,7 +91,7 @@ public record EsqlDataExtractorFactory(
 
     @Override
     public long esqlRowLimit() {
-        return rowLimit.effective(EsqlDataExtractor.INJECTED_ROW_LIMIT, EsqlRowLimit.isTimeSeriesAggregation(datafeed.getEsqlQuery()));
+        return rowLimit.effective(EsqlDataExtractor.INJECTED_ROW_LIMIT);
     }
 
     @Override

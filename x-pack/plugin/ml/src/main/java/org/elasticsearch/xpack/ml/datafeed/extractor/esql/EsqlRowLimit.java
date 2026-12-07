@@ -11,13 +11,12 @@ import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
 
 import java.util.function.Supplier;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
- * The most rows ES|QL returns for one datafeed query: the requested limit, lowered by the ES|QL result truncation setting that applies
- * to the query. The settings belong to the ES|QL plugin, so they are read by key at every call, from the cluster settings and then the
- * node settings. A missing or invalid value counts as the default.
+ * The most rows ML expects ES|QL to return for one datafeed query: the requested limit, lowered by both ES|QL result truncation
+ * settings. ES|QL picks one setting from the query plan, so the lower one is never above the limit ES|QL applies. The settings belong
+ * to the ES|QL plugin, so they are read by key at every call, from the cluster settings and then the node settings. A missing or
+ * invalid value counts as the default.
  */
 public final class EsqlRowLimit {
 
@@ -25,19 +24,6 @@ public final class EsqlRowLimit {
     static final String TIMESERIES_RESULT_TRUNCATION_MAX_SIZE_KEY = "esql.query.timeseries_result_truncation_max_size";
     static final int DEFAULT_RESULT_TRUNCATION_MAX_SIZE = 10_000;
     static final int DEFAULT_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE = 10_000_000;
-
-    private static final String SKIPPED = "(?:\\s++|//[^\\n]*+|(?>/\\*.*?\\*/))*+";
-    private static final String QUOTED = "\"(?:[^\"\\\\]++|\\\\.)*+\"";
-    private static final String TRIPLE_QUOTED = "\"\"\"[^\\r\\n]*?\"\"\"\"?\"?";
-    private static final Pattern TIME_SERIES_SOURCE = Pattern.compile(
-        SKIPPED + "(?:SET\\b(?:[^;\"]++|" + QUOTED + ")*+;" + SKIPPED + ")*+(?<source>TS|PROMQL)\\b",
-        Pattern.CASE_INSENSITIVE | Pattern.DOTALL
-    );
-    // Comments and strings are matched as whole tokens, so a "| STATS" inside them is not a command.
-    private static final Pattern STATS_COMMAND = Pattern.compile(
-        "//[^\\n]*+|(?>/\\*.*?\\*/)|" + TRIPLE_QUOTED + "|" + QUOTED + "|(?<stats>\\|" + SKIPPED + "STATS\\b)",
-        Pattern.CASE_INSENSITIVE | Pattern.DOTALL
-    );
 
     /** For contexts without cluster settings: the ES|QL defaults. */
     public static final EsqlRowLimit DEFAULT = new EsqlRowLimit(() -> Settings.EMPTY, () -> Settings.EMPTY);
@@ -55,31 +41,13 @@ public final class EsqlRowLimit {
     }
 
     /**
-     * True when ES|QL caps the query with the time-series setting: the source command is {@code PROMQL}, or it is {@code TS} and the
-     * query has a {@code STATS} command. A {@code TS} query without {@code STATS} uses the regular setting.
+     * A result with this many rows may be truncated. A lowered setting that does not apply to the query only makes a complete
+     * result count as possibly truncated, never the reverse.
      */
-    public static boolean isTimeSeriesAggregation(String esqlQuery) {
-        Matcher source = TIME_SERIES_SOURCE.matcher(esqlQuery);
-        if (source.lookingAt() == false) {
-            return false;
-        }
-        if (source.group("source").equalsIgnoreCase("PROMQL")) {
-            return true;
-        }
-        Matcher tokens = STATS_COMMAND.matcher(esqlQuery).region(source.end(), esqlQuery.length());
-        while (tokens.find()) {
-            if (tokens.group("stats") != null) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public long effective(long requested, boolean timeSeriesAggregation) {
-        long cap = timeSeriesAggregation
-            ? read(TIMESERIES_RESULT_TRUNCATION_MAX_SIZE_KEY, DEFAULT_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE)
-            : read(RESULT_TRUNCATION_MAX_SIZE_KEY, DEFAULT_RESULT_TRUNCATION_MAX_SIZE);
-        return Math.min(requested, cap);
+    public long effective(long requested) {
+        long regular = read(RESULT_TRUNCATION_MAX_SIZE_KEY, DEFAULT_RESULT_TRUNCATION_MAX_SIZE);
+        long timeSeries = read(TIMESERIES_RESULT_TRUNCATION_MAX_SIZE_KEY, DEFAULT_TIMESERIES_RESULT_TRUNCATION_MAX_SIZE);
+        return Math.min(requested, Math.min(regular, timeSeries));
     }
 
     private long read(String key, int defaultValue) {

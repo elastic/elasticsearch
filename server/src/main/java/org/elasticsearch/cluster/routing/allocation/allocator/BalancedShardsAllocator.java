@@ -207,7 +207,8 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             // of those, one rebalancing move. When the simulation has started the shards, those moves are already applied and the next
             // pass decides with their effect in place, so it goes on until a pass applies nothing or the simulation says to stop.
             // Otherwise the moves are in flight, so there is a single pass, which a simulation that leaves them there ends at its first
-            // change. A throttled rebalance only changes the weight model, so it applies nothing and ends the passes.
+            // change. A throttled rebalance only changes the weight model, so it applies nothing and ends the passes, and so does one that
+            // comes before a rebalance that was applied, because the model no longer matches the routing table.
             int movesAppliedBefore;
             do {
                 movesAppliedBefore = balancer.movesApplied();
@@ -215,7 +216,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                 if (balancer.movesApplied() == movesAppliedBefore && balancer.shouldContinue()) {
                     shardBalanced |= balancer.balance();
                 }
-            } while (balancer.movesApplied() > movesAppliedBefore && balancer.shouldContinue());
+            } while (balancer.movesApplied() > movesAppliedBefore && balancer.shouldContinue() && balancer.modelDiverged() == false);
         } finally {
             if (logger.isDebugEnabled()) {
                 logger.debug(
@@ -376,6 +377,8 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         private boolean changedSinceShouldContinueWasAsked = false;
         /** Set once the simulation has said that the allocator should make no more changes. */
         private boolean stopped = false;
+        /** Set once a throttled rebalance has moved a shard in the model but not in the routing table. */
+        private boolean modelDiverged = false;
         private final FrequencyCappedAction logInvalidWeights;
         private final BalancedShardsAllocatorMetrics balancedShardsAllocatorMetrics;
 
@@ -797,7 +800,10 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                             lowIdx = 0;
                             highIdx = sorter.validSortedCount() - 1;
 
-                            assert allocation.isSimulating() == false || movesApplied() > 0 || routingNodes.getRelocatingShardCount() <= 1
+                            // When shards are not started inline the simulation stops after the first relocation, which is left in flight
+                            assert allocation.isSimulating() == false
+                                || progressStrategy.startsShardsInline()
+                                || routingNodes.getRelocatingShardCount() == 1
                                 : "unexpected relocation shard count ["
                                     + routingNodes.getRelocatingShardCount()
                                     + "] when balancing index ["
@@ -897,6 +903,14 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         /** The number of moves the simulation has started in this call. */
         int movesApplied() {
             return inlineMoves;
+        }
+
+        /**
+         * Whether the model has a shard on a node that the routing table does not, because a rebalance was throttled. The model is then
+         * wrong for any decision about that shard, so the allocator must not make another pass with this balancer.
+         */
+        boolean modelDiverged() {
+            return modelDiverged;
         }
 
         /**
@@ -1785,6 +1799,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
                         final ShardRouting started = shardMoved(relocation.v2());
                         modelShard = started != relocation.v2() ? started : relocation.v1();
                     } else {
+                        modelDiverged = true;
                         modelShard = shard.relocate(minNode.getNodeId(), shardSize, RecoveryPriority.RELOCATE_REBALANCING);
                     }
                     minNode.addShard(projectIndex(shard), modelShard);

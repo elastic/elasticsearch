@@ -75,6 +75,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collector;
@@ -1439,6 +1440,34 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         assertThat(allocation.routingNodes().getRelocatingShardCount(), equalTo(0));
         assertThat(allocation.routingNodes().node("source").numberOfOwningShards(), equalTo(indices.size()));
         assertThat(rebalanceDecisions.get(), greaterThan(0));
+    }
+
+    /**
+     * A rebalance that is throttled only changes the weight model, so when one comes before a rebalance that the simulation applies,
+     * the allocator must not start another pass on the same model, which no longer matches the routing table.
+     */
+    public void testThrottledRebalanceBeforeAnAppliedRebalanceEndsThePasses() {
+        final var indices = new ArrayList<String>();
+        for (int i = between(6, 12); i > 0; i--) {
+            indices.add(randomIdentifier("other-"));
+        }
+        final var clusterState = generateClusterStateForSingleShardIndices(indices, "source", "target", "other-target");
+        final var firstRebalanceThrottled = new AtomicBoolean(true);
+        final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState).allocationDeciders(new AllocationDecider() {
+            @Override
+            public Decision canRebalance(ShardRouting shard, RoutingAllocation allocation) {
+                return firstRebalanceThrottled.getAndSet(false) ? Decision.THROTTLE : Decision.YES;
+            }
+        }).build().mutableCloneForSimulation();
+        final var movesApplied = new AtomicInteger();
+        allocation.setAllocationProgressStrategy(startingShardsInline(allocation, movesApplied));
+
+        new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER).allocate(allocation);
+
+        // the throttled rebalance was decided, and the one that followed it is the only change made
+        assertFalse(firstRebalanceThrottled.get());
+        assertThat(movesApplied.get(), equalTo(1));
+        assertThat(allocation.routingNodes().getRelocatingShardCount(), equalTo(0));
     }
 
     private static AllocationProgressStrategy startingShardsInline(RoutingAllocation allocation, AtomicInteger movesApplied) {

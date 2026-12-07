@@ -849,9 +849,9 @@ public class DesiredBalanceComputer {
     }
 
     /**
-     * When a computation should end its current iteration early: to yield to newer input, or so as not to delay the assignment of the shards
-     * of newly created indices for more than the allowance. Shared by the computation loop, which checks between calls of the allocator,
-     * and by {@link StartsShardsInline}, which checks within a call.
+     * When a computation should end its current iteration early: to yield to newer input, or so as not to delay the assignment of the
+     * shards of newly created indices for more than the allowance. Shared by the computation loop, which checks between calls of the
+     * allocator, and by {@link StartsShardsInline}, which checks within a call.
      */
     record EarlyTermination(
         Predicate<DesiredBalanceInput> isFresh,

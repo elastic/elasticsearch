@@ -209,6 +209,11 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testStopAndRestart
   issue: https://github.com/elastic/elasticsearch/issues/168883
+- class: org.elasticsearch.xpack.ccr.CcrSeqNoPruningIT
+  tasks:
+  - :x-pack:plugin:ccr:internalClusterTest
+  method: testSeqNoPrunedOnLeaderAfterFollowerCatchesUp
+  issue: https://github.com/elastic/elasticsearch/issues/169002
 
 # Examples:
 #

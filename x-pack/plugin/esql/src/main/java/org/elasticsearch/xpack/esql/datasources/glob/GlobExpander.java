@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.glob;
 
+import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.util.Maps;
@@ -21,6 +22,7 @@ import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Check;
 import org.elasticsearch.xpack.esql.datasources.AutoPartitionDetector;
+import org.elasticsearch.xpack.esql.datasources.DelegatingStorageProvider;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.datasources.HivePartitionDetector;
 import org.elasticsearch.xpack.esql.datasources.PartitionConfig;
@@ -33,6 +35,8 @@ import org.elasticsearch.xpack.esql.datasources.StorageEntry;
 import org.elasticsearch.xpack.esql.datasources.StorageIterator;
 import org.elasticsearch.xpack.esql.datasources.TemplatePartitionDetector;
 import org.elasticsearch.xpack.esql.datasources.TemplatePartitionDetector.TemplateSegment;
+import org.elasticsearch.xpack.esql.datasources.TemplatePartitionDetector.WalkLayout;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
@@ -46,14 +50,18 @@ import java.nio.file.NoSuchFileException;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
@@ -162,7 +170,210 @@ public final class GlobExpander {
      * that it is not the dataset.
      */
     public static FileList truncatedFileListOf(List<StorageEntry> entries, String pattern) {
-        return new GenericFileList(entries, pattern, null, List.of(), true);
+        return truncatedFileListOf(entries, pattern, null);
+    }
+
+    /**
+     * A truncated listing that still carries partition columns (and, until construction strips
+     * per-file evidence, values). Paged discovery uses this so {@code warnIfPartitionValuesDoNotFit}
+     * sees the resolver schema instead of treating a page as "listing agrees with none".
+     */
+    public static FileList truncatedFileListOf(List<StorageEntry> entries, String pattern, @Nullable PartitionMetadata partitionMetadata) {
+        return new GenericFileList(entries, pattern, partitionMetadata, List.of(), true);
+    }
+
+    /**
+     * One LIST page as a {@link FileList}. Partition columns and types come from the resolver
+     * {@code schema}; per-file values are reparsed from each path with the same parser
+     * {@link #detectPartitions} uses. The page does not re-detect the schema.
+     */
+    public static FileList pageFileListOf(
+        List<StorageEntry> entries,
+        String pattern,
+        @Nullable PartitionMetadata schema,
+        @Nullable PartitionConfig partitionConfig,
+        boolean truncated
+    ) {
+        FileList names = truncated ? truncatedFileListOf(entries, pattern) : fileListOf(entries, pattern);
+        // An empty page must not inherit the resolver sample's fileCount: valuedOver returns
+        // that sample unchanged, and GenericFileList then fails coversFileCount. The fit
+        // warning also treats missing metadata as "listing agrees with none".
+        if (schema == null || schema.isEmpty() || entries.isEmpty()) {
+            return names;
+        }
+        PartitionMetadata values = schema.valuedOver(names, partitionConfig);
+        return truncated ? truncatedFileListOf(entries, pattern, values) : fileListOf(entries, pattern, values);
+    }
+
+    /**
+     * Per-entry drain used by the eager iterator and by one-page listing. Placeholder skip, glob match,
+     * name filter, value filter, {@code postFilter.dropsAlone}, reservation, and caps live here so the
+     * two paths cannot disagree. The file-set bound stays with the caller, checked before {@code hasNext()}.
+     */
+    static final class ListingDrain {
+        private final String prefixStr;
+        private final GlobMatcher matcher;
+        private final ExclusionConfig.NameFilter nameFilter;
+        private final PartitionValueFilter valueFilter;
+        private final FileMetadataFilter fileHints;
+        private final FolderPostFilter postFilter;
+        private final PlanningMemory memory;
+        private final BooleanSupplier cancelled;
+        private final int maxListedObjects;
+        private final int maxDiscoveredFiles;
+        @Nullable
+        private final WalkDiagnostics walkDiagnostics;
+
+        final List<StorageEntry> matched = new ArrayList<>();
+        final List<StorageEntry> valueExcluded = new ArrayList<>();
+        final BitSet valueExcludedAt = new BitSet();
+        int postFilterDropped;
+        int listed;
+        int keptPrior;
+        int reserved;
+        int excludedCount;
+        int globKeptCount;
+        @Nullable
+        String excludedExample;
+        @Nullable
+        String excludedExampleEntry;
+        @Nullable
+        StorageEntry fileHintAnchor;
+
+        ListingDrain(
+            String prefixStr,
+            GlobMatcher matcher,
+            ExclusionConfig.NameFilter nameFilter,
+            PartitionValueFilter valueFilter,
+            FileMetadataFilter fileHints,
+            FolderPostFilter postFilter,
+            PlanningMemory memory,
+            BooleanSupplier cancelled,
+            int maxListedObjects,
+            int maxDiscoveredFiles,
+            @Nullable WalkDiagnostics walkDiagnostics,
+            int listedSoFar,
+            int keptSoFar
+        ) {
+            this.prefixStr = prefixStr;
+            this.matcher = matcher;
+            this.nameFilter = nameFilter;
+            this.valueFilter = valueFilter;
+            this.fileHints = fileHints;
+            this.postFilter = postFilter;
+            this.memory = memory;
+            this.cancelled = cancelled;
+            this.maxListedObjects = maxListedObjects;
+            this.maxDiscoveredFiles = maxDiscoveredFiles;
+            this.walkDiagnostics = walkDiagnostics;
+            this.listed = listedSoFar;
+            this.keptPrior = keptSoFar;
+        }
+
+        int keptFiles() {
+            return keptPrior + matched.size() - postFilterDropped;
+        }
+
+        void accept(StorageEntry entry) {
+            listed++;
+            checkListedObjectsLimit(listed, maxListedObjects, walkDiagnostics);
+            String entryPath = entry.path().toString();
+            String relativePath;
+            if (entryPath.startsWith(prefixStr)) {
+                relativePath = entryPath.substring(prefixStr.length());
+            } else {
+                relativePath = entry.path().objectName();
+            }
+            if (relativePath.isEmpty() || relativePath.endsWith("/")) {
+                return;
+            }
+            if (matcher.matches(relativePath) == false) {
+                return;
+            }
+            String excludedBy = nameFilter.excludedBy(relativePath);
+            if (excludedBy != null) {
+                excludedCount++;
+                if (excludedExample == null) {
+                    excludedExample = relativePath;
+                    excludedExampleEntry = excludedBy;
+                }
+                return;
+            }
+            reserved = reserveRetained(memory, matched.size() + valueExcluded.size(), reserved, false);
+            throwIfCancelled(cancelled);
+            if (valueFilter.excludes(entry)) {
+                valueExcludedAt.set(matched.size() + valueExcluded.size());
+                valueExcluded.add(entry);
+                return;
+            }
+            globKeptCount++;
+            if (fileHints.isEmpty() || fileHints.matches(entry)) {
+                matched.add(entry);
+                if (postFilter.dropsAlone(entry)) {
+                    postFilterDropped++;
+                } else {
+                    checkDiscoveredFilesLimit(keptFiles(), maxDiscoveredFiles, walkDiagnostics);
+                }
+            } else if (fileHintAnchor == null) {
+                fileHintAnchor = entry;
+            }
+        }
+    }
+
+    /**
+     * Files one LIST page keeps, plus the counters a later page resumes from. Not a cacheable listing.
+     */
+    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken) {
+        public FilteredListing {
+            kept = List.copyOf(kept);
+        }
+    }
+
+    /**
+     * Applies the eager drain's per-entry filters to one {@link StorageProvider.ListingPage}.
+     * Caps use {@code listedSoFar} / {@code keptSoFar} from a prior page.
+     */
+    public static FilteredListing filterListingPage(
+        StorageProvider.ListingPage page,
+        StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxListedObjects,
+        int maxDiscoveredFiles,
+        long listedSoFar,
+        long keptSoFar
+    ) {
+        FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
+        ListingDrain drain = new ListingDrain(
+            prefix.toString(),
+            new GlobMatcher(glob),
+            nameFilter,
+            PartitionValueFilter.forGlob(glob, hints, partitionConfig, null),
+            FileMetadataFilter.resolve(hints),
+            postFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            null,
+            Math.toIntExact(listedSoFar),
+            Math.toIntExact(keptSoFar)
+        );
+        for (StorageEntry entry : page.entries()) {
+            drain.accept(entry);
+        }
+        reserveRetained(memory, drain.matched.size() + drain.valueExcluded.size(), drain.reserved, true);
+        List<StorageEntry> kept = new ArrayList<>();
+        for (StorageEntry entry : drain.matched) {
+            if (postFilter.dropsAlone(entry) == false) {
+                kept.add(entry);
+            }
+        }
+        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken());
     }
 
     /** Compresses a raw file list into a compact representation (dictionary or Hive-partitioned). */
@@ -346,8 +557,9 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) throws IOException {
+        String normalizedPath = normalizeFolders(path, config);
         FileList expanded = expand(
-            path,
+            normalizedPath,
             provider,
             hints,
             config,
@@ -364,7 +576,7 @@ public final class GlobExpander {
             return expanded;
         }
         if (expanded instanceof GenericFileList raw) {
-            String basePath = storagePath.patternPrefix().toString();
+            String basePath = patternPrefixOf(normalizedPath, path, storagePath);
             return FileListCompactor.compact(basePath, raw);
         }
         return expanded;
@@ -431,9 +643,10 @@ public final class GlobExpander {
         ActionListener<FileList> listener,
         @Nullable FolderRangePredicate folderRange
     ) {
-        final String basePath = storagePath.patternPrefix().toString();
+        final String normalizedPath = normalizeFolders(path, config);
+        final String basePath = patternPrefixOf(normalizedPath, path, storagePath);
         expandAsync(
-            path,
+            normalizedPath,
             provider,
             hints,
             config,
@@ -671,6 +884,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) throws IOException {
+        path = normalizeFolders(path, config);
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         FileOrderConfig fileOrder = FileOrderConfig.forListing(config);
@@ -712,9 +926,9 @@ public final class GlobExpander {
     /**
      * Async equivalent of
      * {@link #expand(String, StorageProvider, List, Map, int, int, int, ListingExtents, PlanningMemory, BooleanSupplier)}.
-     * Walk-eligible unbounded globs with concurrency &gt; 1 list directories on {@code fanOutExecutor} even when
-     * the provider does not list in key order. Prefix fan-out still requires key order. Comma-separated paths
-     * are always handled synchronously on the calling thread.
+     * Walk-eligible globs with concurrency &gt; 1 list directories on {@code fanOutExecutor} even when
+     * the provider does not list in key order. Prefix fan-out still requires key order. Comma-separated
+     * paths expand each glob segment through the same async walk, sharing one directory-listing budget.
      */
     public static void expandAsync(
         String path,
@@ -801,31 +1015,29 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange,
         int maxDirectoryListings
     ) {
+        path = normalizeFolders(path, config);
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
         ExclusionConfig.NameFilter nameFilter = ExclusionConfig.fromConfig(config).compile();
         FileOrderConfig fileOrder = FileOrderConfig.forListing(config);
         if (isTopLevelCommaList(path)) {
-            try {
-                listener.onResponse(
-                    doExpandCommaSeparated(
-                        path,
-                        provider,
-                        hints,
-                        partitionConfig,
-                        maxDiscoveredFiles,
-                        maxGlobExpansion,
-                        maxListedObjects,
-                        nameFilter,
-                        fileOrder,
-                        memory,
-                        isCancelled,
-                        folderRange,
-                        maxDirectoryListings
-                    )
-                );
-            } catch (Exception e) {
-                listener.onFailure(e);
-            }
+            doExpandCommaSeparatedAsync(
+                path,
+                provider,
+                hints,
+                partitionConfig,
+                maxDiscoveredFiles,
+                maxGlobExpansion,
+                maxListedObjects,
+                nameFilter,
+                fileOrder,
+                memory,
+                concurrency,
+                isCancelled,
+                fanOutExecutor,
+                listener,
+                folderRange,
+                maxDirectoryListings
+            );
         } else {
             expandGlobWithRewriteFallbackAsync(
                 path,
@@ -854,28 +1066,32 @@ public final class GlobExpander {
      *
      * <p>Two things narrow a listing, and neither is allowed to decide that a dataset is empty. A Hive
      * {@link #rewriteSegment} may splice an exact string folder name into {@code key=*}, and that folder can
-     * still miss a typed match stored under another spelling. And a bound stops the drain once it has counted
-     * its matching files, which a partition-value filter or a {@code _file.*} hint can then drop every one of
-     * — leaving the listing empty with matches still beyond where it stopped. Both report empty for a dataset
-     * that has data, which is silent zero rows rather than a slow query.
+     * still miss a typed match stored under another spelling. And a bound stops the drain early — but it counts
+     * only the files the listing keeps, after the partition-value filter, the {@code _file.*} hints and the folder
+     * post-filter, so a bounded listing that kept nothing read to the end of the pattern and is as conclusive as
+     * an unbounded one. A bound alone is therefore never retried.
      *
-     * <p>So emptiness after a Hive rewrite is decided by listing the original glob once more, with the bound dropped and
-     * the rewrite skipped, while the partition hints stay. Numeric and boolean hints never splice; the first listing
+     * <p>So emptiness after a Hive rewrite is decided by listing the original glob once more, with the rewrite
+     * skipped, while the partition hints and the caller's extents stay: a sample that came back empty is still a
+     * sample, and re-listing it unbounded would enumerate everything the hints match and trip
+     * {@code max_discovered_files} on files the caller never asked for. Numeric and boolean hints never splice; the first listing
      * already walks {@code key=*} and {@link PartitionValueMatcher} keeps every typed spelling
      * ({@code month=6}/{@code 06}/{@code 006}, {@code true}/{@code TRUE}). Where a value filter runs on the original
      * pattern, {@link PartitionValueMatcher} keeps those spellings and drops folders the typed comparison excludes;
      * where {@code PartitionValueFilter#forGlob} declines the pattern, the only partition hints re-applied are the
      * ones {@link #folderPostFilterHints} keeps: a closed integral range and an equality whose printed form is not
-     * the unique on-disk spelling (non-integral, integer, boolean). The equality an exact-string splice carried is
+     * the unique on-disk spelling (non-integral, integer, boolean, or a declared keyword). The equality an exact-string
+     * splice carried is
      * not one of them, and neither is a {@code NOT_EQUALS} or a range that is not a closed integral span, so the
      * retry lists a superset rather than a subset. The {@code _file.*} filters stay too — they are exact and can
      * hide nothing.
      *
      * <p>TEMPLATE does not print a typed value into a {@code *} slot; only an exact string folder name is spliced.
      * The narrowed glob is already the longest exact prefix (string account/region still in the path, numeric
-     * month/day/hour left as {@code *}). An empty listing of that prefix is conclusive: retrying the original glob
-     * would drop those splices and list the dataset. A truncated empty still retries, but with that same prefix
-     * and the bound dropped.
+     * month/day/hour left as {@code *}). Matches stay on that prefix. An untruncated empty listing is a miss of
+     * that folder, not of the dataset: one inference-anchor file is probed from the parent prefix so the
+     * resolver can return zero rows with schema instead of “matched no files”. The probe is one LIST of the
+     * parent, not a flatten of the original glob.
      *
      * <p>A spelling miss with survivors is not an unfiltered re-list. A value filter that keeps nothing still
      * keeps one inference-anchor file from the excluded set when that prune is trusted, so that pass is not
@@ -908,6 +1124,11 @@ public final class GlobExpander {
         String effective = effectivePattern(pattern, hints, partitionConfig);
         boolean rewritten = effective.equals(pattern) == false;
         boolean bounded = extents.boundsFileSet();
+        int leftover = remainingDirectoryListings(provider, maxDirectoryListings);
+        if (provider instanceof DirectoryListingCounter && leftover <= 0) {
+            // Comma leftover 0: skip rather than walk with max=0 (finishSurvivors of the prefix).
+            return FileList.EMPTY;
+        }
         if (rewritten == false && bounded == false) {
             return doExpandGlob(
                 pattern,
@@ -924,7 +1145,7 @@ public final class GlobExpander {
                 cancelled,
                 true,
                 folderRange,
-                maxDirectoryListings
+                leftover
             );
         }
 
@@ -950,7 +1171,7 @@ public final class GlobExpander {
                 cancelled,
                 true,
                 folderRange,
-                maxDirectoryListings
+                leftover
             );
         } catch (IOException e) {
             // Only a rewritten prefix is a folder we invented. A bound on the original glob that throws
@@ -964,30 +1185,53 @@ public final class GlobExpander {
         if (failure == null && (narrowed.isResolved() == false || narrowed.fileCount() > 0)) {
             return narrowed;
         }
-        // An untruncated empty drain is conclusive: it saw every key under the prefix, so the dataset has none.
-        // A Hive rewrite listed a different prefix and cannot say that. TEMPLATE already listed the longest exact
-        // prefix, so retrying the original glob would only drop string splices. A truncated empty result was cut
-        // short by matches a partition-value or _file.* filter dropped - matches past the bound may survive it.
-        if (failure == null && narrowed.isTruncated() == false && retryOriginalGlobOnEmpty(rewritten, partitionConfig) == false) {
-            return narrowed;
+        // Only a Hive splice is retried: it may have missed a spelling, so the original glob is listed. A bound
+        // on its own is not: the drain counts survivors, so an empty bounded listing read to the end of the
+        // pattern and listing it again is the same call. TEMPLATE keeps the exact prefix for matches; an empty
+        // miss still probes one parent-prefix file as a schema anchor so the resolver is not “matched no files”.
+        if (failure == null && retryOriginalGlobOnEmpty(rewritten, partitionConfig) == false) {
+            FileList anchored = narrowed.isTruncated()
+                ? null
+                : exactPrefixInferenceAnchor(
+                    pattern,
+                    effective,
+                    provider,
+                    hints,
+                    partitionConfig,
+                    nameFilter,
+                    fileOrder,
+                    memory,
+                    cancelled,
+                    maxDiscoveredFiles,
+                    maxListedObjects
+                );
+            return anchored != null ? anchored : narrowed;
         }
         // Only the rewrite can throw spuriously — it may name a folder that does not exist, where the local
         // filesystem throws and object stores return empty. A bound cannot invent an IOException, so when it was
         // the only narrowing the error is the storage's own and is surfaced rather than retried. TEMPLATE already
         // mapped a missing prefix to empty above; any other throw is the storage's own and is surfaced.
-        if (failure != null && (rewritten == false || keepExactTemplatePrefix(partitionConfig))) {
+        // Hive may retry a missing rewritten folder (padded sibling). A store failure is not a miss.
+        if (failure != null && (rewritten == false || keepExactTemplatePrefix(partitionConfig) || isMissingPrefix(failure) == false)) {
             throw failure;
         }
 
         final IOException narrowedFailure = failure;
-        String retryPattern = rewriteFallbackPattern(pattern, effective, partitionConfig);
-        // A bound-only retry never spliced, so it must not claim the partition filter is what changed.
-        String retryDetail = rewriteFallbackRetryDetail(rewritten, retryPattern.equals(pattern));
-        logger.debug(() -> "Narrowed listing of [" + pattern + "] yielded no files; " + retryDetail, narrowedFailure);
+        logger.debug(
+            () -> "Narrowed listing of ["
+                + ExternalFailures.redactHttpUrl(pattern)
+                + "] yielded no files; re-listing the original glob with the partition filter",
+            narrowedFailure
+        );
+        leftover = remainingDirectoryListings(provider, maxDirectoryListings);
+        if (provider instanceof DirectoryListingCounter && leftover <= 0) {
+            return narrowed != null ? narrowed : FileList.EMPTY;
+        }
         try {
-            // Skip the splice on Hive so month=6 is not listed again. TEMPLATE retries the exact-string prefix.
+            // Skip the splice so the folder that missed is not listed again. The caller's extents stay: a
+            // sample that came back empty is still a sample, never an enumeration of what the hints match.
             return doExpandGlob(
-                retryPattern,
+                pattern,
                 provider,
                 hints,
                 partitionConfig,
@@ -996,12 +1240,12 @@ public final class GlobExpander {
                 maxListedObjects,
                 nameFilter,
                 fileOrder,
-                ListingExtents.UNBOUNDED,
+                extents,
                 memory,
                 cancelled,
                 false,
                 folderRange,
-                maxDirectoryListings
+                leftover
             );
         } catch (IOException retryFailure) {
             SuppressedFailures.attach(retryFailure, failure);
@@ -1033,29 +1277,191 @@ public final class GlobExpander {
     }
 
     /**
-     * Whether an untruncated empty rewrite should list the original glob. TEMPLATE already listed the exact
-     * prefix; retrying the original glob would drop string splices and flatten the dataset.
+     * Whether an empty rewrite should list the original glob. TEMPLATE already listed the exact
+     * prefix; retrying the original glob would drop string splices and flatten the dataset. An empty miss
+     * still takes {@link #exactPrefixInferenceAnchor} instead of returning {@link FileList#EMPTY}.
      */
     private static boolean retryOriginalGlobOnEmpty(boolean rewritten, PartitionConfig partitionConfig) {
         return rewritten && keepExactTemplatePrefix(partitionConfig) == false;
     }
 
     /**
-     * Pattern the empty-rewrite retry lists. TEMPLATE keeps the exact-string prefix; Hive lists the original glob
-     * so a padded sibling the splice missed can still be found.
+     * One glob-matching file under the parent of the last spliced TEMPLATE folder. The leftover is a
+     * schema-inference anchor, not a flatten of the original glob. Never lists above the original
+     * pattern prefix. {@code null} when the parent cannot be listed or holds no glob match — then the
+     * empty prefix listing stands.
+     * <p>
+     * Cost: one extra {@code listObjects} on every untruncated empty TEMPLATE miss. When the splice is
+     * the first glob directory, the parent is the dataset prefix and the probe lists recursively until
+     * the first glob-and-literal match, capped by {@code maxListedObjects} (usually one page).
      */
-    private static String rewriteFallbackPattern(String pattern, String effective, PartitionConfig partitionConfig) {
-        return keepExactTemplatePrefix(partitionConfig) ? effective : pattern;
+    @Nullable
+    private static FileList exactPrefixInferenceAnchor(
+        String pattern,
+        String effective,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        ExclusionConfig.NameFilter nameFilter,
+        FileOrderConfig fileOrder,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        int maxDiscoveredFiles,
+        int maxListedObjects
+    ) throws IOException {
+        if (keepExactTemplatePrefix(partitionConfig) == false || maxDiscoveredFiles <= 0 || effective.equals(pattern)) {
+            return null;
+        }
+        StoragePath original = StoragePath.of(pattern);
+        WalkLayout layout = TemplatePartitionDetector.walkLayout(
+            original.patternPrefix(),
+            original.globPart(),
+            partitionConfig.pathTemplate()
+        );
+        StoragePath parent = inferenceAnchorParent(pattern, effective, layout);
+        if (parent == null) {
+            return null;
+        }
+        StorageEntry found = findAnchor(
+            provider,
+            List.of(parent),
+            original.patternPrefix(),
+            new GlobMatcher(original.globPart()),
+            nameFilter,
+            FileMetadataFilter.resolve(hints),
+            Set.of(),
+            cancelled,
+            maxListedObjects,
+            layout
+        );
+        if (found == null) {
+            return null;
+        }
+        List<StorageEntry> kept = new ArrayList<>(1);
+        kept.add(found);
+        fileOrder.apply(kept);
+        List<String> notices = new ArrayList<>();
+        PartitionMetadata meta = detectPartitions(kept, partitionConfig, notices::add);
+        reserveRetained(memory, 1, 0, true);
+        return inferenceAnchorListing(kept, pattern, meta, notices);
     }
 
-    private static String rewriteFallbackRetryDetail(boolean rewritten, boolean retryIsOriginalGlob) {
-        if (rewritten == false) {
-            return "re-listing without the bound";
+    /**
+     * Directory to probe for one schema-inference file after an empty exact-string TEMPLATE prefix.
+     * Parent of the last rewritten <em>placeholder</em> folder (not a trailing template literal),
+     * never above {@code pattern}'s listing prefix, and never a glob (a wildcard before the splice
+     * clamps to that dataset prefix). Repeated slashes in the rewritten path are kept.
+     */
+    @Nullable
+    static StoragePath inferenceAnchorParent(String pattern, String effective, @Nullable WalkLayout layout) {
+        StoragePath original = StoragePath.of(pattern);
+        StoragePath datasetPrefix = original.patternPrefix();
+        String origPath = original.path();
+        String effPath = StoragePath.of(effective).path();
+        if (origPath == null || origPath.isEmpty() || effPath == null || effPath.isEmpty()) {
+            return null;
         }
-        if (retryIsOriginalGlob) {
-            return "re-listing the original glob with the partition filter";
+        String[] origRaw = origPath.split("/");
+        String[] effRaw = effPath.split("/");
+        List<Integer> origDirs = globDirectoryIndices(origRaw);
+        List<Integer> effDirs = globDirectoryIndices(effRaw);
+        int n = Math.min(origDirs.size(), effDirs.size());
+        int prefixDirCount = nonEmptySegmentCount(datasetPrefix.path());
+        int lastPlaceholder = -1;
+        int lastAny = -1;
+        for (int d = 0; d < n; d++) {
+            if (origRaw[origDirs.get(d)].equals(effRaw[effDirs.get(d)]) == false) {
+                lastAny = d;
+                int globLevel = d - prefixDirCount;
+                if (layout == null || globLevel < 0) {
+                    lastPlaceholder = d;
+                } else if (globLevel < layout.depth() && layout.level(globLevel).isPlaceholder()) {
+                    lastPlaceholder = d;
+                }
+            }
         }
-        return "re-listing the exact prefix without the bound";
+        int splice = lastPlaceholder >= 0 ? lastPlaceholder : lastAny;
+        if (splice < 0) {
+            return null;
+        }
+        String loc = original.toString();
+        String root = loc.endsWith(origPath) ? loc.substring(0, loc.length() - origPath.length()) : loc;
+        int cut = effDirs.get(splice);
+        StringBuilder parentPath = new StringBuilder(root);
+        for (int i = 0; i < cut; i++) {
+            if (i > 0) {
+                parentPath.append('/');
+            }
+            parentPath.append(effRaw[i]);
+        }
+        parentPath.append('/');
+        StoragePath parent = StoragePath.of(parentPath.toString());
+        if (parent.isPattern()) {
+            return datasetPrefix;
+        }
+        String parentLoc = parent.toString();
+        String datasetLoc = datasetPrefix.toString();
+        if (datasetLoc.startsWith(parentLoc) && parentLoc.equals(datasetLoc) == false) {
+            return datasetPrefix;
+        }
+        return parent;
+    }
+
+    /** Non-empty glob-directory indices; the last non-empty raw slot is the filename. */
+    private static List<Integer> globDirectoryIndices(String[] raw) {
+        List<Integer> idx = new ArrayList<>();
+        for (int i = 0; i < raw.length; i++) {
+            if (raw[i].isEmpty() == false) {
+                idx.add(i);
+            }
+        }
+        if (idx.isEmpty() == false) {
+            idx.remove(idx.size() - 1);
+        }
+        return idx;
+    }
+
+    private static int nonEmptySegmentCount(String path) {
+        return nonEmptyPathSegments(path).size();
+    }
+
+    private static List<String> nonEmptyPathSegments(String path) {
+        if (path == null || path.isEmpty()) {
+            return List.of();
+        }
+        List<String> segs = new ArrayList<>();
+        for (String segment : path.split("/")) {
+            if (segment.isEmpty() == false) {
+                segs.add(segment);
+            }
+        }
+        return segs;
+    }
+
+    /**
+     * {@code true} when every TEMPLATE literal on {@code entry} matches {@code layout}, right-aligned
+     * to the directories above the filename the same way {@link TemplatePartitionDetector} binds.
+     */
+    private static boolean matchesTemplateLiterals(WalkLayout layout, StorageEntry entry) {
+        if (layout == null) {
+            return true;
+        }
+        List<String> dirs = nonEmptyPathSegments(entry.path().path());
+        if (dirs.size() <= 1) {
+            return false;
+        }
+        dirs = dirs.subList(0, dirs.size() - 1);
+        List<TemplateSegment> segments = layout.segments();
+        if (dirs.size() < segments.size()) {
+            return false;
+        }
+        int offset = dirs.size() - segments.size();
+        for (int t = 0; t < segments.size(); t++) {
+            if (segments.get(t) instanceof TemplateSegment.Literal(String value) && value.equals(dirs.get(offset + t)) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**
@@ -1066,7 +1472,7 @@ public final class GlobExpander {
     public static PartitionDetector resolveDetector(PartitionConfig config) {
         return switch (config.strategy()) {
             case NONE -> null;
-            case HIVE -> HivePartitionDetector.INSTANCE;
+            case HIVE -> HivePartitionDetector.of(config.declaredTypes());
             case TEMPLATE -> {
                 String template = config.pathTemplate();
                 // A template that names no columns cannot build a detector: parseTemplateColumns matches a segment
@@ -1074,9 +1480,9 @@ public final class GlobExpander {
                 // that. Falling back to Hive is what such a dataset resolved to before the setting reached the read
                 // path, so a stored one keeps its columns instead of failing every query.
                 if (template == null || TemplatePartitionDetector.parseTemplateColumns(template).isEmpty()) {
-                    yield HivePartitionDetector.INSTANCE;
+                    yield HivePartitionDetector.of(config.declaredTypes());
                 }
-                yield new TemplatePartitionDetector(template);
+                yield new TemplatePartitionDetector(template, config.declaredTypes());
             }
             case AUTO -> AutoPartitionDetector.fromConfig(config);
         };
@@ -1112,6 +1518,122 @@ public final class GlobExpander {
             // Not a parseable URL; fall back to scanning the whole string
             return hasTopLevelComma(path) || StoragePath.containsGlobMetacharacter(path);
         }
+    }
+
+    /**
+     * The schemes of storage providers that list objects under a prefix. Folder semantics belong to these only:
+     * {@code flight}/{@code grpc} are connectors whose resource is a source, not a folder, and {@code http}/{@code https}
+     * cannot list.
+     */
+    // Keep in step with the storage providers that list: S3StorageProvider (s3, s3a, s3n), GcsStorageProvider (gs),
+    // AzureStorageProvider (wasb, wasbs), LocalStorageProvider (file). A new listing scheme must be added here, or a
+    // folder resource on it is read as one object.
+    private static final Set<String> FOLDER_SCHEMES = Set.of("s3", "s3a", "s3n", "gs", "wasb", "wasbs", "file");
+
+    /**
+     * Whether {@code resource} names a folder: a single resource with no glob characters that ends in {@code /}, on a
+     * store that lists. A comma list is never itself a folder; see {@link #normalizeFolderResources}.
+     */
+    public static boolean isFolderResource(String resource) {
+        if (resource == null || resource.endsWith("/") == false || hasTopLevelComma(resource)) {
+            return false;
+        }
+        try {
+            StoragePath sp = StoragePath.of(resource);
+            return sp.isPattern() == false && FOLDER_SCHEMES.contains(sp.scheme().toLowerCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Rewrites a folder resource to the recursive pattern it means, {@code <folder>**}, and does the same for every
+     * folder segment of a comma list. Any other resource comes back unchanged (the same instance). The one place a
+     * folder is turned into a pattern, applied before listing, cache keying and classification, so all of them see the
+     * same pattern. Idempotent: the result ends in {@code **}, not {@code /}.
+     */
+    public static String normalizeFolderResources(String resource) {
+        return rewriteFolders(resource);
+    }
+
+    /**
+     * {@link #normalizeFolderResources} for a caller that holds the dataset config: a trailing slash is a folder only
+     * once the resolver has stamped the format filter into it, which it does only under a declared file format. Any
+     * other config leaves the resource as written, so a listing never reads a folder unfiltered.
+     */
+    public static String normalizeFolders(String resource, @Nullable Map<String, Object> config) {
+        return config != null && config.containsKey(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY) ? rewriteFolders(resource) : resource;
+    }
+
+    private static String rewriteFolders(String resource) {
+        if (resource == null) {
+            return null;
+        }
+        if (hasTopLevelComma(resource) == false || isTopLevelCommaList(resource) == false) {
+            return isFolderResource(resource) ? resource + "**" : resource;
+        }
+        List<String> segments = commaSegments(resource);
+        boolean changed = false;
+        List<String> out = new ArrayList<>(segments.size());
+        for (String segment : segments) {
+            if (isFolderResource(segment)) {
+                out.add(segment + "**");
+                changed = true;
+            } else {
+                out.add(segment);
+            }
+        }
+        return changed ? String.join(",", out) : resource;
+    }
+
+    /**
+     * Whether the resource is a folder, or a comma list whose every segment is one. Only then may a format filter be
+     * applied to the whole listing: in a mixed list it would also drop files that a glob segment asked for.
+     */
+    public static boolean isFoldersOnly(String resource) {
+        if (resource == null) {
+            return false;
+        }
+        if (isTopLevelCommaList(resource) == false) {
+            return isFolderResource(resource);
+        }
+        List<String> segments = commaSegments(resource);
+        for (String segment : segments) {
+            if (isFolderResource(segment) == false) {
+                return false;
+            }
+        }
+        return segments.isEmpty() == false;
+    }
+
+    /**
+     * The error for a list mixing a folder with other resources, shared by registration and the resolver. It leaves the
+     * resource out: a resolver failure's detail is withheld from the user when it carries a storage location.
+     */
+    public static final String MIXED_FOLDER_LIST_MESSAGE = "[resource] cannot mix a folder (ends in '/') with other resources in one list";
+
+    /** Whether the resource is a comma list with at least one folder segment and at least one segment that is not. */
+    public static boolean isMixedFolderList(String resource) {
+        if (resource == null || isTopLevelCommaList(resource) == false) {
+            return false;
+        }
+        boolean folder = false;
+        boolean other = false;
+        for (String segment : commaSegments(resource)) {
+            if (isFolderResource(segment)) {
+                folder = true;
+            } else {
+                other = true;
+            }
+        }
+        return folder && other;
+    }
+
+    /** The compaction base: the pattern prefix of the path actually listed, which a folder rewrite moves with it. */
+    private static String patternPrefixOf(String normalizedPath, String originalPath, StoragePath originalStoragePath) {
+        return normalizedPath.equals(originalPath)
+            ? originalStoragePath.patternPrefix().toString()
+            : StoragePath.of(normalizedPath).patternPrefix().toString();
     }
 
     public static FileList expandGlob(String pattern, StorageProvider provider) throws IOException {
@@ -1349,7 +1871,8 @@ public final class GlobExpander {
             folderRange,
             maxDirectoryListings,
             null,
-            false
+            false,
+            null
         );
     }
 
@@ -1372,8 +1895,52 @@ public final class GlobExpander {
         @Nullable PartitionPruningWalk.WalkResult precomputedWalk,
         boolean walkComputed
     ) throws IOException {
-        Check.notNull(pattern, "pattern cannot be null");
+        return doExpandGlob(
+            pattern,
+            provider,
+            hints,
+            partitionConfig,
+            maxDiscoveredFiles,
+            maxGlobExpansion,
+            maxListedObjects,
+            nameFilter,
+            fileOrder,
+            extents,
+            memory,
+            cancelled,
+            allowRewrite,
+            folderRange,
+            maxDirectoryListings,
+            precomputedWalk,
+            walkComputed,
+            null
+        );
+    }
+
+    static FileList doExpandGlob(
+        String requestedPattern,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        int maxDiscoveredFiles,
+        int maxGlobExpansion,
+        int maxListedObjects,
+        ExclusionConfig.NameFilter nameFilter,
+        FileOrderConfig fileOrder,
+        ListingExtents extents,
+        PlanningMemory memory,
+        BooleanSupplier cancelled,
+        boolean allowRewrite,
+        @Nullable FolderRangePredicate folderRange,
+        int maxDirectoryListings,
+        @Nullable PartitionPruningWalk.WalkResult precomputedWalk,
+        boolean walkComputed,
+        @Nullable WalkDiagnostics precomputedWalkDiagnostics
+    ) throws IOException {
+        Check.notNull(requestedPattern, "pattern cannot be null");
         Check.notNull(provider, "provider cannot be null");
+        // A new local, not a reassignment: the walk diagnostics below capture it in a lambda.
+        final String pattern = nameFilter.hasFormatFilter() ? normalizeFolderResources(requestedPattern) : requestedPattern;
 
         String effectivePattern = allowRewrite ? effectivePattern(pattern, hints, partitionConfig) : pattern;
 
@@ -1437,21 +2004,28 @@ public final class GlobExpander {
         boolean recursive = matcher.needsRecursion();
 
         // A globstar, or a leading Hive key=*, names a partition level the textual rewrite cannot always narrow
-        // (a multi-value hint leaves key=*). The walk narrows the enumeration itself. Every declined or failed
-        // shape falls through to the flat listing below; see PartitionPruningWalk for the fail-closed rules and
-        // the trust boundary. There is no brace retry: a guessed spelling drops percent-encoded folders.
-        // A bounded listing skips the walk. The walk narrows by descending the partition tree, which costs several
-        // requests; the flat path asks the store for the pattern's literal lead and filters the rest, which is a
-        // page per thousand keys, or one request where the lead is selective AND the provider narrows on it --
-        // S3 and the local filesystem do; one that takes the SPI default lists the directory as before.
+        // (a multi-value hint leaves key=*). The walk narrows the enumeration itself. Every declined shape
+        // (unprovable narrowing) falls through to the flat listing below; a store failure or discovery-cap
+        // error does not. See PartitionPruningWalk for the fail-closed rules and the trust boundary.
+        // There is no brace retry: a guessed spelling drops percent-encoded folders.
+        // A file-set bound does not skip the walk: the walk is what keeps a time filter from prefix-draining
+        // the dataset. After a successful walk the bound keeps the first matching files in listing order.
+        // A walk that withdraws still falls through to the bounded flat drain below.
         // A rejected walk (type mismatch, stray file) must re-list the superset. Re-applying the value filter
-        // would prune again and undo the rejection.
+        // or the folder post-filter would prune again and undo the rejection.
         boolean suppressValueFilter = false;
-        if (walkComputed || (extents.boundsFileSet() == false && wouldWalk(prefix, glob, hints, partitionConfig, folderRange))) {
+        WalkDiagnostics walkDiagnostics = precomputedWalkDiagnostics;
+        if (walkComputed || wouldWalk(prefix, glob, hints, partitionConfig, folderRange)) {
             List<PartitionFilterHint> partitionHints = partitionPruningHints(hints);
-            PartitionPruningWalk.WalkResult walk = walkComputed
-                ? precomputedWalk
-                : PartitionPruningWalk.tryWalk(
+            PartitionPruningWalk.WalkResult walk;
+            if (walkComputed) {
+                walk = precomputedWalk;
+            } else {
+                AtomicReference<WalkDiagnostics> diagnosticsOut = new AtomicReference<>();
+                // A limit error from the walk propagates, bounded or not: falling back to the flat listing
+                // would drain the prefix the walk was there to avoid. A bounded walk stops at
+                // max_discovered_files and marks the listing truncated, so it has nothing to throw.
+                walk = PartitionPruningWalk.tryWalk(
                     provider,
                     prefix,
                     matcher,
@@ -1464,12 +2038,35 @@ public final class GlobExpander {
                     maxListedObjects,
                     maxDirectoryListings,
                     cancelled,
-                    walkPathTemplate(partitionConfig)
+                    walkPathTemplate(partitionConfig),
+                    partitionConfig.declaredTypes(),
+                    extents.maxFiles(),
+                    diagnosticsOut
                 );
+                walkDiagnostics = diagnosticsOut.get();
+            }
+            if (walk == null && (walkDiagnostics == null || walkDiagnostics.stopReason() != WalkDiagnostics.StopReason.FINISHED)) {
+                if (walkDiagnostics != null) {
+                    WalkDiagnostics withdrawn = walkDiagnostics;
+                    logger.debug(() -> "Walk of [" + ExternalFailures.redactHttpUrl(pattern) + "] withdrew: " + withdrawn.describe());
+                } else {
+                    logger.debug("Walk of [{}] withdrew", ExternalFailures.redactHttpUrl(pattern));
+                }
+            }
             // An all-pruned walk keeps one inference-anchor file from a pruned folder. The row filter still
             // yields zero matching rows; the resolver needs the file to infer schema. A probe miss falls
             // through to the flat listing with the value filter still on — Stage 2 keeps one excluded file.
             if (walk != null && walk.matched().isEmpty()) {
+                if (walk.truncated()) {
+                    // Listed-objects overflow with no glob match. Fail closed so the user can raise the
+                    // limit; a silent empty truncated listing looks like "no files".
+                    if (walk.listed() > maxListedObjects) {
+                        throw new ListedObjectsLimitException(walk.listed(), maxListedObjects, walkDiagnostics);
+                    }
+                    // Stopped with nothing kept (a zero discovery cap); a match may sit past it. Do not
+                    // promote a stash or inference anchor, and do not suppress the value filter.
+                    return emptyListing(pattern, null, true);
+                }
                 // _file.* rejected every glob match in surviving folders. Keep that stash — not a file
                 // from a pruned directory, which would be the partition-all-pruned inference path.
                 if (walk.fileKeepStash() != null && maxDiscoveredFiles > 0) {
@@ -1507,19 +2104,17 @@ public final class GlobExpander {
                         fileHints,
                         walk.columnFullTypes().keySet(),
                         cancelled,
-                        maxListedObjects
+                        maxListedObjects,
+                        null
                     );
                     if (anchor != null) {
                         List<String> walkNotices = new ArrayList<>();
                         PartitionMetadata detected = detectPartitions(List.of(anchor), partitionConfig, walkNotices::add);
                         if (walkPruningProven(walk.prunedColumns(), detected)) {
-                            PartitionMetadata metadata = overlayWalkTypes(
-                                detected,
-                                walk.columnFullTypes(),
-                                List.of(anchor),
-                                partitionConfig,
-                                pattern
-                            );
+                            PartitionMetadata metadata = overlayWalkTypes(detected, walk.columnFullTypes());
+                            if (metadata != null) {
+                                metadata = metadata.valuedOver(fileListOf(List.of(anchor), pattern), partitionConfig);
+                            }
                             throwIfCancelled(cancelled);
                             reserveRetained(memory, 1, 0, true);
                             return inferenceAnchorListing(List.of(anchor), pattern, metadata, walkNotices);
@@ -1532,7 +2127,24 @@ public final class GlobExpander {
                 List<String> walkNotices = new ArrayList<>();
                 PartitionMetadata walkedMetadata = detectPartitions(walked, partitionConfig, walkNotices::add);
                 if (walkPruningProven(walk.prunedColumns(), walkedMetadata)) {
-                    if (walkTypesConsistent(walk, walkedMetadata)) {
+                    // A truncated sample can look narrower than folder-level types. Rejecting then
+                    // suppressValueFilter prefix-drains unfiltered. Keep the walked sample instead.
+                    if (walkTypesConsistent(walk, walkedMetadata) || walk.truncated()) {
+                        // Prove the walk on the full matched set, then apply the file-set bound. Truncating first
+                        // can hide a type-widening folder past the prefix and reject a correct walk, after which
+                        // the bounded flat drain prefix-lists unfiltered.
+                        boolean truncated = walk.truncated() || (extents.boundsFileSet() && walked.size() > extents.maxFiles());
+                        if (extents.boundsFileSet() && walked.size() > extents.maxFiles()) {
+                            walked = new ArrayList<>(walked.subList(0, extents.maxFiles()));
+                            walkedMetadata = detectPartitions(walked, partitionConfig, ignored -> {});
+                        }
+                        // Overlay folder-level types only when the walk stopped early. A completed walk
+                        // that is then sliced to maxFiles must keep the sample schema: later folders
+                        // are outside partition_sample_size.
+                        if (walk.truncated()) {
+                            walkedMetadata = overlayWalkTypes(walkedMetadata, walk.columnFullTypes());
+                        }
+                        reserveRetained(memory, walked.size(), 0, true);
                         // globKeptCount is glob matches after exclusion, before _file.*, matching the flat path.
                         if (walk.excludedCount() > 0) {
                             String exclusionNotice = exclusionNotice(
@@ -1547,19 +2159,25 @@ public final class GlobExpander {
                                 walkNotices.add(exclusionNotice);
                             }
                         }
-                        return new GenericFileList(walked, pattern, walkedMetadata, walkNotices);
+                        return new GenericFileList(walked, pattern, walkedMetadata, walkNotices, truncated);
                     }
-                    logger.debug("Walked listing of [{}] would narrow the type of partition column(s); re-listing flat", pattern);
+                    logger.debug(
+                        "Walked listing of [{}] would narrow the type of partition column(s); re-listing flat",
+                        ExternalFailures.redactHttpUrl(pattern)
+                    );
                     suppressValueFilter = true;
                 } else {
                     logger.debug(
                         "Walked listing of [{}] does not detect the pruned-on partition columns {}; re-listing flat",
-                        pattern,
+                        ExternalFailures.redactHttpUrl(pattern),
                         walk.prunedColumns()
                     );
                     suppressValueFilter = true;
                 }
             }
+        }
+        if (suppressValueFilter && walkDiagnostics != null) {
+            walkDiagnostics = walkDiagnostics.withoutPrunedClaim();
         }
 
         // Value-filter before the discovery cap. A brace used to hide non-matching folders from this loop; without
@@ -1568,116 +2186,87 @@ public final class GlobExpander {
         // page is not promoted; a match may sit past the bound. Files the value filter drops are held aside. The
         // walk's proven-column and type checks do not run when the
         // walk withdraws, so a kept subset can hide a stray (the column is file data) or narrow a type. Those files
-        // go back. A closed range is then applied again, the same post-filter main already had — except on the
-        // inference-anchor path, where re-applying it would empty the listing.
+        // go back. A closed range is then applied again, the same post-filter main already had — except on an
+        // untrusted put-back or a rejected walk, where re-applying it would empty or re-prune the listing.
         PartitionValueFilter valueFilter = suppressValueFilter
             ? PartitionValueFilter.NONE
             : PartitionValueFilter.forGlob(glob, hints, partitionConfig, folderRange);
 
-        List<StorageEntry> matched = new ArrayList<>();
-        List<StorageEntry> valueExcluded = new ArrayList<>();
-        StorageEntry fileHintAnchor = null;
+        // The folder post-filter runs in finishListing, over everything the drain kept, because it types a folder
+        // level across the files it is given. Until then `matched` can hold files it will drop, and those must
+        // neither fill the bound nor trip the discovery cap. So the drain counts only the files that pass it
+        // when typed alone. That is a lower bound on what finishListing keeps: the pass drops a file only when
+        // it is excluded both under the level's type and under its own. The files not counted stay in `matched`,
+        // in listing order, and are reserved like the value-excluded files: both are held until the drain ends
+        // and are bounded by `maxListedObjects`. A rejected walk keeps every file, so this count must not
+        // pretend the post-filter will drop them.
+        FolderPostFilter postFilter = suppressValueFilter ? FolderPostFilter.NONE : FolderPostFilter.forGlob(glob, hints, partitionConfig);
         String prefixStr = prefix.toString();
-        // One log line per listing, however many objects it drops. The counts are the useful part: how many of the
-        // objects the resource selected were then dropped tells whether a stray marker or most of the data is
-        // missing. Enumerating them would log a line per partition on a prefix with a marker in each.
-        int excludedCount = 0;
-        // Exclusion totals are glob matches before _file.* prune, same as the pre-filter count.
-        int globKeptCount = 0;
-        String excludedExample = null;
-        String excludedExampleEntry = null;
-        int listed = 0;
+        ListingDrain drain = new ListingDrain(
+            prefixStr,
+            matcher,
+            nameFilter,
+            valueFilter,
+            fileHints,
+            postFilter,
+            memory,
+            cancelled,
+            maxListedObjects,
+            maxDiscoveredFiles,
+            walkDiagnostics,
+            0,
+            0
+        );
 
         // Set below, once the drain has stopped: true when it stopped at the file-set extent rather than exhausting.
         boolean truncated = false;
-        int reserved = 0;
         // The literal run the pattern requires after the prefix. `patternPrefix` stops at the last separator
         // because that is the widest thing every provider lists; this is the rest, so a flat-namespace store can
         // exclude what this loop would otherwise drop. A provider that cannot narrow ignores it, and the filtering
         // below is unchanged either way.
         String namePrefix = storagePath.literalNamePrefix();
         try (StorageIterator iterator = provider.listObjects(prefix, namePrefix, recursive)) {
-            // Files the glob selected, not keys the store handed over: a selective glob lists its whole parent, so
-            // counting keys made the bound a property of unrelated data sharing the prefix. Keys stay capped by
-            // `maxListedObjects`, which is the setting for that.
+            // Files the listing keeps, not keys the store handed over: a selective glob lists its whole parent, so
+            // counting keys made the bound a property of unrelated data sharing the prefix, and counting files a
+            // value filter or a _file.* hint then drops made it a property of the folders that sort first. A bound
+            // that fills with those has found nothing and has to keep going; stopping there used to be repaired
+            // by listing again without the bound, which enumerates everything the hints match. Keys stay capped
+            // by `maxListedObjects`, which is the setting for that.
             //
             // Tested before hasNext() because on S3 hasNext() fetches the next page, which reaching the bound would
             // then discard. So the bound marks the listing truncated without establishing more matches exist: a
             // dataset of exactly the extent is flagged truncated when it is not, costing it a cache entry and
             // saving every larger one a request. Cancel is the same: a keep-only check lets a sparse glob keep
             // issuing LIST pages after the query is gone.
-            while (cancelled.getAsBoolean() == false && globKeptCount < extents.maxFiles() && iterator.hasNext()) {
-                StorageEntry entry = iterator.next();
-                listed++;
-                checkListedObjectsLimit(listed, maxListedObjects);
-                String entryPath = entry.path().toString();
-                String relativePath;
-                if (entryPath.startsWith(prefixStr)) {
-                    relativePath = entryPath.substring(prefixStr.length());
-                } else {
-                    // Defensive fallback: provider returned a path that does not begin with the listing prefix.
-                    // objectName() yields only the last component, so the exclusion check below will miss a hidden
-                    // intermediate directory (e.g. _delta_log/file.json → sees "file.json", not "_delta_log").
-                    // TODO: investigate which providers hit this branch and whether they can be fixed upstream.
-                    relativePath = entry.path().objectName();
-                }
-                if (relativePath.isEmpty() || relativePath.endsWith("/")) {
-                    // Directory placeholder key (e.g. the S3 console "folder" object). These are not files, so they
-                    // are skipped as listing normalization rather than left to exclusion policy — a dataset should
-                    // not have to configure away an artefact of how a console represents a folder.
-                    //
-                    // The empty case is the placeholder for the listing prefix ITSELF — listing `s3://b/data/*`
-                    // returns the key `s3://b/data/`, whose path relative to the prefix is "". It is not caught by
-                    // the endsWith check, and a `*` glob matches the empty string, so without this the marker
-                    // reaches the reader and fails the query naming an object the user never referenced.
-                    continue;
-                }
-                if (matcher.matches(relativePath)) {
-                    String excludedBy = nameFilter.excludedBy(relativePath);
-                    if (excludedBy == null) {
-                        globKeptCount++;
-                        reserved = reserveRetained(memory, matched.size() + valueExcluded.size(), reserved, false);
-                        throwIfCancelled(cancelled);
-                        if (valueFilter.excludes(entry)) {
-                            valueExcluded.add(entry);
-                            continue;
-                        }
-                        fileHintAnchor = addOrStashAnchor(entry, fileHints, matched, fileHintAnchor, maxDiscoveredFiles);
-                    } else {
-                        // Matched what the user asked for and was dropped anyway. Keep the first one so the notice
-                        // can name a concrete file and the entry responsible; "some files were excluded" on its own
-                        // leaves nothing to act on.
-                        excludedCount++;
-                        if (excludedExample == null) {
-                            excludedExample = relativePath;
-                            excludedExampleEntry = excludedBy;
-                        }
-                    }
-                }
+            while (cancelled.getAsBoolean() == false && drain.keptFiles() < extents.maxFiles() && iterator.hasNext()) {
+                drain.accept(iterator.next());
             }
         }
-        truncated = globKeptCount >= extents.maxFiles();
+        truncated = drain.keptFiles() >= extents.maxFiles();
 
         return finishListing(
             pattern,
             prefixStr,
             glob,
-            matched,
-            valueExcluded,
-            fileHintAnchor,
+            drain.matched,
+            drain.valueExcluded,
+            drain.valueExcludedAt,
+            drain.fileHintAnchor,
             fileHints,
-            excludedCount,
-            globKeptCount,
-            excludedExample,
-            excludedExampleEntry,
+            drain.excludedCount,
+            drain.globKeptCount,
+            drain.excludedExample,
+            drain.excludedExampleEntry,
             truncated,
-            reserved,
-            hints,
+            drain.reserved,
+            suppressValueFilter ? null : hints,
             partitionConfig,
             maxDiscoveredFiles,
             fileOrder,
             memory,
-            cancelled
+            cancelled,
+            walkDiagnostics,
+            extents.maxFiles()
         );
     }
 
@@ -1686,7 +2275,12 @@ public final class GlobExpander {
      * the folder post-filters, the heap reservation and the partition detection. Shared by the flat drain and the
      * fan-out so the two cannot disagree about what a listing is; they differ only in how the entries were gathered.
      *
+     * @param valueExcludedAt which positions the {@code valueExcluded} files held, in listing order, among those and {@code matched}
      * @param reserved how many of the retained entries the drain has already reserved heap for
+     * @param maxFiles the file-set bound the drain ran under; {@code matched} may still hold files the folder
+     *                 post-filter drops, which the drain counted against neither the bound nor {@code maxDiscoveredFiles}
+     * @param drainTruncated whether the drain stopped at the bound rather than reading to the end of the pattern
+     * @param hints {@code null} after a rejected walk: its re-list is the superset, which the closed-range pass would prune again
      */
     private static FileList finishListing(
         String pattern,
@@ -1694,21 +2288,25 @@ public final class GlobExpander {
         String glob,
         List<StorageEntry> matched,
         List<StorageEntry> valueExcluded,
+        BitSet valueExcludedAt,
         @Nullable StorageEntry fileHintAnchor,
         FileMetadataFilter fileHints,
         int excludedCount,
         int globKeptCount,
         @Nullable String excludedExample,
         @Nullable String excludedExampleEntry,
-        boolean truncated,
+        boolean drainTruncated,
         int reserved,
         @Nullable List<PartitionFilterHint> hints,
         PartitionConfig partitionConfig,
         int maxDiscoveredFiles,
         FileOrderConfig fileOrder,
         PlanningMemory memory,
-        BooleanSupplier cancelled
+        BooleanSupplier cancelled,
+        @Nullable WalkDiagnostics walk,
+        int maxFiles
     ) {
+        boolean truncated = drainTruncated;
         // The exclusion notice rides the listing only when this segment lists nothing, where the resolver's
         // "matched no files" error names it as the reason. A segment with files logs it and carries nothing.
         List<String> listingWarnings = new ArrayList<>();
@@ -1721,19 +2319,18 @@ public final class GlobExpander {
         if (cancelled.getAsBoolean()) {
             throw new TaskCancelledException("listing cancelled");
         }
-        // Only once the drain has stopped, and only when it kept something: an empty keep already re-listed.
+        // Only once the drain has stopped, and only when it kept something.
         // A data-column hint never binds a folder, so it is not something the kept files have to detect.
+        boolean restoredUntrusted = false;
         if (valueExcluded.isEmpty() == false && matched.isEmpty() == false) {
             List<String> prunedColumns = observedPrunedColumns(matched, valueExcluded, partitionConfig, hints);
             if (prunedColumns.isEmpty() == false && valueFilterTrusted(matched, valueExcluded, partitionConfig, prunedColumns) == false) {
                 logger.debug(
                     "Value-filtered listing of [{}] does not prove partition column(s) {}; keeping the filtered-out files",
-                    pattern,
+                    ExternalFailures.redactHttpUrl(pattern),
                     prunedColumns
                 );
-                for (StorageEntry excluded : valueExcluded) {
-                    fileHintAnchor = addOrStashAnchor(excluded, fileHints, matched, fileHintAnchor, maxDiscoveredFiles);
-                }
+                restoredUntrusted = true;
             }
         } else if (matched.isEmpty()
             && fileHintAnchor == null
@@ -1749,7 +2346,7 @@ public final class GlobExpander {
                     List<StorageEntry> kept = new ArrayList<>(1);
                     StorageEntry stash = null;
                     for (StorageEntry candidate : valueExcluded) {
-                        stash = addOrStashAnchor(candidate, fileHints, kept, stash, maxDiscoveredFiles);
+                        stash = addOrStashAnchor(candidate, fileHints, kept, stash, maxDiscoveredFiles, walk);
                         if (kept.isEmpty() == false) {
                             break;
                         }
@@ -1767,19 +2364,35 @@ public final class GlobExpander {
                 } else {
                     logger.debug(
                         "Value-filtered listing of [{}] does not prove partition column(s) {}; keeping the filtered-out files",
-                        pattern,
+                        ExternalFailures.redactHttpUrl(pattern),
                         prunedColumns
                     );
-                    for (StorageEntry excluded : valueExcluded) {
-                        fileHintAnchor = addOrStashAnchor(excluded, fileHints, matched, fileHintAnchor, maxDiscoveredFiles);
-                    }
+                    restoredUntrusted = true;
                 }
             }
+        if (restoredUntrusted) {
+            walk = walk == null ? null : walk.withoutPrunedClaim();
+            // A rejected prune lists what no prune would have: the dropped files go back where the store listed them,
+            // and a bound keeps the front of that. Past it a put-back would answer to max_discovered_files for files
+            // a bounded listing was not asked for. Only a file the listing would return marks it truncated.
+            assert valueExcludedAt.cardinality() == valueExcluded.size();
+            List<StorageEntry> restored = new ArrayList<>(Math.min(maxFiles, matched.size() + valueExcluded.size()));
+            Iterator<StorageEntry> kept = matched.iterator(), dropped = valueExcluded.iterator();
+            for (int i = 0; kept.hasNext() || dropped.hasNext(); i++) {
+                StorageEntry entry = valueExcludedAt.get(i) ? dropped.next() : kept.next();
+                if (restored.size() < maxFiles) {
+                    fileHintAnchor = addOrStashAnchor(entry, fileHints, restored, fileHintAnchor, maxDiscoveredFiles, walk);
+                } else if (fileHints.matches(entry)) {
+                    truncated = true;
+                    break;
+                }
+            }
+            matched = restored;
+        }
 
-        // Same truncated guard as the partition-value branch above. A bound that filled with
-        // _file.* rejects has not seen the rest of the pattern; a match may sit past it.
-        // expandGlobWithRewriteFallback then re-lists unbounded, where a genuine all-miss
-        // still promotes.
+        // Same truncated guard as the partition-value branch above. A listing that stopped short has not
+        // seen the rest of the pattern; a match may sit past it. A bounded drain counts only the files it
+        // keeps, so one that kept nothing read to the end and a genuine all-miss still promotes.
         if (matched.isEmpty() && fileHintAnchor != null && truncated == false && maxDiscoveredFiles > 0) {
             matched.add(fileHintAnchor);
         }
@@ -1792,7 +2405,38 @@ public final class GlobExpander {
             return emptyListing(pattern, exclusionNotice, truncated);
         }
 
-        matched = withoutFoldersOutsideClosedRange(matched, hints, partitionConfig, glob);
+        // The put-back restored files the closed-range pass would drop again.
+        if (restoredUntrusted == false) {
+            List<StorageEntry> inRange = withoutFoldersOutsideClosedRange(matched, hints, partitionConfig, glob);
+            if (inRange.isEmpty() && truncated == false && maxDiscoveredFiles > 0) {
+                // The whole pattern was read and the post-filter kept none of it. Same answer as a value filter
+                // that excludes everything: one file for the schema, zero rows from the query's own filter.
+                FileList anchored = postFilterInferenceAnchor(
+                    matched,
+                    pattern,
+                    glob,
+                    hints,
+                    partitionConfig,
+                    fileOrder,
+                    memory,
+                    reserved,
+                    listingWarnings
+                );
+                if (anchored != null) {
+                    return anchored;
+                }
+            }
+            matched = inRange;
+            if (matched.size() > maxFiles) {
+                // Typed together, a wider folder type can keep files the drain did not count, even after it
+                // read to the end. The bound is on what the listing returns, so it is a prefix again; without
+                // this a sample that fits would answer to max_discovered_files for files it was not asked for.
+                matched = new ArrayList<>(matched.subList(0, maxFiles));
+                truncated = true;
+            }
+        }
+        // The drain held this back for the files the post-filter was going to drop; what is left is the listing.
+        checkDiscoveredFilesLimit(matched.size(), maxDiscoveredFiles, walk);
         if (matched.isEmpty()) {
             // A bound that then filters to nothing is still truncated. EMPTY cannot carry the flag, and caching
             // it as a complete empty listing would hide files past the bound that fall inside the range.
@@ -1805,12 +2449,47 @@ public final class GlobExpander {
 
         fileOrder.apply(matched);
 
-        // Every path kept, not a sample of them: the drain stops at the bound, so `matched` is already no longer
-        // than it, and ordinal-aligned partition metadata has to cover the listing it hangs off
+        // Every path kept, not a sample of them: ordinal-aligned partition metadata has to cover the listing it hangs off
         // (PartitionMetadata#coversFileCount) — a narrower sample would describe a listing that cannot be built.
         PartitionMetadata partitionMetadata = detectPartitions(matched, partitionConfig, listingWarnings::add);
 
         return new GenericFileList(matched, pattern, partitionMetadata, listingWarnings, truncated);
+    }
+
+    /**
+     * One schema-inference file out of a complete listing the folder post-filter emptied, or {@code null} when the
+     * prune is not proven: the files it dropped have to detect every pruned-on column as a partition column, the
+     * same proof the value-excluded anchor in {@link #finishListing} asks for. Without it the empty listing stands.
+     */
+    @Nullable
+    private static FileList postFilterInferenceAnchor(
+        List<StorageEntry> dropped,
+        String pattern,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        FileOrderConfig fileOrder,
+        PlanningMemory memory,
+        int reserved,
+        List<String> listingWarnings
+    ) {
+        List<String> prunedColumns = observedPrunedColumns(
+            List.of(),
+            dropped,
+            partitionConfig,
+            folderPostFilterHints(hints, partitionConfig, glob)
+        );
+        PartitionMetadata droppedMeta = detectPartitions(dropped, partitionConfig, ignored -> {});
+        if (prunedColumns.isEmpty() || walkPruningProven(Set.copyOf(prunedColumns), droppedMeta) == false) {
+            return null;
+        }
+        fileOrder.apply(dropped);
+        List<StorageEntry> anchor = List.of(dropped.get(0));
+        detectPartitions(anchor, partitionConfig, listingWarnings::add);
+        PartitionMetadata oneFile = droppedMeta.valuedOver(fileListOf(anchor, pattern), partitionConfig);
+        // Reservation is one-way, so this cannot drop what the drain reserved; it only avoids charging on top.
+        reserveRetained(memory, 1, reserved, true);
+        return inferenceAnchorListing(anchor, pattern, oneFile, listingWarnings);
     }
 
     private static FileList emptyListing(String pattern, @Nullable String exclusionNotice, boolean truncated) {
@@ -1823,8 +2502,9 @@ public final class GlobExpander {
     /**
      * Async counterpart of {@link #expandGlobWithRewriteFallback}. Uses the same two-step logic (narrow then
      * retry on empty) but chains the steps through {@link ActionListener} so the calling thread is not blocked
-     * when fan-out is active. Callers with no fan-out (bounded or provider does not support key order) still see
-     * the flat drain run synchronously on the calling thread.
+     * when fan-out or the async walk is active. Bounded walk-eligible globs with concurrency &gt; 1 list
+     * directories on {@code fanOutExecutor}; the file-set bound is applied to the walked files. Callers
+     * with no walk and no fan-out still see the flat drain run synchronously on the calling thread.
      */
     private static void expandGlobWithRewriteFallbackAsync(
         String pattern,
@@ -1848,6 +2528,11 @@ public final class GlobExpander {
         String effective = effectivePattern(pattern, hints, partitionConfig);
         boolean rewritten = effective.equals(pattern) == false;
         boolean bounded = extents.boundsFileSet();
+        int leftover = remainingDirectoryListings(provider, maxDirectoryListings);
+        if (provider instanceof DirectoryListingCounter && leftover <= 0) {
+            listener.onResponse(FileList.EMPTY);
+            return;
+        }
         if (rewritten == false && bounded == false) {
             doExpandGlobAsync(
                 pattern,
@@ -1866,16 +2551,15 @@ public final class GlobExpander {
                 fanOutExecutor,
                 true,
                 folderRange,
-                maxDirectoryListings,
+                leftover,
                 listener
             );
             return;
         }
 
         // Narrowed attempt first; on empty or IOException from the rewrite, retry without Hive narrowing.
-        // TEMPLATE retries the exact-string prefix (or surfaces the error) rather than the original glob.
+        // TEMPLATE keeps the exact-string prefix (or surfaces the error) and never lists the original glob.
         final boolean finalRewritten = rewritten;
-        final String retryPattern = rewriteFallbackPattern(pattern, effective, partitionConfig);
         final boolean keepExactPrefix = keepExactTemplatePrefix(partitionConfig);
         doExpandGlobAsync(
             pattern,
@@ -1894,25 +2578,51 @@ public final class GlobExpander {
             fanOutExecutor,
             true,
             folderRange,
-            maxDirectoryListings,
+            leftover,
             ActionListener.wrap(narrowed -> {
                 if (narrowed.isResolved() == false || narrowed.fileCount() > 0) {
                     listener.onResponse(narrowed);
                     return;
                 }
-                // Same rule as the synchronous fallback above: an untruncated empty drain is conclusive.
-                if (narrowed.isTruncated() == false && retryOriginalGlobOnEmpty(finalRewritten, partitionConfig) == false) {
-                    listener.onResponse(narrowed);
+                // Same rule as the synchronous fallback: only a Hive splice is retried, and a TEMPLATE empty
+                // miss probes an inference anchor.
+                // Blocking listObjects here, same as the walk callback in doExpandGlob. fanOutExecutor
+                // (or DIRECT) is an ES thread, not an S3 SDK event loop.
+                if (retryOriginalGlobOnEmpty(finalRewritten, partitionConfig) == false) {
+                    try {
+                        FileList anchored = narrowed.isTruncated()
+                            ? null
+                            : exactPrefixInferenceAnchor(
+                                pattern,
+                                effective,
+                                provider,
+                                hints,
+                                partitionConfig,
+                                nameFilter,
+                                fileOrder,
+                                memory,
+                                isCancelled,
+                                maxDiscoveredFiles,
+                                maxListedObjects
+                            );
+                        listener.onResponse(anchored != null ? anchored : narrowed);
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                    }
                     return;
                 }
                 logger.debug(
                     () -> "Narrowed listing of ["
-                        + pattern
-                        + "] yielded no files; "
-                        + rewriteFallbackRetryDetail(finalRewritten, retryPattern.equals(pattern))
+                        + ExternalFailures.redactHttpUrl(pattern)
+                        + "] yielded no files; re-listing the original glob with the partition filter"
                 );
+                int retryLeftover = remainingDirectoryListings(provider, maxDirectoryListings);
+                if (provider instanceof DirectoryListingCounter && retryLeftover <= 0) {
+                    listener.onResponse(narrowed);
+                    return;
+                }
                 doExpandGlobAsync(
-                    retryPattern,
+                    pattern,
                     provider,
                     hints,
                     partitionConfig,
@@ -1921,36 +2631,61 @@ public final class GlobExpander {
                     maxListedObjects,
                     nameFilter,
                     fileOrder,
-                    ListingExtents.UNBOUNDED,
+                    extents,
                     memory,
                     concurrency,
                     isCancelled,
                     fanOutExecutor,
                     false,
                     folderRange,
-                    maxDirectoryListings,
+                    retryLeftover,
                     listener
                 );
             }, narrowFailure -> {
                 // Local-filesystem missing prefix is empty, same as the sync path and same as S3. Other listing
                 // IO still fails. Neither case lists the original glob.
                 if (finalRewritten && keepExactPrefix && isMissingPrefix(narrowFailure)) {
-                    listener.onResponse(FileList.EMPTY);
+                    // Blocking listObjects; same ES-thread contract as the empty-narrowed branch above.
+                    try {
+                        FileList anchored = exactPrefixInferenceAnchor(
+                            pattern,
+                            effective,
+                            provider,
+                            hints,
+                            partitionConfig,
+                            nameFilter,
+                            fileOrder,
+                            memory,
+                            isCancelled,
+                            maxDiscoveredFiles,
+                            maxListedObjects
+                        );
+                        listener.onResponse(anchored != null ? anchored : FileList.EMPTY);
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                    }
                     return;
                 }
                 // Only the rewrite can throw spuriously (a folder that does not exist on a local filesystem).
                 // A bound cannot invent an IOException from a path that exists, so when it was the only narrowing
                 // the error is the storage's own and is surfaced rather than retried.
-                if (finalRewritten == false || keepExactPrefix) {
+                if (finalRewritten == false || keepExactPrefix || isMissingPrefix(narrowFailure) == false) {
                     listener.onFailure(narrowFailure);
                     return;
                 }
                 logger.debug(
-                    () -> "Narrowed listing of [" + pattern + "] failed; re-listing without the narrowing that produced it",
+                    () -> "Narrowed listing of ["
+                        + ExternalFailures.redactHttpUrl(pattern)
+                        + "] failed; re-listing without the narrowing that produced it",
                     narrowFailure
                 );
+                int retryLeftover = remainingDirectoryListings(provider, maxDirectoryListings);
+                if (provider instanceof DirectoryListingCounter && retryLeftover <= 0) {
+                    listener.onResponse(FileList.EMPTY);
+                    return;
+                }
                 doExpandGlobAsync(
-                    retryPattern,
+                    pattern,
                     provider,
                     hints,
                     partitionConfig,
@@ -1959,14 +2694,14 @@ public final class GlobExpander {
                     maxListedObjects,
                     nameFilter,
                     fileOrder,
-                    ListingExtents.UNBOUNDED,
+                    extents,
                     memory,
                     concurrency,
                     isCancelled,
                     fanOutExecutor,
                     false,
                     folderRange,
-                    maxDirectoryListings,
+                    retryLeftover,
                     ActionListener.wrap(listener::onResponse, retryFailure -> {
                         retryFailure.addSuppressed(narrowFailure);
                         listener.onFailure(retryFailure);
@@ -1977,10 +2712,11 @@ public final class GlobExpander {
     }
 
     /**
-     * Async counterpart of {@link #doExpandGlob}. Walk-eligible unbounded globs with concurrency &gt; 1 run
+     * Async counterpart of {@link #doExpandGlob}. Walk-eligible globs with concurrency &gt; 1 run
      * {@link PartitionPruningWalk#tryWalkAsync} on {@code fanOutExecutor} even when
      * {@link StorageProvider#listsInKeyOrder()} is false — the walk merges by slot, not by store key order.
-     * Bounded listings and concurrency 1 stay on the sequential walk inside {@link #doExpandGlob}.
+     * A file-set bound does not skip that walk; {@link #doExpandGlob} keeps at most the bound. Concurrency 1
+     * stays on the sequential walk inside {@link #doExpandGlob}.
      *
      * <p>After an async walk the rest of {@link #doExpandGlob} (anchor probe, flat fallback) runs on a
      * {@code fanOutExecutor} thread — {@code esql_external_io} / {@code metadataReadExecutor}. That pool
@@ -2026,13 +2762,14 @@ public final class GlobExpander {
         }
 
         // Walk is independent of prefix fan-out: it lists directories and merges by slot, so it does not
-        // need listsInKeyOrder(). Bounded listings skip the walk (same gate as doExpandGlob). Concurrency 1
+        // need listsInKeyOrder(). A file-set bound still walks (same gate as doExpandGlob). Concurrency 1
         // stays on the sequential walk inside doExpandGlob below.
-        if (concurrency > 1 && extents.boundsFileSet() == false && storagePath.isPattern()) {
+        if (concurrency > 1 && storagePath.isPattern()) {
             GlobMatcher walkMatcher = new GlobMatcher(storagePath.globPart());
             if (walkMatcher.enumerateKeys(maxGlobExpansion) == null
                 && wouldWalk(storagePath.patternPrefix(), storagePath.globPart(), hints, partitionConfig, folderRange)) {
                 FileMetadataFilter walkFileHints = FileMetadataFilter.resolve(hints);
+                AtomicReference<WalkDiagnostics> diagnosticsOut = new AtomicReference<>();
                 PartitionPruningWalk.tryWalkAsync(
                     provider,
                     storagePath.patternPrefix(),
@@ -2070,17 +2807,22 @@ public final class GlobExpander {
                                     folderRange,
                                     maxDirectoryListings,
                                     walk,
-                                    true
+                                    true,
+                                    diagnosticsOut.get()
                                 )
                             );
                         }
 
                         @Override
                         public void onFailure(Exception e) {
+                            // Limit errors included: no flat-listing fallback, same as the sequential walk.
                             listener.onFailure(e);
                         }
                     },
-                    walkPathTemplate(partitionConfig)
+                    walkPathTemplate(partitionConfig),
+                    partitionConfig.declaredTypes(),
+                    extents.maxFiles(),
+                    diagnosticsOut
                 );
                 return;
             }
@@ -2182,7 +2924,11 @@ public final class GlobExpander {
                 slots = buildSlots(provider, prefix, matcher, FAN_OUT_SLOT_BUDGET, sharedListedCount);
             }
         } catch (IOException e) {
-            logger.debug("Prefix fan-out for [{}] could not build slots; falling back to flat listing", pattern, e);
+            logger.debug(
+                "Prefix fan-out for [{}] could not build slots; falling back to flat listing",
+                ExternalFailures.redactHttpUrl(pattern),
+                e
+            );
         }
 
         // buildSlots yields either no folder slots (files only: the slots are the whole listing, so reuse them rather
@@ -2406,6 +3152,7 @@ public final class GlobExpander {
         GlobMatcher matcher,
         ExclusionConfig.NameFilter nameFilter,
         FileMetadataFilter fileHints,
+        FolderPostFilter postFilter,
         int maxDiscoveredFiles,
         AtomicInteger sharedKeptCount
     ) {
@@ -2418,7 +3165,9 @@ public final class GlobExpander {
             String excludedBy = nameFilter.excludedBy(relativePath);
             if (excludedBy == null) {
                 if (fileHints.isEmpty() || fileHints.matches(entry)) {
-                    checkDiscoveredFilesLimit(sharedKeptCount.incrementAndGet(), maxDiscoveredFiles);
+                    if (postFilter.dropsAlone(entry) == false) {
+                        checkDiscoveredFilesLimit(sharedKeptCount.incrementAndGet(), maxDiscoveredFiles);
+                    }
                     return new SlotResult(new ArrayList<>(List.of(entry)), null, 0, 1, null, null);
                 } else {
                     // Filtered by _file.* hint: stash as anchor (not a kept entry).
@@ -2443,6 +3192,7 @@ public final class GlobExpander {
         GlobMatcher matcher,
         ExclusionConfig.NameFilter nameFilter,
         FileMetadataFilter fileHints,
+        FolderPostFilter postFilter,
         int maxDiscoveredFiles,
         int maxListedObjects,
         boolean recursive,
@@ -2479,7 +3229,9 @@ public final class GlobExpander {
                             // Reserved as the drain grows, as the flat listing does, so a dataset too large for the node
                             // trips partway through rather than after the list exists.
                             reserved = reserveRetained(memory, localMatched.size(), reserved, false);
-                            checkDiscoveredFilesLimit(sharedKeptCount.incrementAndGet(), maxDiscoveredFiles);
+                            if (postFilter.dropsAlone(entry) == false) {
+                                checkDiscoveredFilesLimit(sharedKeptCount.incrementAndGet(), maxDiscoveredFiles);
+                            }
                         } else {
                             fileHintAnchor = fileHintAnchor != null ? fileHintAnchor : entry;
                         }
@@ -2536,6 +3288,10 @@ public final class GlobExpander {
         AtomicReferenceArray<SlotResult> results = new AtomicReferenceArray<>(size);
         AtomicReference<Exception> failure = new AtomicReference<>();
         AtomicInteger sharedKeptCount = new AtomicInteger();
+        // The folder post-filter runs in finishListing, over the merged listing. The files it drops are not files
+        // the listing keeps, so the drains do not count them toward the cap: only a file that passes the
+        // post-filter typed alone is counted, as in the flat drain. finishListing checks the cap on what remains.
+        FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
 
         // This thread's measurement only commits when it closes. Once a drain is dispatched, the last one to finish runs the
         // completion and can carry planning on to finish() before that, which would drop the slot listing's CPU. Commit it now.
@@ -2563,6 +3319,7 @@ public final class GlobExpander {
                             matcher,
                             nameFilter,
                             fileHints,
+                            postFilter,
                             maxDiscoveredFiles,
                             sharedKeptCount
                         );
@@ -2588,6 +3345,7 @@ public final class GlobExpander {
                                         matcher,
                                         nameFilter,
                                         fileHints,
+                                        postFilter,
                                         maxDiscoveredFiles,
                                         maxListedObjects,
                                         recursive,
@@ -2685,6 +3443,7 @@ public final class GlobExpander {
                         glob,
                         merged.matched(),
                         new ArrayList<>(),
+                        new BitSet(),
                         merged.fileHintAnchor(),
                         fileHints,
                         merged.excludedCount(),
@@ -2698,7 +3457,9 @@ public final class GlobExpander {
                         maxDiscoveredFiles,
                         fileOrder,
                         memory,
-                        isCancelled
+                        isCancelled,
+                        null,
+                        Integer.MAX_VALUE
                     )
                 );
             } catch (Exception finishFailure) {
@@ -2767,6 +3528,19 @@ public final class GlobExpander {
         String trimmed = prefix.endsWith("/") ? prefix.substring(0, prefix.length() - 1) : prefix;
         String prefixName = StoragePath.objectName(trimmed);
         String under = prefixName.isEmpty() ? "" : " under [" + prefixName + "]";
+        if (ExclusionConfig.NameFilter.FOLDER_SKIP.equals(excludedExampleEntry)) {
+            return excludedCount
+                + " of "
+                + (matchedCount + excludedCount)
+                + " objects in the folder"
+                + under
+                + (excludedCount == 1 ? " was skipped" : " were skipped")
+                + ", excluded by the ["
+                + ExclusionConfig.CONFIG_FILE_EXCLUSIONS
+                + "] dataset setting or because the name does not imply the dataset format, for example ["
+                + excludedExample.substring(excludedExample.lastIndexOf('/') + 1)
+                + "]";
+        }
         return excludedCount
             + " of "
             + (matchedCount + excludedCount)
@@ -2787,9 +3561,9 @@ public final class GlobExpander {
      * set, else this reject, as the schema-inference stash. The discovered-files cap fires only on a kept file, so a
      * {@code _file.*} filter can hold the kept set under the cap while listing continues. An all-pruned result is
      * genuinely zero rows, but the resolver needs one file to infer schema; the caller promotes a stashed anchor when
-     * {@code matched} is empty and the listing is untruncated. A truncated empty keep retries unbounded instead:
-     * the rejects seen are only those ahead of the bound, so the stash is not a property of the dataset. That also
-     * keeps a genuine {@code _file.*} miss out of {@link #expandGlobWithRewriteFallback}'s rewrite-only retry.
+     * {@code matched} is empty and the listing is untruncated. A listing that stopped short does not promote:
+     * the rejects seen are only those ahead of where it stopped, so the stash is not a property of the dataset.
+     * That also keeps a genuine {@code _file.*} miss out of {@link #expandGlobWithRewriteFallback}'s rewrite-only retry.
      * <p>
      * One stashed file is intentional. The previous post-filter path returned every pre-filter match when
      * {@code _file.*} emptied the list, which would put those files back under {@code max_discovered_files} and
@@ -2813,7 +3587,7 @@ public final class GlobExpander {
     /**
      * Aborts a listing whose query is gone. Listing a large dataset is many sequential page requests and nothing
      * downstream can shorten that, so a cancelled query would otherwise keep paying for pages whose result is
-     * discarded - twice over where a bounded attempt is followed by a full one. The flat drain tests cancel
+     * discarded. The flat drain tests cancel
      * before {@code hasNext()} so a walk that keeps nothing still stops; the keep-path check remains so a
      * matching walk aborts without waiting for the next loop.
      */
@@ -2838,9 +3612,20 @@ public final class GlobExpander {
         @Nullable StorageEntry anchor,
         int maxDiscoveredFiles
     ) {
+        return addOrStashAnchor(entry, fileHints, matched, anchor, maxDiscoveredFiles, null);
+    }
+
+    private static StorageEntry addOrStashAnchor(
+        StorageEntry entry,
+        FileMetadataFilter fileHints,
+        List<StorageEntry> matched,
+        @Nullable StorageEntry anchor,
+        int maxDiscoveredFiles,
+        @Nullable WalkDiagnostics walk
+    ) {
         if (fileHints.isEmpty() || fileHints.matches(entry)) {
             matched.add(entry);
-            checkDiscoveredFilesLimit(matched.size(), maxDiscoveredFiles);
+            checkDiscoveredFilesLimit(matched.size(), maxDiscoveredFiles, walk);
             return anchor;
         }
         return anchor != null ? anchor : entry;
@@ -2863,8 +3648,11 @@ public final class GlobExpander {
     /**
      * First glob-matching file under a pruned directory that binds every walk-seen partition key. Directory
      * placeholders, exclusion-policy hits, and files missing a walk-listed key (a stray) are skipped. A
-     * {@code _file.*} reject is still the one-file stash. Provider failures on one dir try the next; cancel
-     * aborts. Stops at the first keep rather than draining the subtree.
+     * {@code _file.*} reject is still the one-file stash. Provider failures on one dir try the next; a
+     * failure on the last dir is surfaced so a single-directory probe cannot turn a 503 into a glob miss.
+     * That last-dir rule only holds because the caller falls back to the flat listing, which then
+     * surfaces a 503 that this method swallowed on every earlier directory. Cancel aborts. Stops at
+     * the first keep rather than draining the subtree.
      */
     @Nullable
     private static StorageEntry findAnchor(
@@ -2876,15 +3664,17 @@ public final class GlobExpander {
         FileMetadataFilter fileHints,
         Set<String> requiredKeys,
         BooleanSupplier cancelled,
-        int maxListedObjects
-    ) {
+        int maxListedObjects,
+        @Nullable WalkLayout layout
+    ) throws IOException {
         if (prunedDirs.isEmpty()) {
             return null;
         }
         String prefixStr = listingPrefix.toString();
         boolean recursive = matcher.needsRecursion();
         int listed = 0;
-        for (StoragePath dir : prunedDirs) {
+        for (int d = 0; d < prunedDirs.size(); d++) {
+            StoragePath dir = prunedDirs.get(d);
             throwIfCancelled(cancelled);
             StorageEntry found = null;
             try (StorageIterator iterator = provider.listObjects(dir, recursive)) {
@@ -2909,6 +3699,9 @@ public final class GlobExpander {
                     if (requiredKeys.isEmpty() == false && bindsWalkKeys(entry, requiredKeys) == false) {
                         continue;
                     }
+                    if (matchesTemplateLiterals(layout, entry) == false) {
+                        continue;
+                    }
                     List<StorageEntry> kept = new ArrayList<>(1);
                     StorageEntry stash = addOrStashAnchor(entry, fileHints, kept, null, Integer.MAX_VALUE);
                     found = kept.isEmpty() == false ? kept.get(0) : stash;
@@ -2917,6 +3710,16 @@ public final class GlobExpander {
             } catch (IOException | UncheckedIOException | ExternalUnavailableException e) {
                 if (found != null) {
                     return found;
+                }
+                Throwable t = e instanceof UncheckedIOException u ? u.getCause() : e;
+                if (d == prunedDirs.size() - 1) {
+                    if (isMissingPrefix(t)) {
+                        return null;
+                    }
+                    if (e instanceof UncheckedIOException u) {
+                        throw u.getCause();
+                    }
+                    throw e;
                 }
                 logger.debug(() -> "Anchor probe of pruned dir [" + dir + "] failed; trying next", e);
                 continue;
@@ -2949,13 +3752,12 @@ public final class GlobExpander {
      * so a peeked {@code month=abc} keeps {@code month} KEYWORD rather than the leftover folder's INTEGER.
      */
     @Nullable
-    private static PartitionMetadata overlayWalkTypes(
-        @Nullable PartitionMetadata detected,
-        Map<String, DataType> walkFullTypes,
-        List<StorageEntry> files,
-        PartitionConfig config,
-        String pattern
-    ) {
+    /**
+     * Widens detected column types with folder values the walk saw. Never replaces a file-proven
+     * wider type with a narrower folder type. Type-only: truncated listings strip per-file values
+     * anyway, and the inference-anchor caller rehydrates values itself.
+     */
+    private static PartitionMetadata overlayWalkTypes(@Nullable PartitionMetadata detected, Map<String, DataType> walkFullTypes) {
         if (detected == null || walkFullTypes == null || walkFullTypes.isEmpty()) {
             return detected;
         }
@@ -2963,7 +3765,7 @@ public final class GlobExpander {
         boolean changed = false;
         for (Map.Entry<String, DataType> e : overlayed.entrySet()) {
             DataType walkType = walkFullTypes.get(e.getKey());
-            if (walkType != null && walkType != e.getValue()) {
+            if (walkType != null && shouldWidenWithWalk(e.getValue(), walkType)) {
                 overlayed.put(e.getKey(), walkType);
                 changed = true;
             }
@@ -2971,7 +3773,30 @@ public final class GlobExpander {
         if (changed == false) {
             return detected;
         }
-        return new PartitionMetadata(overlayed, Map.of()).valuedOver(fileListOf(files, pattern), config);
+        return new PartitionMetadata(overlayed, Map.of());
+    }
+
+    /**
+     * Whether {@code walkType} is a strictly wider Hive partition type than {@code detected}.
+     * KEYWORD is widest; INTEGER ⊂ LONG ⊂ DOUBLE. Incomparable pairs keep the file-proven type.
+     */
+    private static boolean shouldWidenWithWalk(DataType detected, DataType walkType) {
+        if (detected == walkType) {
+            return false;
+        }
+        if (detected == DataType.KEYWORD) {
+            return false;
+        }
+        if (walkType == DataType.KEYWORD) {
+            return true;
+        }
+        if (detected == DataType.INTEGER) {
+            return walkType == DataType.LONG || walkType == DataType.DOUBLE || walkType == DataType.UNSIGNED_LONG;
+        }
+        if (detected == DataType.LONG) {
+            return walkType == DataType.DOUBLE;
+        }
+        return false;
     }
 
     /**
@@ -2999,12 +3824,62 @@ public final class GlobExpander {
     }
 
     /**
-     * Whether an unbounded drain of this pattern would try the partition walk — and so might withdraw from it and
-     * return the unfiltered superset, where a bounded drain applies the value filter and keeps a subset.
+     * True when listing this glob would walk or fan out instead of one prefix LIST.
+     * Paged discovery declines those shapes. A leading globstar with a literal prefix is
+     * one recursive LIST, not a walk: {@link #needsRecursiveListing} already sets that flag.
+     */
+    public static boolean wouldWalkOrFanOut(
+        @Nullable StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig
+    ) {
+        return wouldWalkOrFanOut(prefix, glob, hints, partitionConfig, null);
+    }
+
+    /**
+     * Same as {@link #wouldWalkOrFanOut(StoragePath, String, List, PartitionConfig)}, with a
+     * folder range that wouldWalk treats as a closed prune over the whole listing.
+     */
+    public static boolean wouldWalkOrFanOut(
+        @Nullable StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        if (wouldWalk(prefix, glob, hints, partitionConfig, folderRange)) {
+            return true;
+        }
+        return wouldFanOut(glob);
+    }
+
+    /**
+     * Brace / fully-concrete expansion that lists by probing keys or prefix fan-out rather than
+     * one prefix LIST. A globstar or wildcard after a single literal prefix is not fan-out.
+     */
+    static boolean wouldFanOut(String glob) {
+        GlobMatcher matcher = new GlobMatcher(glob);
+        if (matcher.enumerateKeys(1) != null) {
+            return true;
+        }
+        return matcher.enumeratesMultiplePrefixes();
+    }
+
+    /** Whether a prefix LIST must recurse to satisfy {@code glob}. */
+    public static boolean needsRecursiveListing(String glob) {
+        return new GlobMatcher(glob).needsRecursion();
+    }
+
+    /**
+     * Whether this pattern would try the partition walk. A file-set bound is applied after a successful
+     * walk rather than skipping it: a prefix drain of the dataset is the case the walk exists to avoid.
+     * A walk that withdraws still falls through to the bounded flat drain, which applies the value filter
+     * and keeps a subset.
      * <p>
      * It is the gate at the walk in {@link #doExpandGlob} and {@link #doExpandGlobAsync}, lifted out so the
-     * condition reads as one named question rather than a conjunction written inline. Only the bound-independent
-     * half is here; the caller adds its own. Async walk is independent of prefix fan-out eligibility.
+     * condition reads as one named question rather than a conjunction written inline. Async walk is
+     * independent of prefix fan-out eligibility.
      */
     static boolean wouldWalk(String glob, @Nullable List<PartitionFilterHint> hints, PartitionConfig partitionConfig) {
         return wouldWalk(null, glob, hints, partitionConfig, null);
@@ -3055,8 +3930,9 @@ public final class GlobExpander {
     /**
      * Whether {@code glob} is a shape the partition walk can narrow: a leading {@code **}, or a leading Hive
      * {@code key=*} segment. {@code year=*}/{@code city=*} is the keyed form a multi-value hint no longer rewrites.
-     * A keyed glob may descend an unhinted leading {@code key=*} when a hinted key of that glob is still pending;
-     * a {@code **} glob still withdraws at the first unhinted level.
+     * A keyed glob may descend an unhinted leading {@code key=*} when a hinted key of that glob is still pending.
+     * A {@code **} glob crosses a bounded run of leading unhinted {@code key=value} levels, then withdraws if
+     * the hint has still not appeared.
      */
     private static boolean walkableGlob(String glob) {
         if (globstarLeads(glob)) {
@@ -3069,6 +3945,15 @@ public final class GlobExpander {
         }
         int eq = first.indexOf('=');
         return "*".equals(first.substring(eq + 1));
+    }
+
+    /**
+     * Whether the Hive value filter may bind any hinted column on {@code glob}: a walkable glob, or one with a bare
+     * {@code *} directory level, which matches {@code key=value} folders without naming their key. The filter and
+     * the listing-cache identity both ask this, so they agree on this shape.
+     */
+    private static boolean hiveValueFilterGlob(String glob) {
+        return walkableGlob(glob) || glob.startsWith("*/") || glob.contains("/*/");
     }
 
     /**
@@ -3213,7 +4098,8 @@ public final class GlobExpander {
      * {@code listChildren}) never does. The filtered files have to detect every pruned column, and their types
      * have to match the files the filter dropped — a stray makes the column file data, and a dropped
      * {@code month=abc} is what keeps {@code month} a keyword. A failed check puts the files back;
-     * {@link #withoutFoldersOutsideClosedRange} then drops closed-range folders again, dotted segment included.
+     * {@link #withoutFoldersOutsideClosedRange} is skipped on that untrusted put-back, and on a walk
+     * the caller already rejected, so a closed range cannot undo the superset.
      */
     private static boolean valueFilterTrusted(
         List<StorageEntry> filtered,
@@ -3263,14 +4149,22 @@ public final class GlobExpander {
      * listing can be re-checked after a live cap drop without expanding again.
      */
     public static void checkDiscoveredFilesLimit(int discoveredCount, int maxDiscoveredFiles) {
+        checkDiscoveredFilesLimit(discoveredCount, maxDiscoveredFiles, null);
+    }
+
+    static void checkDiscoveredFilesLimit(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk) {
         if (discoveredCount > maxDiscoveredFiles) {
-            throw new DiscoveredFilesLimitException(discoveredCount, maxDiscoveredFiles);
+            throw new DiscoveredFilesLimitException(discoveredCount, maxDiscoveredFiles, walk);
         }
     }
 
     static void checkListedObjectsLimit(int listedCount, int maxListedObjects) {
+        checkListedObjectsLimit(listedCount, maxListedObjects, null);
+    }
+
+    static void checkListedObjectsLimit(int listedCount, int maxListedObjects, @Nullable WalkDiagnostics walk) {
         if (listedCount > maxListedObjects) {
-            throw new ListedObjectsLimitException(listedCount, maxListedObjects);
+            throw new ListedObjectsLimitException(listedCount, maxListedObjects, walk);
         }
     }
 
@@ -3381,26 +4275,31 @@ public final class GlobExpander {
     ) throws IOException {
         Check.notNull(pathList, "pathList cannot be null");
         Check.notNull(provider, "provider cannot be null");
+        pathList = nameFilter.hasFormatFilter() ? normalizeFolderResources(pathList) : pathList;
 
-        List<StorageEntry> allEntries = new ArrayList<>();
-        List<String> listingWarnings = new ArrayList<>();
-        FileList unionAnchorListing = null;
+        DirectoryListingCounter counted = new DirectoryListingCounter(provider, maxDirectoryListings);
+        CommaUnion union = new CommaUnion();
 
         for (String trimmed : commaSegments(pathList)) {
             StoragePath segmentPath = StoragePath.of(trimmed);
             if (segmentPath.isPattern()) {
-                int remainingBudget = maxDiscoveredFiles - allEntries.size();
+                int remainingBudget = remainingDiscoveredFiles(maxDiscoveredFiles, union.entries.size());
                 if (remainingBudget <= 0) {
                     // Earlier segments already filled the kept-files cap. Expanding further would only
                     // walk, or turn a rewrite-hit _file.* miss into a fallback that throws limit 0.
                     continue;
                 }
+                if (counted.remaining() <= 0) {
+                    // Same as the kept-files cap: leftover 0 must not start a walk. Walk with
+                    // maxDirectoryListings=0 finishSurvivors the prefix with no month prune.
+                    continue;
+                }
                 // Per segment, so a segment a rewrite narrows to empty falls back on its own instead of being masked
-                // by another segment that still matches. Each glob gets the same walk cap: FileList does not report
-                // how many keys were listed, so there is no remaining listed-objects budget to share.
+                // by another segment that still matches. Directory listings share one ceiling across segments;
+                // FileList does not report listed-objects, so that cap is still per segment.
                 FileList expanded = expandGlobWithRewriteFallback(
                     trimmed,
-                    provider,
+                    counted,
                     hints,
                     partitionConfig,
                     remainingBudget,
@@ -3420,41 +4319,259 @@ public final class GlobExpander {
                     memory,
                     cancelled,
                     folderRange,
-                    maxDirectoryListings
+                    counted.remaining()
                 );
-                listingWarnings.addAll(expanded.listingWarnings());
-                if (expanded instanceof GenericFileList g && expanded.fileCount() > 0) {
-                    if (g.isInferenceAnchor()) {
-                        if (unionAnchorListing == null) {
-                            unionAnchorListing = g;
-                        }
-                    } else {
-                        allEntries.addAll(g.files());
-                    }
-                }
+                union.absorb(expanded);
             } else {
-                var obj = provider.newObject(segmentPath);
-                if (obj.exists()) {
-                    allEntries.add(new StorageEntry(segmentPath, obj.length(), obj.lastModified(), obj.probedVersion()));
-                    checkDiscoveredFilesLimit(allEntries.size(), maxDiscoveredFiles);
+                addLiteralCommaSegment(union, counted, segmentPath, maxDiscoveredFiles);
+            }
+        }
+
+        return union.finish(pathList, fileOrder, partitionConfig);
+    }
+
+    /**
+     * Async counterpart of {@link #doExpandCommaSeparated}. Each glob segment runs through
+     * {@link #expandGlobWithRewriteFallbackAsync} so a walk-eligible path lists directories on
+     * {@code fanOutExecutor}. Segments stay in declaration order and share one directory-listing
+     * ceiling: independent per-path caps would sum past the node setting.
+     */
+    private static void doExpandCommaSeparatedAsync(
+        String pathList,
+        StorageProvider provider,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        int maxDiscoveredFiles,
+        int maxGlobExpansion,
+        int maxListedObjects,
+        ExclusionConfig.NameFilter nameFilter,
+        FileOrderConfig fileOrder,
+        PlanningMemory memory,
+        int concurrency,
+        BooleanSupplier isCancelled,
+        Executor fanOutExecutor,
+        ActionListener<FileList> listener,
+        @Nullable FolderRangePredicate folderRange,
+        int maxDirectoryListings
+    ) {
+        Check.notNull(pathList, "pathList cannot be null");
+        Check.notNull(provider, "provider cannot be null");
+        expandCommaSegmentAsync(
+            0,
+            new CommaExpansion(
+                pathList,
+                commaSegments(pathList),
+                new DirectoryListingCounter(provider, maxDirectoryListings),
+                new CommaUnion(),
+                hints,
+                partitionConfig,
+                maxDiscoveredFiles,
+                maxGlobExpansion,
+                maxListedObjects,
+                nameFilter,
+                fileOrder,
+                memory,
+                concurrency,
+                isCancelled,
+                fanOutExecutor,
+                listener,
+                folderRange
+            )
+        );
+    }
+
+    private static void expandCommaSegmentAsync(int index, CommaExpansion expansion) {
+        while (index < expansion.segments.size()) {
+            String trimmed = expansion.segments.get(index++);
+            StoragePath segmentPath;
+            try {
+                segmentPath = StoragePath.of(trimmed);
+            } catch (Exception e) {
+                expansion.listener.onFailure(e);
+                return;
+            }
+            if (segmentPath.isPattern()) {
+                int remainingBudget = remainingDiscoveredFiles(expansion.maxDiscoveredFiles, expansion.union.entries.size());
+                if (remainingBudget <= 0) {
+                    continue;
+                }
+                if (expansion.counted.remaining() <= 0) {
+                    continue;
+                }
+                int next = index;
+                // Sync completions continue this loop; async ones recurse from the listener.
+                AtomicBoolean inCaller = new AtomicBoolean(true);
+                expandGlobWithRewriteFallbackAsync(
+                    trimmed,
+                    expansion.counted,
+                    expansion.hints,
+                    expansion.partitionConfig,
+                    remainingBudget,
+                    expansion.maxGlobExpansion,
+                    expansion.maxListedObjects,
+                    expansion.nameFilter,
+                    FileOrderConfig.DEFAULT,
+                    ListingExtents.UNBOUNDED,
+                    expansion.memory,
+                    expansion.concurrency,
+                    expansion.isCancelled,
+                    expansion.fanOutExecutor,
+                    ActionListener.wrap(expanded -> {
+                        expansion.union.absorb(expanded);
+                        if (inCaller.compareAndSet(true, false) == false) {
+                            expandCommaSegmentAsync(next, expansion);
+                        }
+                    }, expansion.listener::onFailure),
+                    expansion.folderRange,
+                    expansion.counted.remaining()
+                );
+                if (inCaller.compareAndSet(true, false)) {
+                    return;
+                }
+                index = next;
+                continue;
+            }
+            try {
+                addLiteralCommaSegment(expansion.union, expansion.counted, segmentPath, expansion.maxDiscoveredFiles);
+            } catch (Exception e) {
+                expansion.listener.onFailure(e);
+                return;
+            }
+        }
+        ActionListener.completeWith(
+            expansion.listener,
+            () -> expansion.union.finish(expansion.pathList, expansion.fileOrder, expansion.partitionConfig)
+        );
+    }
+
+    /**
+     * Immutable inputs for {@link #expandCommaSegmentAsync}. The union and listing counter mutate
+     * across segments; everything else is the original expand call.
+     */
+    private record CommaExpansion(
+        String pathList,
+        List<String> segments,
+        DirectoryListingCounter counted,
+        CommaUnion union,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        int maxDiscoveredFiles,
+        int maxGlobExpansion,
+        int maxListedObjects,
+        ExclusionConfig.NameFilter nameFilter,
+        FileOrderConfig fileOrder,
+        PlanningMemory memory,
+        int concurrency,
+        BooleanSupplier isCancelled,
+        Executor fanOutExecutor,
+        ActionListener<FileList> listener,
+        @Nullable FolderRangePredicate folderRange
+    ) {}
+
+    private static void addLiteralCommaSegment(CommaUnion union, StorageProvider provider, StoragePath segmentPath, int maxDiscoveredFiles)
+        throws IOException {
+        var obj = provider.newObject(segmentPath);
+        if (obj.exists()) {
+            union.entries.add(new StorageEntry(segmentPath, obj.length(), obj.lastModified(), obj.probedVersion()));
+            checkDiscoveredFilesLimit(union.entries.size(), maxDiscoveredFiles);
+        }
+    }
+
+    private static int remainingDiscoveredFiles(int maxDiscoveredFiles, int kept) {
+        return kept >= maxDiscoveredFiles ? 0 : maxDiscoveredFiles - kept;
+    }
+
+    /**
+     * Concatenated comma-list state. Glob segments absorb independently so a rewrite-to-empty on one
+     * cannot be masked by another that still matches. Only the first inference-anchor is kept, and
+     * only when no real match survives.
+     */
+    private static final class CommaUnion {
+        private final List<StorageEntry> entries = new ArrayList<>();
+        private final List<String> warnings = new ArrayList<>();
+        private FileList anchor;
+
+        void absorb(FileList expanded) {
+            warnings.addAll(expanded.listingWarnings());
+            if (expanded instanceof GenericFileList g && expanded.fileCount() > 0) {
+                if (g.isInferenceAnchor()) {
+                    if (anchor == null) {
+                        anchor = g;
+                    }
+                } else {
+                    entries.addAll(g.files());
                 }
             }
         }
 
-        if (allEntries.isEmpty()) {
-            if (unionAnchorListing == null) {
-                return listingWarnings.isEmpty() ? FileList.EMPTY : new GenericFileList(List.of(), pathList, null, listingWarnings);
+        FileList finish(String pathList, FileOrderConfig fileOrder, PartitionConfig partitionConfig) {
+            if (entries.isEmpty()) {
+                if (anchor == null) {
+                    return warnings.isEmpty() ? FileList.EMPTY : new GenericFileList(List.of(), pathList, null, warnings);
+                }
+                GenericFileList donor = (GenericFileList) anchor;
+                List<String> notices = new ArrayList<>(warnings);
+                return new GenericFileList(donor.files(), pathList, donor.partitionMetadata(), notices, false, true);
             }
-            GenericFileList donor = (GenericFileList) unionAnchorListing;
-            List<String> notices = new ArrayList<>(listingWarnings);
-            return new GenericFileList(donor.files(), pathList, donor.partitionMetadata(), notices, false, true);
+            fileOrder.apply(entries);
+            PartitionMetadata partitionMetadata = detectPartitions(entries, partitionConfig, warnings::add);
+            return new GenericFileList(entries, pathList, partitionMetadata, warnings);
+        }
+    }
+
+    /**
+     * Live leftover of {@code esql.external.max_directory_listings} for the next walk. A
+     * {@link DirectoryListingCounter} reports remaining after listings already issued, so a rewrite
+     * retry cannot reuse the start-of-segment snapshot. Other providers keep the caller's cap.
+     */
+    private static int remainingDirectoryListings(StorageProvider provider, int maxDirectoryListings) {
+        return provider instanceof DirectoryListingCounter counted ? counted.remaining() : maxDirectoryListings;
+    }
+
+    /**
+     * Counts every {@code listChildren} issued for a comma list so later glob segments inherit the
+     * remaining directory-listing ceiling rather than a fresh copy of the node cap. Further calls
+     * after the ceiling return {@code null} so a rewrite retry cannot issue a second copy of the leftover.
+     * Comma expansion skips a glob when {@link #remaining()} is 0 rather than walking with a zero
+     * cap, which would {@code finishSurvivors} the prefix unpruned.
+     */
+    private static final class DirectoryListingCounter extends DelegatingStorageProvider {
+        private final StorageProvider inner;
+        private final int maxDirectoryListings;
+        private final AtomicInteger issued = new AtomicInteger();
+
+        DirectoryListingCounter(StorageProvider inner, int maxDirectoryListings) {
+            this.inner = inner;
+            this.maxDirectoryListings = maxDirectoryListings;
         }
 
-        fileOrder.apply(allEntries);
+        int remaining() {
+            int used = issued.get();
+            return used >= maxDirectoryListings ? 0 : maxDirectoryListings - used;
+        }
 
-        PartitionMetadata partitionMetadata = detectPartitions(allEntries, partitionConfig, listingWarnings::add);
+        @Override
+        protected StorageProvider delegate() {
+            return inner;
+        }
 
-        return new GenericFileList(allEntries, pathList, partitionMetadata, listingWarnings);
+        @Override
+        public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
+            while (true) {
+                int used = issued.get();
+                if (used >= maxDirectoryListings) {
+                    return null;
+                }
+                if (issued.compareAndSet(used, used + 1)) {
+                    return inner.listChildren(prefix, limit);
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            // The caller owns the inner provider.
+        }
     }
 
     /**
@@ -3473,7 +4590,8 @@ public final class GlobExpander {
      * Everything about a query that determines which files a {@code path} lists: the resolved
      * {@link PartitionConfig} (strategy AND path template), the effective (post-rewrite) glob pattern, the
      * {@code _file.*} metadata filters, the partition hints when the effective pattern is walk-eligible or a rewrite
-     * left the original pattern walk-eligible (see {@link PartitionPruningWalk}), the resolved
+     * left the original pattern walk-eligible (see {@link PartitionPruningWalk}; a bare {@code *} directory level
+     * counts, see {@link #hiveValueFilterGlob}), the resolved
      * {@link ExclusionConfig}, the resolved {@link FileOrderConfig}, and the {@link ListingExtents} the caller
      * asked for - a bounded ask and an unbounded one over the same pattern are different values, so they are
      * different addresses.
@@ -3529,7 +4647,8 @@ public final class GlobExpander {
                 // spellings such as 2.5 and narrow the detected type). A typed equality does not either: printing
                 // 6 would miss month=06, printing 6.0 would miss price=6.00, printing true would miss TRUE. A
                 // multi-value hint does not rewrite either. All of these change which files the listing keeps, so
-                // they join the identity: the walk's hints on a walkable pattern, every partition hint while
+                // they join the identity: the walk's hints on a walkable pattern, the Hive value filter's on a
+                // pattern with a bare * level ({@link #hiveValueFilterGlob}), every partition hint while
                 // {@link #templateValueFilter} holds (fixed-depth TEMPLATE walks; globstar TEMPLATE still only
                 // value-filters), the hints a rewritten walkable original may apply on retry, and the flat
                 // post-filter hints on any other pattern. Do not drop the templateValueFilter term: globstar
@@ -3558,6 +4677,14 @@ public final class GlobExpander {
             appendLengthPrefixed(sb, partitionConfig.strategy().name());
             sb.append(partitionConfig.pathTemplate() == null ? '0' : '1');
             appendLengthPrefixed(sb, partitionConfig.pathTemplate() == null ? "" : partitionConfig.pathTemplate());
+            // Declared types decide the cached PartitionMetadata's types and which folders a hint prunes. Sorted, as
+            // the map is unordered.
+            Map<String, DataType> declaredTypes = new TreeMap<>(partitionConfig.declaredTypes());
+            sb.append(declaredTypes.size()).append(':');
+            for (Map.Entry<String, DataType> declared : declaredTypes.entrySet()) {
+                appendLengthPrefixed(sb, declared.getKey());
+                appendLengthPrefixed(sb, declared.getValue().typeName());
+            }
             appendLengthPrefixed(sb, effectivePattern);
             sb.append(encodedFileHints.size()).append(':');
             for (String encodedHint : encodedFileHints) {
@@ -3576,6 +4703,12 @@ public final class GlobExpander {
             for (String glob : exclusionConfig.fileExclusions()) {
                 appendLengthPrefixed(sb, glob);
             }
+            // A folder resource keeps only the objects whose names imply the dataset's format, so the suffix set is
+            // part of which files the listing holds. Framed like the exclusions above.
+            sb.append(exclusionConfig.formatSuffixes().size()).append(':');
+            for (String suffix : exclusionConfig.formatSuffixes()) {
+                appendLengthPrefixed(sb, suffix);
+            }
             // Compacted listings bake file order; flipping file_sort_by or file_order must miss the cache even when
             // the discovered set is identical. Fixed vocabulary, still length-prefixed so the framing
             // stays uniform with every other field.
@@ -3583,9 +4716,9 @@ public final class GlobExpander {
             appendLengthPrefixed(sb, fileOrder.order().name());
             // How far the listing was asked to run. Two different asks are two different values and take
             // different addresses; what comes back under a bounded key is whatever that ask produces, which is a
-            // prefix when the bound bit and the whole pattern when an empty bounded pass was retried unbounded
-            // (see expandGlobWithRewriteFallback) - a superset of what the bound promised, and so a correct answer
-            // for every holder of this key. Length-prefixed like every other field so no content can forge a
+            // prefix when the bound bit and the whole pattern when the drain read to the end before reaching it
+            // - a superset of what the bound promised, and so a correct answer for every holder of this key. Length-prefixed like every
+            // other field so no content can forge a
             // field boundary.
             appendLengthPrefixed(sb, Integer.toString(maxFiles));
             appendLengthPrefixed(sb, folderRangeIdentity);
@@ -3595,8 +4728,9 @@ public final class GlobExpander {
 
     /**
      * Whether any glob of {@code effectivePattern} (the lone post-rewrite pattern, or a comma segment of it) has the
-     * shape and strategy the walk acts on. Ignores whether the walk would actually prune — the identity only needs
-     * to be at least as fine-grained as the listing decision it names.
+     * shape and strategy the walk, or the Hive value filter on a bare {@code *} level, acts on. Ignores whether
+     * either would actually prune — the identity only needs to be at least as fine-grained as the listing decision
+     * it names.
      */
     private static boolean walkShapeEligible(String effectivePattern, PartitionConfig partitionConfig) {
         if (walkableStrategy(partitionConfig) == false && templateValueFilter(partitionConfig) == false) {
@@ -3609,7 +4743,7 @@ public final class GlobExpander {
                 if (storagePath.isPattern() == false) {
                     continue;
                 }
-                if (walkableStrategy(partitionConfig) && walkableGlob(storagePath.globPart())) {
+                if (walkableStrategy(partitionConfig) && hiveValueFilterGlob(storagePath.globPart())) {
                     return true;
                 }
                 if (walkableTemplate(storagePath.patternPrefix(), storagePath.globPart(), partitionConfig)) {
@@ -3645,8 +4779,9 @@ public final class GlobExpander {
      * A string that identifies the listing a given set of hints produces for a given path: equal discriminators
      * guarantee equal listings, so it is safe to key the listing cache on it. See {@link ListingIdentity} for the
      * inputs and why they are exhaustive; hints that reach none of them leave the discriminator untouched, so an
-     * incidentally-filtered query still shares the un-filtered entry. On a walk-eligible pattern, and on a rewritten
-     * pattern whose original glob is walk-eligible, every non-{@code _file.*} hint joins the key — pre-resolution
+     * incidentally-filtered query still shares the un-filtered entry. On a walk-eligible pattern, on one with a bare
+     * {@code *} directory level under a Hive strategy, and on a rewritten pattern whose original glob is either,
+     * every non-{@code _file.*} hint joins the key — pre-resolution
      * nothing can tell a partition column from a data column, so over-inclusion (safe fragmentation) is the only
      * sound reading. The exclusion settings resolve from
      * {@code config} via {@link ExclusionConfig#fromConfig}. File order resolves via {@link FileOrderConfig#forListing}.
@@ -3685,7 +4820,7 @@ public final class GlobExpander {
         @Nullable FolderRangePredicate folderRange
     ) {
         return ListingIdentity.of(
-            path,
+            normalizeFolders(path, config),
             hints,
             PartitionConfig.fromConfig(config),
             ExclusionConfig.fromConfig(config),
@@ -3850,6 +4985,14 @@ public final class GlobExpander {
      * support glob expansion or multi-resource lists. For all other schemes, delegates to
      * {@link #hasTopLevelComma}.
      */
+    /**
+     * Whether {@code path} is a comma-separated list of resources rather than one glob.
+     * Paged discovery lists one prefix; a list would need several.
+     */
+    public static boolean isCommaSeparatedList(String path) {
+        return isTopLevelCommaList(path);
+    }
+
     private static boolean isTopLevelCommaList(String path) {
         try {
             StoragePath sp = StoragePath.of(path);
@@ -3891,6 +5034,8 @@ public final class GlobExpander {
                 appendLengthPrefixed(sb, value == null ? "\0null" : value.getClass().getName());
                 appendLengthPrefixed(sb, value == null ? "\0null" : value.toString());
             }
+            // An identity bind and a filter on the virtual column prune differently once a declared double rounds.
+            sb.append(hint.identityBind() ? '1' : '0');
             encoded.add(sb.toString());
         }
         Collections.sort(encoded);
@@ -3917,6 +5062,13 @@ public final class GlobExpander {
 
     public static String rewriteGlobWithHints(String pattern, List<PartitionFilterHint> hints, @Nullable PartitionConfig partitionConfig) {
         Map<String, PartitionFilterHint> rewritableHints = indexRewritableHints(hints);
+        if (partitionConfig != null) {
+            // A declared column is not one on-disk spelling. Non-keyword compares typed ("6" and "06", "true" and
+            // "TRUE"). Keyword is the decoded folder value, and detection percent-decodes, so "0123" is also the
+            // folder code=%30123. Splicing either lists one spelling and, because that listing is non-empty, never
+            // falls back to the other. PartitionValueMatcher keeps every decoded match.
+            rewritableHints.keySet().removeIf(partitionConfig.declaredTypes()::containsKey);
+        }
         if (rewritableHints.isEmpty()) {
             return pattern;
         }
@@ -4162,6 +5314,46 @@ public final class GlobExpander {
         return equality;
     }
 
+    /**
+     * {@code EQUALS} and {@code IN} on a column declared {@code keyword}. The rewrite will not splice one spelling:
+     * detection percent-decodes, so {@code code=a} is also {@code code=%61}. On a keyed glob the walk does not visit
+     * ({@code region=*-x/code=*}), this decoded comparison is what drops the other codes before
+     * {@code max_discovered_files} counts them. Only a column the glob names as {@code key=} is kept, so a data-column
+     * equality does not fragment the listing cache.
+     */
+    private static List<PartitionFilterHint> declaredKeywordEqualityHints(
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable String glob
+    ) {
+        if (hints == null || hints.isEmpty() || partitionConfig == null || glob == null || glob.isEmpty()) {
+            return List.of();
+        }
+        Map<String, DataType> declared = partitionConfig.declaredTypes();
+        if (declared.isEmpty()) {
+            return List.of();
+        }
+        boolean hive = walkableStrategy(partitionConfig);
+        boolean template = PartitionConfig.Strategy.TEMPLATE == partitionConfig.strategy()
+            && partitionConfig.pathTemplate() != null
+            && TemplatePartitionDetector.parseTemplateColumns(partitionConfig.pathTemplate()).isEmpty() == false;
+        if (hive == false && template == false) {
+            return List.of();
+        }
+        List<PartitionFilterHint> equality = new ArrayList<>();
+        for (PartitionFilterHint hint : hints) {
+            if (declared.get(hint.columnName()) != DataType.KEYWORD) {
+                continue;
+            }
+            if ((hint.operator() == Operator.EQUALS || hint.operator() == Operator.IN)
+                && textValues(hint.values())
+                && globNamesHiveColumn(glob, hint.columnName())) {
+                equality.add(hint);
+            }
+        }
+        return equality;
+    }
+
     /** A {@link Float} or {@link Double} hint value, whose printed form is not the only on-disk spelling. */
     private static boolean containsNonIntegralNumber(List<Object> values) {
         for (Object value : values) {
@@ -4181,10 +5373,23 @@ public final class GlobExpander {
         return false;
     }
 
+    /** Every value is text, so a declared keyword comparison can decide it. */
+    private static boolean textValues(List<Object> values) {
+        if (values.isEmpty()) {
+            return false;
+        }
+        for (Object value : values) {
+            if ((value instanceof String || value instanceof BytesRef) == false) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static boolean rangeOperator(Operator operator) {
         return switch (operator) {
             case GREATER_THAN, GREATER_THAN_OR_EQUAL, LESS_THAN, LESS_THAN_OR_EQUAL -> true;
-            case EQUALS, NOT_EQUALS, IN, LIKE -> false;
+            case EQUALS, NOT_EQUALS, IN, LIKE, RANGE -> false; // RANGE is exhaustive; it is not a glob rewrite.
         };
     }
 
@@ -4224,7 +5429,9 @@ public final class GlobExpander {
                     upper = hasUpper ? Math.min(upper, inclusive) : inclusive;
                     hasUpper = true;
                 }
-                case EQUALS, NOT_EQUALS, IN, LIKE -> throw new IllegalArgumentException("not a range operator [" + hint.operator() + "]");
+                case EQUALS, NOT_EQUALS, IN, LIKE, RANGE -> throw new IllegalArgumentException(
+                    "not a range operator [" + hint.operator() + "]"
+                );
             }
         }
         if (hasLower == false || hasUpper == false || upper < lower) {
@@ -4240,9 +5447,10 @@ public final class GlobExpander {
 
     /**
      * Hints the flat listing applies after listObjects, without rewriting the glob. The listing-cache identity
-     * keys the same set on a pattern the walk does not already key: a filtered query must not share an unfiltered
-     * entry. Integer and boolean equalities join the closed-range and non-integral-equality set: they no longer
-     * splice {@code key=*}, and a non-walkable keyed glob has no walk to apply them.
+     * keys the same set on a pattern that does not already key every partition hint: a filtered query must not
+     * share an unfiltered entry. Integer and boolean equalities join the closed-range and non-integral-equality
+     * set: they no longer splice {@code key=*}, and a non-walkable keyed glob has no walk to apply them. A declared
+     * keyword equality joins for the same reason: one spliced spelling would drop a percent-decoded twin.
      */
     private static List<PartitionFilterHint> folderPostFilterHints(
         @Nullable List<PartitionFilterHint> hints,
@@ -4253,6 +5461,7 @@ public final class GlobExpander {
         filterHints.addAll(closedRangeFilterHints(hints, partitionConfig));
         filterHints.addAll(nonIntegralEqualityHints(hints, partitionConfig));
         filterHints.addAll(integralOrBooleanEqualityHints(hints, partitionConfig, glob));
+        filterHints.addAll(declaredKeywordEqualityHints(hints, partitionConfig, glob));
         return filterHints;
     }
 
@@ -4297,7 +5506,7 @@ public final class GlobExpander {
             if (present == 0) {
                 continue;
             }
-            boolean[] keep = PartitionValueMatcher.matchesFolders(values, entry.getValue());
+            boolean[] keep = PartitionValueMatcher.matchesFolders(values, entry.getValue(), partitionConfig.declaredTypes().get(column));
             for (int i = 0; i < present; i++) {
                 if (keep[i] == false) {
                     drop[indexes[i]] = true;
@@ -4329,9 +5538,10 @@ public final class GlobExpander {
         boolean hive,
         @Nullable String template,
         Map<String, List<PartitionFilterHint>> byColumn,
-        @Nullable FolderRangePredicate folderRange
+        @Nullable FolderRangePredicate folderRange,
+        Map<String, DataType> declaredTypes
     ) {
-        static final PartitionValueFilter NONE = new PartitionValueFilter(false, null, Map.of(), null);
+        static final PartitionValueFilter NONE = new PartitionValueFilter(false, null, Map.of(), null, Map.of());
 
         static PartitionValueFilter forGlob(
             String glob,
@@ -4339,18 +5549,18 @@ public final class GlobExpander {
             PartitionConfig config,
             @Nullable FolderRangePredicate folderRange
         ) {
-            boolean walkableHive = walkableGlob(glob) && walkableStrategy(config);
-            boolean template = walkableHive == false && templateValueFilter(config);
+            boolean hiveAnyColumn = walkableStrategy(config) && hiveValueFilterGlob(glob);
+            boolean template = hiveAnyColumn == false && templateValueFilter(config);
             boolean matchHiveFolders;
             List<PartitionFilterHint> pruning;
-            if (walkableHive) {
+            if (hiveAnyColumn) {
                 matchHiveFolders = true;
                 pruning = partitionPruningHints(hints);
             } else if (template) {
                 matchHiveFolders = false;
                 pruning = partitionPruningHints(hints);
             } else if (walkableStrategy(config) && hiveKeyedGlob(glob)) {
-                // Non-walkable keyed glob (data/*/month=* or region=*-x/month=*). The walk is off, so the
+                // Keyed glob with no bare * level (region=*-x/month=*). The walk is off, so the
                 // in-loop filter uses the same hint set the post-filter and cache identity keep.
                 matchHiveFolders = true;
                 pruning = folderPostFilterHints(hints, config, glob);
@@ -4364,7 +5574,13 @@ public final class GlobExpander {
             for (PartitionFilterHint hint : pruning) {
                 grouped.computeIfAbsent(hint.columnName(), k -> new ArrayList<>()).add(hint);
             }
-            return new PartitionValueFilter(matchHiveFolders, matchHiveFolders ? null : config.pathTemplate(), grouped, folderRange);
+            return new PartitionValueFilter(
+                matchHiveFolders,
+                matchHiveFolders ? null : config.pathTemplate(),
+                grouped,
+                folderRange,
+                config.declaredTypes()
+            );
         }
 
         boolean excludes(StorageEntry entry) {
@@ -4384,12 +5600,77 @@ public final class GlobExpander {
                 if (hive == false && raw != null && HivePartitionDetector.HIVE_DEFAULT_PARTITION.equals(raw)) {
                     continue;
                 }
-                if (PartitionValueMatcher.keepsIsolated(raw, column.getValue()) == false) {
+                if (PartitionValueMatcher.keepsIsolated(raw, column.getValue(), declaredTypes.get(column.getKey())) == false) {
                     return true;
                 }
             }
-            if (folderRange != null && folderRange.mayContain(PartitionValueMatcher.pathBindings(entry.path().path())) == false) {
+            if (folderRange != null && folderRange.mayContain(folderRangeBindings(entry.path().path())) == false) {
                 return true;
+            }
+            return false;
+        }
+
+        /**
+         * Hive bindings are first-wins {@code key=value}. TEMPLATE must not use those: a mixed
+         * {@code year=2024/2025/a.parquet} path with {@code partition_path: '{year}'} binds {@code 2025}
+         * (filename dropped), not the Hive prefix. Empty bindings fail-open inside {@code mayContain}.
+         */
+        private Map<String, String> folderRangeBindings(String path) {
+            if (hive) {
+                return PartitionValueMatcher.pathBindings(path);
+            }
+            if (template == null || folderRange == null) {
+                return Map.of();
+            }
+            List<String> keys = folderRange.bindKeys();
+            Map<String, String> bindings = Maps.newHashMapWithExpectedSize(keys.size());
+            for (String key : keys) {
+                String value = TemplatePartitionDetector.columnValue(path, key, template);
+                if (value != null) {
+                    bindings.put(key, value);
+                }
+            }
+            return bindings;
+        }
+    }
+
+    /**
+     * The folder post-filter of {@link #withoutFoldersOutsideClosedRange}, asked about one file at a time. That
+     * pass types each folder level over all the files it is given and drops a file only when it is excluded both
+     * under that type and under the value's own, so a file this keeps is one the pass keeps whatever else is
+     * listed. A drain uses it to count, before the pass can run, files the listing is certain to keep.
+     */
+    private record FolderPostFilter(
+        boolean hive,
+        @Nullable String template,
+        Map<String, List<PartitionFilterHint>> byColumn,
+        Map<String, DataType> declaredTypes
+    ) {
+        static final FolderPostFilter NONE = new FolderPostFilter(true, null, Map.of(), Map.of());
+
+        static FolderPostFilter forGlob(@Nullable String glob, @Nullable List<PartitionFilterHint> hints, PartitionConfig config) {
+            List<PartitionFilterHint> filterHints = folderPostFilterHints(hints, config, glob);
+            if (filterHints.isEmpty()) {
+                return NONE;
+            }
+            Map<String, List<PartitionFilterHint>> grouped = Maps.newHashMapWithExpectedSize(filterHints.size());
+            for (PartitionFilterHint hint : filterHints) {
+                grouped.computeIfAbsent(hint.columnName(), k -> new ArrayList<>()).add(hint);
+            }
+            boolean hive = walkableStrategy(config);
+            return new FolderPostFilter(hive, hive ? null : config.pathTemplate(), grouped, config.declaredTypes());
+        }
+
+        /** Whether the file is excluded when its folder values are typed on their own; only such a file can be dropped. */
+        boolean dropsAlone(StorageEntry entry) {
+            for (Map.Entry<String, List<PartitionFilterHint>> column : byColumn.entrySet()) {
+                FoundValue found = hive
+                    ? hivePartitionValue(entry.path(), column.getKey())
+                    : templatePartitionValue(entry.path(), column.getKey(), template);
+                if (found != null
+                    && PartitionValueMatcher.keepsIsolated(found.value(), column.getValue(), declaredTypes.get(column.getKey())) == false) {
+                    return true;
+                }
             }
             return false;
         }

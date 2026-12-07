@@ -53,6 +53,7 @@ import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
+import java.util.function.LongConsumer;
 import java.util.stream.Collectors;
 
 /**
@@ -212,6 +213,31 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
     }
 
     /**
+     * Charges the request circuit breaker of {@code searcher} for the execution memory a weight's scorers allocate on a leaf, released
+     * when the leaf is done (see {@link #chargeLeaf}). Charges nothing when {@code searcher} is not a {@link ContextIndexSearcher} or
+     * has no breaker configured. Meant to be called from {@code Query#createWeight} by a query that learns what it allocates only while
+     * scoring. Every wrapper passes the searcher on to its child's {@code createWeight}, so this reaches the query however it is
+     * wrapped, which the charges this searcher applies itself do not.
+     */
+    public static LeafCharger getLeafCharger(IndexSearcher searcher) {
+        if (searcher instanceof ContextIndexSearcher cis && cis.executionAccounting.breaker() != null) {
+            // Created before any leaf is entered, so that each leaf is released when it is done rather than on close.
+            cis.executionAccounting.ensureCreated();
+            return cis::chargeLeaf;
+        }
+        return LeafCharger.NONE;
+    }
+
+    /** Charges execution memory to a leaf; see {@link #getLeafCharger}. */
+    @FunctionalInterface
+    public interface LeafCharger {
+        LeafCharger NONE = (ctx, bytes, label) -> {};
+
+        /** Reserves {@code bytes} more for {@code ctx} under {@code label}. May trip the breaker, in which case nothing is reserved. */
+        void charge(LeafReaderContext ctx, long bytes, String label);
+    }
+
+    /**
      * Returns a searcher over the same reader that uses {@code queryCache} and shares this searcher's request circuit breaker and
      * execution accounting. The execution memory its weights charge is released when this searcher is closed.
      */
@@ -228,30 +254,6 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
             -1,
             executionAccounting
         );
-    }
-
-    /**
-     * Checkpoint for query-time binary doc values decoding. A large should-fan-out of binary-doc-values matcher queries opens one decoder
-     * per surviving clause/segment pair, each holding a multi-hundred-KB decode buffer that is invisible to any breaker. Passing 0 bytes
-     * means the child breaker never accumulates (nothing to release), but the call still runs the parent's real-heap check, which trips
-     * once the accumulating buffers push heap over the limit - turning a node OOM into a recoverable
-     * {@link org.elasticsearch.common.breaker.CircuitBreakingException}.
-     */
-    public static void checkBinaryDvDecodeBreaker(@Nullable CircuitBreaker breaker) {
-        if (breaker != null) {
-            // Passing 0 bytes means the child breaker never accumulates and hence there is no need to explicitly release anything.
-            // The call still runs the parent's real-heap check, which trips once the accumulating buffers push heap over the limit.
-            breaker.addEstimateBytesAndMaybeBreak(0L, "binary_doc_values_decode");
-        }
-    }
-
-    /**
-     * As {@link #checkBinaryDvDecodeBreaker(CircuitBreaker)}, resolving the breaker from {@code searcher}. Shaped to be
-     * passed as a method reference where a caller can only be handed a searcher - see {@code ScanBudget} in the columnar
-     * library, which has no notion of a circuit breaker of its own.
-     */
-    public static void checkBinaryDvDecodeBreaker(IndexSearcher searcher) {
-        checkBinaryDvDecodeBreaker(circuitBreakerOrNull(searcher));
     }
 
     /**
@@ -398,6 +400,17 @@ public class ContextIndexSearcher extends IndexSearcher implements Releasable {
      */
     public void chargeLeaf(LeafReaderContext ctx, long bytes, String label) {
         executionAccounting.charge(ctx, bytes, label);
+    }
+
+    /**
+     * Like {@link #chargeLeaf}, for a caller that learns later how much of the reservation it keeps.
+     *
+     * @return settles the reservation once the caller knows what it keeps: given the bytes actually retained, releases what was
+     *         charged beyond them. Never raises the charge. Call at most once. {@code null} when nothing was charged.
+     */
+    @Nullable
+    LongConsumer reserveLeaf(LeafReaderContext ctx, long bytes, String label) {
+        return executionAccounting.reserve(ctx, bytes, label);
     }
 
     /** Test-only */

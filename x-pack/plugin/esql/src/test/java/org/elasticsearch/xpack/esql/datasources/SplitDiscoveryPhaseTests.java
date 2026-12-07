@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SegmentableFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -1265,6 +1266,22 @@ public class SplitDiscoveryPhaseTests extends ESTestCase {
         SplitDiscoveryPhase.Result async = future.actionGet(30, TimeUnit.SECONDS);
         assertEquals(cpuNanos, sync.cpuNanos());
         assertEquals(cpuNanos, async.cpuNanos());
+    }
+
+    public void testEmptySplitsWithResumeKeepContinuation() {
+        FileList fileList = createFileList(3);
+        ExternalSourceExec exec = createExternalSourceExec(fileList, "parquet");
+        SplitDiscoveryResult paged = SplitDiscoveryResult.EMPTY.withResume(new ListingResume("tok-2", 2, 0));
+        Map<String, ExternalSourceFactory> factories = Map.of("parquet", testFactory(new FixedSplitProvider(paged)));
+
+        PhysicalPlan result = SplitDiscoveryPhase.resolveExternalSplits(exec, factories);
+
+        assertTrue(result instanceof ExternalSourceExec);
+        ExternalSourceExec discovered = (ExternalSourceExec) result;
+        assertTrue(discovered.splits().isEmpty());
+        assertNotNull(discovered.listingContinuation());
+        assertEquals("tok-2", discovered.listingContinuation().resume().token());
+        assertEquals(fileList, discovered.fileList());
     }
 
     // -- helpers --

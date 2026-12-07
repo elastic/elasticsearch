@@ -211,6 +211,34 @@ tasks.named('stringTemplates').configure {
     it["extraArrowBufVectorPermits"] = ""
   }
 
+  // Heap vectors whose element type is wider than the backing array, see X-NarrowArrayVector.java.st
+  intProperties["extraNarrowArrayVectorPermits"] = ", IntByteArrayVector, IntShortArrayVector"
+  longProperties["extraNarrowArrayVectorPermits"] = ", LongByteArrayVector, LongShortArrayVector, LongIntArrayVector"
+  [floatProperties, doubleProperties, booleanProperties, bytesRefProperties, ipProperties].each {
+    it["extraNarrowArrayVectorPermits"] = ""
+  }
+
+  var intByteProperties = prop("IntByte", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")
+  intByteProperties["int"] = "true"
+  intByteProperties["backing"] = "byte"
+  intByteProperties["backingName"] = "Byte"
+  var intShortProperties = prop("IntShort", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")
+  intShortProperties["int"] = "true"
+  intShortProperties["backing"] = "short"
+  intShortProperties["backingName"] = "Short"
+  var longByteProperties = prop("LongByte", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
+  longByteProperties["long"] = "true"
+  longByteProperties["backing"] = "byte"
+  longByteProperties["backingName"] = "Byte"
+  var longShortProperties = prop("LongShort", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
+  longShortProperties["long"] = "true"
+  longShortProperties["backing"] = "short"
+  longShortProperties["backingName"] = "Short"
+  var longIntProperties = prop("LongInt", "Long", "long", "Long", "LONG", "Long.BYTES", "LongArray", "LongHash")
+  longIntProperties["long"] = "true"
+  longIntProperties["backing"] = "int"
+  longIntProperties["backingName"] = "Int"
+
   // Arrow buffer types with narrower/transformed values
   var uint8Properties = prop("UInt8", "Int", "int", "Integer", "INT", "Integer.BYTES", "IntArray", "LongHash")
   uint8Properties["arrowDesc"] = "unsigned 8 bits integers"
@@ -314,6 +342,33 @@ tasks.named('stringTemplates').configure {
     it.properties = booleanProperties
     it.inputFile = arrayVectorInputFile
     it.outputFile = "org/elasticsearch/compute/data/BooleanArrayVector.java"
+  }
+  // narrow array vector implementations: element type wider than the backing array
+  File narrowArrayVectorInputFile = new File("${projectDir}/src/main/java/org/elasticsearch/compute/data/X-NarrowArrayVector.java.st")
+  template {
+    it.properties = intByteProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/IntByteArrayVector.java"
+  }
+  template {
+    it.properties = intShortProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/IntShortArrayVector.java"
+  }
+  template {
+    it.properties = longByteProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/LongByteArrayVector.java"
+  }
+  template {
+    it.properties = longShortProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/LongShortArrayVector.java"
+  }
+  template {
+    it.properties = longIntProperties
+    it.inputFile = narrowArrayVectorInputFile
+    it.outputFile = "org/elasticsearch/compute/data/LongIntArrayVector.java"
   }
   // BigArray vector implementations
   File bigArrayVectorInputFile = new File("${projectDir}/src/main/java/org/elasticsearch/compute/data/X-BigArrayVector.java.st")

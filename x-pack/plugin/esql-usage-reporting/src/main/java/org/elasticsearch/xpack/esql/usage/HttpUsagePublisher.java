@@ -36,6 +36,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import javax.net.ssl.SSLContext;
@@ -82,15 +83,46 @@ public final class HttpUsagePublisher implements UsagePublisher {
     private boolean closed;
     /** See {@link #heldWholeBatch}; only the reporter thread publishes, one batch at a time. */
     private volatile boolean suspect = true;
+    private final UsageReportingMetrics metrics;
+    /** Named in the log lines that alerts match; a publisher is built for one deployment. */
+    private final String deploymentId;
+    /** A held batch or a refusal of the API repeats at every cycle until it is fixed: it is logged once per change. */
+    private final ChangeLogger held = new ChangeLogger(logger);
+    /** A separate one for answers that are not documented, so that two kinds of problem that alternate do not each look like a change. */
+    /** Problems raised so far, so that a publish can tell whether it raised one itself. */
+    private final AtomicInteger problemsRaised = new AtomicInteger();
 
-    public HttpUsagePublisher(UsageReportingSettings settings, SslProfile sslProfile) {
-        this(URI.create(settings.url()), settings.requestTimeout(), sslProfile, UsageRecordJson::toJson);
+    public HttpUsagePublisher(UsageReportingSettings settings, SslProfile sslProfile, UsageReportingMetrics metrics) {
+        this(URI.create(settings.url()), settings.requestTimeout(), sslProfile, UsageRecordJson::toJson, settings.deploymentId(), metrics);
     }
 
     /**
      * @param serializer turns a batch into the request body; a parameter so that the tests do not depend on the record format
      */
     HttpUsagePublisher(URI uri, TimeValue requestTimeout, SslProfile sslProfile, Function<List<UsageRecord>, BytesReference> serializer) {
+        this(uri, requestTimeout, sslProfile, serializer, UsageReportingMetrics.noop());
+    }
+
+    HttpUsagePublisher(
+        URI uri,
+        TimeValue requestTimeout,
+        SslProfile sslProfile,
+        Function<List<UsageRecord>, BytesReference> serializer,
+        UsageReportingMetrics metrics
+    ) {
+        this(uri, requestTimeout, sslProfile, serializer, "unknown", metrics);
+    }
+
+    HttpUsagePublisher(
+        URI uri,
+        TimeValue requestTimeout,
+        SslProfile sslProfile,
+        Function<List<UsageRecord>, BytesReference> serializer,
+        String deploymentId,
+        UsageReportingMetrics metrics
+    ) {
+        this.deploymentId = deploymentId;
+        this.metrics = metrics;
         this.uri = uri;
         this.requestTimeout = requestTimeout;
         this.sslProfile = sslProfile;
@@ -113,6 +145,7 @@ public final class HttpUsagePublisher implements UsagePublisher {
         if (records.isEmpty()) {
             return PublishResult.empty();
         }
+        int problemsBefore = problemsRaised.get();
         Set<String> accepted = new HashSet<>();
         List<PublishResult.Failure> failures = new ArrayList<>();
         // Ranges still to send, in order. Splitting pushes the second half first, so the first half is sent first.
@@ -152,6 +185,11 @@ public final class HttpUsagePublisher implements UsagePublisher {
             .findFirst();
         if (accepted.isEmpty() == false) {
             suspect = false;
+            // Something was accepted, so the Usage API is taking records again, whatever happened to the rest of the batch: unless
+            // this publish raised a problem itself (a part accepted and a later part answered with something unexpected).
+            if (problemsRaised.get() == problemsBefore) {
+                held.cleared(UsageReportingLogs.line(UsageReportingLogs.BATCH_HELD_CLEARED, "deployment", deploymentId));
+            }
         } else if (rejection.isPresent()) {
             // A rejection is dropped only when a record was accepted: otherwise nothing shows that the problem is the record's.
             boolean hold = records.size() > 1 || suspect;
@@ -187,7 +225,11 @@ public final class HttpUsagePublisher implements UsagePublisher {
             message += " and then stopped: " + stop.get().message();
         }
         // The reporter logs a retryable failure at debug level only, and nothing else tells that records are held.
-        logger.warn("{}", message);
+        problemsRaised.incrementAndGet();
+        held.problem(
+            ChangeLogger.keyOf(message),
+            UsageReportingLogs.line(UsageReportingLogs.BATCH_HELD, "deployment", deploymentId, "detail", message)
+        );
         return new PublishResult(Set.of(), List.of(new PublishResult.Failure(Set.of(), failureClass, message)));
     }
 
@@ -195,38 +237,60 @@ public final class HttpUsagePublisher implements UsagePublisher {
     private Attempt send(List<UsageRecord> batch) {
         HttpClient current = client;
         try {
+            byte[] body = BytesReference.toBytes(serializer.apply(batch));
             HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofMillis(requestTimeout.millis()))
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofByteArray(BytesReference.toBytes(serializer.apply(batch))))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .build();
+            long startNanos = System.nanoTime();
             // The request timeout of the JDK client ends when the headers arrive: the future bounds the whole exchange.
             CompletableFuture<HttpResponse<String>> future = current.sendAsync(request, HttpUsagePublisher::bodySubscriber);
+            metrics.recordRequest(body.length);
             try {
                 HttpResponse<String> response = future.get(requestTimeout.millis(), TimeUnit.MILLISECONDS);
                 Attempt attempt = classify(response.statusCode(), response.body());
                 int status = response.statusCode();
+                if (attempt.failureClass() != null) {
+                    metrics.recordRequestError(Integer.toString(status));
+                }
                 boolean expectedWhileRetrying = status == 408 || status == 413 || status == 429 || status >= 500;
                 if (attempt.failureClass() == PublishResult.FailureClass.RETRYABLE && expectedWhileRetrying == false) {
                     // Neither a success, nor a status the pipeline documents, nor a transient one: a 2xx that does not say that the batch
                     // was written, a redirect, a wrong url or a proxy answer. It lasts, and the records stay pending, which the reporter
                     // logs at debug level only.
-                    logger.warn("{}: the usage records stay pending", attempt.message());
+                    problemsRaised.incrementAndGet();
+                    held.problem(
+                        ChangeLogger.keyOf(attempt.message()),
+                        UsageReportingLogs.line(
+                            UsageReportingLogs.BATCH_HELD,
+                            "deployment",
+                            deploymentId,
+                            "detail",
+                            attempt.message() + ": the usage records stay pending"
+                        )
+                    );
                 }
                 return attempt;
             } catch (TimeoutException e) {
                 cancelExchange(future);
+                metrics.recordRequestError("timeout");
                 return retryable("request to the Usage API timed out after [" + requestTimeout + "]");
             } catch (InterruptedException e) {
                 // Do not leave the request running after publish returns.
                 cancelExchange(future);
                 Thread.currentThread().interrupt();
+                metrics.recordRequestError("io");
                 return retryable("interrupted while sending usage records");
+            } finally {
+                metrics.recordRequestDuration(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
             }
         } catch (ExecutionException e) {
+            metrics.recordRequestError("io");
             return retryable("request to the Usage API failed: " + describe(e.getCause()));
         } catch (Exception e) {
             // Includes a failure to serialize or to build the request: nothing was sent, the records stay pending.
+            metrics.recordRequestError("local");
             logger.debug("could not send usage records", e);
             return retryable("could not send usage records: " + describe(e));
         }

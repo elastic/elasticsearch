@@ -790,13 +790,9 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
     }
 
     /**
-     * {@link NumberFieldMapper#supportsColumnarParse} accepts {@code ignore_malformed=true} — the
-     * logsdb index modes default it to {@code true}. Per-value error handling
-     * ({@code addIgnoredField} plus the ignored-source stored copy) is not implemented in
-     * {@code mapColumnBatch}, so an unparseable value throws out of {@code NumberColumnTransform}
-     * and the chunk falls back to the row path, which applies {@code ignore_malformed} properly.
+     * {@code ignore_malformed=true} — the logsdb index modes default it to {@code true}. An unparseable
+     * value is skipped, reported in {@code _ignored} and stored for synthetic source, as on the row path.
      */
-    @AwaitsFix(bugUrl = "columnar mapColumnBatch does not implement ignore_malformed; malformed values fall back to the row path")
     public void testLongField_ignoreMalformed() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).endObject()),
@@ -818,12 +814,44 @@ public class NumberFieldMapperColumnarCompatibilityTests extends AbstractColumna
      * type's range — rejected by {@code NumberColumnTransform#validateLongRange} rather than by the
      * string parser.
      */
-    @AwaitsFix(bugUrl = "columnar mapColumnBatch does not implement ignore_malformed; out-of-range values fall back to the row path")
     public void testByteField_ignoreMalformedOutOfRange() throws IOException {
         assertColumnarMatchesXContent(
             mapping(b -> b.startObject(FIELD).field("type", "byte").field("ignore_malformed", true).endObject()),
             columnarSettings(),
             batch("byte ignore_malformed out of range", 1L, doc("d1", 1L, "{\"f\":1}"), doc("d2", 2L, "{\"f\":300}"))
+        );
+    }
+
+    /** A double that does not fit the integer type, and a fractional one under {@code coerce=false}, are skipped. */
+    public void testIntegerField_ignoreMalformedDoubles() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "integer").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch("integer ignore_malformed doubles", 1L, doc("d1", 1L, "{\"f\":1.5}"), doc("d2", 2L, "{\"f\":1e30}"))
+        );
+    }
+
+    /** With {@code coerce=false} the row path rejects every string, so each one is malformed. */
+    public void testLongField_ignoreMalformedCoerceFalseStrings() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "long").field("ignore_malformed", true).field("coerce", false).endObject()),
+            columnarSettings(),
+            batch("long coerce false", 1L, doc("d1", 1L, "{\"f\":\"1\"}"), doc("d2", 2L, "{\"f\":\"x\"}"))
+        );
+    }
+
+    /** Several malformed values among valid ones, with {@code float}. */
+    public void testFloatField_ignoreMalformedStrings() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "float").field("ignore_malformed", true).endObject()),
+            columnarSettings(),
+            batch(
+                "float ignore_malformed",
+                1L,
+                doc("d1", 1L, "{\"f\":\"1.5\"}"),
+                doc("d2", 2L, "{\"f\":\"NaN\"}"),
+                doc("d3", 3L, "{\"f\":\"abc\"}")
+            )
         );
     }
 

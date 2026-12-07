@@ -9,6 +9,8 @@
 
 package org.elasticsearch.escf;
 
+import com.carrotsearch.hppc.IntArrayList;
+
 import org.apache.lucene.document.column.LongTupleCursor;
 import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.sandbox.document.HalfFloatPoint;
@@ -285,14 +287,19 @@ public final class NumberColumnTransform {
         Long nullReplacement,
         boolean rejectDroppedValues
     ) {
-        AbstractXContentParser.checkCoerceString(coerce, classForType(type));
         try (EscfColumnBuilder builder = newLongBuilder(recycler)) {
             // retainValues=false: each value is parsed inside the loop body, before the cursor advances.
             ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
             final long min = integerMinForType(type);
             final long max = integerMaxForType(type);
             final long[] scratch = new long[1];
+            boolean coerceChecked = false;
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                // Checked on the first string, so a column left without values (all malformed) does not throw.
+                if (coerceChecked == false) {
+                    AbstractXContentParser.checkCoerceString(coerce, classForType(type));
+                    coerceChecked = true;
+                }
                 BytesRef value = cursor.value();
                 if (coerce && value.length == 0) {
                     if (nullReplacement != null) {
@@ -593,6 +600,135 @@ public final class NumberColumnTransform {
             throw new IllegalArgumentException("[half_float] supports only finite values, but got [" + f + "]");
         }
         return s;
+    }
+
+    /**
+     * Finds the documents of a LONG, DOUBLE or STRING column whose value the row path would reject, so that a field with
+     * {@code ignore_malformed} can skip them. Each value is converted as {@link #toSortableLongColumn} converts it, and a
+     * value that throws {@link IllegalArgumentException} is malformed. With {@code coerce=false} every string is malformed,
+     * as the row path rejects each one. An empty string under {@code coerce=true} is a null, not a malformed value.
+     *
+     * @return the malformed documents in ascending order; empty if there are none
+     */
+    public static IntArrayList findMalformedDocs(EscfColumn source, NumberFieldMapper.NumberType type, boolean coerce) {
+        final IntArrayList malformed = new IntArrayList();
+        switch (source.kind()) {
+            case EscfColumnKind.LONG -> {
+                LongTupleCursor cursor = source.longCursor();
+                for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                    try {
+                        longToSortable(cursor.longValue(), type);
+                    } catch (IllegalArgumentException e) {
+                        malformed.add(doc);
+                    }
+                }
+            }
+            case EscfColumnKind.DOUBLE -> {
+                LongTupleCursor cursor = source.longCursor();
+                for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                    try {
+                        double d = Double.longBitsToDouble(cursor.longValue());
+                        switch (type) {
+                            case FLOAT, HALF_FLOAT -> {
+                                // As in copyDoubleAsFloat: a float midpoint is narrowed from the client's spelling.
+                                float f = FloatNarrowing.isFloatMidpoint(d)
+                                    ? Float.parseFloat(source.getStringValue(doc).string())
+                                    : (float) d;
+                                if (type == NumberFieldMapper.NumberType.FLOAT) {
+                                    floatToSortable(f);
+                                } else {
+                                    toValidatedHalfFloat(f);
+                                }
+                            }
+                            case DOUBLE, BYTE, SHORT, INTEGER, LONG -> {
+                                if (type == NumberFieldMapper.NumberType.DOUBLE) {
+                                    finite(d);
+                                } else {
+                                    doubleToSortable(d, type, coerce);
+                                }
+                            }
+                        }
+                    } catch (IllegalArgumentException e) {
+                        malformed.add(doc);
+                    }
+                }
+            }
+            case EscfColumnKind.STRING -> {
+                ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
+                final long min = integerMinForType(type);
+                final long max = integerMaxForType(type);
+                final long[] scratch = new long[1];
+                for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                    BytesRef value = cursor.value();
+                    if (coerce == false) {
+                        // AbstractXContentParser.checkCoerceString rejects every string when coerce is off.
+                        malformed.add(doc);
+                    } else if (value.length != 0) {
+                        try {
+                            stringToSortableLong(value, type, min, max, scratch);
+                        } catch (IllegalArgumentException e) {
+                            malformed.add(doc);
+                        }
+                    }
+                }
+            }
+            default -> throw new UnsupportedOperationException(
+                "findMalformedDocs: unsupported ESCF column kind [" + EscfColumnKind.name(source.kind()) + "]"
+            );
+        }
+        return malformed;
+    }
+
+    /**
+     * Copies a LONG, DOUBLE or STRING column without the given documents, which are left absent.
+     *
+     * @param skip documents to leave out, in ascending order, as {@link #findMalformedDocs} returns them
+     * @return a new column that the caller must release
+     */
+    public static EscfColumnData withoutDocs(EscfColumn source, IntArrayList skip, Recycler<BytesRef> recycler) {
+        final byte kind = source.kind();
+        EscfColumnBuilder builder = new EscfColumnBuilder(EscfColumnBuilder.CollisionPolicy.MERGE, recycler);
+        try {
+            builder.lockScalar(kind);
+            int next = 0;
+            switch (kind) {
+                case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> {
+                    LongTupleCursor cursor = source.longCursor();
+                    for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                        while (next < skip.size() && skip.get(next) < doc) {
+                            next++;
+                        }
+                        if (next < skip.size() && skip.get(next) == doc) {
+                            continue;
+                        }
+                        if (kind == EscfColumnKind.LONG) {
+                            builder.setLong(doc, cursor.longValue());
+                        } else {
+                            // Keep the spelling: a float field narrows a float midpoint from it.
+                            builder.setDouble(doc, Double.longBitsToDouble(cursor.longValue()), source.getStringValue(doc).bytes());
+                        }
+                    }
+                }
+                case EscfColumnKind.STRING -> {
+                    ObjectTupleCursor<BytesRef> cursor = source.bytesRefCursor(false);
+                    for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                        while (next < skip.size() && skip.get(next) < doc) {
+                            next++;
+                        }
+                        if (next < skip.size() && skip.get(next) == doc) {
+                            continue;
+                        }
+                        builder.setString(doc, cursor.value());
+                    }
+                }
+                default -> throw new UnsupportedOperationException(
+                    "withoutDocs: unsupported ESCF column kind [" + EscfColumnKind.name(kind) + "]"
+                );
+            }
+            return builder.finish(source.docCount());
+        } finally {
+            builder.close();
+        }
     }
 
     private static EscfColumnBuilder newLongBuilder(Recycler<BytesRef> recycler) {

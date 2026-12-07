@@ -9,6 +9,8 @@
 
 package org.elasticsearch.index.mapper;
 
+import com.carrotsearch.hppc.IntArrayList;
+
 import org.apache.lucene.document.DoubleField;
 import org.apache.lucene.document.DoublePoint;
 import org.apache.lucene.document.Field;
@@ -29,6 +31,7 @@ import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.sandbox.document.HalfFloatPoint;
+import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSortSortedNumericDocValuesRangeQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
@@ -51,6 +54,7 @@ import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
+import org.elasticsearch.escf.EscfColumnTransforms;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
 import org.elasticsearch.escf.NumberColumnTransform;
@@ -3010,8 +3014,7 @@ public class NumberFieldMapper extends FieldMapper {
 
     @Override
     protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
-        // ignore_malformed is not enforced by mapColumnBatch — it only matters for documents the
-        // columnar path already refuses, and refusing late falls back to the row path.
+        // ignore_malformed is applied by mapColumnBatch for scalar values; arrays and fields with offsets fall back to the row path.
         return switch (fieldType.diskFormat) {
             case NONE -> false;
             case SORTED_NUMERIC -> indexTerms == false && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting);
@@ -3040,15 +3043,48 @@ public class NumberFieldMapper extends FieldMapper {
         }
         final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
         Long nullSortableLong = nullValue != null ? type.toSortableLong(nullValue) : null;
-        EscfColumnData outData = NumberColumnTransform.toSortableLongColumn(
-            source,
-            type,
-            coerce(),
-            ctx.recycler(),
-            nullSortableLong,
-            recordsOffsets,
-            ctx::addResource
-        );
+        // The column the values are converted from: the source, or a copy without the malformed documents.
+        EscfColumn valuesSource = source;
+        EscfColumnData outData;
+        try {
+            outData = NumberColumnTransform.toSortableLongColumn(
+                valuesSource,
+                type,
+                coerce(),
+                ctx.recycler(),
+                nullSortableLong,
+                recordsOffsets,
+                ctx::addResource
+            );
+        } catch (IllegalArgumentException e) {
+            // Only scalar columns can skip malformed values; arrays fall back to the row path.
+            if (source.kind() == EscfColumnKind.ARRAY || source.kind() == EscfColumnKind.UNION) {
+                throw e;
+            }
+            try (BatchMalformedValues malformed = ctx.malformedValues(this, isSyntheticSource)) {
+                // Fall back before doing any work when the field or index layout cannot record malformed values in a batch.
+                if (malformed.handled() == false) {
+                    throw e;
+                }
+                IntArrayList malformedDocs = NumberColumnTransform.findMalformedDocs(source, type, coerce());
+                if (malformedDocs.isEmpty()) {
+                    throw e;
+                }
+                EscfColumnData withoutMalformed = NumberColumnTransform.withoutDocs(source, malformedDocs, ctx.recycler());
+                ctx.addResource(withoutMalformed);
+                valuesSource = EscfColumn.from(withoutMalformed);
+                outData = NumberColumnTransform.toSortableLongColumn(
+                    valuesSource,
+                    type,
+                    coerce(),
+                    ctx.recycler(),
+                    nullSortableLong,
+                    recordsOffsets,
+                    ctx::addResource
+                );
+                recordMalformed(malformed, source, malformedDocs);
+            }
+        }
         assert source.kind() != EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.LONG
             : "ARRAY source produced " + EscfColumnKind.name(outData.kind());
         if (fieldType().indexType().hasDocValuesSkipper()) {
@@ -3077,7 +3113,7 @@ public class NumberFieldMapper extends FieldMapper {
                 // quantized to half precision. Re-read the source at float precision rather than
                 // widening outData back, which would store the quantized value.
                 EscfColumnData halfFloatStoredData = NumberColumnTransform.toSortableLongColumn(
-                    source,
+                    valuesSource,
                     NumberType.FLOAT,
                     coerce(),
                     ctx.recycler(),
@@ -3103,6 +3139,20 @@ public class NumberFieldMapper extends FieldMapper {
                 ctx.addColumn(offsets);
             }
         }
+    }
+
+    /** Reports each malformed document in {@code _ignored} and stores its value for synthetic source, as the row path does. */
+    private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs) {
+        // retainValues=false: each value is consumed before the cursor advances.
+        EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
+        int next = 0;
+        for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS && next < malformedDocs.size(); doc = cursor.nextDoc()) {
+            if (doc == malformedDocs.get(next)) {
+                malformed.record(doc, cursor);
+                next++;
+            }
+        }
+        malformed.emit();
     }
 
     private static IndexableFieldType storedOnlyFieldType(NumberType type) {

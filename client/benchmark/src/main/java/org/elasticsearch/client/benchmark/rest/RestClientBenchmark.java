@@ -12,6 +12,7 @@ import org.apache.http.HttpHeaders;
 import org.apache.http.HttpHost;
 import org.apache.http.HttpStatus;
 import org.apache.http.message.BasicHeader;
+import org.apache.http.util.EntityUtils;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
@@ -107,6 +108,8 @@ public final class RestClientBenchmark extends AbstractBenchmark<RestClient> {
             request.setJsonEntity(source);
             try {
                 Response response = client.performRequest(request);
+                // The client decodes a gzip body only while the body is read, so the read counts for the request in both modes.
+                EntityUtils.toByteArray(response.getEntity());
                 return response.getStatusLine().getStatusCode() == HttpStatus.SC_OK;
             } catch (IOException e) {
                 throw new ElasticsearchException(e);

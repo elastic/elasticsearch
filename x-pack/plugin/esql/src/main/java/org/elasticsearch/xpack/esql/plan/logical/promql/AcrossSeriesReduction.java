@@ -36,6 +36,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesAggregate.Grouping;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -153,15 +154,25 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         TranslationSchema childRequired = isLimitRatio
             ? union(context.required(), open())
             : union(union(context.required(), open()), partitioning);
-        IntermediateResult childResult = context.withRequired(childRequired).translate(child());
-        if (childResult.kind().constant) {
+        IntermediateResult childResult = context.inline(context.withRequired(childRequired).translate(child()));
+        if (childResult.kind() == Kind.EMPTY) {
+            return childResult;
+        }
+        if (childResult.kind() == Kind.CONSTANT) {
             if (isLimitRatio) {
                 // A constant vector's empty label set is a valid identity: sample it directly with an
                 // empty key set, without introducing an aggregation.
                 LogicalPlan sampled = emitLimitRatioFilter(context, childResult);
                 return childResult.with(sampled, childResult.schema(), childResult.value());
             }
-            return childResult;
+            // A constant vector is one series at every step, which a k of at least one keeps, however large: compared as the
+            // folded double, since an integer cast of a k beyond the int range is null. Validated at analysis
+            // (ResolvePromqlFunctions): a foldable numeric literal; a NaN k keeps nothing, as over any other vector.
+            double k = ((Number) parameters().getFirst().fold(FoldContext.small())).doubleValue();
+            if (k >= 1) {
+                return childResult;
+            }
+            return childResult.with(new Filter(source(), childResult.plan(), Literal.FALSE), childResult.schema(), childResult.value());
         }
 
         if (grouping() == WITHOUT) {
@@ -179,6 +190,11 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
         return aggregated.with(result, aggregated.schema(), aggregated.value());
     }
 
+    /** Prometheus converts k with an integer cast: {@code topk(1.5, v)} keeps one series, and a k below one keeps none. */
+    private Expression rankLimit() {
+        return new ToInteger(source(), new Floor(source(), parameters().getFirst()));
+    }
+
     /** Ranks the already-collapsed per-series rows and keeps the top {@code k} within each step and partition. */
     private LogicalPlan emitTopNBy(
         TranslationContext context,
@@ -188,9 +204,13 @@ public final class AcrossSeriesReduction extends PromqlFunctionCall {
     ) {
         ReductionGrouping grouping = reductionGrouping(context, table, partitioning);
         var order = (Order) buildEsqlFunction(table.value(), promqlContext);
-        // Prometheus converts k with an integer cast: `topk(1.5, v)` keeps one series, and a k below one keeps none.
-        Expression k = new ToInteger(source(), new Floor(source(), parameters().getFirst()));
-        LogicalPlan ranked = new TopNBy(source(), grouping.plan(), order != null ? List.of(order) : List.of(), k, grouping.groupings());
+        LogicalPlan ranked = new TopNBy(
+            source(),
+            grouping.plan(),
+            order != null ? List.of(order) : List.of(),
+            rankLimit(),
+            grouping.groupings()
+        );
         // a partition defined only to rank by leaves with the ranking: the table keeps its one label container
         return grouping.plan() == table.plan() ? ranked : new Project(source(), ranked, table.plan().output());
     }

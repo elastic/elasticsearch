@@ -143,7 +143,7 @@ public final class CountValuesAggregate extends AcrossSeriesAggregate {
     public IntermediateResult translate(TranslationContext context) {
         String label = TranslationContext.mapFinite(valueLabel);
         List<String> keys = TranslationContext.mapFinite(output()).stream().filter(k -> k.equals(label) == false).toList();
-        IntermediateResult ir = context.withRequired(union(open(), finite(keys))).translate(child());
+        IntermediateResult ir = context.inline(context.withRequired(union(open(), finite(keys))).translate(child()));
         Expression value = ir.value();
         if (value.resolved() && value.dataType().isHistogram()) {
             throw new ParsingException(source(), "{} function is not yet supported on native histograms", functionName());
@@ -227,7 +227,7 @@ public final class CountValuesAggregate extends AcrossSeriesAggregate {
         labels.add(label);
         TranslationSchema schema = finite(labels);
         Expression one = new Case(source, new IsNull(source, ir.value()), List.of(Literal.NULL, new Literal(source, 1.0, DataType.DOUBLE)));
-        IntermediateResult counted = context.eval(ir.with(new Eval(source, ir.plan(), fields), schema, ir.value()), one);
+        IntermediateResult counted = context.materialize(ir.with(new Eval(source, ir.plan(), fields), schema, ir.value()), one);
         List<Attribute> projections = new ArrayList<>(List.of(counted.valueColumn(), counted.step()));
         for (String key : keys) {
             projections.add(counted.label(key));

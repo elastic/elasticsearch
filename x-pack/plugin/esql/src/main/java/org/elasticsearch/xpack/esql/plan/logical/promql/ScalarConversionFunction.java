@@ -20,6 +20,7 @@ import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 
 import java.util.List;
 
@@ -67,11 +68,21 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
     @Override
     public IntermediateResult translate(TranslationContext context) {
         // The result has no labels, so the child's label set is irrelevant: it exposes none.
-        IntermediateResult child = context.withRequired(TranslationSchema.EMPTY).translate(child());
-        if (readsOnlyTheStep(child, context)) {
+        // A vector that reads nothing but the step, such as vector(time()), is one series at every step: its element is the
+        // scalar, an expression of the step like time(). Collapsing it would read a row per document of the index instead.
+        IntermediateResult child = context.inline(context.withRequired(TranslationSchema.EMPTY).translate(child()));
+        if (child.kind() == Kind.EMPTY) {
+            // A vector without elements, as a selector over no index has, is NaN at every step.
+            IntermediateResult nan = context.everyStep(new Literal(source(), Double.NaN, DataType.DOUBLE));
+            if (nan != null) {
+                return nan;
+            }
+        }
+        if (readsOnlyTheStep(child)) {
             Literal nan = new Literal(source(), Double.NaN, DataType.DOUBLE);
             Expression value = new Coalesce(source(), new ToDouble(source(), child.value()), List.of(nan));
-            return new IntermediateResult(child.plan(), TranslationSchema.EMPTY, value, child.step(), child.pendingFilter());
+            // A constant child keeps its kind: its relation has a row per step, which an aggregate must not sum.
+            return child.with(child.plan(), TranslationSchema.EMPTY, value);
         }
         var scalarExpr = new Scalar(source(), child.value());
         return child.kind().afterInitialAggregation
@@ -79,13 +90,11 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
             : context.collapse(child, TranslationSchema.EMPTY, scalarExpr);
     }
 
-    /** Whether the child's value is a constant or an expression of the step, not yet aggregated. */
-    private static boolean readsOnlyTheStep(IntermediateResult child, TranslationContext context) {
-        if (child.value().foldable()) {
-            return true;
-        }
-        Attribute step = context.cmd().stepAttribute();
-        return child.kind().afterInitialAggregation == false
-            && child.value().references().stream().allMatch(ref -> ref.semanticEquals(step));
+    /**
+     * Whether the child's value is a constant or an expression of its step, not yet aggregated into a column of its own: the
+     * step of the source, or of the step list a constant vector is inlined onto.
+     */
+    private static boolean readsOnlyTheStep(IntermediateResult child) {
+        return TranslationContext.readsOnlyStep(child.value(), child.step());
     }
 }

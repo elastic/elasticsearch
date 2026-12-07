@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168873
+summary: Constant vectors are one series at every step, also under `scalar()`, so `scalar(vector(time()))` is the step's time
+type: bug

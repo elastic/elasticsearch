@@ -338,23 +338,49 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
 
         IntermediateResult right = context.translate(right());
+        // An operand without series leaves the other none to pair with.
+        if (left.kind() == Kind.EMPTY) {
+            return left;
+        }
+        if (right.kind() == Kind.EMPTY) {
+            return right;
+        }
         Expression rightExpr = new ToDouble(right.value().source(), right.value());
-        Expression binaryExpr = binaryOp().asFunction().create(source(), leftExpr, rightExpr, context.configuration());
 
         LogicalPlan plan;
         Expression filter;
-        if (left.kind().afterInitialAggregation && right.kind().afterInitialAggregation) {
+        Kind kind;
+        Attribute step = left.step();
+        if (readsOnlyItsStep(right)) {
+            // A constant operand has a row at every step of its own: its value goes onto the other operand's rows.
+            rightExpr = atStep(rightExpr, right.step(), left.step());
+            plan = left.plan();
+            filter = left.pendingFilter();
+            kind = left.kind();
+        } else if (readsOnlyItsStep(left)) {
+            leftExpr = atStep(leftExpr, left.step(), right.step());
+            plan = right.plan();
+            filter = right.pendingFilter();
+            kind = right.kind();
+            step = right.step();
+        } else if (left.kind() == Kind.CONSTANT || right.kind() == Kind.CONSTANT) {
+            // A constant table with a column of its own, as an aggregate over one computes, shares no aggregate with the
+            // other operand: the two meet on the step.
+            return translateJoin(context);
+        } else if (left.kind().afterInitialAggregation && right.kind().afterInitialAggregation) {
             plan = emitBinaryOperatorAggregateExpression(left, right);
             filter = null;
+            kind = Kind.AFTER_INITIAL_AGGREGATE;
         } else {
             plan = left.kind().afterInitialAggregation ? left.plan() : right.plan();
             filter = combineAndNullable(Arrays.asList(left.pendingFilter(), right.pendingFilter()));
+            kind = left.kind().afterInitialAggregation || right.kind().afterInitialAggregation
+                ? Kind.AFTER_INITIAL_AGGREGATE
+                : Kind.BEFORE_INITIAL_AGGREGATE;
         }
+        Expression binaryExpr = binaryOp().asFunction().create(source(), leftExpr, rightExpr, context.configuration());
         TranslationSchema shape = left.schema().equals(TranslationSchema.EMPTY) == false ? left.schema() : right.schema();
-        Kind kind = left.kind().afterInitialAggregation || right.kind().afterInitialAggregation
-            ? Kind.AFTER_INITIAL_AGGREGATE
-            : Kind.BEFORE_INITIAL_AGGREGATE;
-        IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
+        IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, step, filter, kind), binaryExpr);
         return dropMetricName ? context.withoutMetricName(result) : result;
     }
 
@@ -605,6 +631,16 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             return a.withId(ids.computeIfAbsent(a.id(), k -> new NameId()));
         }
         return e;
+    }
+
+    /** Whether {@code operand} is a constant vector whose value reads nothing of its relation but the step. */
+    private static boolean readsOnlyItsStep(IntermediateResult operand) {
+        return operand.kind() == Kind.CONSTANT && TranslationContext.readsOnlyStep(operand.value(), operand.step());
+    }
+
+    /** {@code value} reading {@code to} where it reads the step {@code from}. */
+    private static Expression atStep(Expression value, Attribute from, Attribute to) {
+        return value.transformUp(Attribute.class, attribute -> attribute.semanticEquals(from) ? to : attribute);
     }
 
     /** Fold left and right aggregates into a single plan. */

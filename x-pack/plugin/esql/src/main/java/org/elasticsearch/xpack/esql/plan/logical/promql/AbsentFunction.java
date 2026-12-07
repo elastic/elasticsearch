@@ -181,7 +181,7 @@ public final class AbsentFunction extends PromqlFunctionCall {
                 Literal.NULL,
                 cmd.stepAttribute(),
                 null,
-                Kind.CONSTANT
+                Kind.EMPTY
             );
         }
 

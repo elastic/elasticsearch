@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.RangeSelector;
 
 import java.io.IOException;
@@ -168,7 +169,7 @@ public abstract sealed class PromqlFunctionCall extends UnaryPlan implements Pro
         IntermediateResult child = dropsMetricName()
             ? context.withoutMetricName(context.withoutMetricName().translate(child()))
             : context.translate(child());
-        if (child.kind().constant) {
+        if (child.kind() == Kind.EMPTY) {
             return child;
         }
         Expression window = AggregateFunction.NO_WINDOW;

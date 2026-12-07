@@ -21,6 +21,7 @@ import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
@@ -520,21 +521,10 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
      * and the failure looks like one of a read, which could go to the other copy of the shard.
      */
     public void testFailureDuringTheWriteIsNotRetried() {
-        // A primary on the node that runs the write is executed locally and never arrives as the shard bulk action this test fails, so
-        // the write succeeds. Failing that action on the local primary is also retried, so the destination primary stays on a node that
-        // holds no copy of the source: the read runs on a source copy, and every bulk arrives at the primary.
         internalCluster().ensureAtLeastNumDataNodes(3);
         ensureStableCluster(internalCluster().size());
-        List<String> dataNodes = clusterService().state()
-            .nodes()
-            .getDataNodes()
-            .values()
-            .stream()
-            .map(node -> node.getName())
-            .sorted()
-            .toList();
-        assertThat(dataNodes.size(), greaterThan(2));
-        String destinationNode = dataNodes.get(0);
+        List<String> dataNodeNames = clusterService().state().nodes().getDataNodes().values().stream().map(DiscoveryNode::getName).toList();
+        String destinationNode = dataNodeNames.getFirst();
         assertAcked(
             indicesAdmin().prepareUpdateSettings(DESTINATION)
                 .setSettings(
@@ -547,7 +537,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         createRetrySource();
         assertAcked(
             indicesAdmin().prepareUpdateSettings(RETRY_SOURCE)
-                .setSettings(Settings.builder().put("index.routing.allocation.include._name", dataNodes.get(1) + "," + dataNodes.get(2)))
+                .setSettings(
+                    Settings.builder().put("index.routing.allocation.include._name", dataNodeNames.get(1) + "," + dataNodeNames.get(2))
+                )
         );
         ensureGreen(RETRY_SOURCE);
         String wide = "x".repeat(2048);

@@ -953,8 +953,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
      */
     private boolean assertEnqueuedInGenerationOrder(VirtualBatchedCompoundCommit commit) {
         final var enqueued = commit.getPrimaryTermAndGeneration();
-        final var directory = commit.getPendingCompoundCommits().getFirst().getCommitReference().getDirectory();
-        final var previous = lastEnqueuedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(directory), enqueued);
+        final var previous = lastEnqueuedCommitUploads.put(BlobStoreCacheDirectory.unwrapDirectory(commit.getDirectory()), enqueued);
         assert previous == null || previous.primaryTerm() != enqueued.primaryTerm() || previous.generation() <= enqueued.generation()
             : commit.getShardId() + " upload of commit " + enqueued + " enqueued after the upload of " + previous;
         return true;

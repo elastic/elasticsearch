@@ -498,15 +498,13 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testShardFailureAfterBulkIsNotRetried() {
         // The destination's strict mapping refuses "extra", so the bulk writes "a" and fails on "b"
         createRetrySource();
-        indexRandom(
-            true,
-            client().prepareIndex(RETRY_SOURCE).setSource("k", "a"),
-            client().prepareIndex(RETRY_SOURCE).setSource("k", "b", "extra", "boom")
-        );
-        ElasticsearchStatusException e = expectThrows(
-            ElasticsearchStatusException.class,
-            () -> run("FROM " + RETRY_SOURCE + " | KEEP k, extra | INTO " + DESTINATION).close()
-        );
+        client().prepareIndex(RETRY_SOURCE).setSource("k", "a").get();
+        client().prepareIndex(RETRY_SOURCE).setSource("k", "b", "extra", "boom").get();
+        refresh(RETRY_SOURCE);
+        EsqlQueryRequest request = syncEsqlQueryRequest("FROM " + RETRY_SOURCE + " | KEEP k, extra | INTO " + DESTINATION);
+        request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));
+        request.acceptedPragmaRisks(true);
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> run(request).close());
         assertThat(
             e.getMessage(),
             equalTo("INTO [dest-into] failed: [0:0] mapping set to strict, dynamic introduction of [extra] within [_doc] is not allowed")

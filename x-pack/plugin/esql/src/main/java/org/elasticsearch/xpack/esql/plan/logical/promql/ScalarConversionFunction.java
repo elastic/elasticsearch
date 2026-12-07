@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Scalar;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.promql.function.FunctionType;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionDefinition;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -57,7 +58,13 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
         return List.of();
     }
 
-    /** scalar(): collapse to one value per step, e.g. scalar(sum by (cluster) (metric)). */
+    /**
+     * scalar(): collapse to one value per step, e.g. scalar(sum by (cluster) (metric)).
+     * <p>
+     * A child that reads nothing but the step, as {@code vector(5)} or {@code vector(time())}, has one element at every
+     * step whatever the source holds, so its value is the scalar, an expression like {@code time()}. Collapsing it would
+     * read the source instead, one row per document. Where it has no element the scalar is {@code NaN}, as in Prometheus.
+     */
     @Override
     public IntermediateResult translate(TranslationContext context) {
         // The result has no labels, so the child's label set is irrelevant: it exposes none.
@@ -71,8 +78,9 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
                 return nan;
             }
         }
-        if (TranslationContext.readsOnlyStep(child.value(), child.step())) {
-            Expression value = new ToDouble(source(), child.value());
+        if (readsOnlyTheStep(child)) {
+            Literal nan = new Literal(source(), Double.NaN, DataType.DOUBLE);
+            Expression value = new Coalesce(source(), new ToDouble(source(), child.value()), List.of(nan));
             // A constant child keeps its kind: its relation has a row per step, which an aggregate must not sum.
             return child.with(child.plan(), TranslationSchema.EMPTY, value);
         }
@@ -80,5 +88,13 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
         return child.kind().afterInitialAggregation
             ? context.regroup(child, TranslationSchema.EMPTY, false, scalarExpr)
             : context.collapse(child, TranslationSchema.EMPTY, scalarExpr);
+    }
+
+    /**
+     * Whether the child's value is a constant or an expression of its step, not yet aggregated into a column of its own: the
+     * step of the source, or of the step list a constant vector is inlined onto.
+     */
+    private static boolean readsOnlyTheStep(IntermediateResult child) {
+        return TranslationContext.readsOnlyStep(child.value(), child.step());
     }
 }

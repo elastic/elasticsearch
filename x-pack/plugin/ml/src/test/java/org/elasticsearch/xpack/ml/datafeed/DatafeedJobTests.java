@@ -894,7 +894,9 @@ public class DatafeedJobTests extends ESTestCase {
         String expectedMessage = "The ES|QL datafeed query for [1970-01-01T00:00:00.100Z, 1970-01-01T00:00:00.200Z) returned "
             + EsqlDataExtractor.INJECTED_ROW_LIMIT
             + " rows, which is its row limit. Rows beyond the limit were not retrieved. "
-            + "Group by fewer fields or add a filter to the query.";
+            + "Add a WHERE filter to reduce the rows per window. "
+            + "If the query groups by fields other than the time bucket, reduce the number of BY fields. "
+            + "If the query returns raw rows, aggregate them with STATS grouped by a BUCKET of the time field.";
         verify(auditor).warning(jobId, expectedMessage);
         assertThat(datafeedJob.lastEndTimeMs(), equalTo(999L));
     }

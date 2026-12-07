@@ -106,6 +106,9 @@ public final class SplitTimeSeriesByTsid implements LogicalPlanPostOptimizerRule
         TimeSeriesAggregate aggregate = aggregates.getFirst();
         // A sampled aggregate from query approximation isn't split: sampling already reduces the number of groups, and the count
         // plan of query approximation doesn't handle the fork of the split.
+        // TODO: if query approximation uses sample probability 1.0, the aggregate runs exactly but isn't split. Therefore peak
+        // memory usage can exceed that of the same query without approximation. Fix this. Note it's bounded though, because the
+        // probability is only 1.0 when few rows reach the aggregate.
         if (aggregate instanceof SampledTimeSeriesAggregate) {
             return null;
         }

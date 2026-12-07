@@ -1270,7 +1270,12 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
                 shard1.shardId(),
                 List.of(moving),
                 shard2.shardId(),
-                List.of(started(node3, "allocation-2"), initializing(node4, "allocation-3"), started(departed, "allocation-4"))
+                List.of(
+                    started(node3, "allocation-2"),
+                    initializing(node4, "allocation-3"),
+                    started(departed, "allocation-4"),
+                    relocating(node2, "allocation-5", node5).indexOnly()
+                )
             )
         );
         Set<ShardId> shardIds = Set.of(shard1.shardId(), shard2.shardId(), shard3.shardId());
@@ -1284,7 +1289,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             )
         );
         assertThat(
-            "an initializing copy that is no relocation target, and a copy on a node the state does not list, are left out",
+            "left out: an initializing copy that is no relocation target, a copy on a node the state does not list, and a copy that "
+                + "is not searchable, with its relocation target",
             resolved.get(shard2.shardId()),
             contains(new ShardCopy(node3, "allocation-2", CopyState.ACTIVE))
         );
@@ -1304,7 +1310,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
 
     /**
      * The copy a request goes to is read from the applied state: an active copy, or the target of a relocation, which is not active
-     * yet. A node on which the state shows no such copy gives nothing to record.
+     * yet. A node on which the state shows no such copy gives nothing to record, and neither does a copy that is not searchable,
+     * which {@link DataNodeRequestSender#resolve} does not list either.
      */
     public void testSentCopy() {
         Copy moving = relocating(node1, "allocation-1", node2);
@@ -1314,7 +1321,11 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
                 shard1.shardId(),
                 List.of(moving),
                 shard2.shardId(),
-                List.of(started(node3, "allocation-2"), initializing(node4, "allocation-3"))
+                List.of(
+                    started(node3, "allocation-2"),
+                    initializing(node4, "allocation-3"),
+                    relocating(node2, "allocation-5", node5).indexOnly()
+                )
             )
         );
         DataNodeRequestSender sender = senderOfProject(ProjectId.DEFAULT);
@@ -1323,6 +1334,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         assertThat(sender.sentCopy(state, shard1.shardId(), node2), equalTo(new SentCopy(moving.targetAllocationId(), false)));
         assertThat(sender.sentCopy(state, shard2.shardId(), node3), equalTo(new SentCopy("allocation-2", true)));
         assertNull("an initializing copy that is no relocation target", sender.sentCopy(state, shard2.shardId(), node4));
+        assertNull("an active copy that is not searchable", sender.sentCopy(state, shard2.shardId(), node2));
+        assertNull("the relocation target of a copy that is not searchable", sender.sentCopy(state, shard2.shardId(), node5));
         assertNull("no copy on the node", sender.sentCopy(state, shard2.shardId(), node1));
         assertNull("no such shard", sender.sentCopy(state, shard3.shardId(), node1));
         assertNull("no such index", sender.sentCopy(routingState(ProjectId.DEFAULT, Map.of()), shard1.shardId(), node1));
@@ -1559,7 +1572,13 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
      * One copy of a shard as a published routing table lists it. The allocation id is explicit, since it is what the sender tells
      * copies apart by.
      */
-    private record Copy(DiscoveryNode node, AllocationId allocationId, ShardRoutingState state, @Nullable DiscoveryNode relocatingTo) {
+    private record Copy(
+        DiscoveryNode node,
+        AllocationId allocationId,
+        ShardRoutingState state,
+        @Nullable DiscoveryNode relocatingTo,
+        ShardRouting.Role role
+    ) {
 
         /** The id the copy on the relocation target has, and keeps once it has started there. */
         String targetAllocationId() {
@@ -1567,8 +1586,15 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             return allocationId.getRelocationId();
         }
 
+        /** The same copy as one that indexes only, which no search goes to. */
+        Copy indexOnly() {
+            return new Copy(node, allocationId, state, relocatingTo, ShardRouting.Role.INDEX_ONLY);
+        }
+
         ShardRouting routing(ShardId shardId, boolean primary) {
-            var builder = TestShardRouting.shardRoutingBuilder(shardId, node.getId(), primary, state).withAllocationId(allocationId);
+            var builder = TestShardRouting.shardRoutingBuilder(shardId, node.getId(), primary, state)
+                .withAllocationId(allocationId)
+                .withRole(role);
             if (relocatingTo != null) {
                 builder.withRelocatingNodeId(relocatingTo.getId());
             }
@@ -1577,16 +1603,16 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     private static Copy started(DiscoveryNode node, String allocationId) {
-        return new Copy(node, AllocationId.newInitializing(allocationId), ShardRoutingState.STARTED, null);
+        return new Copy(node, AllocationId.newInitializing(allocationId), ShardRoutingState.STARTED, null, ShardRouting.Role.DEFAULT);
     }
 
     private static Copy initializing(DiscoveryNode node, String allocationId) {
-        return new Copy(node, AllocationId.newInitializing(allocationId), ShardRoutingState.INITIALIZING, null);
+        return new Copy(node, AllocationId.newInitializing(allocationId), ShardRoutingState.INITIALIZING, null, ShardRouting.Role.DEFAULT);
     }
 
     private static Copy relocating(DiscoveryNode node, String allocationId, DiscoveryNode target) {
         AllocationId relocation = AllocationId.newRelocation(AllocationId.newInitializing(allocationId));
-        return new Copy(node, relocation, ShardRoutingState.RELOCATING, target);
+        return new Copy(node, relocation, ShardRoutingState.RELOCATING, target, ShardRouting.Role.DEFAULT);
     }
 
     /**

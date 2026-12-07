@@ -838,14 +838,14 @@ abstract class DataNodeRequestSender {
                 continue;
             }
             List<ShardCopy> copies = new ArrayList<>();
-            List<ShardRouting> routings = shardTable.allShards().toList();
+            List<ShardRouting> routings = searchableCopies(shardTable);
             for (ShardRouting shard : routings) {
-                if (shard.active() && shard.isSearchable()) {
+                if (shard.active()) {
                     addCopy(state, copies, shard, CopyState.ACTIVE);
                 }
             }
             for (ShardRouting shard : routings) {
-                if (shard.relocating() && shard.isSearchable()) {
+                if (shard.relocating()) {
                     addCopy(state, copies, shard.getTargetRelocatingShard(), CopyState.RELOCATION_TARGET);
                 }
             }
@@ -867,9 +867,15 @@ abstract class DataNodeRequestSender {
         return index == null ? null : index.shard(shardId.id());
     }
 
+    /** The copies whose role allows a search: the only ones that are resolved to, and so the only ones recorded as tried. */
+    private static List<ShardRouting> searchableCopies(IndexShardRoutingTable shardTable) {
+        return shardTable.allShards().filter(ShardRouting::isSearchable).toList();
+    }
+
     /**
-     * The copy of the shard that a request to the node goes to in the applied state: the active copy on the node, or the target of a
-     * relocation to it, which is not active. {@code null} if the state shows none, e.g. for a deleted index.
+     * The copy of the shard that a request to the node goes to in the applied state: the active searchable copy on the node, or the
+     * target of a relocation of a searchable copy to it, which is not active. {@code null} if the state shows none, e.g. for a
+     * deleted index.
      * <p>
      * Overridable so that the legacy test harness can return {@code new SentCopy(node.getId(), true)}: the older tests publish no
      * routing, and with a copy recorded per node they still pin the fallback of a stall to the active copies.
@@ -881,7 +887,7 @@ abstract class DataNodeRequestSender {
         if (shardTable == null) {
             return null;
         }
-        for (ShardRouting shard : shardTable.allShards().toList()) {
+        for (ShardRouting shard : searchableCopies(shardTable)) {
             if (node.getId().equals(shard.currentNodeId()) && shard.active()) {
                 return new SentCopy(shard.allocationId().getId(), true);
             }

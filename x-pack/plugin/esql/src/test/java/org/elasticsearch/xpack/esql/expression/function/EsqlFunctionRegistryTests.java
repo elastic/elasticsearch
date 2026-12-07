@@ -55,6 +55,18 @@ public class EsqlFunctionRegistryTests extends ESTestCase {
         assertEquals(ur.source(), ur.buildResolved(randomConfiguration(), def).source());
     }
 
+    public void testCapabilitiesAddUp() {
+        FunctionDefinition def = FunctionDefinition.def(DummyFunction.class)
+            .capabilities("a")
+            .snapshotCapabilities("c")
+            .noArgs(DummyFunction::new)
+            .capabilities("b")
+            .snapshotCapabilities("d")
+            .name("dummyFunction");
+        assertEquals(List.of("a", "b"), def.capabilities());
+        assertEquals(List.of("c", "d"), def.snapshotCapabilities());
+    }
+
     public void testBinaryFunction() {
         UnresolvedFunction ur = uf(mock(Expression.class), mock(Expression.class));
         EsqlFunctionRegistry r = new EsqlFunctionRegistry(

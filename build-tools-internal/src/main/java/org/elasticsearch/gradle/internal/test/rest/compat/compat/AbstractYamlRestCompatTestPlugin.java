@@ -110,6 +110,10 @@ public abstract class AbstractYamlRestCompatTestPlugin implements Plugin<Project
 
         String projectPath = project.getPath();
         ExtraPropertiesExtension extraProperties = project.getExtensions().getExtraProperties();
+        // Resolve the flag through a provider so the configuration cache stores only the boolean. Capturing the
+        // ExtraPropertiesExtension in an onlyIf spec serializes every ext property of the project, including objects
+        // that reference shared build parameters, which breaks parallel configuration cache stores.
+        Provider<Boolean> bwcTestsEnabled = project.provider(() -> isEnabled(extraProperties));
         Provider<CopyRestApiTask> copyCompatYamlSpecTask = project.getTasks()
             .register("copyRestCompatApiTask", CopyRestApiTask.class, task -> {
                 task.dependsOn(bwcMinorConfig);
@@ -137,8 +141,7 @@ public abstract class AbstractYamlRestCompatTestPlugin implements Plugin<Project
                             .resolve(RELATIVE_API_PATH)
                     )
                 );
-                onlyIfBwcEnabled(task, extraProperties);
-                // task.onlyIf(t -> isEnabled(extraProperties));
+                onlyIfBwcEnabled(task, bwcTestsEnabled);
             });
 
         // copy compatible rest tests
@@ -176,7 +179,7 @@ public abstract class AbstractYamlRestCompatTestPlugin implements Plugin<Project
                     )
                 );
                 task.dependsOn(copyCompatYamlSpecTask);
-                onlyIfBwcEnabled(task, extraProperties);
+                onlyIfBwcEnabled(task, bwcTestsEnabled);
             });
 
         // copy both local source set apis and compat apis to a single location to be exported as an artifact
@@ -200,7 +203,7 @@ public abstract class AbstractYamlRestCompatTestPlugin implements Plugin<Project
                 task.getSourceDirectory().set(copyCompatYamlTestTask.flatMap(CopyRestTestsTask::getOutputResourceDir));
                 task.getOutputDirectory()
                     .set(project.getLayout().getBuildDirectory().dir(compatTestsDir.resolve("transformed").toString()));
-                onlyIfBwcEnabled(task, extraProperties);
+                onlyIfBwcEnabled(task, bwcTestsEnabled);
             });
 
         // Register compat rest resources with source set
@@ -258,7 +261,7 @@ public abstract class AbstractYamlRestCompatTestPlugin implements Plugin<Project
 
             // run compatibility tests after "normal" tests
             testTask.mustRunAfter(project.getTasks().named(InternalYamlRestTestPlugin.SOURCE_SET_NAME));
-            onlyIfBwcEnabled(testTask, extraProperties);
+            onlyIfBwcEnabled(testTask, bwcTestsEnabled);
         });
 
         setupYamlRestTestDependenciesDefaults(project, yamlCompatTestSourceSet, true);
@@ -284,11 +287,11 @@ public abstract class AbstractYamlRestCompatTestPlugin implements Plugin<Project
 
     public abstract Class<? extends Plugin<Project>> getBasePlugin();
 
-    private void onlyIfBwcEnabled(Task task, ExtraPropertiesExtension extraProperties) {
-        task.onlyIf("BWC tests disabled", t -> isEnabled(extraProperties));
+    private static void onlyIfBwcEnabled(Task task, Provider<Boolean> bwcTestsEnabled) {
+        task.onlyIf("BWC tests disabled", t -> bwcTestsEnabled.get());
     }
 
-    private boolean isEnabled(ExtraPropertiesExtension extraProperties) {
+    private static boolean isEnabled(ExtraPropertiesExtension extraProperties) {
         Object bwcEnabled = extraProperties.getProperties().get("bwc_tests_enabled");
         return bwcEnabled == null || (Boolean) bwcEnabled;
     }

@@ -1791,6 +1791,7 @@ public class SharedBlobCacheWarmingService {
         private final IndexShard indexShard;
         private final BccBlob bccBlob;
         private final WarmTarget target;
+        private final Map<String, Object> bccSizeAttributes;
 
         BlobByteRangeWarmer(
             SharedBlobCacheWarmingService.WarmingRun warmingRun,
@@ -1803,15 +1804,17 @@ public class SharedBlobCacheWarmingService {
         ) {
             super(warmingRun, isStoreClosing, directory, true, listener);
             assert warmTarget.blobSize() > 0 : "warm target blob size [" + warmTarget.blobSize() + "] must be resolved before warming";
+            assert warmTarget.endOffset() > 0 : "warm target end offset [" + warmTarget.endOffset() + "] must be positive";
             assert warmTarget.endOffset() <= warmTarget.blobSize()
                 : "warm target end offset [" + warmTarget.endOffset() + "] exceeds blob size [" + warmTarget.blobSize() + "]";
             this.indexShard = indexShard;
             this.bccBlob = bccBlob;
             this.target = warmTarget;
+            this.bccSizeAttributes = Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(warmTarget.blobSize()));
         }
 
         void run() {
-            scheduleWarmingTask(new WarmBlobByteRangeTask(warmingRun.type, bccBlob, target, listeners.acquire()));
+            scheduleWarmingTask(new WarmBlobByteRangeTask(bccBlob, target, bccSizeAttributes, listeners.acquire()));
         }
 
         @Override
@@ -1821,7 +1824,6 @@ public class SharedBlobCacheWarmingService {
 
         @Override
         protected void onWarmingSuccess(long duration) {
-            final Map<String, Object> bccSizeAttributes = Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(target.blobSize()));
             warmingRatioMetric.record((double) target.endOffset() / target.blobSize(), bccSizeAttributes);
             warmingRequestedBytesTotalMetric.incrementBy(target.endOffset(), bccSizeAttributes);
             logger.log(
@@ -2193,13 +2195,18 @@ public class SharedBlobCacheWarmingService {
             // pinned when the task is created, so that the task releases its slot and orders its fetches consistently
             private final boolean earlyRegionsFirst = searchOfflineWarmingEarlyRegionsFirstEnabled;
 
-            WarmBlobByteRangeTask(Type type, BccBlob bccBlob, WarmTarget target, ActionListener<Void> listener) {
-                super(type, warmingTaskNumber.getAndIncrement());
+            WarmBlobByteRangeTask(
+                BccBlob bccBlob,
+                WarmTarget target,
+                Map<String, Object> bccSizeAttributes,
+                ActionListener<Void> listener
+            ) {
+                super(warmingRun.type, warmingTaskNumber.getAndIncrement());
                 this.bccBlob = Objects.requireNonNull(bccBlob);
                 // the warmed range is always the prefix [0, endOffset) of the blob
                 this.byteRangeToWarm = ByteRange.of(0, target.endOffset());
                 this.timestampMillis = target.timestampMillis();
-                this.bccSizeAttributes = Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(target.blobSize()));
+                this.bccSizeAttributes = bccSizeAttributes;
                 enqueuedBccBlobsMetric.add(1, bccSizeAttributes);
                 this.listener = listener;
                 logger.trace("{} {}: scheduled {} {}", warmingRun.shardId(), warmingRun.type(), bccBlob, byteRangeToWarm);

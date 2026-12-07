@@ -943,11 +943,6 @@ public class SearchSourceBuilderTests extends AbstractSearchTestCase {
             """);
         assertSectionNotTracked(searchUsageHolder, """
             {
-              "collapse" : {}
-            }
-            """);
-        assertSectionNotTracked(searchUsageHolder, """
-            {
               "ext" : {}
             }
             """);

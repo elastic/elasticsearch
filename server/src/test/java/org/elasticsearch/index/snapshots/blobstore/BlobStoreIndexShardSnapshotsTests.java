@@ -17,6 +17,7 @@ import org.apache.lucene.util.Version;
 import org.elasticsearch.common.lucene.store.ByteArrayIndexInput;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshot.FileInfo;
+import org.elasticsearch.index.snapshots.blobstore.BlobStoreIndexShardSnapshots.FilesForSnapshot;
 import org.elasticsearch.index.store.Store;
 import org.elasticsearch.index.store.StoreFileMetadata;
 import org.elasticsearch.snapshots.SnapshotId;
@@ -36,6 +37,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.index.store.StoreFileMetadata.UNAVAILABLE_WRITER_UUID;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -137,6 +139,54 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
         expectThrows(ArithmeticException.class, huge::retainedBlobBytes);
     }
 
+    public void testPartitionSnapshotFiles() {
+        final var oldFile = blobFile("__old", "_0.cfs", 1);
+        final var updatedFile = blobFile("__updated", "_0.cfs", 2);
+        final var sharedFile = blobFile("__shared", "_1.cfs", 3);
+        final var newFile = blobFile("__new", "_2.cfs", 4);
+
+        final var oldSnapshots = BlobStoreIndexShardSnapshots.EMPTY.withAddedSnapshot(
+            new SnapshotFiles("old", List.of(oldFile, sharedFile), null)
+        );
+        final var allSnapshots = oldSnapshots.withAddedSnapshot(new SnapshotFiles("new", List.of(updatedFile, sharedFile), null));
+
+        final var metadata = new Store.MetadataSnapshot(
+            Map.of("_0.cfs", updatedFile.metadata(), "_1.cfs", sharedFile.metadata(), "_2.cfs", newFile.metadata()),
+            Map.of(),
+            0
+        );
+
+        // doesn't return the `_0.cfs` in the reusable files because it's not the same one as the one in `metadata`
+        assertFilesForSnapshot(
+            new FilesForSnapshot(List.of(), List.of(updatedFile.metadata())),
+            oldSnapshots.partitionSnapshotFiles(List.of("_0.cfs"), metadata)
+        );
+
+        // returns `_0.cfs` in the reusable files because it's in `allSnapshots`
+        assertFilesForSnapshot(
+            new FilesForSnapshot(List.of(updatedFile), List.of()),
+            allSnapshots.partitionSnapshotFiles(List.of("_0.cfs"), metadata)
+        );
+
+        // returns both `_0.cfs` and `_1.cfs` as reusable files (`_2.cfs` was never snapshotted)
+        assertFilesForSnapshot(
+            new FilesForSnapshot(List.of(sharedFile, updatedFile), List.of(newFile.metadata())),
+            allSnapshots.partitionSnapshotFiles(List.of("_0.cfs", "_1.cfs", "_2.cfs"), metadata)
+        );
+
+        // sanity checks
+        assertFilesForSnapshot(new FilesForSnapshot(List.of(), List.of()), oldSnapshots.partitionSnapshotFiles(List.of(), metadata));
+        assertFilesForSnapshot(
+            new FilesForSnapshot(List.of(), List.of(newFile.metadata(), updatedFile.metadata(), sharedFile.metadata())),
+            BlobStoreIndexShardSnapshots.EMPTY.partitionSnapshotFiles(List.of("_2.cfs", "_0.cfs", "_1.cfs"), metadata)
+        );
+    }
+
+    private static void assertFilesForSnapshot(FilesForSnapshot expected, FilesForSnapshot actual) {
+        assertThat(actual.reusableFiles(), containsInAnyOrder(expected.reusableFiles().toArray()));
+        assertThat(actual.newFiles(), containsInAnyOrder(expected.newFiles().toArray()));
+    }
+
     private static long expectedRetainedBlobBytes(Map<String, List<FileInfo>> filesBySnapshot, List<SnapshotId> retained) {
         final Set<String> seen = new HashSet<>();
         long total = 0;
@@ -155,8 +205,12 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
     }
 
     private static FileInfo blobFile(String name, long length) {
+        return blobFile(name, name + ".cfs", length);
+    }
+
+    private static FileInfo blobFile(String name, String physicalName, long length) {
         final var metadata = new StoreFileMetadata(
-            name + ".cfs",
+            physicalName,
             length,
             randomAlphaOfLength(8),
             Version.LATEST.toString(),

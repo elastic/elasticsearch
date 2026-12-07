@@ -127,6 +127,7 @@ import static org.mockito.Mockito.when;
 /**
  * Base class for testing {@link Mapper}s.
  */
+@LuceneTestCase.SuppressCodecs("*") // many mapper tests check exact types coming out of the codec
 public abstract class MapperTestCase extends MapperServiceTestCase {
 
     protected abstract void minimalMapping(XContentBuilder b) throws IOException;

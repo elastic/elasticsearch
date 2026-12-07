@@ -13,6 +13,7 @@ import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.FilterLeafReader;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.Strings;
@@ -39,6 +40,7 @@ import static org.hamcrest.Matchers.instanceOf;
  * the reader holds a forward-only doc values iterator, so it must report that it can't be reused for an earlier document, and it has to
  * account for the block buffer of that iterator on the circuit breaker.
  */
+@LuceneTestCase.SuppressCodecs("*") // there's a specific type check in the test suite
 public class FallbackSyntheticSourceBlockLoaderTests extends MapperServiceTestCase {
 
     /**

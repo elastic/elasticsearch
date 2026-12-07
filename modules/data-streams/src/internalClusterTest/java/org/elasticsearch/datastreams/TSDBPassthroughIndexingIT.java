@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.datastreams;
 
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.admin.indices.forcemerge.ForceMergeRequest;
@@ -57,6 +58,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 
+// TSDBSyntheticIdFieldsProducer doesn't implement dotFreq and totalTermFreq to spec
+// https://github.com/elastic/elasticsearch/issues/168777
+@LuceneTestCase.SuppressCodecs("*")
 public class TSDBPassthroughIndexingIT extends ESSingleNodeTestCase {
 
     public static final String MAPPING_TEMPLATE = """

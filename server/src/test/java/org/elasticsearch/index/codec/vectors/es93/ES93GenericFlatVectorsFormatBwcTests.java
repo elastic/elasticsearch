@@ -28,6 +28,7 @@ import org.apache.lucene.index.VectorSimilarityFunction;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
+import org.apache.lucene.tests.util.LuceneTestCase;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper.ElementType;
 import org.elasticsearch.test.ESTestCase;
 
@@ -38,6 +39,7 @@ import java.io.IOException;
  * They are still read, and the options are skipped: how a file is read follows the mapping when it is opened. New segments do
  * not record them.
  */
+@LuceneTestCase.SuppressCodecs("*") // this uses specific formats, we don't want them changed
 public class ES93GenericFlatVectorsFormatBwcTests extends ESTestCase {
 
     private static final int DIMS = 8;

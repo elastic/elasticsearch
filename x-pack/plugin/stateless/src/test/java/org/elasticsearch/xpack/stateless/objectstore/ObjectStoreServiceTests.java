@@ -561,6 +561,7 @@ public class ObjectStoreServiceTests extends ESTestCase {
                 try (
                     var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                         testHarness.shardId,
+                        testHarness.indexingStore.directory(),
                         "node-id",
                         primaryTerm,
                         firstCommitGeneration,
@@ -670,6 +671,7 @@ public class ObjectStoreServiceTests extends ESTestCase {
                 try (
                     var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                         testHarness.shardId,
+                        testHarness.indexingStore.directory(),
                         "node-id",
                         primaryTerm,
                         indexCommits.getFirst().getGeneration(),

@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.Assert.assertArrayEquals;
 import static org.mockito.Mockito.mock;
 
@@ -201,19 +202,6 @@ public final class RestSearchActionTests extends RestActionTestCase {
         assertEquals("tenant-a,tenant-b", searchRequest.searchSlice());
     }
 
-    public void testParseSearchRequestWithPathSliceAll() throws Exception {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.POST)
-            .withPath("/my-index/_all/_search")
-            .withParams(Map.of("index", "my-index", SliceIndexing.FIELD_NAME, SliceIndexing.SLICE_ALL))
-            .build();
-        SearchRequest searchRequest = new SearchRequest();
-        parsePathSliceSearchRequest(searchRequest, request);
-        assertNull(searchRequest.routing());
-        assertTrue(searchRequest.isRoutingFromSlice());
-        assertEquals(SliceIndexing.SLICE_ALL, searchRequest.searchSlice());
-    }
-
     public void testParseSearchRequestRejectsRoutingAndSliceTogether() {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         RestRequest request = new FakeRestRequest.Builder(xContentRegistry()).withMethod(RestRequest.Method.GET)
@@ -352,7 +340,7 @@ public final class RestSearchActionTests extends RestActionTestCase {
                 Optional.of(true)
             )
         );
-        assertThat(ex.getMessage(), org.hamcrest.Matchers.containsString("[ccs_minimize_roundtrips] cannot be used with point in time"));
+        assertThat(ex.getMessage(), containsString("[ccs_minimize_roundtrips] cannot be used with point in time"));
         assertFalse(searchRequest.isCcsMinimizeRoundtrips());
     }
 

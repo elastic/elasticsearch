@@ -21,6 +21,7 @@ import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.ParentTaskAssigningClient;
 import org.elasticsearch.cluster.RemoteException;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
@@ -31,7 +32,6 @@ import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.Maps;
-import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.RunOnce;
@@ -45,7 +45,6 @@ import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.operator.ComputeExecutor;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
-import org.elasticsearch.compute.operator.DriverExecutor;
 import org.elasticsearch.compute.operator.DriverTaskRunner;
 import org.elasticsearch.compute.operator.FailureCollector;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
@@ -70,6 +69,7 @@ import org.elasticsearch.iplocation.api.IpLocationService;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.SearchService;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -98,6 +98,7 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.Phase2Reservation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
@@ -125,6 +126,8 @@ import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
@@ -133,7 +136,9 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
+import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
@@ -153,6 +158,7 @@ import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -219,6 +225,38 @@ public class ComputeService {
     public static final String DATA_ACTION_NAME = EsqlQueryAction.NAME + "/data";
     public static final String CLUSTER_ACTION_NAME = EsqlQueryAction.NAME + "/cluster";
     static final String LOCAL_CLUSTER = RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
+
+    /**
+     * Inner load of an external data compute, keyed by project and dataset like shards are keyed
+     * by shard. Charge is a no-op until datasets have their own stats; time still reaches the query
+     * report through {@link QueryLoad.Charging}.
+     */
+    record DatasetLoad(ProjectId projectId, Set<String> datasets) implements TaskLoadAttribution.Target {
+        DatasetLoad {
+            datasets = Set.copyOf(datasets);
+        }
+
+        @Override
+        public void charge(long nanos, long cpuNanos, long finishNanos) {}
+    }
+
+    /**
+     * Collects the named datasets of {@code plan} (physical sources and logical relations in fragments).
+     */
+    static DatasetLoad datasetLoad(ProjectId projectId, PhysicalPlan plan) {
+        Set<String> datasets = new HashSet<>();
+        plan.forEachDown(ExternalSourceExec.class, exec -> {
+            if (exec.datasetName() != null) {
+                datasets.add(exec.datasetName());
+            }
+        });
+        plan.forEachDown(FragmentExec.class, fragment -> fragment.fragment().forEachDown(ExternalRelation.class, rel -> {
+            if (rel.datasetName() != null) {
+                datasets.add(rel.datasetName());
+            }
+        }));
+        return new DatasetLoad(projectId, datasets);
+    }
 
     private static final Logger LOGGER = LogManager.getLogger(ComputeService.class);
     private final SearchService searchService;
@@ -327,7 +365,7 @@ public class ComputeService {
             this.bigArrays,
             blockFactory,
             plannerSettings::get,
-            computeExecutor
+            (queryId, shards, load) -> new QueryDriverExecutor(searchService.queryScheduler(), computeExecutor, queryId, shards, load)
         );
         this.fetchService.registerHandlers();
         this.searchTransportService = searchTransportService;
@@ -448,7 +486,7 @@ public class ComputeService {
             Executor ioExecutor = ExternalIoExecutors.restoring(
                 threadPool.executor(EsqlPlugin.externalBlobStorePool()),
                 threadPool.getThreadContext().newRestorableContext(true),
-                null
+                isCancelled
             );
             try (var ignored = activatePlanningIo(execInfo)) {
                 SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
@@ -461,6 +499,8 @@ public class ComputeService {
                     discoveryMemory(run),
                     configuration.pragmas().taskConcurrency(clusterService.getSettings()),
                     minTransportVersion(),
+                    false,
+                    requestPagedListing(plan, configuration.pragmas()),
                     ioExecutor,
                     ActionListener.wrap(result -> {
                         try {
@@ -507,7 +547,7 @@ public class ComputeService {
     private static void recordExternalScanStats(EsqlExecutionInfo execInfo, SplitDiscoveryPhase.Result result) {
         raiseDiscoveryWarnings(result);
         if (execInfo != null && result.splitsScanned() > 0) {
-            execInfo.queryProfile().addExternalScanStats(result.filesScanned(), result.splitsScanned(), result.bytesScanned());
+            execInfo.queryProfile().addExternalScanStats(result.filesScanned(), result.splitsScanned(), result.bytesPlanned());
         }
         if (execInfo != null && result.cpuNanos() > 0) {
             execInfo.queryProfile().addSplitDiscoveryCpuNanos(result.cpuNanos());
@@ -629,6 +669,55 @@ public class ComputeService {
     }
 
     /**
+     * Whether Phase-2 should list one page and return a resume. LIMIT-only queries that stay on the
+     * coordinator (adaptive or {@code coordinator_only}) can page. A reducing operator, a Filter, or
+     * a distributing pragma stays eager: STATS must not stream, and WHERE wait for PR 2.
+     */
+    static boolean requestPagedListing(PhysicalPlan plan, QueryPragmas pragmas) {
+        String value = pragmas.externalDistribution();
+        if ("round_robin".equals(value) || "weighted_round_robin".equals(value)) {
+            return false;
+        }
+        if (hasFilter(plan) || ExternalDistributionStrategy.hasReducingOperator(plan)) {
+            return false;
+        }
+        return hasLimit(plan);
+    }
+
+    private static boolean hasLimit(PhysicalPlan plan) {
+        return plan.anyMatch(
+            n -> n instanceof LimitExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Limit.class::isInstance))
+        );
+    }
+
+    private static boolean hasFilter(PhysicalPlan plan) {
+        return plan.anyMatch(
+            n -> n instanceof FilterExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Filter.class::isInstance))
+        );
+    }
+
+    /** True when any relation or exec on {@code plan} still holds a paged-listing resume. */
+    static boolean hasListingContinuation(PhysicalPlan plan) {
+        boolean[] found = { false };
+        plan.forEachDown(ExternalSourceExec.class, exec -> {
+            if (exec.listingContinuation() != null) {
+                found[0] = true;
+            }
+        });
+        if (found[0]) {
+            return true;
+        }
+        plan.forEachDown(FragmentExec.class, fragment -> {
+            fragment.fragment().forEachDown(ExternalRelation.class, relation -> {
+                if (relation.listingContinuation() != null) {
+                    found[0] = true;
+                }
+            });
+        });
+        return found[0];
+    }
+
+    /**
      * CPU-only distribution after splits are already collected. Must not perform object-store IO.
      */
     ExternalDistributionResult applyExternalDistributionStrategy(
@@ -655,6 +744,10 @@ public class ComputeService {
         );
 
         ExternalDistributionPlan distributionPlan = strategy.planDistribution(context);
+        if (hasListingContinuation(resolvedPlan) && distributionPlan.distributed()) {
+            assert false : "paged listing continuation cannot be distributed";
+            return localExternalScanResult(resolvedPlan, externalSplits, clusterService.localNode().getId());
+        }
 
         if (distributionPlan.distributed()) {
             LOGGER.debug(
@@ -778,6 +871,7 @@ public class ComputeService {
             isCancelled,
             run,
             configuration.pragmas().taskConcurrency(clusterService.getSettings()),
+            requestPagedListing(plan, configuration.pragmas()),
             ActionListener.wrap(rewritten -> {
                 if (SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
@@ -858,6 +952,9 @@ public class ComputeService {
      * format reader.
      */
     private static boolean canSkipForAggregateOverExternal(Aggregate agg, ExternalRelation ext, FormatReaderRegistry registry) {
+        if (ext.listingContinuation() != null) {
+            return false;
+        }
         Map<String, Object> meta = ext.metadata().sourceMetadata();
         if (meta == null
             || meta.containsKey(SourceStatisticsSerializer.STATS_ROW_COUNT) == false
@@ -984,6 +1081,7 @@ public class ComputeService {
         BooleanSupplier isCancelled,
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
+        boolean pagedListing,
         ActionListener<PhysicalPlan> listener
     ) {
         if (operatorFactoryRegistry == null) {
@@ -1004,7 +1102,7 @@ public class ComputeService {
         Executor ioExecutor = ExternalIoExecutors.restoring(
             threadPool.executor(EsqlPlugin.externalBlobStorePool()),
             threadPool.getThreadContext().newRestorableContext(true),
-            null
+            isCancelled
         );
         discoverFragmentWork(
             workItems,
@@ -1016,6 +1114,7 @@ public class ComputeService {
             isCancelled,
             run,
             taskConcurrency,
+            pagedListing,
             ioExecutor,
             ActionListener.wrap(ignored -> listener.onResponse(rewriteSettledFragments(plan, settled)), listener::onFailure)
         );
@@ -1031,6 +1130,7 @@ public class ComputeService {
         BooleanSupplier isCancelled,
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
+        boolean pagedListing,
         Executor ioExecutor,
         ActionListener<Void> listener
     ) {
@@ -1057,6 +1157,7 @@ public class ComputeService {
                 taskConcurrency,
                 minTransportVersion(),
                 work.guarded().filteredLimit(),
+                pagedListing,
                 ioExecutor,
                 ActionListener.wrap(result -> {
                     try {
@@ -1080,6 +1181,7 @@ public class ComputeService {
                         isCancelled,
                         run,
                         taskConcurrency,
+                        pagedListing,
                         ioExecutor,
                         listener
                     );
@@ -1128,7 +1230,8 @@ public class ComputeService {
     private record SettledListing(
         ExternalRelation relation,
         FileList fileList,
-        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        ListingContinuation listingContinuation
     ) {}
 
     /**
@@ -1144,10 +1247,14 @@ public class ComputeService {
      * the top-level path read what discovery found.
      */
     private static SettledListing settledListing(ExternalRelation relation, ExternalSourceExec discovered) {
+        // Continuation is copied even when splits exist: PlannerUtils.localPlan later stamps
+        // coordinatorExternalSplits onto a new exec from ExternalRelation.toPhysicalExec, which
+        // must still carry the resume. fileList still becomes EMPTY when splits exist.
+        ListingContinuation continuation = discovered.listingContinuation();
         if (discovered.splits().isEmpty() == false) {
-            return new SettledListing(relation, FileList.EMPTY, Map.of());
+            return new SettledListing(relation, FileList.EMPTY, Map.of(), continuation);
         }
-        return new SettledListing(relation, discovered.fileList(), discovered.schemaMap());
+        return new SettledListing(relation, discovered.fileList(), discovered.schemaMap(), continuation);
     }
 
     private static LogicalPlan rewriteFragmentListing(LogicalPlan fragment, List<SettledListing> settled) {
@@ -1159,10 +1266,14 @@ public class ComputeService {
                 if (candidate.relation() != relation) {
                     continue;
                 }
-                if (candidate.fileList() == relation.fileList() && candidate.schemaMap() == relation.schemaMap()) {
+                if (candidate.fileList() == relation.fileList()
+                    && candidate.schemaMap() == relation.schemaMap()
+                    && candidate.listingContinuation() == relation.listingContinuation()) {
                     return relation;
                 }
-                return relation.withFileList(candidate.fileList()).withSchemaMap(candidate.schemaMap());
+                return relation.withFileList(candidate.fileList())
+                    .withSchemaMap(candidate.schemaMap())
+                    .withListingContinuation(candidate.listingContinuation());
             }
             return relation;
         });
@@ -1243,6 +1354,8 @@ public class ComputeService {
             for (Map.Entry<String, EsqlExecutionInfo.Cluster> entry : execInfo.clusterInfo.entrySet()) {
                 initialClusterStatuses.put(entry.getKey(), entry.getValue().getStatus());
             }
+            execInfo.clearClustersReturningEvents();
+            execInfo.capturePlanningClusterStatuses(initialClusterStatuses);
         } catch (Exception e) {
             listener.onFailure(e);
             return;
@@ -1390,6 +1503,8 @@ public class ComputeService {
             final UnaryOperator<DiscoveryNodes> ready = externalWorkerReadiness::readyNodes;
             if (collected.splits().isEmpty()
                 || pinnedToCoordinator(configuration.pragmas())
+                || requestPagedListing(collected.plan(), configuration.pragmas())
+                || hasListingContinuation(collected.plan())
                 || allExternalWorkersJoining(clusterService.state().nodes(), ready) == false) {
                 runAfterDiscovery.accept(0L);
                 return;
@@ -1573,11 +1688,15 @@ public class ComputeService {
                 null,
                 null,
                 FetchOperatorProvider.UNSUPPORTED,
-                execInfo
+                execInfo,
+                new QueryLoad()
             );
             updateShardCountForCoordinatorOnlyQuery(execInfo);
             try (var computeListener = new ComputeListener(cancelQueryOnFailure, listener.map(completionInfo -> {
                 updateExecutionInfoAfterCoordinatorOnlyQuery(execInfo, exchangeSinkSupplier == null);
+                if (exchangeSinkSupplier == null) {
+                    failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
+                }
                 return new Result(resolvedPlan.output(), collectedPages, null, configuration, completionInfo, execInfo, null);
             }), execInfo::addFailedWork)) {
                 runCompute(
@@ -1654,23 +1773,8 @@ public class ComputeService {
                     var localListener = new ComputeListener(
                         cancelQueryOnFailure,
                         closingFetchContexts(computeListener.acquireCompute(), fetchContexts).delegateFailure((l, completionInfo) -> {
-                            if (execInfo.clusterInfo.containsKey(LOCAL_CLUSTER)) {
-                                execInfo.swapCluster(LOCAL_CLUSTER, (k, v) -> {
-                                    var tookTime = execInfo.queryProfile().total().timeSinceStarted();
-                                    var builder = new EsqlExecutionInfo.Cluster.Builder(v).setTook(tookTime);
-                                    if (execInfo.isMainPlan()) {
-                                        // Later merge branches can add failures after an earlier leaf set SUCCESSFUL; promote to PARTIAL
-                                        // and never demote PARTIAL. receivedResults is false: this is coordinator finalization, not a
-                                        // data-node/remote compute report. Passing true would promote a planning-time SKIPPED (no local
-                                        // indices to search) to PARTIAL.
-                                        boolean failed = localClusterWasInterrupted.get()
-                                            || (v.getFailedShards() != null && v.getFailedShards() > 0)
-                                            || v.getFailures().isEmpty() == false;
-                                        applyClusterStatusAfterBranch(builder, v, failed, false);
-                                    }
-                                    return builder.build();
-                                });
-                            }
+                            boolean mainPlanSearchedLocal = localConcreteIndices != null && localConcreteIndices.indices().length > 0;
+                            finalizeLocalClusterAfterDistributedPlan(execInfo, mainPlanSearchedLocal, localClusterWasInterrupted.get());
                             l.onResponse(completionInfo);
                         }),
                         execInfo::addFailedWork
@@ -1702,7 +1806,8 @@ public class ComputeService {
                             null,
                             null,
                             fetchOperators,
-                            execInfo
+                            execInfo,
+                            new QueryLoad()
                         ),
                         coordinatorPlan,
                         plannerSettings.get(),
@@ -1731,7 +1836,7 @@ public class ComputeService {
                                 localClusterWasInterrupted.set(execInfo.isStopped());
                                 execInfo.swapCluster(LOCAL_CLUSTER, (k, v) -> {
                                     var builder = new EsqlExecutionInfo.Cluster.Builder(v);
-                                    applyShardCounts(
+                                    EsqlExecutionInfo.applyShardCounts(
                                         builder,
                                         v,
                                         r.getTotalShards(),
@@ -1860,7 +1965,8 @@ public class ComputeService {
                     null,
                     null,
                     FetchOperatorProvider.UNSUPPORTED,
-                    execInfo
+                    execInfo,
+                    new QueryLoad()
                 ),
                 coordinatorPlan,
                 plannerSettings.get(),
@@ -1904,9 +2010,36 @@ public class ComputeService {
         }
     }
 
+    static void finalizeLocalClusterAfterDistributedPlan(
+        EsqlExecutionInfo execInfo,
+        boolean mainPlanSearchedLocal,
+        boolean localClusterWasInterrupted
+    ) {
+        if (execInfo.clusterInfo.containsKey(LOCAL_CLUSTER) == false) {
+            return;
+        }
+        execInfo.swapCluster(LOCAL_CLUSTER, (k, v) -> {
+            var builder = new EsqlExecutionInfo.Cluster.Builder(v);
+            if (mainPlanSearchedLocal || execInfo.clusterReportsSearchTook(k) == false) {
+                builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
+            }
+            if (execInfo.isMainPlan()) {
+                // Later merge branches can add failures after an earlier leaf set SUCCESSFUL; promote to PARTIAL
+                // and never demote PARTIAL. receivedResults is false: this is coordinator finalization, not a
+                // data-node/remote compute report. Passing true would promote a planning-time SKIPPED (no local
+                // indices to search) to PARTIAL.
+                boolean failed = localClusterWasInterrupted
+                    || (v.getFailedShards() != null && v.getFailedShards() > 0)
+                    || v.getFailures().isEmpty() == false;
+                applyClusterStatusAfterBranch(builder, v, failed, false);
+            }
+            return builder.build();
+        });
+    }
+
     // For queries like: FROM logs* | LIMIT 0 (including cross-cluster LIMIT 0 queries).
     // Merge leaves share one EsqlExecutionInfo; only the root (or a standalone plan) should stop query timers.
-    private static void updateExecutionInfoAfterCoordinatorOnlyQuery(EsqlExecutionInfo execInfo, boolean finalizeQuery) {
+    static void updateExecutionInfoAfterCoordinatorOnlyQuery(EsqlExecutionInfo execInfo, boolean finalizeQuery) {
         if (finalizeQuery) {
             execInfo.markEndQuery();
         }
@@ -1916,14 +2049,16 @@ public class ComputeService {
             for (String clusterAlias : execInfo.clusterAliases()) {
                 execInfo.swapCluster(clusterAlias, (k, v) -> {
                     var builder = new EsqlExecutionInfo.Cluster.Builder(v);
-                    if (finalizeQuery) {
-                        builder.setTook(execInfo.overallTook());
-                    } else if (v.getTook() == null) {
-                        builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
+                    if (execInfo.clusterReportsSearchTook(k) == false) {
+                        if (finalizeQuery) {
+                            builder.setTook(execInfo.overallTook());
+                        } else if (v.getTook() == null) {
+                            builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
+                        }
                     }
-                    if (v.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING) {
-                        boolean failed = zeroIfNull(v.getFailedShards()) > 0 || v.getFailures().isEmpty() == false;
-                        builder.setStatus(failed ? EsqlExecutionInfo.Cluster.Status.PARTIAL : EsqlExecutionInfo.Cluster.Status.SUCCESSFUL);
+                    // Merge branches leave RUNNING clusters to the merge root, which settles them after every branch reported.
+                    if (finalizeQuery && v.getStatus() == EsqlExecutionInfo.Cluster.Status.RUNNING) {
+                        builder.setStatus(EsqlCCSUtils.completedStatus(v));
                     }
                     return builder.build();
                 });
@@ -1931,30 +2066,20 @@ public class ComputeService {
         }
     }
 
-    /**
-     * Adds {@code incoming} shard counts onto {@code existing} when {@code accumulate} is true (FORK / UNION ALL / FROM-subquery branches
-     * sharing one {@link EsqlExecutionInfo}); otherwise replaces them. Merge branches must add so the query-wide
-     * {@link #failIfAllShardsFailed} sees every branch's targets, not the last writer.
-     */
-    static void applyShardCounts(
-        EsqlExecutionInfo.Cluster.Builder builder,
-        EsqlExecutionInfo.Cluster existing,
-        int totalShards,
-        int successfulShards,
-        int skippedShards,
-        int failedShards,
-        boolean accumulate
-    ) {
-        if (accumulate) {
-            builder.setTotalShards(zeroIfNull(existing.getTotalShards()) + totalShards)
-                .setSuccessfulShards(zeroIfNull(existing.getSuccessfulShards()) + successfulShards)
-                .setSkippedShards(zeroIfNull(existing.getSkippedShards()) + skippedShards)
-                .setFailedShards(zeroIfNull(existing.getFailedShards()) + failedShards);
-        } else {
-            builder.setTotalShards(totalShards)
-                .setSuccessfulShards(successfulShards)
-                .setSkippedShards(skippedShards)
-                .setFailedShards(failedShards);
+    static void settleRunningClustersAfterMerge(EsqlExecutionInfo execInfo) {
+        if ((execInfo.isCrossClusterSearch() || execInfo.includeExecutionMetadata() == ALWAYS) && execInfo.isMainPlan()) {
+            for (String clusterAlias : execInfo.clusterAliases()) {
+                execInfo.swapCluster(clusterAlias, (k, v) -> {
+                    if (v.getStatus() != EsqlExecutionInfo.Cluster.Status.RUNNING) {
+                        return v;
+                    }
+                    var builder = new EsqlExecutionInfo.Cluster.Builder(v).setStatus(EsqlCCSUtils.completedStatus(v));
+                    if (v.getTook() == null) {
+                        builder.setTook(execInfo.queryProfile().total().timeSinceStarted());
+                    }
+                    return builder.build();
+                });
+            }
         }
     }
 
@@ -1978,7 +2103,7 @@ public class ComputeService {
      * gates are independent: CCS with {@code skip_unavailable=true} still records {@code PARTIAL} when {@code allow_partial_results} is
      * false.
      */
-    static void applyClusterStatusAfterBranch(
+    public static void applyClusterStatusAfterBranch(
         EsqlExecutionInfo.Cluster.Builder builder,
         EsqlExecutionInfo.Cluster existing,
         boolean failed,
@@ -2025,16 +2150,23 @@ public class ComputeService {
         boolean receivedResults,
         Exception e
     ) {
+        markClusterAfterRuntimeBranchFailure(executionInfo, clusterAlias, receivedResults, List.of(new ShardSearchFailure(e)));
+    }
+
+    public static void markClusterAfterRuntimeBranchFailure(
+        EsqlExecutionInfo executionInfo,
+        String clusterAlias,
+        boolean receivedResults,
+        List<ShardSearchFailure> failures
+    ) {
         executionInfo.swapCluster(clusterAlias, (k, v) -> {
             var builder = new EsqlExecutionInfo.Cluster.Builder(v).setTook(executionInfo.queryProfile().total().timeSinceStarted())
                 .setTotalShards(zeroIfNull(v.getTotalShards()))
                 .setSuccessfulShards(zeroIfNull(v.getSuccessfulShards()))
                 .setSkippedShards(zeroIfNull(v.getSkippedShards()))
-                .setFailedShards(zeroIfNull(v.getFailedShards()));
-            if (e != null) {
-                builder.addFailures(List.of(new ShardSearchFailure(e)));
-            }
-            applyClusterStatusAfterBranch(builder, v, true, receivedResults);
+                .setFailedShards(zeroIfNull(v.getFailedShards()))
+                .addFailures(failures);
+            applyClusterStatusAfterBranch(builder, v, true, receivedResults || executionInfo.clusterReturnedEvents(clusterAlias));
             return builder.build();
         });
     }
@@ -2152,11 +2284,27 @@ public class ComputeService {
             singleValueQueryWarnings
         );
         // the time its sources do not attribute to a shard goes to the shards of the compute, or to its load
+        boolean hasExternalSource = plan.anyMatch(
+            p -> p instanceof ExternalSourceExec
+                || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))
+        );
         TaskLoadAttribution.Target computeLoad = context.description().equals(DATA_DESCRIPTION)
             ? shardsLoad(shardContexts)
             : context.load();
+        if (computeLoad == null && context.description().equals(DATA_DESCRIPTION)) {
+            // empty-shard DATA is the external path, which supplies a no-shard target
+            computeLoad = context.load();
+            // Stats pushdown can replace ExternalSourceExec with LocalSourceExec, so do not key
+            // this on plan shape. The external handler is the only caller that passes DatasetLoad.
+            assert computeLoad instanceof DatasetLoad : "empty-shard DATA compute without a dataset load";
+        }
         assert context.description().equals(REDUCE_DESCRIPTION) == false || computeLoad != null : "node reduce without a load target";
-        Executor parallelWorkers = searchService.queryScheduler().executor(context.queryId(), computeExecutor, List.of());
+        QueryLoad queryLoad = context.queryLoad();
+        // the tasks of the compute outside its drivers, which report what they charged through the query's load
+        TaskLoadAttribution.Target outsideDrivers = computeLoad == null ? null : queryLoad.charging(computeLoad);
+        // a compute that charges no load, such as on the coordinator, takes none of the query's waiting either
+        QueryLoad waitingLoad = computeLoad == null ? null : queryLoad;
+        Executor parallelWorkers = searchService.queryScheduler().executor(context.queryId(), computeExecutor, List.of(), waitingLoad);
         // the compute allocates through the query's breaker until it completes
         QueryScheduler.QueryPart computePart = searchService.queryScheduler().part(context.queryId(), task.getId());
 
@@ -2175,7 +2323,9 @@ public class ComputeService {
             // snapshots cannot disagree on anything that is read.
             ProjectMetadata projectMetadata = projectResolver.getProjectMetadata(clusterService.state());
             DatasetConfigResolver datasetConfigResolver = DatasetConfigResolver.forProduction(projectMetadata);
-            var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), computeLoad, null);
+            // DF producer/I/O reach QueryLoad only through this target; passing raw computeLoad
+            // would charge the shard/no-shard inner target and omit the time from the query report.
+            var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), outsideDrivers, outsideDrivers);
             LocalExecutionPlanner planner = new LocalExecutionPlanner(
                 context.sessionId(),
                 context.clusterAlias(),
@@ -2198,7 +2348,7 @@ public class ComputeService {
                 datasetConfigResolver.snapshotBuild(),
                 context.fetchOperators(),
                 // the workers of parallel operators are tasks of the query, with no shard of their own
-                computeLoad == null ? parallelWorkers : TaskLoadAttribution.charging(parallelWorkers, computeLoad),
+                outsideDrivers == null ? parallelWorkers : TaskLoadAttribution.charging(parallelWorkers, outsideDrivers),
                 esqlWorkerPoolSize,
                 grokMatcherWatchdog.get(),
                 clusterService.state().getMinTransportVersion(),
@@ -2210,10 +2360,6 @@ public class ComputeService {
             );
 
             LOGGER.debug("Received physical plan for {}:\n{}", context.description(), plan);
-            boolean hasExternalSource = plan.anyMatch(
-                p -> p instanceof ExternalSourceExec
-                    || (p instanceof FragmentExec f && f.fragment().anyMatch(ExternalRelation.class::isInstance))
-            );
             PhysicalPlan localPlan;
             final String logicalPlanString;
             final String logicalPlanJson;
@@ -2355,10 +2501,18 @@ public class ComputeService {
                 approximationApplied
             );
             QueryDriverExecutor driverExecutor = new QueryDriverExecutor(
+                searchService.queryScheduler(),
+                computeExecutor,
                 context.queryId(),
                 // only data drivers read the slices of the shards; the node reduce shares the search contexts
-                context.description().equals(DATA_DESCRIPTION) ? searchedShards(context.searchContexts()) : List.of()
+                context.description().equals(DATA_DESCRIPTION) ? searchedShards(context.searchContexts()) : List.of(),
+                waitingLoad
             );
+            // includes the task that prepared the compute, such as acquiring search contexts
+            QueryLoad.Charging running = QueryLoad.Charging.running();
+            if (running != null && running.load() == queryLoad) {
+                TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
+            }
             driverRunner.executeDrivers(task, drivers, driverExecutor, ActionListener.releaseAfter(driverListener, () -> {
                 if (hookExecInfo != null) {
                     for (BooleanSupplier hook : registeredStopHooks) {
@@ -2410,6 +2564,7 @@ public class ComputeService {
                     logicalPlanString,
                     planTimeProfile,
                     planningBytesRead,
+                    context.queryLoad(),
                     approximated,
                     planJson,
                     logicalPlanJson
@@ -2425,11 +2580,11 @@ public class ComputeService {
                 }
             }
 
-            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, approximated);
+            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, context.queryLoad(), approximated);
         });
         return ActionListener.wrap(
             onDriversSucceeded::onResponse,
-            e -> failWithUsage(listener, e, drivers, planningBytesRead, approximated)
+            e -> failWithUsage(listener, e, drivers, planningBytesRead, context.queryLoad(), approximated)
         );
     }
 
@@ -2443,10 +2598,11 @@ public class ComputeService {
         Exception e,
         List<Driver> drivers,
         long planningBytesRead,
+        QueryLoad queryLoad,
         boolean approximated
     ) {
         if (listener instanceof ComputeCompletionListener completionListener) {
-            completionListener.onFailure(e, usageOfFailedDrivers(drivers, planningBytesRead, approximated));
+            completionListener.onFailure(e, usageOfFailedDrivers(drivers, planningBytesRead, queryLoad, approximated));
         } else {
             listener.onFailure(e);
         }
@@ -2458,9 +2614,14 @@ public class ComputeService {
      * {@link DriverCompletionInfo#excludingProfiles} asserts. If reading it throws, the failure of the compute is what matters, so
      * the usage of all the drivers is reported as nothing.
      */
-    private static DriverCompletionInfo usageOfFailedDrivers(List<Driver> drivers, long planningBytesRead, boolean approximated) {
+    private static DriverCompletionInfo usageOfFailedDrivers(
+        List<Driver> drivers,
+        long planningBytesRead,
+        QueryLoad queryLoad,
+        boolean approximated
+    ) {
         try {
-            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, approximated);
+            return DriverCompletionInfo.excludingProfiles(drivers, planningBytesRead, queryLoad, approximated);
         } catch (Exception e) {
             LOGGER.debug("failed to read the usage of the drivers of a failed compute", e);
             return DriverCompletionInfo.EMPTY;
@@ -2471,7 +2632,7 @@ public class ComputeService {
      * Supplier for per-thread store directory bytes used by Lucene operators and planner-time accounting.
      */
     static LongSupplier directoryBytesReadSupplier(IndicesService indicesService) {
-        return indicesService::currentStoreBytesRead;
+        return indicesService.storeBytesReadSupplier();
     }
 
     /**
@@ -2572,11 +2733,12 @@ public class ComputeService {
     }
 
     /**
-     * Keeps the query that {@code coordinatorTask} coordinates tracked on this node until {@code listener} completes.
-     * The computes of the coordinator share its memory. The part closes at the latest when the task is removed.
+     * Opens the coordination part of the query that {@code coordinatorTask} coordinates, which keeps the query tracked on
+     * this node. The query's planning and the computes of the coordinator share its memory. The caller closes it once
+     * the query completes; it closes at the latest when the task is removed.
      */
-    <T> ActionListener<T> coordinate(Task coordinatorTask, ActionListener<T> listener) {
-        return ActionListener.releaseAfter(listener, searchService.coordinate(coordinatorTask));
+    QueryScheduler.QueryPart coordinate(Task coordinatorTask) {
+        return searchService.coordinate(coordinatorTask);
     }
 
     /**
@@ -2599,30 +2761,6 @@ public class ComputeService {
      */
     TaskId queryId(Task coordinatorTask) {
         return new TaskId(transportService.getLocalNode().getId(), coordinatorTask.getId());
-    }
-
-    /**
-     * Runs the drivers of a query on the node's {@link ComputeExecutor}, through the query scheduler both when they start
-     * and when they resume.
-     */
-    private final class QueryDriverExecutor implements DriverExecutor {
-        private final QueryScheduler.QueryExecutor executor;
-        /** The scheduler passes a wrapped {@link AbstractRunnable} on as an {@link AbstractRunnable}, so the cast holds. */
-        private final Executor resumed = task -> computeExecutor.executeResumed((AbstractRunnable) task);
-
-        QueryDriverExecutor(TaskId queryId, List<QueryScheduler.SearchedShard> shards) {
-            this.executor = searchService.queryScheduler().executor(queryId, computeExecutor, shards);
-        }
-
-        @Override
-        public void execute(Runnable task) {
-            executor.execute(task);
-        }
-
-        @Override
-        public void executeResumed(AbstractRunnable task) {
-            executor.execute(task, resumed);
-        }
     }
 
     /**
@@ -2658,7 +2796,15 @@ public class ComputeService {
         });
     }
 
-    CancellableTask createGroupTask(Task parentTask, Supplier<String> description) throws TaskCancelledException {
+    /**
+     * Registers the group task of a compute whose exchange {@code childSessionId} was just opened over {@code connection}.
+     *
+     * @throws TaskCancelledException if the task cannot be registered because the query was cancelled. No compute request will then
+     *                                claim the sink of that exchange, so the target is asked to remove it, rather than leave it to its
+     *                                inactive-sink reaper.
+     */
+    CancellableTask createGroupTask(Task parentTask, Supplier<String> description, Transport.Connection connection, String childSessionId)
+        throws TaskCancelledException {
         final TaskManager taskManager = transportService.getTaskManager();
         try (var ignored = transportService.getThreadPool().getThreadContext().newTraceContext()) {
             return (CancellableTask) taskManager.register(
@@ -2666,6 +2812,9 @@ public class ComputeService {
                 "esql_compute_group",
                 new ComputeGroupTaskRequest(parentTask.taskInfo(transportService.getLocalNode().getId(), false).taskId(), description)
             );
+        } catch (TaskCancelledException e) {
+            exchangeService.finishUnusedRemoteSink(transportService, connection, childSessionId);
+            throw e;
         }
     }
 

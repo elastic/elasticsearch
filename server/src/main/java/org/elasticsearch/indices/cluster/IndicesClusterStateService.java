@@ -18,7 +18,7 @@ import org.elasticsearch.ElasticsearchTimeoutException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.ResourceAlreadyExistsException;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.support.RefCountingListener;
+import org.elasticsearch.action.support.RefCountingRunnable;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterChangedEvent;
@@ -57,7 +57,6 @@ import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.ShardLockObtainFailedException;
 import org.elasticsearch.gateway.GatewayService;
-import org.elasticsearch.index.CloseUtils;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexService;
 import org.elasticsearch.index.IndexSettings;
@@ -102,8 +101,10 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.core.Strings.format;
@@ -163,8 +164,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     }
 
     /// The lifecycle state of an attempt to get one shard allocation created locally.
-    sealed interface PendingAllocationState {
+    // Public for testing
+    public sealed interface PendingAllocationState {
         long primaryTerm();
+
+        int localRecoveryRetries();
 
         /// Marks exclusive ownership of a shard creation attempt: once claimed, nothing else claims or
         /// recreates this allocation until it resolves or the allocation itself goes stale. Lifecycle
@@ -192,7 +196,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 return startTimeMillis;
             }
 
-            int localRecoveryRetries() {
+            @Override
+            public int localRecoveryRetries() {
                 return localRecoveryRetries;
             }
 
@@ -220,6 +225,16 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         /// Hold primaryTerm so that [updatePendingAllocationTracker] can correctly cleanup stale ticket.
         record AwaitingRecoveryRetry(int localRecoveryRetries, long primaryTerm) implements PendingAllocationState {}
 
+        /// A local attempt just concluded -- recovery succeeded and [RecoveryListener#onRecoveryDone] sent
+        /// `shardStarted`, a failure was handled without a local retry ([FailureStrategy#FAIL_SILENT]), or the
+        /// recovery was aborted because something else already closed the shard ([FailureStrategy#ABORT]) -- but
+        /// this node's own cluster state hasn't yet caught up to reflect that outcome. Retains the retry count for
+        /// [#getLocalRecoveryRetryCount] during that gap, so the health report doesn't briefly look healthier than it
+        /// is. Unlike [AwaitingRecoveryRetry], nothing is scheduled to continue this attempt: a later [createShard]
+        /// for this allocation is free to proceed (this doesn't block, unlike [FailureReported]) but starts its own
+        /// count from zero, since this ticket doesn't represent a continuation of the same attempt.
+        record AttemptConcluded(int localRecoveryRetries, long primaryTerm) implements PendingAllocationState {}
+
         /// Failure has been (or is being) reported to master; will prevent shard creation for this allocation until removed.
         /// Only cleared when shard allocation becomes stale through a cluster state update.
         ///
@@ -227,7 +242,13 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         /// because it is expected to learn of it by some other route. The entry still prevents shard creation, and if a later cluster state
         /// still assigns the allocation then [#updatePendingAllocationTracker] sends the failure then, like it does for any other entry
         /// which master has not yet acted on.
-        record FailureReported(ShardRouting routing, long primaryTerm, ShardFailureType failureType) implements PendingAllocationState {}
+        ///
+        /// Carries forward the retry count this allocation had at the moment of escalation, so the health tracker doesn't drop to 0 while
+        /// master is still catching up with this failure -- otherwise a shard that was already reporting retries could briefly look fully
+        /// healthy again right before master marks it failed.
+        record FailureReported(ShardRouting routing, long primaryTerm, ShardFailureType failureType, int localRecoveryRetries)
+            implements
+                PendingAllocationState {}
     }
 
     /// Keyed by allocation id (not just ShardId) so a new allocation of a shard can never collide with, or
@@ -238,11 +259,21 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     // Visible for tests
     final ConcurrentMap<ShardAllocationId, PendingAllocationState> pendingAllocationStates = ConcurrentCollections.newConcurrentMap();
 
-    /// Whether this shard has any pending allocation state (a recovery attempt in flight, awaiting local
-    /// retry, or a reported failure). Used by tests outside this package, which cannot see
-    /// [pendingAllocationStates] or the package-private [ShardAllocationId].
-    public boolean hasPendingAllocationState(ShardId shardId) {
-        return pendingAllocationStates.keySet().stream().anyMatch(key -> key.shardId().equals(shardId));
+    /// Whether this shard has a live ticket that matches the predicate. Used by tests outside this package,
+    /// which cannot see [pendingAllocationStates].
+    public boolean hasAllocationState(ShardId shardId, Predicate<PendingAllocationState> predicate) {
+        return pendingAllocationStates.entrySet()
+            .stream()
+            .anyMatch(entry -> entry.getKey().shardId().equals(shardId) && predicate.test(entry.getValue()));
+    }
+
+    /// Local recovery retry count for the shard allocation identified by `routing`, which must be
+    /// assigned to this node. The tickets in [pendingAllocationStates] cover the whole recovery range,
+    /// even when the [Shard] is non-existent (retry window, after shard failure, after recovery) and while
+    /// we are waiting for our local cluster state to reflect a shard has started or has been removed.
+    public int getLocalRecoveryRetryCount(ShardRouting routing) {
+        final PendingAllocationState pending = pendingAllocationStates.get(ShardAllocationId.fromRouting(routing));
+        return pending == null ? 0 : pending.localRecoveryRetries();
     }
 
     private final RepositoriesService repositoriesService;
@@ -367,17 +398,20 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     private volatile boolean closingMoreShards;
 
     @Nullable // if not currently applying a cluster state
-    private RefCountingListener currentClusterStateShardsClosedListeners;
+    private RefCountingRunnable currentClusterStateShardsClosedRefs;
 
+    /// Acquire a reference which prevents [#onClusterStateShardsClosed] actions from running until it is closed (exactly once, on any
+    /// thread). Closing a shard or index never fails (a failure to close is logged by whatever closed it), so a [Releasable] suffices
+    /// here, and nothing can fail the tracking of all the earlier cluster states' shards.
     // protected for tests
-    protected ActionListener<Void> getShardsClosedListener() {
+    protected Releasable getShardsClosedReleasable() {
         assert ThreadPool.assertCurrentThreadPool(ClusterApplierService.CLUSTER_UPDATE_THREAD_NAME);
-        if (currentClusterStateShardsClosedListeners == null) {
+        if (currentClusterStateShardsClosedRefs == null) {
             assert false : "not currently applying cluster state";
-            return ActionListener.noop();
+            return () -> {};
         } else {
             closingMoreShards = true;
-            return currentClusterStateShardsClosedListeners.acquire();
+            return currentClusterStateShardsClosedRefs.acquire();
         }
     }
 
@@ -397,8 +431,9 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
     @Override
     public synchronized void applyClusterState(final ClusterChangedEvent event) {
         final var previousShardsClosedListener = lastClusterStateShardsClosedListener;
-        lastClusterStateShardsClosedListener = new SubscribableListener<>();
-        currentClusterStateShardsClosedListeners = new RefCountingListener(lastClusterStateShardsClosedListener);
+        final var shardsClosedListener = new SubscribableListener<Void>();
+        lastClusterStateShardsClosedListener = shardsClosedListener;
+        currentClusterStateShardsClosedRefs = new RefCountingRunnable(() -> shardsClosedListener.onResponse(null));
         try {
             // HACK: chain listeners but avoid too deep of a stack
             {
@@ -406,12 +441,12 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                     shardsClosedListenerChainLength = 0;
                 }
                 previousShardsClosedListener.addListener(
-                    currentClusterStateShardsClosedListeners.acquire(),
+                    ActionListener.releasing(currentClusterStateShardsClosedRefs.acquire()),
                     // Sometimes fork the listener on a different thread.
                     // Chaining too many listeners might trigger a stackoverflow exception on the thread that eventually gets to
-                    // execute them all (because the last thread that decreases the ref count to 0 of a {@link RefCountingListener}
+                    // execute them all (because the last thread that decreases the ref count to 0 of a {@link RefCountingRunnable}
                     // also executes its listeners, which in turn might decrease the ref count to 0 of another
-                    // {@link RefCountingListerner}, again executing its listeners, etc...).
+                    // {@link RefCountingRunnable}, again executing its listeners, etc...).
                     shardsClosedListenerChainLength++ < 8 ? EsExecutors.DIRECT_EXECUTOR_SERVICE : threadPool.generic(),
                     null
                 );
@@ -423,8 +458,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             }
             doApplyClusterState(event);
         } finally {
-            currentClusterStateShardsClosedListeners.close();
-            currentClusterStateShardsClosedListeners = null;
+            currentClusterStateShardsClosedRefs.close();
+            currentClusterStateShardsClosedRefs = null;
             // HACK
             if (closingMoreShards == false) {
                 // avoids chaining when no shard has been closed after applying this cluster state
@@ -445,7 +480,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         final ClusterState state = event.state();
 
         final DiscoveryNode currentMaster = state.nodes().getMasterNode();
-        if (currentMaster != null && currentMaster.equals(event.previousState().nodes().getMasterNode()) == false) {
+        if (currentMaster != null && event.masterChanged()) {
             // master node changed, clear request deduplicator so we send out new state update requests right away without waiting for
             // the in-flight ones to fail first
             shardStateAction.clearRemoteShardRequestDeduplicator();
@@ -475,7 +510,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                     NO_LONGER_ASSIGNED,
                     "cleaning index (disabled block persistence)",
                     shardCloseExecutor,
-                    getShardsClosedListener()
+                    getShardsClosedReleasable()
                 );
             }
             return;
@@ -494,9 +529,10 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
     /**
      * Removes pending-allocation-state entries no longer allocated to this node, or re-allocated under a
-     * different allocation id or primary term. {@link PendingAllocationState.InFlight} and
-     * {@link PendingAllocationState.AwaitingRecoveryRetry} entries are also removed once their allocation
-     * stops initializing, since their lifecycle only makes sense up until the shard is started.
+     * different allocation id or primary term. {@link PendingAllocationState.InFlight},
+     * {@link PendingAllocationState.AwaitingRecoveryRetry}, and {@link PendingAllocationState.AttemptConcluded}
+     * entries are also removed once their allocation stops initializing, since their lifecycle only makes sense
+     * up until the shard is started.
      * For {@link PendingAllocationState.FailureReported} entries, either drops the entry once
      * master has processed the failure, or resends it if master hasn't yet -- the initial failure report
      * is sent separately, from {@link #createIndicesAndUpdateShards}, except for a
@@ -518,15 +554,32 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
         DiscoveryNode masterNode = state.nodes().getMasterNode();
 
-        for (final var entry : pendingAllocationStates.entrySet()) {
-            final ShardAllocationId key = entry.getKey();
-            final ShardRouting currentRouting = localRoutingNode.getByShardId(key.shardId());
-            switch (entry.getValue()) {
-                case PendingAllocationState.InFlight ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
-                case PendingAllocationState.AwaitingRecoveryRetry ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
-                case PendingAllocationState.FailureReported ticket -> evictOrResendFailure(key, ticket, currentRouting, state, masterNode);
+        // Collect fail shard resend actions here so we send them outside synchronized block
+        final List<Runnable> resendActions = new ArrayList<>();
+        synchronized (pendingAllocationStates) {
+            // Synchronized so the read-then-evict below is atomic with onRecoveryDone/onRecoveryFailure(ABORT)
+            for (final var entry : pendingAllocationStates.entrySet()) {
+                final ShardAllocationId key = entry.getKey();
+                final ShardRouting currentRouting = localRoutingNode.getByShardId(key.shardId());
+                Runnable resendAction = null;
+                switch (entry.getValue()) {
+                    case PendingAllocationState.InFlight ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
+                    case PendingAllocationState.AwaitingRecoveryRetry ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
+                    case PendingAllocationState.AttemptConcluded ticket -> evictIfAttemptStale(key, ticket, currentRouting, state);
+                    case PendingAllocationState.FailureReported ticket -> resendAction = evictOrResendFailure(
+                        key,
+                        ticket,
+                        currentRouting,
+                        state,
+                        masterNode
+                    );
+                }
+                if (resendAction != null) {
+                    resendActions.add(resendAction);
+                }
             }
         }
+        resendActions.forEach(Runnable::run);
     }
 
     private void evictIfAttemptStale(
@@ -536,6 +589,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         ClusterState state
     ) {
         assert Thread.holdsLock(this);
+        assert Thread.holdsLock(pendingAllocationStates);
         // Normally master only moves an allocation to STARTED after we send shardStarted for that exact
         // allocation id, which we never do while this ticket is held. But a shardStarted send can outlive
         // the attempt that issued it: ShardStateAction retries it across a master failover, and if
@@ -568,7 +622,10 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         }
     }
 
-    private void evictOrResendFailure(
+    /// Evicts a stale [PendingAllocationState.FailureReported] ticket, or decides a resend to master is needed
+    /// and returns it as a [Runnable] to dispatch.
+    @Nullable
+    private Runnable evictOrResendFailure(
         ShardAllocationId key,
         PendingAllocationState.FailureReported ticket,
         @Nullable ShardRouting currentRouting,
@@ -576,10 +633,11 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         DiscoveryNode masterNode
     ) {
         assert Thread.holdsLock(this);
+        assert Thread.holdsLock(pendingAllocationStates);
         if (currentRouting == null || currentRouting.allocationId().getId().equals(key.allocationId()) == false) {
             logger.debug("{} evicting stale {} ticket: allocation no longer current", key, ticket);
             pendingAllocationStates.remove(key, ticket);
-            return;
+            return null;
         }
         final Optional<IndexMetadata> indexMetadata = state.metadata().findIndex(key.shardId().getIndex());
         Optional<Long> currentPrimaryTerm = indexMetadata.map(metadata -> metadata.primaryTerm(key.shardId().id()));
@@ -593,6 +651,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 indexMetadata.isEmpty() ? "index deleted" : "master already bumped primary term"
             );
             pendingAllocationStates.remove(key, ticket);
+            return null;
         } else if (masterNode != null) {
             // Every FailureReported entry has already been reported to master (as a shard-failed request for FAIL_SEND, or via the
             // cancellation response for FAIL_SILENT_AND_BLOCK). If a cluster state still assigns this allocation, so master has not acted
@@ -602,12 +661,15 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             //
             // TODO: remove this? Is resending shard failures the responsibility of shardStateAction?
             String message = "master " + masterNode + " has not removed previously failed shard. resending shard failure";
-            logger.trace("[{}] re-sending failed shard [{}], reason [{}]", key.shardId(), ticket.routing(), message);
             final Exception resendFailure = ticket.failureType() == ShardFailureType.RECOVERY_CANCELLED
                 ? new RecoveryCancelledException(key.shardId(), null, state.nodes().getLocalNode())
                 : null;
-            shardStateAction.localShardFailed(ticket.routing(), message, resendFailure, ActionListener.noop(), state);
+            return () -> {
+                logger.trace("[{}] re-sending failed shard [{}], reason [{}]", key.shardId(), ticket.routing(), message);
+                shardStateAction.localShardFailed(ticket.routing(), message, resendFailure, ActionListener.noop(), state);
+            };
         }
+        return null;
     }
 
     @Nullable
@@ -655,7 +717,13 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             if (indexService != null) {
                 indexSettings = indexService.getIndexSettings();
                 indexServiceClosedListener = SubscribableListener.newForked(
-                    l -> indicesService.removeIndex(index, DELETED, "index no longer part of the metadata", shardCloseExecutor, l)
+                    l -> indicesService.removeIndex(
+                        index,
+                        DELETED,
+                        "index no longer part of the metadata",
+                        shardCloseExecutor,
+                        () -> l.onResponse(null)
+                    )
                 );
             } else if (project.isPresent() && project.get().hasIndex(index)) {
                 // The deleted index was part of the previous cluster state, but not loaded on the local node
@@ -717,7 +785,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                         return "processPendingDeletes[" + index + "]";
                     }
                 }));
-                indexServiceClosedListener.addListener(getShardsClosedListener());
+                indexServiceClosedListener.addListener(ActionListener.releasing(getShardsClosedReleasable()));
             }
         }
     }
@@ -826,7 +894,13 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
             if (reason != null) {
                 logger.debug("{} removing index ({})", index, reason);
-                indicesService.removeIndex(index, reason, "removing index (" + reason + ")", shardCloseExecutor, getShardsClosedListener());
+                indicesService.removeIndex(
+                    index,
+                    reason,
+                    "removing index (" + reason + ")",
+                    shardCloseExecutor,
+                    getShardsClosedReleasable()
+                );
                 if (cleanUpRemovedShards) {
                     deleteStoresOfShardsOutsideIndexRange(indexMetadata);
                 }
@@ -844,7 +918,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             shardId.id(),
                             "removing shard (not allocated)",
                             shardCloseExecutor,
-                            getShardsClosedListener()
+                            getShardsClosedReleasable()
                         );
                         continue;
                     }
@@ -864,7 +938,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             shardId.id(),
                             "removing shard (stale allocation id)",
                             shardCloseExecutor,
-                            getShardsClosedListener()
+                            getShardsClosedReleasable()
                         );
                         continue;
                     }
@@ -884,7 +958,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             shardId.id(),
                             "removing shard (stale active shard)",
                             shardCloseExecutor,
-                            getShardsClosedListener()
+                            getShardsClosedReleasable()
                         );
                         continue;
                     }
@@ -912,7 +986,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             shardId.id(),
                             "removing shard (primary promotion)",
                             shardCloseExecutor,
-                            getShardsClosedListener()
+                            getShardsClosedReleasable()
                         );
                         continue;
                     }
@@ -934,7 +1008,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             shardId.id(),
                             "removing shard (primary term bumped)",
                             shardCloseExecutor,
-                            getShardsClosedListener()
+                            getShardsClosedReleasable()
                         );
                     }
                 }
@@ -1011,7 +1085,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                         FAILURE,
                         "removing index (mapping update failed)",
                         shardCloseExecutor,
-                        getShardsClosedListener()
+                        getShardsClosedReleasable()
                     );
                 }
                 for (ShardRouting shardRouting : entry.getValue()) {
@@ -1050,7 +1124,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         Shard shard = indexService.getShardOrNull(shardRouting.shardId().id());
         if (shard == null) {
             assert shardRouting.initializing() : shardRouting + " should have been removed by failMissingShards";
-            createShard(shardRouting, state, this::getShardsClosedListener);
+            createShard(shardRouting, state, this::getShardsClosedReleasable);
         } else {
             updateShard(shardRouting, shard, state);
         }
@@ -1086,7 +1160,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                         FAILURE,
                         "removing index (" + reason + ")",
                         shardCloseExecutor,
-                        getShardsClosedListener()
+                        getShardsClosedReleasable()
                     );
 
                     // fail shards that would be created or updated by createOrUpdateShards
@@ -1112,7 +1186,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         }
     }
 
-    private void createShard(ShardRouting shardRouting, ClusterState state, Supplier<ActionListener<Void>> shardCloseListenerSupplier) {
+    private void createShard(ShardRouting shardRouting, ClusterState state, Supplier<Releasable> shardCloseReleasableSupplier) {
         assert shardRouting.initializing() : "only allow shard creation for initializing shard but was " + shardRouting;
         final var shardId = shardRouting.shardId();
         final ProjectMetadata project = state.metadata().lookupProject(shardRouting.index()).orElse(null);
@@ -1184,7 +1258,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                             e,
                             state,
                             shardCloseExecutor,
-                            ActionListener.noop() // on the failure path, did not create the shard, so don't need to wait for it to close
+                            () -> {} // on the failure path, did not create the shard, so don't need to wait for it to close
                         );
                     }
                 }
@@ -1197,7 +1271,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 e,
                 state,
                 shardCloseExecutor,
-                shardCloseListenerSupplier.get()
+                shardCloseReleasableSupplier.get()
             );
         }
     }
@@ -1213,6 +1287,8 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         if (current instanceof PendingAllocationState.InFlight || current instanceof PendingAllocationState.FailureReported) {
             return Optional.empty();
         }
+        // Deliberately does not carry the count over from AttemptConcluded: that ticket doesn't represent a
+        // continuation of the attempt it concluded, so a fresh attempt starts counting from zero.
         int retries = current instanceof PendingAllocationState.AwaitingRecoveryRetry(var n, var ignoredTerm) ? n : 0;
         var inFlightTicket = new PendingAllocationState.InFlight(threadPool.relativeTimeInMillis(), retries, primaryTerm);
         pendingAllocationStates.put(key, inFlightTicket);
@@ -1415,7 +1491,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 e,
                 clusterState,
                 shardCloseExecutor,
-                getShardsClosedListener()
+                getShardsClosedReleasable()
             );
             return;
         }
@@ -1595,9 +1671,20 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             ShardLongFieldRange timestampMillisFieldRange,
             ShardLongFieldRange eventIngestedMillisFieldRange
         ) {
+            // Synchronized on pendingAllocationStates itself for atomicity with updatePendingAllocationTracker.
+            // Don't synchronize on IndicesClusterStateService since cluster state apply can take a while and we don't
+            // want to block recovery from finishing.
             final var key = ShardAllocationId.fromRouting(shardRouting);
-            // Relies on InFlight#equals using reference-identity rather than value-equality
-            pendingAllocationStates.remove(key, inFlightTicket);
+            synchronized (pendingAllocationStates) {
+                // Relies on InFlight#equals using reference-identity rather than value-equality. Replaced with
+                // AttemptConcluded, not removed outright, so the retry count is still visible to
+                // getLocalRecoveryRetryCount until this node's cluster state catches up with the shard being started.
+                pendingAllocationStates.replace(
+                    key,
+                    inFlightTicket,
+                    new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+                );
+            }
             shardStateAction.shardStarted(
                 shardRouting,
                 primaryTerm,
@@ -1614,9 +1701,24 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 // We don't need to notify master of anything here because recovery abortion is a
                 // symptom of a shard that is closing and this is communicated to master through other
                 // means (or the master already knows because the master initiated it, e.g. by moving the shard).
+                // Replaced with AttemptConcluded rather than removed, so the retry count stays visible to
+                // getLocalRecoveryRetryCount until this node's cluster state reflects whatever happens to this
+                // allocation next.
+                //
+                // Synchronized on pendingAllocationStates for the same reason as the equivalent replace in
+                // onRecoveryDone: without it, this could race updatePendingAllocationTracker's sweep and leave a
+                // stale AttemptConcluded behind.
                 final var key = ShardAllocationId.fromRouting(shardRouting);
-                if (pendingAllocationStates.remove(key, inFlightTicket)) {
-                    logger.trace("{} recovery aborted; cleared InFlight ticket", key);
+                final boolean replaced;
+                synchronized (pendingAllocationStates) {
+                    replaced = pendingAllocationStates.replace(
+                        key,
+                        inFlightTicket,
+                        new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+                    );
+                }
+                if (replaced) {
+                    logger.trace("{} recovery aborted; ticket now AttemptConcluded", key);
                 } else {
                     logger.trace("{} recovery aborted; ticket no longer the current attempt", key);
                 }
@@ -1680,11 +1782,12 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             // The code throughout this try block should not throw, except under fatal conditions.
             // It is handling a recovery failure, and needs to swallow its own failures.
             // Everything should either be exception-free or handle its own exceptions.
-            CloseUtils.executeDirectly(l -> {
-                // The removeShard call handles exceptions thrown synchronously, and never calls onFailure on its listener.
-                // (See the contract on AllocatedIndex.removeShard, which is where the listener is used.)
-                removeShard(shardRouting, message, failure, EsExecutors.DIRECT_EXECUTOR_SERVICE, l);
-            });
+            // The removeShard call handles exceptions thrown synchronously, and always closes its Releasable (see the contract on
+            // AllocatedIndex.removeShard, which is where the Releasable is used). With the direct executor that happens before it returns,
+            // which we require here because the shard must be fully closed before we attempt any retry.
+            final var shardClosed = new AtomicBoolean();
+            removeShard(shardRouting, message, failure, EsExecutors.DIRECT_EXECUTOR_SERVICE, () -> shardClosed.set(true));
+            assert shardClosed.get() : "shard " + shardRouting.shardId() + " not closed synchronously";
 
             // FailedShardHandler's call into failAndRemoveShard is synchronized on this same monitor
             // (see FailedShardHandler#accept), so a concurrent engine failure can only interleave with
@@ -1720,10 +1823,21 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                         }, ActionListener.noop());
                 }
                 case FAIL_SILENT -> {
-                    // sendFailShard (which would otherwise overwrite this entry with FailureReported) didn't run,
-                    // so nothing else clears this ticket -- there's no further attempt coming for it.
-                    logger.debug("{} clearing creating-shard ticket: recovery failure strategy [{}]", key, finalStrategy);
-                    pendingAllocationStates.remove(key, inFlightTicket);
+                    // sendFailShard (which would otherwise overwrite this entry with FailureReported) didn't run, and
+                    // nothing is scheduled to continue this attempt. Replaced with AttemptConcluded rather than
+                    // removed, so the retry count (frozen, not bumped -- this isn't a local retry) stays visible to
+                    // getLocalRecoveryRetryCount until this node's cluster state reflects whatever happens to this
+                    // allocation next. Does not block a future createShard for it.
+                    logger.debug(
+                        "{} replacing creating-shard ticket with AttemptConcluded: recovery failure strategy [{}]",
+                        key,
+                        finalStrategy
+                    );
+                    pendingAllocationStates.replace(
+                        key,
+                        inFlightTicket,
+                        new PendingAllocationState.AttemptConcluded(inFlightTicket.localRecoveryRetries(), primaryTerm)
+                    );
                 }
                 case FAIL_SILENT_AND_BLOCK -> {
                     // Master isn't being told about this failure now, so it won't necessarily have removed the allocation by the next
@@ -1733,13 +1847,25 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                     final boolean blocked = pendingAllocationStates.replace(
                         key,
                         inFlightTicket,
-                        new PendingAllocationState.FailureReported(shardRouting, primaryTerm, failureTypeOf(failure))
+                        new PendingAllocationState.FailureReported(
+                            shardRouting,
+                            primaryTerm,
+                            failureTypeOf(failure),
+                            inFlightTicket.localRecoveryRetries()
+                        )
                     );
                     assert blocked : "ticket for " + key + " was replaced while handling recovery failure";
                 }
                 case FAIL_SEND -> {
                     // The sendFailShard() method handles its own exceptions.
-                    sendFailShard(shardRouting, primaryTerm, message, failure, clusterService.state());
+                    sendFailShard(
+                        shardRouting,
+                        primaryTerm,
+                        message,
+                        failure,
+                        clusterService.state(),
+                        inFlightTicket.localRecoveryRetries()
+                    );
                 }
                 case ABORT -> {
                     // ShardRecoveryListener.onRecoveryFailure() returns early for ABORT and does not call handleRecoveryFailure()
@@ -1753,7 +1879,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             // If we get here, something unexpected has happened. To be on the safe side, send a failure to the master: if it still thinks
             // the shard is recovering, it should be told; if it does not, it will discard the spurious message.
             failure.addSuppressed(e);
-            sendFailShard(shardRouting, primaryTerm, wrappedException.getMessage(), failure, clusterService.state());
+            sendFailShard(
+                shardRouting,
+                primaryTerm,
+                wrappedException.getMessage(),
+                failure,
+                clusterService.state(),
+                inFlightTicket.localRecoveryRetries()
+            );
             assert false : e;
         } finally {
             // A no-op if sendFailShard already overwrote this entry with FailureReported (its put always wins), or we swapped it
@@ -1821,7 +1954,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
             final ShardRouting currentRouting = getCurrentRouting(key, currentState);
             assert currentRouting != null : "shard routing is null on create shard retry for " + key;
-            createShard(currentRouting, currentState, ActionListener::noop);
+            createShard(currentRouting, currentState, () -> () -> {});
         } catch (Exception e) {
             // should not be possible
             final var wrappedException = new IllegalStateException("unexpected failure in retryRecovery on " + shardRouting, e);
@@ -1834,7 +1967,7 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
                 wrappedException,
                 currentState,
                 shardCloseExecutor,
-                ActionListener.noop()
+                () -> {}
             );
         }
     }
@@ -1844,14 +1977,14 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         String message,
         @Nullable Exception failure,
         Executor shardCloseExecutor,
-        ActionListener<Void> shardCloseListener
+        Releasable onClosed
     ) {
-        try (var listeners = new RefCountingListener(shardCloseListener)) {
+        try (var refs = new RefCountingRunnable(onClosed::close)) {
             AllocatedIndex<? extends Shard> indexService = indicesService.indexService(shardRouting.shardId().getIndex());
             if (indexService != null) {
                 Shard shard = indexService.getShardOrNull(shardRouting.shardId().id());
                 if (shard != null && shard.routingEntry().isSameAllocation(shardRouting)) {
-                    indexService.removeShard(shardRouting.shardId().id(), message, shardCloseExecutor, listeners.acquire());
+                    indexService.removeShard(shardRouting.shardId().id(), message, shardCloseExecutor, refs.acquire());
                 }
             }
         } catch (ShardNotFoundException e) {
@@ -1879,9 +2012,9 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         @Nullable Exception failure,
         ClusterState state,
         Executor shardCloseExecutor,
-        ActionListener<Void> shardCloseListener
+        Releasable onClosed
     ) {
-        removeShard(shardRouting, message, failure, shardCloseExecutor, shardCloseListener);
+        removeShard(shardRouting, message, failure, shardCloseExecutor, onClosed);
         sendFailShard(shardRouting, primaryTerm, message, failure, state);
     }
 
@@ -1891,6 +2024,17 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
         String message,
         @Nullable Exception failure,
         ClusterState state
+    ) {
+        sendFailShard(shardRouting, primaryTerm, message, failure, state, getLocalRecoveryRetryCount(shardRouting));
+    }
+
+    private void sendFailShard(
+        ShardRouting shardRouting,
+        long primaryTerm,
+        String message,
+        @Nullable Exception failure,
+        ClusterState state,
+        int localRecoveryRetries
     ) {
         final ShardId shardId = shardRouting.shardId();
         try {
@@ -1903,7 +2047,10 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             }
             // Failed-to-master always wins; unconditionally overwrites whatever state preceded it.
             final ShardAllocationId key = ShardAllocationId.fromRouting(shardRouting);
-            pendingAllocationStates.put(key, new PendingAllocationState.FailureReported(shardRouting, primaryTerm, failureType));
+            pendingAllocationStates.put(
+                key,
+                new PendingAllocationState.FailureReported(shardRouting, primaryTerm, failureType, localRecoveryRetries)
+            );
             shardStateAction.localShardFailed(shardRouting, message, failure, ActionListener.noop(), state);
         } catch (Exception inner) {
             if (failure != null) inner.addSuppressed(failure);
@@ -1926,30 +2073,24 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
             final long primaryTerm = shardFailure.primaryTerm();
             threadPool.generic().execute(() -> {
                 synchronized (IndicesClusterStateService.this) {
-                    ActionListener.run(ActionListener.assertOnce(new ActionListener<Void>() {
-                        @Override
-                        public void onResponse(Void unused) {}
-
-                        @Override
-                        public void onFailure(Exception e) {
-                            final var wrappedException = new IllegalStateException(
-                                "unexpected failure in FailedShardHandler on " + shardRouting,
-                                e
-                            );
-                            logger.error(wrappedException.getMessage(), e);
-                            assert false : e;
-                        }
-                    }),
-                        l -> failAndRemoveShard(
+                    try {
+                        failAndRemoveShard(
                             shardRouting,
                             primaryTerm,
                             "shard failure, reason [" + shardFailure.reason() + "]",
                             shardFailure.cause(),
                             clusterService.state(),
                             shardCloseExecutor,
-                            l
-                        )
-                    );
+                            () -> {}
+                        );
+                    } catch (Exception e) {
+                        final var wrappedException = new IllegalStateException(
+                            "unexpected failure in FailedShardHandler on " + shardRouting,
+                            e
+                        );
+                        logger.error(wrappedException.getMessage(), e);
+                        assert false : e;
+                    }
                 }
             });
         }
@@ -2045,9 +2186,10 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
 
         /// Removes shard with given id.
         ///
-        /// This must never call [ActionListener#onFailure] on `closeListener`. It should call [ActionListener#onResponse] whether the
-        /// shard is removed successfully or not.
-        void removeShard(int shardId, String message, Executor closeExecutor, ActionListener<Void> closeListener);
+        /// Closes `onClosed` exactly once, however the removal ends, including when this method throws. It may be closed
+        /// asynchronously, after this method returns or throws. Failures to close the shard are the responsibility of the implementation
+        /// to log and swallow.
+        void removeShard(int shardId, String message, Executor closeExecutor, Releasable onClosed);
     }
 
     public interface AllocatedIndices<T extends Shard, U extends AllocatedIndex<T>> extends Iterable<U> {
@@ -2093,15 +2235,10 @@ public class IndicesClusterStateService extends AbstractLifecycleComponent imple
          * @param reason               the reason to remove the index
          * @param extraInfo            extra information that will be used for logging and reporting
          * @param shardCloseExecutor   executor to use to close individual shards
-         * @param shardsClosedListener listener which is completed when all shards have been closed
+         * @param onShardsClosed       closed exactly once, when all shards have been closed, whether or not removing the index succeeded
+         *                             (failures to remove the index are the responsibility of the implementation to log and swallow)
          */
-        void removeIndex(
-            Index index,
-            IndexRemovalReason reason,
-            String extraInfo,
-            Executor shardCloseExecutor,
-            ActionListener<Void> shardsClosedListener
-        );
+        void removeIndex(Index index, IndexRemovalReason reason, String extraInfo, Executor shardCloseExecutor, Releasable onShardsClosed);
 
         /**
          * Deletes the on-disk stores of any shards of the given index whose ID is not below its current number of shards, for example

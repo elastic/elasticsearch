@@ -21,6 +21,7 @@ import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexService;
@@ -97,8 +98,8 @@ public abstract class AbstractIndicesClusterStateServiceTestCase extends ESTestC
                 // initializing a shard should succeed when enableRandomFailures is disabled
                 // active shards can be failed if state persistence was disabled in an earlier CS update
                 Predicate<IndicesClusterStateService.PendingAllocationState> failedAndInitializing =
-                    s -> s instanceof IndicesClusterStateService.PendingAllocationState.FailureReported(var routing, var a, var b)
-                        && routing.initializing();
+                    s -> s instanceof IndicesClusterStateService.PendingAllocationState.FailureReported failureReported
+                        && failureReported.routing().initializing();
                 if (pendingAllocationStates.values().stream().anyMatch(failedAndInitializing)) {
                     fail("failed shard cache should not contain initializing shard routing: " + pendingAllocationStates.values());
                 }
@@ -281,14 +282,14 @@ public abstract class AbstractIndicesClusterStateServiceTestCase extends ESTestC
             IndexRemovalReason reason,
             String extraInfo,
             Executor shardCloseExecutor,
-            ActionListener<Void> shardsClosedListener
+            Releasable onShardsClosed
         ) {
             if (hasIndex(index)) {
                 Map<String, MockIndexService> newIndices = new HashMap<>(indices);
                 newIndices.remove(index.getUUID());
                 indices = unmodifiableMap(newIndices);
             }
-            shardsClosedListener.onResponse(null);
+            onShardsClosed.close();
         }
 
         @Override
@@ -378,7 +379,7 @@ public abstract class AbstractIndicesClusterStateServiceTestCase extends ESTestC
         }
 
         @Override
-        public synchronized void removeShard(int shardId, String reason, Executor closeExecutor, ActionListener<Void> closeListener) {
+        public synchronized void removeShard(int shardId, String reason, Executor closeExecutor, Releasable onClosed) {
             try {
                 if (shards.containsKey(shardId) == false) {
                     return;
@@ -388,7 +389,7 @@ public abstract class AbstractIndicesClusterStateServiceTestCase extends ESTestC
                 assert indexShard != null;
                 shards = unmodifiableMap(newShards);
             } finally {
-                closeListener.onResponse(null);
+                onClosed.close();
             }
         }
 

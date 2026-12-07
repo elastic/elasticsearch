@@ -1,0 +1,5 @@
+area: PromQL
+issues: []
+pr: 168844
+summary: Nullify unmapped names before a PROMQL command is translated
+type: bug

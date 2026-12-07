@@ -102,7 +102,22 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
     @Override
     public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
-        return applyScoped(plan, context.unmappedResolution(), null, context);
+        return applyScoped(plan, context.unmappedResolution(), null, context, false);
+    }
+
+    /**
+     * {@link ResolveUnmapped} for the {@code PROMQL} commands alone, ahead of their translation. The translation builds its plan
+     * from the command's references and needs every one of them resolved: over a name left unresolved it builds unresolved
+     * columns, which the plan it leaves can refer to by name only, and that name is not a field. So the names of a command that
+     * no index maps are nullified here, while the command still holds them, and not in the plan the translation leaves.
+     * <p>
+     * Only {@code NULLIFY} applies to a command. Resolved in another mode it keeps its unresolved names, as it did.
+     */
+    public static class InPromql extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
+        @Override
+        public LogicalPlan apply(LogicalPlan plan, AnalyzerContext context) {
+            return applyScoped(plan, context.unmappedResolution(), null, context, true);
+        }
     }
 
     /**
@@ -130,17 +145,19 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * view-branch output is visible when this scope's pass runs. A view branch only contains further view branches
      * when its own settings required nested view identity, so a definition without {@code SET}s is one flat skip,
      * exactly as before per-view settings existed. {@code settingView} is the view whose definition {@code SET}
-     * {@code resolution}, or {@code null} for the caller's query.
+     * {@code resolution}, or {@code null} for the caller's query. With {@code promqlOnly} the rule fires on the {@code PROMQL}
+     * commands of the territory alone, see {@link InPromql}.
      */
     private static LogicalPlan applyScoped(
         LogicalPlan plan,
         UnmappedResolution resolution,
         @Nullable String settingView,
-        AnalyzerContext context
+        AnalyzerContext context,
+        boolean promqlOnly
     ) {
         LogicalPlan withInnerScopes = transformViewBranches(plan, (viewName, branch) -> {
             UnmappedResolution viewResolution = ViewQuerySettings.forView(viewName, context.viewSettings()).unmappedFields();
-            return applyScoped(branch, viewResolution, viewName, context);
+            return applyScoped(branch, viewResolution, viewName, context, promqlOnly);
         });
         BiConsumer<BranchIdentity, String> onViewNullFill = (identity, fieldName) -> {
             var boundary = new AnalyzerContext.ViewBoundary(settingView, boundaryViewName(identity, settingView));
@@ -148,8 +165,10 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         };
         return switch (resolution) {
             case UnmappedResolution.DEFAULT -> withInnerScopes;
-            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill);
-            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(withInnerScopes, true, onViewNullFill);
+            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill, promqlOnly);
+            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> promqlOnly
+                ? withInnerScopes
+                : resolveOutsideViews(withInnerScopes, true, onViewNullFill, false);
         };
     }
 
@@ -192,8 +211,16 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * {@link AnalyzerRules.ParameterizedAnalyzerRule} would, except that view
      * bodies are skipped entirely: the rule never fires on a node inside one.
      */
-    private static LogicalPlan resolveOutsideViews(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
-        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill));
+    private static LogicalPlan resolveOutsideViews(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        boolean promqlOnly
+    ) {
+        return ViewUtils.transformUpOutsideViews(
+            plan,
+            p -> p.analyzed() || p.resolved() || (promqlOnly && p instanceof PromqlCommand == false) ? p : resolve(p, load, onViewNullFill)
+        );
     }
 
     private static LogicalPlan resolve(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
@@ -590,8 +617,16 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         };
         if (plan instanceof PromqlCommand promqlCommand) {
             // The expressions of the PromqlCommand itself are not relevant here.
-            // The promqlPlan is a separate tree and its children may contain UnresolvedAttribute expressions
-            promqlCommand.promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, sink);
+            // The promqlPlan is a separate tree, and nothing has resolved it yet: what stays unresolved once it is resolved
+            // against the command's source, as it will be after this rule, is what no index maps.
+            LogicalPlan resolved = Analyzer.ResolveAndVerifyPromqlRefs.resolvePromql(promqlCommand, promqlCommand.child().output());
+            // _timeseries is the source's label container, which the translation adds to the source: a label written under
+            // that name is one no series has, and a null field of that name would collide with the container.
+            ((PromqlCommand) resolved).promqlPlan().forEachExpressionDown(UnresolvedAttribute.class, ua -> {
+                if (MetadataAttribute.isTimeSeriesAttributeName(ua.name()) == false) {
+                    sink.accept(ua);
+                }
+            });
         } else {
             ViewUtils.forEachOutsideViews(plan, node -> collectLoadCandidates(node, sink));
         }

@@ -2809,6 +2809,13 @@ public class EsqlCapabilities {
         PROMQL_UNMAPPED_FIELDS_FILTER_NULLS,
 
         /**
+         * A PromQL operand over a metric no index maps is an empty vector whatever reads it: the other operand of a binary
+         * operator or of a match with {@code on} or {@code ignoring}, on either side. The names of a command that no index maps
+         * are nullified before the command is translated, where they failed the query in the plan the translation left.
+         */
+        FIX_PROMQL_OPERAND_OVER_UNMAPPED_METRIC,
+
+        /**
          * Support for nested across-series aggregates in PromQL.
          * E.g., avg(sum by (cluster) (rate(foo[5m])))
          */

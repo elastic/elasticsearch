@@ -14,11 +14,16 @@ import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.IndexSearcher;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.search.lookup.SearchLookup;
 import org.elasticsearch.search.lookup.Source;
+import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentType;
 
@@ -27,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.is;
 
 public class IgnoredFieldMapperTests extends MetadataMapperTestCase {
 
@@ -42,6 +48,26 @@ public class IgnoredFieldMapperTests extends MetadataMapperTestCase {
 
     @Override
     protected void registerParameters(ParameterChecker checker) throws IOException {}
+
+    public void testRecoveredSourceCarriesIgnoredFieldsByIndexVersion() {
+        assertThat(carriesIgnoredFields(IndexMode.COLUMNAR, IndexVersions.COLUMNAR_IGNORED_FIELD_IN_REPLAYED_SOURCE), is(true));
+        assertThat(carriesIgnoredFields(IndexMode.COLUMNAR, IndexVersion.current()), is(true));
+        assertThat(
+            carriesIgnoredFields(IndexMode.COLUMNAR, IndexVersions.COLUMNAR_IGNORED_FIELD_IN_REPLAYED_SOURCE_BACKPORT_9_6),
+            is(true)
+        );
+        assertThat(carriesIgnoredFields(IndexMode.COLUMNAR, IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG), is(false));
+        assertThat(carriesIgnoredFields(IndexMode.COLUMNAR, IndexVersions.TSID_PREFIXED_DIMENSIONS_HASH), is(false));
+        assertThat(carriesIgnoredFields(IndexMode.STANDARD, IndexVersion.current()), is(false));
+    }
+
+    private static boolean carriesIgnoredFields(IndexMode mode, IndexVersion created) {
+        Settings settings = Settings.builder()
+            .put(IndexMetadata.SETTING_VERSION_CREATED, created)
+            .put(IndexSettings.MODE.getKey(), mode.getName())
+            .build();
+        return IgnoredFieldMapper.carriesIgnoredFieldsInReplayedSource(IndexSettingsModule.newIndexSettings("index", settings));
+    }
 
     public void testIncludeInObjectNotAllowed() throws Exception {
         DocumentMapper docMapper = createDocumentMapper(mapping(b -> {}));

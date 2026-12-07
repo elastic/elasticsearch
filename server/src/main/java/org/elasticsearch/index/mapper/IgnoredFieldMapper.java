@@ -146,8 +146,13 @@ public final class IgnoredFieldMapper extends MetadataFieldMapper {
      * Whether the recovered source of operations of an index with these settings carries {@code _ignored}.
      */
     public static boolean carriesIgnoredFieldsInReplayedSource(IndexSettings indexSettings) {
+        final IndexVersion created = indexSettings.getIndexVersionCreated();
         return indexSettings.getMode().isStrictColumnar()
-            && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_IGNORED_FIELD_IN_REPLAYED_SOURCE);
+            && (created.onOrAfter(IndexVersions.COLUMNAR_IGNORED_FIELD_IN_REPLAYED_SOURCE)
+                || created.between(
+                    IndexVersions.COLUMNAR_IGNORED_FIELD_IN_REPLAYED_SOURCE_BACKPORT_9_6,
+                    IndexVersions.TSID_PREFIXED_DIMENSIONS_HASH
+                ));
     }
 
     @Override

@@ -9,7 +9,6 @@
 
 package org.elasticsearch.escf;
 
-import org.apache.logging.log4j.Level;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -19,15 +18,19 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.simdjson.JsonDocumentParser;
 import org.elasticsearch.simdjson.JsonParsingException;
+import org.elasticsearch.simdjson.SimdJsonDirectWalker;
 import org.elasticsearch.simdjson.SimdJsonParserPool;
+import org.elasticsearch.simdjson.SimdJsonSupport;
+import org.elasticsearch.simdjson.Utf8Value;
 import org.elasticsearch.sourcebatch.ArrayReader;
 import org.elasticsearch.sourcebatch.KeyValueReader;
 import org.elasticsearch.sourcebatch.LeafSink;
+import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.test.MockLog;
-import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentString;
@@ -35,12 +38,14 @@ import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * Differential tests for the SIMD JSON parser path in {@link EscfEncoder}.
@@ -265,7 +270,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
      */
     public void testLargeDocFallsBackToJackson() throws IOException {
         StringBuilder sb = new StringBuilder("{\"data\":\"");
-        sb.append("x".repeat(MAX_DOC_BYTES + 10));
+        sb.repeat("x", MAX_DOC_BYTES + 10);
         sb.append("\"}");
         String largeJson = sb.toString();
         assertSameOutput(largeJson);
@@ -278,21 +283,11 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     public void testPassRawTextSinkHandledByDirectWalker() throws IOException {
         String json = "{\"k\":\"v\",\"n\":99}";
 
-        LeafSink rawTextSink = new LeafSink() {
-            @Override
-            public boolean passRawText() {
-                return true;
-            }
-
-            @Override
-            public void onTextPrimitive(int columnIndex, String dottedPath, byte type, XContentString.UTF8Bytes textBytes) {}
-        };
-
         for (SourceShape shape : SourceShape.values()) {
             BytesReference source = wrapSource(json, shape);
             Recycler<BytesRef> recycler = newRecycler();
             try (EscfEncoder simdEncoder = new EscfEncoder(recycler, true)) {
-                simdEncoder.parseToScratch(source, XContentType.JSON, rawTextSink);
+                simdEncoder.parseToScratch(source, XContentType.JSON, () -> true);
                 simdEncoder.commitScratchTo(0);
                 try (EscfBatch batch = simdEncoder.buildPartition(0)) {
                     Map<String, Object> actual = reconstruct(batch, 0);
@@ -300,6 +295,79 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
                 }
             }
         }
+    }
+
+    public void testSinkReceivesStringValuesThroughTheUnreadOverload() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        TestRecordingSink sink = new TestRecordingSink("k", "u", "o.e", "o.f");
+        try (TestWalker walker = new TestWalker()) {
+            walker.add("""
+                {"k":"v","u":"w","o":{"e":"a\\nb","f":"c"},"n":1}""", sink);
+            walker.assertMatchesJackson();
+        }
+        assertEquals(List.of("k=v", "u=w", "o.e=a\nb", "o.f=c"), sink.received);
+    }
+
+    public void testMalformedStringTheSinkDoesNotReadIsFoundOnCommit() throws IOException {
+        assumeTrue("only the simdjson path stages strings unread", EscfEncoder.isSimdEnabled());
+        try (EscfEncoder encoder = new EscfEncoder(newRecycler(), true)) {
+            encoder.parseToScratch(new BytesArray("""
+                {"u":"bad\\qescape","k":"v"}"""), XContentType.JSON, new TestRecordingSink("k"));
+            expectThrows(JsonParsingException.class, () -> encoder.commitScratchTo(0));
+        }
+    }
+
+    public void testMalformedStringTheSinkReadsFailsTheParse() {
+        assertRejectedAsByJackson("""
+            {"k":"bad\\qescape"}""", new TestRecordingSink("k"));
+    }
+
+    public void testDefaultUnreadOverloadPassesTheReadValue() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        List<String> received = new ArrayList<>();
+        LeafSink sink = new LeafSink() {
+            @Override
+            public boolean passRawText() {
+                return false;
+            }
+
+            @Override
+            public void onTextPrimitive(int columnIndex, String dottedPath, byte type, XContentString.UTF8Bytes textBytes) {
+                received.add(dottedPath + "=" + utf8(textBytes.bytes(), textBytes.offset(), textBytes.length()));
+            }
+        };
+        try (TestWalker walker = new TestWalker()) {
+            walker.add("""
+                {"k":"v","o":{"e":"a\\nb"}}""", sink);
+        }
+        assertEquals(List.of("k=v", "o.e=a\nb"), received);
+    }
+
+    /** A sink that reads only the string leaves at the given paths, and records them. */
+    private static final class TestRecordingSink implements LeafSink {
+        private final Set<String> wanted;
+        private final List<String> received = new ArrayList<>();
+
+        TestRecordingSink(String... wanted) {
+            this.wanted = Set.of(wanted);
+        }
+
+        @Override
+        public boolean passRawText() {
+            return false;
+        }
+
+        @Override
+        public void onTextPrimitive(int columnIndex, String dottedPath, byte type, Utf8Value value) {
+            if (wanted.contains(dottedPath)) {
+                byte[] bytes = new byte[value.maxLength() + SimdJsonSupport.DESTINATION_PADDING];
+                received.add(dottedPath + "=" + utf8(bytes, 0, value.copyTo(bytes, 0)));
+            }
+        }
+    }
+
+    private static String utf8(byte[] bytes, int offset, int length) {
+        return new String(bytes, offset, length, StandardCharsets.UTF_8);
     }
 
     /**
@@ -342,7 +410,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
      * {@link EscfEncoder} also requires an object root on the Jackson path — both encoders reject
      * the document the same way.
      */
-    public void testTopLevelArrayFallsBackToJackson() throws IOException {
+    public void testTopLevelArrayFallsBackToJackson() {
         BytesReference source = new BytesArray("[1,2]");
         Recycler<BytesRef> recycler = newRecycler();
 
@@ -369,9 +437,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             sb.append("{\"l").append(i).append("\":");
         }
         sb.append("1");
-        for (int i = 0; i < depth; i++) {
-            sb.append("}");
-        }
+        sb.repeat("}", depth);
         String json = sb.toString();
 
         Recycler<BytesRef> recycler = newRecycler();
@@ -412,7 +478,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     public void testMixedSizeDocsBatchFallback() throws IOException {
         String smallDoc = "{\"small\":true}";
         StringBuilder sb = new StringBuilder("{\"data\":\"");
-        sb.append("x".repeat(MAX_DOC_BYTES + 10));
+        sb.repeat("x", MAX_DOC_BYTES + 10);
         sb.append("\"}");
         String largeDoc = sb.toString();
 
@@ -440,7 +506,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     public void testJustUnderSizeLimit() throws IOException {
         StringBuilder sb = new StringBuilder("{\"data\":\"");
         int padding = MAX_DOC_BYTES - 15; // account for {"data":"..."}
-        sb.append("x".repeat(padding));
+        sb.repeat("x", padding);
         sb.append("\"}");
         String json = sb.toString();
         assertTrue("doc should be under limit", json.length() <= MAX_DOC_BYTES);
@@ -485,63 +551,63 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             {"\\u0041lpha":1,"beta":2}""");
     }
 
-    /**
-     * Unpaired surrogate escapes in string values: the direct walker must produce the Jackson output itself, so a fallback
-     * to Jackson (which would make the outputs match trivially) fails the test.
-     */
-    @TestLogging(value = "org.elasticsearch.escf.EscfEncoder:DEBUG", reason = "asserts that the direct walker does not fall back")
-    public void testUnpairedSurrogatesHandledByDirectWalker() {
-        MockLog.assertThatLogger(() -> {
-            try {
-                assertSameOutputAllSourceShapes("""
-                    {"v":"\\uD800","w":"a\\uDC00b","x":"\\uD800\\uD83D\\uDE00","arr":["\\uDFFF","ok"]}""", """
-                    {"o":{"v":"\\uDBFF\\u0041"},"objs":[{"v":"\\uD800"}]}""");
-            } catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        },
-            EscfEncoder.class,
-            new MockLog.UnseenEventExpectation(
-                "direct walk fallback",
-                EscfEncoder.class.getCanonicalName(),
-                Level.DEBUG,
-                "Direct walk failed*"
-            )
-        );
+    /** Unpaired surrogate escapes in string values: the direct walker must produce the Jackson output itself. */
+    public void testUnpairedSurrogatesHandledByDirectWalker() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        try (TestWalker walker = new TestWalker()) {
+            walker.add("""
+                {"v":"\\uD800","w":"a\\uDC00b","x":"\\uD800\\uD83D\\uDE00","arr":["\\uDFFF","ok"]}""");
+            walker.add("""
+                {"o":{"v":"\\uDBFF\\u0041"},"objs":[{"v":"\\uD800"}]}""");
+            walker.assertMatchesJackson();
+        }
     }
 
     // -----------------------------------------------------------------------
     // Strings staged unread, copied on commit
     // -----------------------------------------------------------------------
 
+    public void testMalformedStringAfterAnotherStringColumnIsDiscardedOnCommit() throws IOException {
+        assertMalformedStringIsDiscardedOnCommit("""
+            {"s":"c","u":"bad\\qescape"}""");
+    }
+
+    public void testMalformedStringAfterABooleanAndASpelledDoubleIsDiscardedOnCommit() throws IOException {
+        // 1.50 is not how the double renders, so its spelling is kept
+        assertMalformedStringIsDiscardedOnCommit("""
+            {"b":false,"d":1.50,"u":"bad\\qescape"}""");
+    }
+
+    public void testMalformedStringArrayElementIsDiscardedOnCommit() throws IOException {
+        assertMalformedStringIsDiscardedOnCommit("""
+            {"t":["ok","bad\\u12G4"]}""");
+    }
+
+    public void testMalformedStringPromotingALongColumnIsDiscardedOnCommit() throws IOException {
+        assertMalformedStringIsDiscardedOnCommit("""
+            {"n":"bad\\qescape"}""");
+    }
+
+    public void testMalformedStringInANewColumnIsDiscardedOnCommit() throws IOException {
+        assertMalformedStringIsDiscardedOnCommit("""
+            {"fresh":"bad\\qescape"}""");
+    }
+
+    public void testMalformedStringAfterAValuePastThePageIsDiscardedOnCommit() throws IOException {
+        // the long value does not fit in the rest of its column's page
+        assertMalformedStringIsDiscardedOnCommit("{\"s\":\"" + LONG_VALUE + "\",\"o\":{\"v\":\"bad\\qescape\"}}");
+    }
+
+    private static final String LONG_VALUE = "x".repeat(12_000);
+
     /**
      * A malformed escape in a string value or string array element is only found when commit copies it. Commit then throws
      * and leaves the partition as it was: the rows around the malformed document match Jackson's encoding of those rows alone.
      */
-    public void testMalformedStringFoundOnCommitIsDiscarded() throws IOException {
+    private void assertMalformedStringIsDiscardedOnCommit(String malformed) throws IOException {
         assumeTrue("strings are staged unread only on the simdjson path", EscfEncoder.isSimdEnabled());
-        String longValue = "x".repeat(12_000);
-        String before = "{\"s\":\"" + longValue + "\"," + """
+        String before = "{\"s\":\"" + LONG_VALUE + "\"," + """
             "n":1,"b":true,"d":1.25,"t":["x","y\\n"],"u":"plain","o":{"v":"w"}}""";
-        String malformed = randomFrom(
-            // the second string column fails after the first was copied
-            """
-                {"s":"c","u":"bad\\qescape"}""",
-            // a string fails after a boolean and a spelled double (1.50 is not how the double renders) were written
-            """
-                {"b":false,"d":1.50,"u":"bad\\qescape"}""",
-            // a string array element fails after the elements before it were copied
-            """
-                {"t":["ok","bad\\u12G4"]}""",
-            // the string meets a long column, which it promotes to a union before failing
-            """
-                {"n":"bad\\qescape"}""",
-            // a column only the malformed document has
-            """
-                {"fresh":"bad\\qescape"}""",
-            // a string in an object fails after a long value that does not fit in the rest of its column's page was copied
-            "{\"s\":\"" + longValue + "\",\"o\":{\"v\":\"bad\\qescape\"}}"
-        );
         String after = """
             {"s":"b","n":2,"b":false,"d":2.5,"t":["z"],"u":"more","o":{"v":"x"}}""";
 
@@ -604,23 +670,54 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
         }
     }
 
+    public void testMalformedStringInAMixedArray() {
+        assertMalformedStringFailsTheParse("""
+            {"m":[1,"bad\\qescape"]}""");
+    }
+
+    public void testMalformedStringInANestedArray() {
+        assertMalformedStringFailsTheParse("""
+            {"n":[["ok"],["bad\\qescape"]]}""");
+    }
+
+    public void testMalformedStringInAnArrayInAnObjectInAnArray() {
+        assertMalformedStringFailsTheParse("""
+            {"k":[{"a":["bad\\qescape"]}]}""");
+    }
+
+    public void testMalformedStringInAnObjectInAnArray() {
+        assertMalformedStringFailsTheParse("""
+            {"k":[{"s":"bad\\qescape"}]}""");
+    }
+
+    public void testMalformedStringInANestedObjectInAnArray() {
+        assertMalformedStringFailsTheParse("""
+            {"k":[{"o":{"s":"bad\\qescape"}}]}""");
+    }
+
     /**
      * Arrays that are packed, and objects in arrays that are serialized, while the document is walked copy their strings there,
-     * so a malformed one fails the walk, and the encoder falls back to Jackson, which rejects the document too.
+     * so a malformed one makes the walker throw, and the encoder falls back to Jackson, which rejects the document too.
      */
-    public void testMalformedStringCopiedDuringTheWalkFailsTheParse() throws IOException {
-        String json = randomFrom("""
-            {"m":[1,"bad\\qescape"]}""", """
-            {"n":[["ok"],["bad\\qescape"]]}""", """
-            {"k":[{"a":["bad\\qescape"]}]}""", """
-            {"k":[{"s":"bad\\qescape"}]}""", """
-            {"k":[{"o":{"s":"bad\\qescape"}}]}""");
+    private void assertMalformedStringFailsTheParse(String json) {
+        assertRejectedAsByJackson(json, LeafSink.NO_OP);
+    }
+
+    /** The encoder rejects {@code json} with the exception the Jackson-only encoder rejects it with. */
+    private static void assertRejectedAsByJackson(String json, LeafSink sink) {
         try (
             EscfEncoder simdEncoder = new EscfEncoder(newRecycler(), true);
             EscfEncoder jacksonEncoder = new EscfEncoder(newRecycler(), false)
         ) {
-            expectThrows(Exception.class, () -> simdEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, LeafSink.NO_OP));
-            expectThrows(Exception.class, () -> jacksonEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, LeafSink.NO_OP));
+            Exception expected = expectThrows(
+                Exception.class,
+                () -> jacksonEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, sink)
+            );
+            Exception actual = expectThrows(
+                Exception.class,
+                () -> simdEncoder.parseToScratch(new BytesArray(json), XContentType.JSON, sink)
+            );
+            assertEquals(actual.toString(), expected.getClass(), actual.getClass());
         }
     }
 
@@ -649,6 +746,19 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
      * Enough long string array elements, some escaped, that the elements of later rows do not fit in the page they start in.
      * Each document stays below the size above which the encoder falls back to Jackson.
      */
+    /** An escaped string array element is copied at every offset near the end of its column's page, fitting it or not. */
+    public void testEscapedStringArrayElementAtEveryOffsetBeforeAPageEnd() throws IOException {
+        String escaped = "{\"t\":[\"" + "y".repeat(100) + "\\n\"]}";
+        for (int left = 0; left <= 256; left++) {
+            int filled = PageCacheRecycler.BYTE_PAGE_SIZE - left;
+            assertSameOutput(stringArrayDocument(filled / 2), stringArrayDocument(filled - filled / 2), escaped);
+        }
+    }
+
+    private static String stringArrayDocument(int elementLength) {
+        return "{\"t\":[\"" + "x".repeat(elementLength) + "\"]}";
+    }
+
     public void testStringArrayElementsAcrossPages() throws IOException {
         List<String> docs = new ArrayList<>();
         int totalBytes = 0;
@@ -696,6 +806,41 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     public void testMixedNestedArrays() throws IOException {
         assertSameOutputAllSourceShapes("""
             {"data":[[1,"two"],[true,null]]}""");
+    }
+
+    public void testReusedBuffersDoNotLeakIntoShorterArraysOfOtherTypes() throws IOException {
+        assumeTrue("arrays are accumulated by the walker only on the simdjson path", EscfEncoder.isSimdEnabled());
+        String longArray = IntStream.range(0, 40).mapToObj(Integer::toString).collect(Collectors.joining(",", "[", "]"));
+        try (TestWalker walker = new TestWalker()) {
+            walker.add("{\"a\":" + longArray + ",\"m\":[[1,2,3],[\"x\",{\"k\":[4,5]}]],\"b\":[\"p\",\"q\"]}");
+            walker.add("""
+                {"a":["s","t"],"m":[[true]],"b":[1.5]}""");
+            walker.add("""
+                {"a":[2.5],"m":[],"b":["r"]}""");
+            walker.assertMatchesJackson();
+        }
+    }
+
+    public void testReplacingBuffersPastTheCapDoesNotAffectLaterArrays() throws IOException {
+        assumeTrue("arrays are accumulated by the walker only on the simdjson path", EscfEncoder.isSimdEnabled());
+        String longArray = "[" + "1,".repeat(EscfArrayAccumulators.MAX_RETAINED_CAPACITY) + "1]";
+        try (TestWalker walker = new TestWalker()) {
+            walker.add("{\"a\":" + longArray + ",\"m\":[[\"x\"]," + longArray + "]}");
+            walker.add("""
+                {"a":["s",1],"m":[[true],["t"]]}""");
+            walker.assertMatchesJackson();
+        }
+    }
+
+    public void testFailedWalkMidArrayDoesNotLeakIntoLaterArrays() throws IOException {
+        assumeTrue("arrays are accumulated by the walker only on the simdjson path", EscfEncoder.isSimdEnabled());
+        try (TestWalker walker = new TestWalker()) {
+            expectThrows(JsonParsingException.class, () -> walker.add("""
+                {"a":["x",["y","bad\\qescape"]]}"""));
+            walker.add("""
+                {"a":["z"],"m":[["w"]]}""");
+            walker.assertMatchesJackson();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -849,7 +994,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
      * Duplicate field names are rejected by {@link EscfRowBuffer} regardless of parser; SIMD must
      * fail the same way as Jackson (including after SIMD fallback).
      */
-    public void testDuplicateKeysRejected() throws IOException {
+    public void testDuplicateKeysRejected() {
         String json = "{\"a\":1,\"a\":2}";
         for (SourceShape shape : SourceShape.values()) {
             BytesReference source = wrapSource(json, shape);
@@ -1002,6 +1147,16 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             sb.append("}");
         }
         assertSameOutputAllSourceShapes(sb.toString());
+    }
+
+    public void testArraysPastMaxDepthFallBackToJackson() throws IOException {
+        assumeTrue("only the simdjson path walks documents directly", EscfEncoder.isSimdEnabled());
+        String json = "{\"a\":" + "[".repeat(70) + "1" + "]".repeat(70) + "}";
+        try (TestWalker walker = new TestWalker()) {
+            JsonParsingException e = expectThrows(JsonParsingException.class, () -> walker.add(json));
+            assertTrue(e.getMessage(), e.getMessage().contains("maximum nesting depth"));
+        }
+        assertSameOutputAllSourceShapes(json);
     }
 
     // -----------------------------------------------------------------------
@@ -1269,7 +1424,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
 
     public void testClickBenchLikeDocument() throws IOException {
         assertSameOutputAllSourceShapes("""
-            {"WatchID":6655575552203051000,"JavaEnable":1,"Title":"Candidate for \\\"best\\\" role",\
+            {"WatchID":6655575552203051000,"JavaEnable":1,"Title":"Candidate for \\"best\\" role",\
             "GoodEvent":1,"EventTime":"2013-07-15T00:00:00","CounterID":57,\
             "ClientIP":1111111111,"RegionID":229,"UserID":-5765445394498964000,\
             "URL":"http://example.com/path?q=hello\\u0026world",\
@@ -1339,6 +1494,62 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
                 yield CompositeBytesReference.of(new BytesArray(bytes, 0, mid), new BytesArray(bytes, mid, bytes.length - mid));
             }
         };
+    }
+
+    /**
+     * Encodes documents with {@link SimdJsonDirectWalker} alone, sharing buffers across documents as {@link EscfEncoder} does. A
+     * document the walker cannot handle throws, where the encoder would fall back to Jackson.
+     */
+    private static final class TestWalker implements Releasable {
+        private final JsonDocumentParser docParser = SimdJsonParserPool.getDefault().forCurrentThread();
+        private final EscfBatchBuilder backend = new EscfBatchBuilder(newRecycler());
+        private final EscfArrayAccumulators arrayAccumulators = new EscfArrayAccumulators();
+        private final StringBuilder doubleBuffer = new StringBuilder(SourceBatchEncodeHelper.MAX_DOUBLE_RENDERING_LENGTH);
+        private final List<String> committed = new ArrayList<>();
+
+        void add(String json) {
+            add(json, LeafSink.NO_OP);
+        }
+
+        void add(String json, LeafSink sink) {
+            byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+            EscfRowBuffer row = backend.beginRow();
+            boolean rawTextMode = sink != LeafSink.NO_OP && sink.passRawText();
+            EscfDocumentHandler handler = new EscfDocumentHandler(
+                row,
+                backend,
+                sink,
+                rawTextMode,
+                Set.of(),
+                false,
+                doubleBuffer,
+                arrayAccumulators
+            );
+            docParser.parseDocument(bytes, 0, bytes.length, handler);
+            row.finishRow();
+            backend.commit(0);
+            committed.add(json);
+        }
+
+        /** Asserts that every committed document reads back as the Jackson-only encoder encodes it. */
+        void assertMatchesJackson() throws IOException {
+            try (EscfEncoder jacksonEncoder = new EscfEncoder(newRecycler(), false)) {
+                for (String json : committed) {
+                    jacksonEncoder.addDocument(new BytesArray(json), XContentType.JSON, 0);
+                }
+                try (EscfBatch walked = backend.buildPartition(0); EscfBatch expected = jacksonEncoder.buildPartition(0)) {
+                    assertEquals("doc count mismatch", expected.docCount(), walked.docCount());
+                    for (int i = 0; i < expected.docCount(); i++) {
+                        assertEquals("row " + i + " mismatch", reconstruct(expected, i), reconstruct(walked, i));
+                    }
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            backend.close();
+        }
     }
 
     /**
@@ -1415,9 +1626,7 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
             sb.append("{\"l").append(i).append("\":");
         }
         sb.append(leafValue);
-        for (int i = 0; i < depth; i++) {
-            sb.append("}");
-        }
+        sb.repeat("}", Math.max(0, depth));
         return sb.toString();
     }
 

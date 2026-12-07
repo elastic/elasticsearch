@@ -38,7 +38,11 @@ import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
@@ -341,6 +345,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         var targetShards = List.of(targetShard(shard1, node1), targetShard(shard2, node2));
         long cpuNanos = between(1, 1_000_000);
         DriverCompletionInfo succeeded = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -1144,6 +1149,153 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     }
 
     /**
+     * A sender that spends its resolution attempts is counted once, however many of its shards fail for it afterwards.
+     */
+    public void testExhaustedAttemptsAreCountedOncePerSender() {
+        var registry = new RecordingMeterRegistry();
+        var response = safeGet(
+            sendRequestsRecording(
+                registry,
+                1,
+                newTask(),
+                List.of(targetShard(shard1, node1), targetShard(shard2, node2)),
+                shardIds -> Map.of(shard1.shardId(), List.of(node3), shard2.shardId(), List.of(node4)),
+                allShardsNotFound()
+            )
+        );
+        assertThat(response.failedShards, equalTo(2));
+        assertThat(attemptsExhausted(registry), equalTo(1L));
+    }
+
+    /**
+     * A sender with no resolution attempts is counted at its first stranded shard, without resolving it again, and only once.
+     */
+    public void testZeroAttemptsAreCountedOnFirstStrandedShard() {
+        var registry = new RecordingMeterRegistry();
+        var response = safeGet(
+            sendRequestsRecording(registry, 0, newTask(), List.of(targetShard(shard1, node1), targetShard(shard2, node2)), shardIds -> {
+                throw new AssertionError("no attempts to resolve again");
+            }, allShardsNotFound())
+        );
+        assertThat(response.failedShards, equalTo(2));
+        assertThat(attemptsExhausted(registry), equalTo(1L));
+    }
+
+    private Sender allShardsNotFound() {
+        return (node, shardIds, aliasFilters, listener) -> runWithDelay(
+            () -> listener.onResponse(
+                new DataNodeComputeResponse(
+                    DriverCompletionInfo.EMPTY,
+                    shardIds.stream().collect(toMap(DataNodeRequest.Shard::shardId, s -> new ShardNotFoundException(s.shardId())))
+                )
+            )
+        );
+    }
+
+    /**
+     * A shard that is resolved again and found within the attempts leaves the counter alone.
+     */
+    public void testResolutionWithinTheAttemptsIsNotCounted() {
+        var registry = new RecordingMeterRegistry();
+        var response = safeGet(
+            sendRequestsRecording(
+                registry,
+                1,
+                newTask(),
+                List.of(targetShard(shard1, node1)),
+                shardIds -> Map.of(shard1.shardId(), List.of(node2)),
+                (node, shardIds, aliasFilters, listener) -> runWithDelay(
+                    () -> listener.onResponse(
+                        node.equals(node1) ? shardNotFound(shard1) : new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())
+                    )
+                )
+            )
+        );
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(attemptsExhausted(registry), equalTo(0L));
+    }
+
+    /**
+     * A cancelled query that finds its attempts spent is not counted: it did not fail for them.
+     */
+    public void testCancelledQueryWithSpentAttemptsIsNotCounted() {
+        var registry = new RecordingMeterRegistry();
+        CancellableTask task = newTask();
+        Exception lostConnection = randomLostConnection(node1);
+        var future = sendRequestsRecording(registry, 0, task, List.of(targetShard(shard1, node1)), shardIds -> {
+            throw new AssertionError("a cancelled query is not resolved again");
+        }, (node, shardIds, aliasFilters, listener) -> runWithDelay(() -> {
+            TaskCancelHelper.cancel(task, "test");
+            listener.onFailure(lostConnection, false);
+        }));
+        assertThat(safeGet(future).failedShards, equalTo(1));
+        assertThat(attemptsExhausted(registry), equalTo(0L));
+    }
+
+    private PlainActionFuture<ComputeResponse> sendRequestsRecording(
+        RecordingMeterRegistry registry,
+        int unavailableShardResolutionAttempts,
+        CancellableTask task,
+        List<DataNodeRequestSender.TargetShard> shards,
+        Resolver resolver,
+        Sender sender
+    ) {
+        PlainActionFuture<ComputeResponse> future = new PlainActionFuture<>();
+        newSender(
+            SliceSelection.UNSPECIFIED,
+            true,
+            -1,
+            shards,
+            unavailableShardResolutionAttempts,
+            task,
+            resolver,
+            sender,
+            new ShardResolutionMetrics(registry)
+        ).startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {}, usage -> {}, future);
+        return future;
+    }
+
+    private static long attemptsExhausted(RecordingMeterRegistry registry) {
+        return registry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_COUNTER, ShardResolutionMetrics.ATTEMPTS_EXHAUSTED)
+            .stream()
+            .mapToLong(Measurement::getLong)
+            .sum();
+    }
+
+    /**
+     * Without partial results, the first failure of a cancelled query is reported at once, and the failure of a second node request
+     * arrives afterwards. The shard of the first request has no copy left, but it is not failed again as if it never had one: that
+     * failure would win over the cancellation, and the query would fail with "no shard copies found".
+     */
+    public void testCancelledQueryFailsWithTheCancellationAfterItsFirstFailureIsReported() {
+        var secondRequest = new AtomicReference<NodeListener>();
+        var firstFailureReported = new AtomicBoolean();
+        PlainActionFuture<ComputeResponse> future = new PlainActionFuture<>();
+        newSender(SliceSelection.UNSPECIFIED, false, -1, List.of(targetShard(shard1, node1), targetShard(shard2, node2)), shardIds -> {
+            throw new AssertionError("No shard resolution is expected here");
+        }, (node, shardIds, aliasFilters, listener) -> {
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onFailure(new TaskCancelledException("cancelled before node-1 ran"), true));
+            } else {
+                secondRequest.set(listener);
+            }
+        }).startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {
+            // called for each reported failure: the first one lets the second request fail, in a later pass
+            if (firstFailureReported.compareAndSet(false, true) == false) {
+                return;
+            }
+            NodeListener second = secondRequest.get();
+            assertNotNull("both requests are sent in the first pass", second);
+            runWithDelay(() -> second.onFailure(new TaskCancelledException("cancelled before node-2 ran"), true));
+        }, usage -> {}, future);
+        Exception e = expectThrows(Exception.class, future::actionGet);
+        assertNotNull(e.toString(), ExceptionsHelper.unwrap(e, TaskCancelledException.class));
+        assertNull(e.toString(), ExceptionsHelper.unwrap(e, NoShardAvailableActionException.class));
+    }
+
+    /**
      * A data node request that loses its connection before any page was received lets the shard be resolved again, unless a page
      * fetch from the node also failed for a reason of the node's own: the shard then fails with that failure when its listed copies
      * are used up, as it would without the lost connection. The failures are passed through the listener the handler builds.
@@ -1377,6 +1529,29 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         return newSender(slices, allowPartialResults, concurrentRequests, shards, DEFAULT_RESOLUTION_ATTEMPTS, newTask(), resolver, sender);
     }
 
+    private DataNodeRequestSender newSender(
+        SliceSelection slices,
+        boolean allowPartialResults,
+        int concurrentRequests,
+        List<DataNodeRequestSender.TargetShard> shards,
+        int unavailableShardResolutionAttempts,
+        CancellableTask task,
+        Resolver resolver,
+        Sender sender
+    ) {
+        return newSender(
+            slices,
+            allowPartialResults,
+            concurrentRequests,
+            shards,
+            unavailableShardResolutionAttempts,
+            task,
+            resolver,
+            sender,
+            ShardResolutionMetrics.NOOP
+        );
+    }
+
     private static CancellableTask newTask() {
         return new CancellableTask(
             randomNonNegativeLong(),
@@ -1396,7 +1571,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         int unavailableShardResolutionAttempts,
         CancellableTask task,
         Resolver resolver,
-        Sender sender
+        Sender sender,
+        ShardResolutionMetrics metrics
     ) {
         TransportService transportService = MockTransportService.createNewService(
             Settings.EMPTY,
@@ -1416,7 +1592,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             "",
             allowPartialResults,
             concurrentRequests,
-            unavailableShardResolutionAttempts
+            unavailableShardResolutionAttempts,
+            metrics
         ) {
             @Override
             void searchShards(Set<String> concreteIndices, ActionListener<TargetShards> listener) {

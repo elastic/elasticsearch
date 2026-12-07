@@ -28,13 +28,16 @@ public class EsMinCompetitiveQueries {
     private final DataType dataType;
     private final SearchExecutionContext ctx;
     private final MappedFieldType ft;
+    private final boolean includeBound;
 
     public EsMinCompetitiveQueries(
         SharedMinCompetitive.Supplier minCompetitive,
         String fieldName,
         DataType dataType,
-        SearchExecutionContext ctx
+        SearchExecutionContext ctx,
+        boolean includeBound
     ) {
+        this.includeBound = includeBound;
         this.minCompetitive = minCompetitive;
         this.fieldName = fieldName;
         this.dataType = dataType;
@@ -78,7 +81,7 @@ public class EsMinCompetitiveQueries {
         }
         long minCompetitiveValue = ((LongBlock) minBlock).getLong(0);
 
-        boolean includeMinCompetitive = minCompetitive.keyConfigs().size() > 1;
+        boolean includeMinCompetitive = includeBound || minCompetitive.keyConfigs().size() > 1;
         boolean asc = minCompetitive.keyConfigs().getFirst().asc();
         if (ft instanceof DateFieldMapper.DateFieldType date) {
             // The bound is in the resolution of the field, which the generic range query would parse as millis

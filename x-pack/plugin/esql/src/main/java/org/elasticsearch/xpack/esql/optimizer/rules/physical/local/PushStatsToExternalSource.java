@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownLiteralConversion;
 import org.elasticsearch.xpack.esql.datasources.pushdown.PushdownPredicates;
 import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
@@ -59,6 +60,12 @@ import java.util.Set;
  * {@link org.elasticsearch.xpack.esql.datasources.FileSplit#splitStats()}.
  * Statistics are merged across splits (sum row counts, min-of-mins, max-of-maxes).
  * Falls back to normal execution when any split lacks stats.
+ * <p>
+ * Mixed MATCH + AMBIGUOUS splits in {@link AggregatorMode#INITIAL} keep the aggregate and scan
+ * only AMBIGUOUS splits; MATCH stats become one extra INITIAL page into the existing gather sink
+ * so FINAL still reduces across partitions. Per-aggregate {@code WHERE} and a pushed source LIMIT
+ * refuse this fold. A {@code LimitExec} between the aggregate and the source already fails
+ * {@link ExternalSourceAggregatePushdown#extractExternalSource}.
  * <p>
  * Substitution from metadata statistics is skipped when scan-only predicates remain after
  * {@link PushFiltersToSource}. The gate is {@code filterCondition == null} (no remaining
@@ -117,6 +124,22 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
+        // Footer COUNT is the whole split. A source LIMIT would make MATCH rowCount over-count.
+        // LimitExec between STATS and the source already fails extractExternalSource (null above);
+        // the live gate is a LIMIT pushed by PushLimitToExternalSource.
+        if (externalExec.pushedLimit() != FormatReader.NO_LIMIT) {
+            return aggregateExec;
+        }
+
+        // Per-aggregate WHERE (COUNT(*) WHERE x) is not the query FilterExec. MATCH of a covering
+        // range does not imply every row survives x. Bail before attaching a MATCH page.
+        for (NamedExpression agg : aggregateExec.aggregates()) {
+            Expression child = agg instanceof Alias alias ? alias.child() : agg;
+            if (child instanceof AggregateFunction af && af.hasFilter()) {
+                return aggregateExec;
+            }
+        }
+
         // Row counts describe whole splits before scan-time predicates. Bail unless every pushed
         // expression is RECHECK and a FilterExec remains to classify; otherwise fold would ignore
         // scan-only conjuncts.
@@ -159,17 +182,26 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
+        ExternalSourceAggregatePushdown.FilteredStats filteredStats = null;
         org.elasticsearch.xpack.esql.datasources.spi.SplitStats stats;
         if (filterForClassification != null) {
-            stats = ExternalSourceAggregatePushdown.resolveFilteredStats(
+            filteredStats = ExternalSourceAggregatePushdown.resolveFilteredStats(
                 externalExec,
                 filterForClassification,
                 implicitNullsForAbsentColumn
             );
+            if (filteredStats == null) {
+                return aggregateExec;
+            }
+            stats = filteredStats.matchStats();
         } else {
             stats = externalExec.effectiveSplitStats();
         }
         if (stats == null) {
+            return aggregateExec;
+        }
+        boolean hybrid = filteredStats != null && filteredStats.mixed();
+        if (hybrid && mode != AggregatorMode.INITIAL) {
             return aggregateExec;
         }
         List<? extends NamedExpression> aggregates = aggregateExec.aggregates();
@@ -227,6 +259,14 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         } else {
             outputAttrs = aggregateExec.intermediateAttributes();
             blocks = ExternalSourceAggregatePushdown.buildIntermediateBlocks(values, dataTypes);
+        }
+
+        if (hybrid) {
+            LocalSupplier matchPage = LocalSupplier.of(new Page(blocks));
+            List<ExternalSplit> ambiguous = filteredStats.ambiguous();
+            PhysicalPlan newChild = aggregateExec.child()
+                .transformUp(ExternalSourceExec.class, e -> e.withSplits(ambiguous).withMatchInitialPage(matchPage));
+            return aggregateExec.replaceChild(newChild);
         }
 
         return new LocalSourceExec(aggregateExec.source(), outputAttrs, LocalSupplier.of(new Page(blocks)));

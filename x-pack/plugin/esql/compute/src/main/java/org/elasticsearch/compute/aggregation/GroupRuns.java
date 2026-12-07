@@ -152,6 +152,15 @@ public final class GroupRuns {
         return expanded;
     }
 
+    /**
+     * The group ids of run {@code run} alone: a constant vector with {@link #length} positions. An aggregator that combines
+     * runs but must report an error row by row, for example a sum that overflows, hands the offending run to its row by row
+     * input with this. The caller must close the result.
+     */
+    public IntVector runToVector(int run) {
+        return blockFactory.newConstantIntVector(groupId(run), length(run));
+    }
+
     private IntVector build() {
         try (IntVector.FixedBuilder builder = blockFactory.newIntVectorFixedBuilder(positionCount())) {
             int position = 0;

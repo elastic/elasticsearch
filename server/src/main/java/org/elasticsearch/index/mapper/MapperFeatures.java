@@ -47,6 +47,9 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature ROUTING_AS_DOC_VALUES = new NodeFeature("mapper.routing_as_doc_values");
     public static final NodeFeature ROUTING_AS_DOC_VALUES_BY_DEFAULT = new NodeFeature("mapper.routing_as_doc_values_by_default");
     public static final NodeFeature ID_FIELD_MODE_MAPPING_ATTRIBUTE = new NodeFeature("mapper.id_field.mode_mapping_attribute");
+    public static final NodeFeature ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE = new NodeFeature(
+        "mapper.id_field.bloom_filter_mapping_attribute"
+    );
     public static final NodeFeature FLATTENED_MAPPED_SUBFIELDS_FEATURE = new NodeFeature("mapper.flattened.mapped_subfields");
     public static final NodeFeature FLATTENED_PASSTHROUGH_FEATURE = new NodeFeature("mapper.flattened.passthrough");
     public static final NodeFeature FLATTENED_COLUMNAR_DOCUMENT_ORDER = new NodeFeature("mapper.flattened.columnar_document_order");
@@ -177,6 +180,7 @@ public class MapperFeatures implements FeatureSpecification {
         "mapper.columnar.ip_inline_array_order_binary_doc_values"
     );
     public static final NodeFeature COLUMNAR_DROPS_DYNAMIC_FALSE_FIELDS = new NodeFeature("mapper.columnar.drops_dynamic_false_fields");
+    public static final NodeFeature COLUMNAR_IGNORES_DYNAMIC_FALSE = new NodeFeature("mapper.columnar.ignores_dynamic_false");
     public static final NodeFeature COLUMNAR_SUPPORTS_SHAPE_FIELDS = new NodeFeature("mapper.columnar.supports_shape_fields");
     public static final NodeFeature COLUMNAR_IGNORE_ABOVE_NO_OP = new NodeFeature("mapper.columnar.ignore_above_no_op");
     public static final NodeFeature COLUMNAR_DOC_VALUES_NO_OP = new NodeFeature("mapper.columnar.doc_values_no_op");
@@ -218,6 +222,9 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE = new NodeFeature(
         "mapper.exclude_source_vectors_from_ignored_source"
     );
+    public static final NodeFeature DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS = new NodeFeature(
+        "mapper.dense_vector.encoded_vector_requires_dims"
+    );
 
     @Override
     public Set<NodeFeature> getFeatures() {
@@ -226,7 +233,8 @@ public class MapperFeatures implements FeatureSpecification {
             TSDB_TSID_PREFIXED_DIMENSIONS,
             DenseVectorAutoCalibrate.AUTO_CALIBRATE_PROFILES,
             COMBINE_DYNAMIC_MAPPING_UPDATES,
-            BBQ_DISK_UPDATABLE_AUTO_CALIBRATE
+            BBQ_DISK_UPDATABLE_AUTO_CALIBRATE,
+            ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE
         );
     }
 
@@ -318,6 +326,7 @@ public class MapperFeatures implements FeatureSpecification {
             COLUMNAR_INLINE_ARRAY_ORDER_BINARY_DOC_VALUES,
             COLUMNAR_IP_INLINE_ARRAY_ORDER_BINARY_DOC_VALUES,
             COLUMNAR_DROPS_DYNAMIC_FALSE_FIELDS,
+            COLUMNAR_IGNORES_DYNAMIC_FALSE,
             COLUMNAR_SUPPORTS_SHAPE_FIELDS,
             COLUMNAR_IGNORE_ABOVE_NO_OP,
             COLUMNAR_DOC_VALUES_NO_OP,
@@ -346,7 +355,8 @@ public class MapperFeatures implements FeatureSpecification {
             RANGE_DOCVALUE_FIELDS_FIX,
             TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG,
             OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
-            EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE
+            EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE,
+            DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS
         );
     }
 }

@@ -100,7 +100,7 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
         storageService.set(createStorageService(nodeSettings, clientsManager));
         // eagerly load client settings so that secure settings are readable (not closed)
         reload(settings);
-        return List.of(storageService.get());
+        return List.of(clientsManager, storageService.get());
     }
 
     @Override

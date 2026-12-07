@@ -22,7 +22,10 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
+import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.compute.data.Block;
@@ -33,6 +36,7 @@ import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.query.LuceneSourceOperatorTests;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkHandler;
 import org.elasticsearch.compute.operator.exchange.ExchangeSinkOperator;
+import org.elasticsearch.compute.operator.exchange.ExchangeSource;
 import org.elasticsearch.compute.operator.exchange.ExchangeSourceHandler;
 import org.elasticsearch.compute.operator.exchange.ExchangeSourceOperator;
 import org.elasticsearch.compute.operator.exchange.LocalExchange;
@@ -45,6 +49,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.search.scheduling.QueryLoad;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
@@ -77,10 +82,12 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 
 import static org.hamcrest.Matchers.both;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
@@ -159,6 +166,66 @@ public class DriverTests extends ESTestCase {
         assertThat(driver.status().status(), equalTo(DriverStatus.Status.DONE));
         assertThat(driver.status().driverNanos(), greaterThan(0L));
         assertThat(charged.get(), equalTo(driver.status().driverNanos()));
+        assertThat(driver.searchLoad().snapshot().loadNanos(), equalTo(charged.get()));
+    }
+
+    /**
+     * An operator that removes an async action on the thread running the driver loop doesn't charge the loop's time, which the
+     * driver charges itself, so the pool task running the driver is charged no more than the time it ran.
+     */
+    public void testRemovingAnAsyncActionInTheLoopChargesItsTimeOnce() throws Exception {
+        EsThreadPoolExecutor pool = EsExecutors.newFixed(
+            "test",
+            1,
+            -1,
+            EsExecutors.daemonThreadFactory("test", "load"),
+            new ThreadContext(Settings.EMPTY),
+            EsExecutors.TaskTrackingConfig.builder().trackExecutionTime(0.3).attributeTaskLoad().build()
+        );
+        try {
+            DriverContext driverContext = driverContext();
+            Driver driver = new Driver(
+                "unset",
+                "test",
+                "test",
+                "test",
+                randomNonNegativeLong(),
+                System.nanoTime(),
+                driverContext,
+                () -> "unset",
+                new CannedSourceOperator(randomList(1, 5, DriverTests::randomPage).iterator()),
+                List.of(new AbstractPageMappingOperator() {
+                    @Override
+                    protected Page process(Page page) {
+                        spin(TimeUnit.MILLISECONDS.toNanos(5));
+                        driverContext.addAsyncAction();
+                        driverContext.removeAsyncAction();
+                        return page;
+                    }
+
+                    @Override
+                    public String toString() {
+                        return "async_action_operator";
+                    }
+                }),
+                new TestResultPageSinkOperator(Page::releaseBlocks),
+                TimeValue.timeValueHours(1),
+                () -> {}
+            );
+            driver.loadTarget((nanos, cpuNanos, finishNanos) -> {});
+            long startNanos = System.nanoTime();
+            PlainActionFuture<Long> elapsed = new PlainActionFuture<>();
+            pool.execute(ActionRunnable.supply(elapsed, () -> {
+                driver.run(TimeValue.timeValueHours(1), Integer.MAX_VALUE, System::nanoTime);
+                return System.nanoTime() - startNanos;
+            }));
+            long elapsedNanos = elapsed.get(10, TimeUnit.SECONDS);
+            assertThat(driver.status().status(), equalTo(DriverStatus.Status.DONE));
+            assertThat(driver.searchLoad().snapshot().loadNanos(), greaterThan(0L));
+            assertThat(driver.searchLoad().snapshot().loadNanos(), lessThanOrEqualTo(elapsedNanos));
+        } finally {
+            ThreadPool.terminate(pool, 10, TimeUnit.SECONDS);
+        }
     }
 
     /**
@@ -174,7 +241,9 @@ public class DriverTests extends ESTestCase {
                 return List.of(new ShardLoad(first, 0, 3), new ShardLoad(second, 0, 1), new ShardLoad(empty, 0, 0));
             }
         };
-        assertTrue(source.reportSearchLoad(400, System.nanoTime()));
+        QueryLoad driverLoad = new QueryLoad();
+        assertTrue(source.reportSearchLoad(400, System.nanoTime(), driverLoad));
+        assertThat(driverLoad.snapshot().loadNanos(), equalTo(400L));
         assertThat(first.rowsEmitted(), equalTo(3L));
         assertThat(second.rowsEmitted(), equalTo(1L));
         assertThat(empty.rowsEmitted(), equalTo(0L));
@@ -221,6 +290,7 @@ public class DriverTests extends ESTestCase {
         assertThat(shardNanos, greaterThan(0L));
         assertThat(charged.get(), greaterThan(0L));
         assertThat(shardNanos + charged.get(), equalTo(driver.status().driverNanos()));
+        assertThat(driver.searchLoad().snapshot().loadNanos(), equalTo(driver.status().driverNanos()));
     }
 
     /**
@@ -232,12 +302,7 @@ public class DriverTests extends ESTestCase {
         List<WeakReference<Operator>> operators = new ArrayList<>();
         Driver driver = labelledDriver(operators, false);
         assertThat(driver.status().status(), equalTo(DriverStatus.Status.DONE));
-        List<OperatorStatus> completed = driver.status().completedOperators();
-        assertThat(completed.stream().map(OperatorStatus::planNodeId).toList(), equalTo(List.of("source", "intermediate", "sink")));
-        assertThat(
-            completed.stream().map(OperatorStatus::exchangeId).toList(),
-            equalTo(Arrays.asList("source exchange", null, "sink exchange"))
-        );
+        assertLabelled(driver.status().completedOperators());
         assertUnreachable(operators);
         Reference.reachabilityFence(driver);
     }
@@ -249,8 +314,18 @@ public class DriverTests extends ESTestCase {
         List<WeakReference<Operator>> operators = new ArrayList<>();
         Driver driver = labelledDriver(operators, true);
         assertThat(driver.status().status(), equalTo(DriverStatus.Status.DONE));
+        assertLabelled(driver.status().completedOperators());
         assertUnreachable(operators);
         Reference.reachabilityFence(driver);
+    }
+
+    /** The operators of {@link #labelledDriver} report their labels however the driver closed them. */
+    private static void assertLabelled(List<OperatorStatus> completed) {
+        assertThat(completed.stream().map(OperatorStatus::planNodeId).toList(), equalTo(List.of("source", "intermediate", "sink")));
+        assertThat(
+            completed.stream().map(OperatorStatus::exchangeId).toList(),
+            equalTo(Arrays.asList("source exchange", null, "sink exchange"))
+        );
     }
 
     private static void assertUnreachable(List<WeakReference<Operator>> operators) throws Exception {
@@ -1065,6 +1140,249 @@ public class DriverTests extends ESTestCase {
         }
     }
 
+    public void testSourceIsToldOfAPageDroppedBeforeTheNextOperatorTakesIt() {
+        DriverContext driverContext = driverContext();
+        Block block = driverContext.blockFactory().newConstantIntBlockWith(1, 1);
+        Page page = new Page(block);
+        LocalExchange exchange = new LocalExchange(10);
+        ExchangeSource exchangeSource = exchange.exchangeSource();
+        DiscardTrackingSource source = new DiscardTrackingSource(List.of(page), () -> exchange.finish(false));
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(),
+            new ExchangeSinkOperator(exchange.exchangeSink(() -> {}))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            future.actionGet(30, TimeUnit.SECONDS);
+            assertThat(source.discarded, contains(sameInstance(page)));
+            assertTrue(block.isReleased());
+            assertNull(exchangeSource.pollPage());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    public void testPageDroppedBeforeTheNextOperatorIsReleasedWhenTheSourceHookThrows() {
+        DriverContext driverContext = driverContext();
+        Block block = driverContext.blockFactory().newConstantIntBlockWith(1, 1);
+        Page page = new Page(block);
+        LocalExchange exchange = new LocalExchange(10);
+        DiscardTrackingSource source = new DiscardTrackingSource(List.of(page), () -> exchange.finish(false)) {
+            @Override
+            public void outputDiscarded(Page dropped) {
+                super.outputDiscarded(dropped);
+                throw new IllegalStateException("hook failed");
+            }
+        };
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(),
+            new ExchangeSinkOperator(exchange.exchangeSink(() -> {}))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            future.actionGet(30, TimeUnit.SECONDS);
+            assertThat(source.discarded, contains(sameInstance(page)));
+            assertTrue(block.isReleased());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    public void testSourceIsToldOfAPageDerivedFromItsOutputDroppedBeforeTheSinkTakesIt() {
+        DriverContext driverContext = driverContext();
+        Block block = driverContext.blockFactory().newConstantIntBlockWith(1, 1);
+        LocalExchange exchange = new LocalExchange(10);
+        ExchangeSource exchangeSource = exchange.exchangeSource();
+        DiscardTrackingSource source = new DiscardTrackingSource(List.of(new Page(block)), () -> {});
+        EvalOperator eval = new EvalOperator(driverContext, new ExpressionEvaluator() {
+            @Override
+            public Block eval(Page page) {
+                exchange.finish(false);
+                return driverContext.blockFactory().newConstantBooleanBlockWith(true, page.getPositionCount());
+            }
+
+            @Override
+            public long baseRamBytesUsed() {
+                return 0;
+            }
+
+            @Override
+            public void close() {}
+        });
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(eval),
+            new ExchangeSinkOperator(exchange.exchangeSink(() -> {}))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            future.actionGet(30, TimeUnit.SECONDS);
+            assertThat(source.discarded, hasSize(1));
+            assertThat(source.discarded.getFirst().getBlockCount(), equalTo(2));
+            assertTrue(block.isReleased());
+            assertNull(exchangeSource.pollPage());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    public void testSourceIsToldOfAPageItsExchangeDropsAfterTheSinkTakesIt() throws Exception {
+        DriverContext driverContext = driverContext();
+        Page first = new Page(driverContext.blockFactory().newConstantIntBlockWith(1, 1));
+        Block secondBlock = driverContext.blockFactory().newConstantIntBlockWith(2, 1);
+        Page second = new Page(secondBlock);
+        LocalExchange exchange = new LocalExchange(10);
+        ExchangeSource exchangeSource = exchange.exchangeSource();
+        DiscardTrackingSource source = new DiscardTrackingSource(List.of(first, second), () -> exchange.finish(false));
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(),
+            new ExchangeSinkOperator(exchange.exchangeSink(() -> {}))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            assertBusy(() -> assertThat(List.copyOf(source.discarded), contains(sameInstance(second))));
+            Page polled = exchangeSource.pollPage();
+            assertThat(polled, sameInstance(first));
+            polled.releaseBlocks();
+            assertNull(exchangeSource.pollPage());
+            future.actionGet(30, TimeUnit.SECONDS);
+            assertTrue(secondBlock.isReleased());
+            assertThat(source.discarded, contains(sameInstance(second)));
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    public void testSourceIsToldOfThePagesItsExchangeDrops() {
+        DriverContext driverContext = driverContext();
+        Block firstBlock = driverContext.blockFactory().newConstantIntBlockWith(1, 1);
+        Block secondBlock = driverContext.blockFactory().newConstantIntBlockWith(2, 1);
+        Page first = new Page(firstBlock);
+        Page second = new Page(secondBlock);
+        LocalExchange exchange = new LocalExchange(10);
+        ExchangeSource exchangeSource = exchange.exchangeSource();
+        DiscardTrackingSource source = new DiscardTrackingSource(List.of(first, second), () -> exchange.finish(true));
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(),
+            new ExchangeSinkOperator(exchange.exchangeSink(() -> {}))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            future.actionGet(30, TimeUnit.SECONDS);
+            assertThat(source.discarded, contains(sameInstance(first), sameInstance(second)));
+            assertTrue(firstBlock.isReleased());
+            assertTrue(secondBlock.isReleased());
+            assertNull(exchangeSource.pollPage());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    public void testExchangeReleasesEveryDroppedPageWhenTheSourceHookThrows() {
+        DriverContext driverContext = driverContext();
+        Block firstBlock = driverContext.blockFactory().newConstantIntBlockWith(1, 1);
+        Block secondBlock = driverContext.blockFactory().newConstantIntBlockWith(2, 1);
+        Block thirdBlock = driverContext.blockFactory().newConstantIntBlockWith(3, 1);
+        Page first = new Page(firstBlock);
+        Page second = new Page(secondBlock);
+        Page third = new Page(thirdBlock);
+        LocalExchange exchange = new LocalExchange(10);
+        ExchangeSource exchangeSource = exchange.exchangeSource();
+        DiscardTrackingSource source = new DiscardTrackingSource(List.of(first, second, third), () -> exchange.finish(true)) {
+            @Override
+            public void outputDiscarded(Page dropped) {
+                super.outputDiscarded(dropped);
+                throw new IllegalStateException("hook failed");
+            }
+        };
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(),
+            new ExchangeSinkOperator(exchange.exchangeSink(() -> {}))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            future.actionGet(30, TimeUnit.SECONDS);
+            assertThat(source.discarded, contains(sameInstance(first), sameInstance(second), sameInstance(third)));
+            assertTrue(firstBlock.isReleased());
+            assertTrue(secondBlock.isReleased());
+            assertTrue(thirdBlock.isReleased());
+            assertNull(exchangeSource.pollPage());
+        } finally {
+            terminate(threadPool);
+        }
+    }
+
+    private static class DiscardTrackingSource extends SourceOperator {
+        private final List<Page> pages;
+        private final Runnable beforeLastPage;
+        final List<Page> discarded = Collections.synchronizedList(new ArrayList<>());
+        private int emitted;
+
+        DiscardTrackingSource(List<Page> pages, Runnable beforeLastPage) {
+            this.pages = pages;
+            this.beforeLastPage = beforeLastPage;
+        }
+
+        @Override
+        public void finish() {
+            emitted = pages.size();
+        }
+
+        @Override
+        public boolean isFinished() {
+            return emitted >= pages.size();
+        }
+
+        @Override
+        public Page getOutput() {
+            if (emitted == pages.size() - 1) {
+                beforeLastPage.run();
+            }
+            return pages.get(emitted++);
+        }
+
+        @Override
+        public boolean tracksDiscardedOutput() {
+            return true;
+        }
+
+        @Override
+        public void outputDiscarded(Page page) {
+            assertFalse(page.getBlock(0).isReleased());
+            discarded.add(page);
+        }
+
+        @Override
+        public void close() {
+            for (int p = emitted; p < pages.size(); p++) {
+                pages.get(p).releaseBlocks();
+            }
+        }
+    }
+
     /**
      * Operators that opt into {@link Operator#finalStatusAfterAsyncActions()} must appear in
      * the driver profile with the post-close {@code toString()}, taken after
@@ -1450,7 +1768,7 @@ public class DriverTests extends ESTestCase {
         }
     }
 
-    /** A driver whose blocked future fails ends while asleep: the sleep must be closed, not reported as still going. */
+    /** A driver that fails while asleep must close its sleep, not report it as still going. */
     public void testDriverFailingWhileBlockedClosesItsSleep() {
         DriverContext driverContext = driverContext();
         SubscribableListener<Void> blocked = new SubscribableListener<>();
@@ -1477,13 +1795,35 @@ public class DriverTests extends ESTestCase {
             new TestResultPageSinkOperator(page -> fail("sink should not receive output"))
         );
         ThreadPool threadPool = threadPool();
+        CountDownLatch firstRunReturned = new CountDownLatch(1);
+        DriverExecutor rejectingWakeups = new DriverExecutor() {
+            @Override
+            public void execute(Runnable task) {
+                threadPool.executor("esql").execute(() -> {
+                    try {
+                        task.run();
+                    } finally {
+                        firstRunReturned.countDown();
+                    }
+                });
+            }
+
+            @Override
+            public void executeResumed(AbstractRunnable task) {
+                task.onRejection(new EsRejectedExecutionException("wakeup rejected"));
+            }
+        };
         try {
             PlainActionFuture<Void> future = new PlainActionFuture<>();
-            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
-            assertBusy(() -> assertThat(driver.status().status(), equalTo(DriverStatus.Status.ASYNC)));
-            blocked.onFailure(new IllegalStateException("blocked failed"));
-            IllegalStateException failure = expectThrows(IllegalStateException.class, () -> future.actionGet(30, TimeUnit.SECONDS));
-            assertThat(failure.getMessage(), equalTo("blocked failed"));
+            Driver.start(threadPool.getThreadContext(), rejectingWakeups, driver, between(1, 1000), future);
+            safeAwait(firstRunReturned);
+            assertThat(driver.status().status(), equalTo(DriverStatus.Status.ASYNC));
+            blocked.onResponse(null);
+            EsRejectedExecutionException failure = expectThrows(
+                EsRejectedExecutionException.class,
+                () -> future.actionGet(30, TimeUnit.SECONDS)
+            );
+            assertThat(failure.getMessage(), equalTo("wakeup rejected"));
             assertFinishedWithUsage(driver, 3, 0, 0);
             DriverSleeps.Sleep sleep = driver.status().sleeps().last().get(0);
             assertThat(sleep.reason(), equalTo("test blocked"));
@@ -1569,6 +1909,10 @@ public class DriverTests extends ESTestCase {
             List.of(failing),
             new TestResultPageSinkOperator(page -> fail("sink should not receive output"))
         );
+        Map<Operator, String> labels = new IdentityHashMap<>();
+        labels.put(brokenStatus, "broken");
+        driver.setPlanNodeIds(labels);
+        driver.setExchangeIds(labels);
         ThreadPool threadPool = threadPool();
         try {
             PlainActionFuture<Void> future = new PlainActionFuture<>();
@@ -1580,6 +1924,8 @@ public class DriverTests extends ESTestCase {
             assertFinishedWithUsage(driver, 0, 0, 0);
             assertThat(driver.status().completedOperators().size(), equalTo(3));
             assertNull(driver.status().completedOperators().get(0).status());
+            assertThat(driver.status().completedOperators().get(0).planNodeId(), equalTo("broken"));
+            assertThat(driver.status().completedOperators().get(0).exchangeId(), equalTo("broken"));
         } finally {
             driver.close();
             terminate(threadPool);
@@ -1641,7 +1987,7 @@ public class DriverTests extends ESTestCase {
             Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), healthy, between(1, 1000), healthyFuture);
             expectThrows(IllegalStateException.class, () -> failingFuture.actionGet(30, TimeUnit.SECONDS));
             healthyFuture.actionGet(30, TimeUnit.SECONDS);
-            DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(failing, healthy), 0, false);
+            DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(failing, healthy), 0, new QueryLoad(), false);
             assertThat(info.bytesRead(), equalTo(1_100L));
             assertThat(info.readNanos(), equalTo(30L));
             assertThat(info.readCpuNanos(), equalTo(12L));
@@ -1653,10 +1999,60 @@ public class DriverTests extends ESTestCase {
         }
     }
 
+    /** What an operator that is not an external source read is part of the bytes read, but not of the external ones. */
+    public void testExternalBytesReadLeavesOutOtherOperators() {
+        DriverContext driverContext = driverContext();
+        UsageSourceOperator source = new UsageSourceOperator(driverContext, new UsageStatus(0, 0, 0), false) {
+            @Override
+            public Status status() {
+                return new IndexUsageStatus(40);
+            }
+        };
+        Driver driver = TestDriverFactory.create(
+            driverContext,
+            source,
+            List.of(failingOperator(new IllegalStateException("boom"))),
+            new TestResultPageSinkOperator(page -> fail("sink should not receive output"))
+        );
+        ThreadPool threadPool = threadPool();
+        try {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            Driver.start(threadPool.getThreadContext(), threadPool.executor("esql"), driver, between(1, 1000), future);
+            expectThrows(IllegalStateException.class, () -> future.actionGet(30, TimeUnit.SECONDS));
+            QueryLoad load = new QueryLoad();
+            for (DriverCompletionInfo info : List.of(
+                DriverCompletionInfo.excludingProfiles(List.of(driver), 0, load, false),
+                DriverCompletionInfo.includingProfiles(
+                    List.of(driver),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    new PlanTimeProfile(),
+                    0,
+                    load,
+                    false,
+                    null,
+                    null
+                )
+            )) {
+                assertThat(info.bytesRead(), equalTo(40L));
+                assertThat(info.externalBytesRead(), equalTo(0L));
+            }
+        } finally {
+            driver.close();
+            terminate(threadPool);
+        }
+    }
+
     private static void assertFinishedWithUsage(Driver driver, long bytesRead, long readNanos, long readCpuNanos) {
         assertThat(driver.status().status(), equalTo(DriverStatus.Status.DONE));
-        DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(driver), 0, false);
-        assertThat(info.bytesRead(), equalTo(bytesRead));
+        long planningBytesRead = between(0, 100);
+        DriverCompletionInfo info = DriverCompletionInfo.excludingProfiles(List.of(driver), planningBytesRead, new QueryLoad(), false);
+        assertThat(info.bytesRead(), equalTo(bytesRead + planningBytesRead));
+        // Only what the external source read: the planner's reads are not part of it.
+        assertThat(info.externalBytesRead(), equalTo(bytesRead));
         assertThat(info.readNanos(), equalTo(readNanos));
         assertThat(info.readCpuNanos(), equalTo(readCpuNanos));
     }
@@ -1676,10 +2072,41 @@ public class DriverTests extends ESTestCase {
     }
 
     /** What an external source operator reports: bytes read and the time spent reading. */
-    private record UsageStatus(long bytesRead, long readNanos, long readCpuNanos) implements Operator.Status {
+    private record UsageStatus(long bytesRead, long readNanos, long readCpuNanos)
+        implements
+            Operator.Status,
+            CapturingExternalSourceStatus {
+        @Override
+        public Map<String, List<Map<String, Object>>> capturedSourceMetadata() {
+            return Map.of();
+        }
+
         @Override
         public String getWriteableName() {
             return "usage_status";
+        }
+
+        @Override
+        public TransportVersion getMinimalSupportedVersion() {
+            return TransportVersion.current();
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) {
+            throw new UnsupportedOperationException("not serialized in this test");
+        }
+
+        @Override
+        public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
+            return builder.startObject().field("bytes_read", bytesRead).endObject();
+        }
+    }
+
+    /** What an operator that reads an index reports: bytes read, from a status that is not an external source's. */
+    private record IndexUsageStatus(long bytesRead) implements Operator.Status {
+        @Override
+        public String getWriteableName() {
+            return "index_usage_status";
         }
 
         @Override

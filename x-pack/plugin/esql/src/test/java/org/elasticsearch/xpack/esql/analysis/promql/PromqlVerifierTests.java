@@ -52,6 +52,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
@@ -114,7 +115,39 @@ public class PromqlVerifierTests extends ESTestCase {
 
     public void testPromqlIllegalNameLabelMatcher() {
         tsdb.error(
-            "PROMQL index=test step=5m (avg({__name__=~\"*.foo.*\"}))",
+            "PROMQL index=test step=5m (avg({__name__=~\".*foo.*\"}))",
+            containsString("regex label selectors on __name__ are not supported at this time")
+        );
+    }
+
+    /**
+     * Prometheus reads {@code {__name__!="m"}} as every metric but {@code m}; a selector here reads one metric field, so
+     * the shape is rejected rather than silently read as the metric it excludes.
+     */
+    public void testPromqlNegativeNameLabelMatcher() {
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__!=\"network.bytes_in\",pod=\"p1\"})",
+            containsString(
+                "negative label selectors on __name__ are not supported at this time [{__name__!=\"network.bytes_in\",pod=\"p1\"}]"
+            )
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m (sum_over_time({__name__!=\"network.bytes_in\",pod=\"p1\"}[5m] offset 1m))",
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
+    }
+
+    /**
+     * The parser takes the metric from the first {@code __name__} matcher, so every one is checked, not only the last: a
+     * negative or regex name matcher before a plain one would otherwise pass and be read as the metric.
+     */
+    public void testPromqlEveryNameLabelMatcherIsChecked() {
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__!=\"network.bytes_out\",__name__=\"network.bytes_in\"})",
+            containsString("negative label selectors on __name__ are not supported at this time")
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m ({__name__=~\"network.*\",__name__=\"network.bytes_in\"})",
             containsString("regex label selectors on __name__ are not supported at this time")
         );
     }
@@ -224,6 +257,29 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    /**
+     * An {@code or} below a function is nested, even when it equals one of the top-level chain: the chain is a set of nodes,
+     * not of equal expressions. Accepting it failed the translation with a 500.
+     */
+    public void testNestedUnionEqualToTopLevelUnionIsRejected() {
+        String ab = "network.bytes_in or network.connections";
+        String sumAb = "sum by (host) (network.bytes_in) or sum by (host) (network.connections)";
+        String abc = "network.bytes_in or network.connections or network.bytes_out";
+        for (String query : List.of(
+            "(" + ab + ") or abs(" + ab + ")",
+            "(" + ab + ") or ceil(" + ab + ")",
+            "(" + ab + ") or -(" + ab + ")",
+            ab + " or abs(" + ab + ")",
+            "(" + sumAb + ") or abs(" + sumAb + ")",
+            "(" + abc + ") or abs(" + abc + ")"
+        )) {
+            tsdb.error(
+                "PROMQL index=test step=5m " + query,
+                containsString("set operator [or] is only supported at the top-level at this time")
+            );
+        }
+    }
+
     public void testUnionBranchLimit() {
         // A union chain becomes one UnionAll, capped by the cluster max_branch_count_per_merge when no pragma is set.
         int maxOperands = EsqlFlags.ESQL_MAX_BRANCH_COUNT_PER_MERGE.getDefault(Settings.EMPTY);
@@ -260,6 +316,21 @@ public class PromqlVerifierTests extends ESTestCase {
                 containsString("PromQL set operator [or] supports up to [" + cap + "] operands, got [" + (cap + 1) + "]"),
                 containsString("[max_branch_count_per_merge] query pragma")
             )
+        );
+    }
+
+    /** Two equal {@code or}s of the chain are two nodes, and both count toward the operand limit. */
+    public void testUnionBranchLimitCountsEqualUnions() {
+        int cap = 3;
+        TestAnalyzer analyzer = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .unmappedResolution(UnmappedResolution.NULLIFY)
+            .configuration(
+                configuration(new QueryPragmas(Settings.builder().put(QueryPragmas.MAX_BRANCH_COUNT_PER_MERGE.getKey(), cap).build()))
+            );
+        analyzer.error(
+            "PROMQL index=test step=5m (network.bytes_in or network.connections) or (network.bytes_in or network.connections)",
+            containsString("PromQL set operator [or] supports up to [" + cap + "] operands, got [4]")
         );
     }
 
@@ -836,7 +907,7 @@ public class PromqlVerifierTests extends ESTestCase {
         tsdb.error(
             "PROMQL index=test step=5m label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\")",
             containsString(
-                "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one, "
+                "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "
                     + "but was used as a top-level expression over raw (non-aggregated) series"
             )
         );
@@ -871,7 +942,7 @@ public class PromqlVerifierTests extends ESTestCase {
         tsdb.error(
             "PROMQL index=test step=5m topk(3, label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\"))",
             containsString(
-                "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one, "
+                "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "
                     + "but was used under [topk] over raw (non-aggregated) series"
             )
         );
@@ -959,7 +1030,7 @@ public class PromqlVerifierTests extends ESTestCase {
             "PROMQL index=test step=5m "
                 + "label_join(sum by (host) (network.bytes_in) / sum by (host) (network.bytes_in), \"dst\", \"-\", \"host\")",
             containsString(
-                "[label_join] is only supported inside a `by(...)` aggregation or over the result of one, "
+                "[label_join] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "
                     + "but was used as a top-level expression over a binary operator"
             )
         );
@@ -1165,6 +1236,11 @@ public class PromqlVerifierTests extends ESTestCase {
         );
     }
 
+    // An absent metric is an empty result, as for sum, so count_values over it must not need its type to translate.
+    public void testNullifyMissingFieldInCountValuesResolves() {
+        assertTrue(tsdb.query("PROMQL index=test step=5m count_values(\"v\", does_not_exist)").resolved());
+    }
+
     public void testCountValuesLabelCollidesWithBuiltInColumn() {
         tsdb.error(
             "PROMQL index=test step=5m value=(count_values(\"value\", network.connections))",
@@ -1254,6 +1330,134 @@ public class PromqlVerifierTests extends ESTestCase {
                 // Expected — analysis should reject this query
             }
         }
+    }
+
+    private static final String ABSENT_RANGE = "PROMQL index=test start=\"2025-10-31T00:00:00Z\" end=\"2025-10-31T01:00:00Z\" step=5m ";
+
+    public void testAbsentArity() {
+        tsdb.error(
+            ABSENT_RANGE + "absent()",
+            ParsingException.class,
+            containsString("Invalid number of parameters for function [absent], required [1], found [0]")
+        );
+        tsdb.error(
+            ABSENT_RANGE + "absent(network.bytes_in, network.bytes_out)",
+            ParsingException.class,
+            containsString("Invalid number of parameters for function [absent], required [1], found [2]")
+        );
+    }
+
+    public void testAbsentArgumentType() {
+        tsdb.error(
+            ABSENT_RANGE + "absent(network.bytes_in[5m])",
+            containsString("expected type instant_vector in call to function [absent], got range_vector")
+        );
+        tsdb.error(ABSENT_RANGE + "absent(1)", containsString("expected type instant_vector in call to function [absent], got scalar"));
+    }
+
+    public void testAbsentRequiresTimeRange() {
+        tsdb.error(
+            "PROMQL index=test step=5m absent(network.bytes_in)",
+            containsString(
+                "[absent] requires a time range ([start] and [end], [time], or a @timestamp range filter) at this time "
+                    + "[absent(network.bytes_in)]"
+            )
+        );
+        tsdb.error(
+            "PROMQL index=test step=5m sum(network.bytes_in) or absent(network.bytes_out)",
+            containsString("[absent] requires a time range")
+        );
+    }
+
+    public void testAbsentTimeRangeFromRequestBounds() {
+        var now = Instant.now();
+        var plan = analyzer().addIndex("test", "tsdb-mapping.json", IndexMode.TIME_SERIES)
+            .timestampBounds(new TimestampBounds(now.minus(1, ChronoUnit.HOURS), now))
+            .query("PROMQL index=test step=5m absent(network.bytes_in)");
+        assertTrue(plan.resolved());
+    }
+
+    public void testAbsentInstantQueryResolves() {
+        assertTrue(tsdb.query("PROMQL index=test time=\"2025-10-31T00:00:00Z\" absent(network.bytes_in)").resolved());
+    }
+
+    public void testAbsentWithSourceBackedBinaryOperandRejected() {
+        for (String expression : List.of(
+            "absent(network.bytes_in) + network.bytes_out",
+            "network.bytes_out * absent(network.bytes_in)",
+            "absent(network.bytes_in) + absent(network.bytes_out)",
+            "sum(network.bytes_out) == bool absent(network.bytes_in)"
+        )) {
+            tsdb.error(
+                ABSENT_RANGE + expression,
+                containsString("[absent] as an operand of a binary operator whose other operand reads data is not supported at this time")
+            );
+        }
+    }
+
+    public void testAbsentWithScalarOrSetOperandResolves() {
+        for (String expression : List.of(
+            "absent(network.bytes_in) * 2",
+            "absent(network.bytes_in) == 1",
+            "absent(network.bytes_in) or vector(0)",
+            "network.bytes_out or absent(network.bytes_in)",
+            "sum by (host) (network.bytes_out) or absent(network.bytes_in{host=\"nope\"})"
+        )) {
+            assertTrue(expression, tsdb.query(ABSENT_RANGE + expression).resolved());
+        }
+    }
+
+    public void testAbsentLabelCollidingWithBuiltInColumnRejected() {
+        tsdb.error(
+            ABSENT_RANGE + "absent(network.bytes_in{step=\"a\"})",
+            containsString("label [step] collides with the built-in [step] output column")
+        );
+        tsdb.error(
+            ABSENT_RANGE + "result=(absent(network.bytes_in{result=\"ok\"}))",
+            containsString("label [result] collides with the built-in [result] output column")
+        );
+    }
+
+    public void testRelabelOverRawSeriesUnderAbsentRejected() {
+        tsdb.error(
+            ABSENT_RANGE + "absent(label_replace(network.bytes_in, \"dst\", \"$1\", \"host\", \"(.+)\"))",
+            containsString(
+                "[label_replace] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "
+                    + "but was used under [absent] over raw (non-aggregated) series"
+            )
+        );
+    }
+
+    public void testRelabelOverAbsentResolves() {
+        for (String expression : List.of(
+            "label_replace(absent(network.bytes_in{host=\"a\"}), \"dst\", \"$1\", \"host\", \"(.*)\")",
+            "label_replace(absent(network.bytes_in{host=\"a\"}), \"host\", \"b\", \"host\", \"(.*)\")",
+            "topk(1, label_replace(absent(network.bytes_in{host=\"a\"}), \"dst\", \"$1\", \"host\", \"(.*)\"))"
+        )) {
+            assertTrue(expression, tsdb.query(ABSENT_RANGE + expression).resolved());
+        }
+    }
+
+    public void testRelabelOverAbsentCollidingWithBuiltInColumnRejected() {
+        tsdb.error(
+            ABSENT_RANGE + "label_replace(absent(network.bytes_in{host=\"a\"}), \"step\", \"$1\", \"host\", \"(.*)\")",
+            containsString("label [step] collides with the built-in [step] output column")
+        );
+    }
+
+    public void testByGroupingOverAbsentKeepsDerivedLabel() {
+        var plan = tsdb.query(ABSENT_RANGE + "sum by (job) (absent(network.bytes_in{job=\"a\"}))");
+        assertTrue(plan.resolved());
+        assertThat(plan.output().stream().map(Attribute::name).toList(), hasItem("job"));
+    }
+
+    public void testOrWithAbsentOverNonKeywordLabelRejected() {
+        analyzer().addIndex("test", "promql-long-dimension-mappings.json", IndexMode.TIME_SERIES)
+            .stripErrorPrefix(true)
+            .error(
+                ABSENT_RANGE + "sum by (shard) (load) or absent(load{shard=\"7\"})",
+                containsString("Column [shard] has conflicting data types in subqueries: [long, keyword]")
+            );
     }
 
     /**

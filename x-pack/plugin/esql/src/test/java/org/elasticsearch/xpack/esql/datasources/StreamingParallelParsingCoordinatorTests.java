@@ -4642,20 +4642,19 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * Production drain: {@code waitForReady} then {@link ExternalSourceDrainUtils#tryAdvanceOrPark}.
      * Does not call {@code hasNext}. Does not close {@code iterator}. {@code onPark} runs on the
-     * consumer thread when the drain parks, with the iterator's chunk cursor after POISON skips.
+     * consumer thread when the drain parks on either wait, with the iterator's chunk cursor after
+     * POISON skips. {@code waitForReady} can skip a POISON and park at the next chunk.
      */
     private static List<String> drainLinesViaTryAdvanceOrPark(CloseableIterator<Page> iterator, @Nullable IntConsumer onPark)
         throws Exception {
         List<String> lines = new ArrayList<>();
         BytesRef scratch = new BytesRef();
         while (true) {
-            awaitReady(iterator);
+            awaitReady(iterator, onPark);
             Holder<SubscribableListener<Void>> blockedOn = new Holder<>();
             Page page = ExternalSourceDrainUtils.tryAdvanceOrPark(iterator, blockedOn);
             if (blockedOn.get() != null) {
-                if (onPark != null && iterator instanceof StreamingParallelParsingCoordinator.StreamingParallelIterator streaming) {
-                    onPark.accept(streaming.consumerChunkIndex());
-                }
+                notifyPark(iterator, onPark);
                 awaitListener(blockedOn.get());
                 continue;
             }
@@ -4670,10 +4669,17 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         }
     }
 
-    private static void awaitReady(CloseableIterator<Page> pages) throws Exception {
+    private static void awaitReady(CloseableIterator<Page> pages, @Nullable IntConsumer onPark) throws Exception {
         SubscribableListener<Void> ready = pages.waitForReady();
         if (ready.isDone() == false) {
+            notifyPark(pages, onPark);
             awaitListener(ready);
+        }
+    }
+
+    private static void notifyPark(CloseableIterator<Page> pages, @Nullable IntConsumer onPark) {
+        if (onPark != null && pages instanceof StreamingParallelParsingCoordinator.StreamingParallelIterator streaming) {
+            onPark.accept(streaming.consumerChunkIndex());
         }
     }
 

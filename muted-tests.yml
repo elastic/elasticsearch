@@ -653,11 +653,6 @@ tests:
   - :server:test
   method: testHKmeans
   issue: https://github.com/elastic/elasticsearch/issues/168917
-- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap
-  issue: https://github.com/elastic/elasticsearch/issues/168952
 - class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest

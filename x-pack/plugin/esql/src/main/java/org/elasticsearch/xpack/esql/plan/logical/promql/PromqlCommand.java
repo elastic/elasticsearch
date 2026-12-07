@@ -48,7 +48,9 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -425,7 +427,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
     }
 
-    public void verify(Failures failures, int maxBranches, String limitSource) {
+    public void verify(Failures failures, int maxBranches, String limitSource, boolean containerFunctions) {
         LogicalPlan p = promqlPlan();
         boolean hasStep = step.value() != null;
         boolean hasRangeAndBuckets = start.value() != null && end.value() != null && buckets.value() != null;
@@ -479,8 +481,22 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         p.forEachDown(lp -> {
             switch (lp) {
                 case Selector s -> {
-                    if (s.labelMatchers().nameLabel() != null && s.labelMatchers().nameLabel().matcher().isRegex()) {
+                    // Every `__name__` matcher, not only the last: the parser takes the metric from the first one, so a
+                    // `{__name__!="m",__name__="n"}` would otherwise pass and read `m`.
+                    boolean regexName = false;
+                    boolean negativeName = false;
+                    for (LabelMatcher matcher : s.labelMatchers().matchers()) {
+                        if (LabelMatcher.NAME.equals(matcher.name())) {
+                            regexName |= matcher.matcher().isRegex();
+                            negativeName |= matcher.matcher() == LabelMatcher.Matcher.NEQ;
+                        }
+                    }
+                    if (regexName) {
                         failures.add(fail(s, "regex label selectors on __name__ are not supported at this time [{}]", s.sourceText()));
+                    }
+                    // `{__name__!="m"}` selects every metric but `m`; a selector reads exactly one metric field here
+                    if (negativeName) {
+                        failures.add(fail(s, "negative label selectors on __name__ are not supported at this time [{}]", s.sourceText()));
                     }
                     if (s.series() == null) {
                         failures.add(fail(s, "__name__ label selector is required at this time [{}]", s.sourceText()));
@@ -495,10 +511,10 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     }
                 }
                 case CountValuesAggregate countValues -> {
-                    verifyAcrossSeriesAggregate(countValues, failures);
+                    verifyAcrossSeriesAggregate(countValues, failures, containerFunctions);
                     verifyCountValues(countValues, failures);
                 }
-                case AcrossSeriesAggregate agg -> verifyAcrossSeriesAggregate(agg, failures);
+                case AcrossSeriesAggregate agg -> verifyAcrossSeriesAggregate(agg, failures, containerFunctions);
                 case AcrossSeriesReduction reduction -> {
                     for (Attribute grouping : reduction.groupings()) {
                         checkBuiltInColumnCollision(reduction, PromqlLabels.labelName(grouping), failures);
@@ -785,8 +801,8 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         );
     }
 
-    private void verifyAcrossSeriesAggregate(AcrossSeriesAggregate agg, Failures failures) {
-        if (agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT && usesWithoutGrouping(agg.child())) {
+    private void verifyAcrossSeriesAggregate(AcrossSeriesAggregate agg, Failures failures, boolean containerFunctions) {
+        if (containerFunctions == false && agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT && usesWithoutGrouping(agg.child())) {
             failures.add(fail(agg, "nested WITHOUT over WITHOUT is not supported at this time [{}]", agg.sourceText()));
         }
         // Reject labels whose name collides with a built-in output column.
@@ -944,7 +960,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * {@code UnionAll} during translation, so the verifier treats them all as top-level.
      */
     private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p) {
-        Set<VectorBinarySet> chain = new HashSet<>();
+        // By identity: an `or` equal to one of the chain but below a function, as in `(a or b) or abs(a or b)`, is not part
+        // of it, and each of two equal `or`s in the chain counts toward the operand limit.
+        Set<VectorBinarySet> chain = Collections.newSetFromMap(new IdentityHashMap<>());
         collectTopLevelUnionChain(p, chain);
         return chain;
     }

@@ -13,6 +13,7 @@ import org.apache.http.HttpHost;
 import org.elasticsearch.Version;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
+import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.client.RestClient;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.LoggerMessageFormat;
@@ -49,6 +50,7 @@ import static org.elasticsearch.xpack.esql.ccq.Clusters.REMOTE_CLUSTER_NAME;
 import static org.hamcrest.Matchers.any;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -550,6 +552,91 @@ public class MultiClustersIT extends ESRestTestCase {
             assertThat(remoteCluster.get("status"), equalTo("skipped"));
         } finally {
             wipeLookupIndices();
+        }
+    }
+
+    private static final String NESTED_RUNTIME_MAPPING = """
+        "runtime": { "items.calc": { "type": "long" } },
+        "properties": {
+          "id": { "type": "keyword" },
+          "items": { "type": "nested", "dynamic": false, "properties": { "qty": { "type": "long" } } }
+        }
+        """;
+
+    private void createNestedRuntimeIndex(RestClient client, String index, boolean withoutItems) throws IOException {
+        createIndex(
+            client,
+            index,
+            Settings.builder().put("index.number_of_shards", randomIntBetween(1, 2)).build(),
+            NESTED_RUNTIME_MAPPING,
+            null
+        );
+        Request withItems = new Request("POST", "/" + index + "/_doc/1");
+        withItems.setJsonEntity("""
+            {"id": "a", "items": [{"qty": 1, "calc": 3}, {"qty": 2, "calc": 4}]}""");
+        assertOK(client.performRequest(withItems));
+        if (withoutItems) {
+            Request without = new Request("POST", "/" + index + "/_doc/2");
+            without.setJsonEntity("""
+                {"id": "b"}""");
+            assertOK(client.performRequest(without));
+        }
+        refresh(client, index);
+    }
+
+    private boolean supportsNestedExpand(RestClient client) throws IOException {
+        return clusterHasCapability(client, "POST", "/_query", List.of(), List.of("nested_expand")).orElse(false);
+    }
+
+    public void testNestedExpandReadsRuntimeFieldOnEveryClusterOrIsRefusedAsAWhole() throws Exception {
+        assumeTrue("local cluster does not support NESTED_EXPAND", supportsNestedExpand(client()));
+        String query = "FROM ne-local,*:ne-remote METADATA _index | NESTED_EXPAND items | KEEP _index, items.qty, items.calc "
+            + "| SORT _index, items.qty";
+        createNestedRuntimeIndex(client(), "ne-local", false);
+        try (RestClient remoteClient = remoteClusterClient()) {
+            createNestedRuntimeIndex(remoteClient, "ne-remote", false);
+            try {
+                if (supportsNestedExpand(remoteClient)) {
+                    assertThat(
+                        run(query, false).get("values"),
+                        equalTo(
+                            List.of(
+                                List.of("ne-local", 1, List.of(3, 4)),
+                                List.of("ne-local", 2, List.of(3, 4)),
+                                List.of("remote_cluster:ne-remote", 1, List.of(3, 4)),
+                                List.of("remote_cluster:ne-remote", 2, List.of(3, 4))
+                            )
+                        )
+                    );
+                } else {
+                    ResponseException e = expectThrows(ResponseException.class, () -> run(query, false));
+                    assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+                    assertThat(e.getMessage(), containsString("NESTED_EXPAND requires all nodes to support nested expansion"));
+                }
+            } finally {
+                deleteIndex(remoteClient, "ne-remote");
+            }
+        }
+    }
+
+    public void testRuntimeFieldUnderNestedPathCanBeTestedForNullOnTheRemote() throws Exception {
+        assumeTrue("not supported", capabilitiesSupportedNewAndOld(List.of("nested_expand")));
+        createNestedRuntimeIndex(client(), "ne-local", true);
+        try (RestClient remoteClient = remoteClusterClient()) {
+            createNestedRuntimeIndex(remoteClient, "ne-remote", true);
+            try {
+                assertThat(
+                    run("FROM *:ne-remote | WHERE items.calc IS NULL | KEEP id", false).get("values"),
+                    equalTo(List.of(List.of("b")))
+                );
+                assertThat(
+                    run("FROM ne-local,*:ne-remote METADATA _index | WHERE items.calc IS NOT NULL | KEEP _index, id | SORT _index", false)
+                        .get("values"),
+                    equalTo(List.of(List.of("ne-local", "a"), List.of("remote_cluster:ne-remote", "a")))
+                );
+            } finally {
+                deleteIndex(remoteClient, "ne-remote");
+            }
         }
     }
 

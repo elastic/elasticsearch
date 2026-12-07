@@ -188,6 +188,27 @@ public class FieldCapabilitiesResponseTests extends AbstractWireSerializingTestC
         assertThat(fieldsPerIndex(previous), equalTo(Collections.nCopies(3, withoutAnalyzers)));
     }
 
+    public void testRuntimeFieldSerialization() throws IOException {
+        var runtime = new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build();
+        var mapped = new IndexFieldCapabilitiesBuilder("items.qty", "long").build();
+        var fields = Map.of("items.calc", runtime, "items.qty", mapped);
+        var response = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(
+                List.of(
+                    new FieldCapabilitiesIndexResponse("ungrouped", null, fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null),
+                    new FieldCapabilitiesIndexResponse("grouped-1", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null),
+                    new FieldCapabilitiesIndexResponse("grouped-2", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null)
+                )
+            )
+            .build();
+        var withoutFlag = Map.of("items.calc", new IndexFieldCapabilitiesBuilder("items.calc", "long").build(), "items.qty", mapped);
+
+        var current = copyInstance(response, FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
+        assertThat(fieldsPerIndex(current), equalTo(Collections.nCopies(3, fields)));
+        var previous = copyInstance(response, TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD));
+        assertThat(fieldsPerIndex(previous), equalTo(Collections.nCopies(3, withoutFlag)));
+    }
+
     private static List<Map<String, IndexFieldCapabilities>> fieldsPerIndex(FieldCapabilitiesResponse response) {
         return response.getIndexResponses().stream().map(FieldCapabilitiesIndexResponse::get).toList();
     }
@@ -245,13 +266,6 @@ public class FieldCapabilitiesResponseTests extends AbstractWireSerializingTestC
         assumeTrue(
             "single valued flag requires transport version " + FieldCapabilities.FIELD_CAPS_SINGLE_VALUED,
             hasSingleValued == false || version.supports(FieldCapabilities.FIELD_CAPS_SINGLE_VALUED)
-        );
-        final boolean hasRuntimeField = indexResponses.stream()
-            .flatMap(r -> r.get().values().stream())
-            .anyMatch(IndexFieldCapabilities::isRuntimeField);
-        assumeTrue(
-            "runtime field flag requires transport version " + FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD,
-            hasRuntimeField == false || version.supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD)
         );
 
         final FieldCapabilitiesResponse outResponse = copyInstance(inResponse, version);

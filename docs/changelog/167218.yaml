@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 167218
+summary: "Read runtime fields named under a nested field from the script"
+type: bug

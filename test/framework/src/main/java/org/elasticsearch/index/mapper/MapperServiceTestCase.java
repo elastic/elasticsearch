@@ -1012,6 +1012,15 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
     }
 
     protected SearchExecutionContext createSearchExecutionContext(MapperService mapperService, IndexSearcher searcher, Settings settings) {
+        return createSearchExecutionContext(mapperService, searcher, settings, Collections.emptyMap());
+    }
+
+    protected SearchExecutionContext createSearchExecutionContext(
+        MapperService mapperService,
+        IndexSearcher searcher,
+        Settings settings,
+        Map<String, Object> runtimeMappings
+    ) {
         Settings mergedSettings = Settings.builder().put(mapperService.getIndexSettings().getSettings()).put(settings).build();
         IndexMetadata indexMetadata = IndexMetadata.builder(mapperService.getIndexSettings().getIndexMetadata())
             .settings(mergedSettings)
@@ -1038,7 +1047,7 @@ public abstract class MapperServiceTestCase extends FieldTypeTestCase {
             null,
             () -> true,
             null,
-            Collections.emptyMap(),
+            runtimeMappings,
             null,
             MapperMetrics.NOOP,
             SearchExecutionContextHelper.SHARD_SEARCH_STATS

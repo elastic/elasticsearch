@@ -71,9 +71,7 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
         all[2 * k + 1] = (f32_t)sums[16 + k];
         all[16 + 2 * k + 1] = (f32_t)sums[24 + k];
     }
-    for (int i = 0; i < count; i++) {
-        results[i] = all[i];
-    }
+    std::copy_n(all, count, results);
 }
 
 // --- int4 rows x int8 query (see org.elasticsearch.simdvec.AshInt4Row) ---

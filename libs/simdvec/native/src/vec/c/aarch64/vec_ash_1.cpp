@@ -84,9 +84,7 @@ EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, con
         for (int k = 0; k < 8; k++) {
             vst1q_f32(all + 4 * k, vcvtq_f32_u32(acc32[k]));
         }
-        for (int i = 0; i < count; i++) {
-            results[i] = all[i];
-        }
+        std::copy_n(all, count, results);
     }
 }
 

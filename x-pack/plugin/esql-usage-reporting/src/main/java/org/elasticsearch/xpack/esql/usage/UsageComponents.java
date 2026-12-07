@@ -20,20 +20,20 @@ public final class UsageComponents {
 
     private UsageComponents() {}
 
-    public static UsageAccumulator newAccumulator(UsageReportingSettings settings) {
-        return new AtomicUsageAccumulator();
+    public static UsageAccumulator newAccumulator(UsageReportingSettings settings, UsageReportingMetrics metrics) {
+        return new AtomicUsageAccumulator(metrics);
     }
 
     public static UsageRecordBuilder newRecordBuilder(UsageReportingSettings settings) {
         return new HostedUsageRecordBuilder();
     }
 
-    public static PendingStore newPendingStore(UsageReportingSettings settings) {
-        return new BoundedPendingStore(settings.pendingMax());
+    public static PendingStore newPendingStore(UsageReportingSettings settings, UsageReportingMetrics metrics) {
+        return new BoundedPendingStore(settings.pendingMax(), metrics);
     }
 
-    public static UsagePublisher newPublisher(UsageReportingSettings settings, SslProfile sslProfile) {
-        return new HttpUsagePublisher(settings, sslProfile);
+    public static UsagePublisher newPublisher(UsageReportingSettings settings, SslProfile sslProfile, UsageReportingMetrics metrics) {
+        return new HttpUsagePublisher(settings, sslProfile, metrics);
     }
 
     public static UsageReporter newReporter(
@@ -44,8 +44,9 @@ public final class UsageComponents {
         UsagePublisher publisher,
         SourceIdentity identity,
         ThreadPool threadPool,
-        Clock clock
+        Clock clock,
+        UsageReportingMetrics metrics
     ) {
-        return new ScheduledUsageReporter(settings, accumulator, builder, store, publisher, identity, threadPool, clock);
+        return new ScheduledUsageReporter(settings, accumulator, builder, store, publisher, identity, threadPool, clock, metrics);
     }
 }

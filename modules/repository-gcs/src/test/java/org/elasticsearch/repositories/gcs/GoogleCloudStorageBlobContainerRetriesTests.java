@@ -334,8 +334,13 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
         final BlobContainer blobContainer = blobContainerBuilder().maxRetries(maxRetries).build();
         final byte[] bytes = randomBlobContent(0);
+        final boolean failIfAlreadyExists = randomBoolean();
+        final AtomicInteger gzippedUploads = new AtomicInteger();
         httpServer.createContext("/upload/storage/v1/b/bucket/o", safeHandler(exchange -> {
             assertThat(exchange.getRequestURI().getQuery(), containsString("uploadType=multipart"));
+            if (exchange.getRequestHeaders().getFirst("Content-Encoding") != null) {
+                gzippedUploads.incrementAndGet();
+            }
             if (countDown.countDown()) {
                 MultipartUpload multipartUpload = MultipartUpload.parseBody(exchange, exchange.getRequestBody());
                 assertEquals(multipartUpload.name(), blobContainer.path().buildAsString() + "write_blob_max_retries");
@@ -365,9 +370,11 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         }));
 
         try (InputStream stream = new InputStreamIndexInput(new ByteArrayIndexInput("desc", bytes), bytes.length)) {
-            blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, false);
+            blobContainer.writeBlob(randomPurpose(), "write_blob_max_retries", stream, bytes.length, failIfAlreadyExists);
         }
         assertThat(countDown.isCountedDown(), is(true));
+        // small blobs must be uploaded without gzip
+        assertEquals(0, gzippedUploads.get());
     }
 
     public void testWriteBlobWithReadTimeouts() {
@@ -635,6 +642,39 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
         assertEquals(0, requestHandlers.size());
         container.delete(randomPurpose());
+    }
+
+    public void testCompareAndExchangeRegisterUploadsWithoutGzip() {
+        final GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket");
+        final AtomicInteger uploads = new AtomicInteger();
+        final AtomicInteger gzippedUploads = new AtomicInteger();
+        httpServer.createContext("/", safeHandler(exchange -> {
+            if (exchange.getRequestMethod().equals("POST") && exchange.getRequestURI().getPath().equals("/upload/storage/v1/b/bucket/o")) {
+                uploads.incrementAndGet();
+                if (exchange.getRequestHeaders().getFirst("Content-Encoding") != null) {
+                    gzippedUploads.incrementAndGet();
+                }
+            }
+            handler.handle(exchange);
+        }));
+
+        final BlobContainer container = blobContainerBuilder().build();
+        final String key = randomIdentifier();
+        final byte[] data = randomBytes(randomIntBetween(1, BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH));
+        final byte[] updatedData = randomBytes(randomIntBetween(1, BlobContainerUtils.MAX_REGISTER_CONTENT_LENGTH));
+
+        final OptionalBytesReference createResult = safeAwait(
+            l -> container.compareAndExchangeRegister(randomPurpose(), key, BytesArray.EMPTY, new BytesArray(data), l)
+        );
+        assertEquals(OptionalBytesReference.EMPTY, createResult);
+        final OptionalBytesReference updateResult = safeAwait(
+            l -> container.compareAndExchangeRegister(randomPurpose(), key, new BytesArray(data), new BytesArray(updatedData), l)
+        );
+        assertThat(updateResult.bytesReference(), equalBytes(new BytesArray(data)));
+
+        // registers are tiny, so gzip would only cost CPU
+        assertThat(uploads.get(), greaterThanOrEqualTo(2));
+        assertEquals(0, gzippedUploads.get());
     }
 
     public void testContentsChangeWhileStreaming() throws IOException {

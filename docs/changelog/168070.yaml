@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168070
+summary: "ESQL:DS: ESQL: Declare partition column types with `partition_types`"
+type: enhancement

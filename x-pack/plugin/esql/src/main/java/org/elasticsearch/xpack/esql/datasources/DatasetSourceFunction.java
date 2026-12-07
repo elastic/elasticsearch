@@ -38,7 +38,7 @@ import java.util.Map;
  * <p>
  * It checks no privilege of its own, and the facility checks none on its behalf. So a caller who may run the query
  * may describe a dataset against any data source registered in the project. That is why the function is registered
- * on snapshot builds only ({@code EsqlPlugin.snapshotSourceFunctions}): the permission model for
+ * on snapshot builds only, in the registry's snapshot-only list where {@code EsqlPlugin} builds it: the permission model for
  * a dataset described where it is read is still being designed, and a release node refuses the definition on the
  * wire as well ({@link DatasetConfigResolver#rebind}).
  */

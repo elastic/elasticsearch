@@ -59,7 +59,10 @@ import static org.hamcrest.Matchers.hasSize;
  */
 public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
 
-    /** Registers the test functions in place of this node's set, so the facility stands alone in these tests. */
+    /**
+     * Registers the test functions in place of this hook's set. The registry also holds what the plugin registers
+     * beside the hooks -- on a snapshot build, {@code dataset} -- which none of these tests calls.
+     */
     public static final class EsqlWithTestSourceFunction extends EsqlPluginWithEnterpriseOrTrialLicense {
         @Override
         protected List<SourceFunction> sourceFunctions() {

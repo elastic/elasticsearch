@@ -71,6 +71,7 @@ public class DriverCompletionInfoSearchLoadTests extends ESTestCase {
             0,
             0,
             0,
+            0,
             7,
             new SearchLoadMetrics(loadNanos, cpuNanos, waitingNanos),
             List.of(),

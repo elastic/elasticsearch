@@ -34,7 +34,7 @@ import java.util.stream.Stream;
 
 import static org.hamcrest.Matchers.containsString;
 
-public class ColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
+public class ColumnarNullContractTests extends AbstractColumnarContractTestCase {
 
     // The synthetic _source keeps the null elements of an array: [null] is reconstructed as [null].
     private static final String NULL_ELEMENTS_KEPT = "https://github.com/elastic/elasticsearch/issues/165909";
@@ -42,8 +42,6 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
     private static final String NULL_ONLY_MATCHES_EXISTS = "https://github.com/elastic/elasticsearch/issues/165909";
     // The count of the exists query is lower than its hits when a document holds only nulls.
     private static final String EXISTS_COUNT_DISAGREES = "https://github.com/elastic/elasticsearch/issues/165521";
-
-    // The reconstructed _source reorders the values of a geo_point field and drops its repeated values.
 
     private static final Predicate<Configuration> INDEXED = configuration -> configuration.index() == IndexSetting.ENABLED;
     private static final Predicate<Configuration> NOT_INDEXED = configuration -> configuration.index() == IndexSetting.DISABLED;
@@ -86,7 +84,7 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
         Map.entry("ip", "10.0.0.1")
     );
 
-    private static Supplier<Object> values(String type) {
+    static Supplier<Object> values(String type) {
         return switch (type) {
             case "keyword", "text" -> () -> randomAlphaOfLengthBetween(1, 8);
             case "long" -> () -> randomLong();
@@ -112,7 +110,7 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
     // never require that fallback: they exercise batch indexing as soon as a mapper accepts the shape.
     // A long that writes the numeric codec is refused, because NumberFieldMapper#doSupportsColumnarParse returns false for the BINARY
     // disk format.
-    private static Scenario plain(String type) {
+    static Scenario plain(String type) {
         final Scenario scenario = scenario(type, values(type));
         return switch (type) {
             case "keyword", "text" -> scenario.requireBatchFor(EnumSet.allOf(Shape.class));
@@ -268,7 +266,7 @@ public class ColumnarNullContractTests extends AbstractColumnarNullContractTestC
 
     // NOTE: the coordinates are halves, which a geo_point encodes and decodes exactly. A point given as a string, and a column of arrays of
     // points, are not batch mapped.
-    private static Scenario geoPoint() {
+    static Scenario geoPoint() {
         return scenario("geo_point", () -> Map.of("lat", randomIntBetween(-160, 160) / 2.0, "lon", randomIntBetween(-340, 340) / 2.0))
             .withDefaultIndexSetting()
             .withCanonical(ColumnarNullContractTests::canonicalGeoPoint)

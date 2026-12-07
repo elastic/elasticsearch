@@ -471,3 +471,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#csvSpecTestsCurrentCoordinator
   method: test {csv-spec:change_point.null keys}
   issue: https://github.com/elastic/elasticsearch/issues/168950
+- class: org.elasticsearch.xpack.esql.action.NestedSubqueriesIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testLimitSkipsUnstartedNestedMergeAndQueuedSiblingLeaves
+  issue: https://github.com/elastic/elasticsearch/issues/169005

@@ -29,9 +29,9 @@ import static org.hamcrest.Matchers.containsString;
  */
 public class SourceFunctionSignatureTests extends ESTestCase {
 
-    private static final SourceFunctionSignature DATASET_LIKE = SourceFunctionSignature.of(
-        string("data source"),
-        string("resource"),
+    private static final SourceFunctionSignature NAME_PATH_OPTIONS = SourceFunctionSignature.of(
+        string("name"),
+        string("path"),
         optional(namedValues("options"))
     );
 
@@ -52,31 +52,34 @@ public class SourceFunctionSignatureTests extends ESTestCase {
     }
 
     public void testRequiredArgumentMissing() {
-        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aString())));
-        assertThat(e.getMessage(), containsString("[thing] takes [data source, resource, [options]], found [1]"));
+        ParsingException e = expectThrows(ParsingException.class, () -> NAME_PATH_OPTIONS.check(call(aString())));
+        assertThat(e.getMessage(), containsString("[thing] takes [name, path, [options]], found [1]"));
     }
 
     public void testOptionalArgumentMayBeOmitted() {
-        DATASET_LIKE.check(call(aString(), aString()));
+        NAME_PATH_OPTIONS.check(call(aString(), aString()));
     }
 
     public void testOptionalArgumentMayBeGiven() {
-        DATASET_LIKE.check(call(aString(), aString(), aMap()));
+        NAME_PATH_OPTIONS.check(call(aString(), aString(), aMap()));
     }
 
     public void testTooManyArguments() {
-        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aString(), aString(), aString(), aMap())));
-        assertThat(e.getMessage(), containsString("[thing] takes [data source, resource, [options]], found [4]"));
+        ParsingException e = expectThrows(
+            ParsingException.class,
+            () -> NAME_PATH_OPTIONS.check(call(aString(), aString(), aString(), aMap()))
+        );
+        assertThat(e.getMessage(), containsString("[thing] takes [name, path, [options]], found [4]"));
     }
 
     public void testKindIsCheckedPerPosition() {
-        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aString(), aString(), aString())));
+        ParsingException e = expectThrows(ParsingException.class, () -> NAME_PATH_OPTIONS.check(call(aString(), aString(), aString())));
         assertThat(e.getMessage(), containsString("[thing] expects a {...} for [options]"));
     }
 
     public void testAMapWhereAStringIsExpected() {
-        ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(aMap(), aString())));
-        assertThat(e.getMessage(), containsString("[thing] expects a string for [data source]"));
+        ParsingException e = expectThrows(ParsingException.class, () -> NAME_PATH_OPTIONS.check(call(aMap(), aString())));
+        assertThat(e.getMessage(), containsString("[thing] expects a string for [name]"));
     }
 
     /**
@@ -91,8 +94,8 @@ public class SourceFunctionSignatureTests extends ESTestCase {
             aConstant(DataType.DATE_PERIOD, Period.ofDays(1)),
             aConstant(DataType.KEYWORD, List.of("a", "b"))
         )) {
-            ParsingException e = expectThrows(ParsingException.class, () -> DATASET_LIKE.check(call(argument, aString())));
-            assertThat(e.getMessage(), containsString("[thing] expects a string for [data source]"));
+            ParsingException e = expectThrows(ParsingException.class, () -> NAME_PATH_OPTIONS.check(call(argument, aString())));
+            assertThat(e.getMessage(), containsString("[thing] expects a string for [name]"));
         }
     }
 
@@ -104,9 +107,9 @@ public class SourceFunctionSignatureTests extends ESTestCase {
     public void testAWrittenNullWhereAStringIsExpected() {
         ParsingException e = expectThrows(
             ParsingException.class,
-            () -> DATASET_LIKE.check(call(aConstant(DataType.NULL, null), aString()))
+            () -> NAME_PATH_OPTIONS.check(call(aConstant(DataType.NULL, null), aString()))
         );
-        assertThat(e.getMessage(), containsString("[thing] expects a string for [data source]"));
+        assertThat(e.getMessage(), containsString("[thing] expects a string for [name]"));
     }
 
     /** An argument where one shape is shorthand for the other: both spellings pass, and the arity still binds. */

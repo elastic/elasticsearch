@@ -735,9 +735,9 @@ public class SourceFunctionResolverTests extends ESTestCase {
      * And the same refusal for a relation the engine completes, which is the case that reads as harmless. Each
      * occurrence of an unresolved leaf does become its own relation downstream, so sharing one looks free — but
      * what runs downstream keys a leaf by identity and pairs it with a scope that varies per place.
-     * {@code DatasetResolver} collects a scoped relation per occurrence, each carrying its own
-     * {@code wildcardsMatchDatasets}, then skips any relation already in an identity map, so one object at two
-     * places is resolved once under whichever scope reached it first and the other place inherits that answer.
+     * A stage that collects one scoped relation per occurrence and then skips any relation already in an identity
+     * map resolves an object at two places once, under whichever scope reached it first, and the other place
+     * inherits that answer.
      * One rule for both kinds, because a carve-out is what a function author reads as permission.
      */
     public void testAFunctionAnsweringTwoPlacesWithOneUnresolvedRelationIsRefused() {

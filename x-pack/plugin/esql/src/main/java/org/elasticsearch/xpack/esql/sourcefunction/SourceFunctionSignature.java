@@ -77,7 +77,7 @@ public record SourceFunctionSignature(List<Argument> arguments) {
         return new SourceFunctionSignature(List.of(arguments));
     }
 
-    /** A required argument written as a string constant. A data source or a resource is one. */
+    /** A required argument written as a string constant, such as a name or a path. */
     public static Argument string(String name) {
         return new Argument(name, Set.of(Kind.STRING), true);
     }

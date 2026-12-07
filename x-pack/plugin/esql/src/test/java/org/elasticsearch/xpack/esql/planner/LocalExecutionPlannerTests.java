@@ -1918,6 +1918,18 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(nestedExpandPageSize(parentBefore), lessThan(childOnlyPageSize));
     }
 
+    public void testNestedExpandPageSizeFollowsThePageSizePragma() throws IOException {
+        assumeTrue("NESTED_EXPAND is snapshot-only", EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled());
+        NestedExpandExec expand = nestedExpandPlan("FROM ne | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 10");
+        int pageSize = randomValueOtherThan(nestedExpandPageSize(expand), () -> randomIntBetween(1, 10_000));
+        LocalExecutionPlanner planner = planner(
+            null,
+            Settings.EMPTY,
+            new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), pageSize).build())
+        );
+        assertThat(nestedExpandPageSize(expand, planner), equalTo(pageSize));
+    }
+
     private NestedExpandExec nestedExpandPlan(String query) throws IOException {
         Configuration config = config();
         var analyzer = nestedAnalyzer(TransportVersion.current()).configuration(config).buildAnalyzer();
@@ -1932,7 +1944,11 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
     }
 
     private int nestedExpandPageSize(NestedExpandExec expand) throws IOException {
-        LocalExecutionPlanner.LocalExecutionPlan local = planner().plan(
+        return nestedExpandPageSize(expand, planner());
+    }
+
+    private int nestedExpandPageSize(NestedExpandExec expand, LocalExecutionPlanner planner) throws IOException {
+        LocalExecutionPlanner.LocalExecutionPlan local = planner.plan(
             "test",
             FoldContext.small(),
             PlannerSettings.DEFAULTS,

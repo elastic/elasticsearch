@@ -233,7 +233,7 @@ class ValuesFromSingleReader extends ValuesReader {
         }
         int p = offset;
         long estimated = 0;
-        while (p < docs.count() && estimated < jumboBytes) {
+        while (p < docs.count() && (p == offset || estimated < jumboBytes)) {
             int doc = docs.get(p++);
             storedFields.advanceTo(doc);
             for (RowStrideReaderWork work : rowStrideReaders) {

@@ -34,6 +34,7 @@ import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -50,6 +51,7 @@ import static org.hamcrest.Matchers.equalTo;
  */
 public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
     protected static final int PARENTS = 1_000;
+    private static final long SHARD_PRICE_OFFSET = 1_000_000L;
     private static final String MAPPING = """
         {
           "_doc": {
@@ -66,10 +68,10 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
         }
         """;
 
-    private final Directory directory = newDirectory();
+    private final List<Directory> directories = new ArrayList<>();
     private final MapperServiceTestCase mapperHelper = new MapperServiceTestCase() {};
     private MapperService mapperService;
-    private DirectoryReader reader;
+    private final List<DirectoryReader> readers = new ArrayList<>();
     protected EsPhysicalOperationProviders.DefaultShardContext shard;
     private final List<EsPhysicalOperationProviders.DefaultShardContext> shardContexts = new ArrayList<>();
     /** The doc id of each parent in its segment, which follows its children. */
@@ -83,17 +85,40 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
     }
 
     /**
-     * How many shards the parents are spread over, parent {@code i} in shard {@code i % shardCount()}. Every shard reads the
-     * same index and the same reader, so this covers the shard ids of the doc vectors, not a bitset taken from another shard's
-     * reader.
+     * How many shards the parents are spread over, parent {@code i} in shard {@code i % shardCount()}. Every shard has its own
+     * reader over an index with the same segments and doc ids, whose prices are raised by {@link #SHARD_PRICE_OFFSET} for each
+     * shard before it, so a read from the wrong shard gives the wrong price.
      */
     protected int shardCount() {
         return 1;
     }
 
+    /** The price of child {@code child} of {@code parent}, which depends on the shard of the parent. */
+    protected final long price(int parent, int child) {
+        return 10L * parent + child + (long) (parent % shardCount()) * SHARD_PRICE_OFFSET;
+    }
+
     @Before
     public void buildIndex() throws IOException {
         mapperService = mapperHelper.createMapperService(MAPPING);
+        for (int s = 0; s < shardCount(); s++) {
+            Directory directory = newDirectory();
+            directories.add(directory);
+            int segments = writeShard(directory, s);
+            DirectoryReader reader = ElasticsearchDirectoryReader.wrap(
+                DirectoryReader.open(directory),
+                new ShardId(mapperService.index(), s)
+            );
+            readers.add(reader);
+            assertThat(reader.leaves().size(), equalTo(segments));
+            SearchExecutionContext context = mapperHelper.createSearchExecutionContext(mapperService, newSearcher(reader, false));
+            shardContexts.add(new EsPhysicalOperationProviders.DefaultShardContext(s, new NoOpReleasable(), context, AliasFilter.EMPTY));
+        }
+        shard = shardContexts.getFirst();
+    }
+
+    /** Writes every parent to {@code directory}, as it is in {@code shardId}, and returns the number of segments. */
+    private int writeShard(Directory directory, int shardId) throws IOException {
         IndexWriterConfig config = new IndexWriterConfig().setMergePolicy(NoMergePolicy.INSTANCE)
             .setMaxBufferedDocs(IndexWriterConfig.DISABLE_AUTO_FLUSH)
             .setRAMBufferSizeMB(256);
@@ -105,7 +130,10 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                 ParsedDocument parsed = mapperService.documentMapper().parse(mapperHelper.source(b -> {
                     b.startArray("items");
                     for (int j = 0; j < parent % 4; j++) {
-                        b.startObject().field("price", 10L * parent + j).field("note", "n" + j).endObject();
+                        b.startObject()
+                            .field("price", 10L * parent + j + (long) shardId * SHARD_PRICE_OFFSET)
+                            .field("note", "n" + j)
+                            .endObject();
                     }
                     b.endArray();
                 }));
@@ -121,13 +149,7 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                 }
             }
         }
-        reader = ElasticsearchDirectoryReader.wrap(DirectoryReader.open(directory), new ShardId(mapperService.index(), 0));
-        assertThat(reader.leaves().size(), equalTo(segment + 1));
-        SearchExecutionContext context = mapperHelper.createSearchExecutionContext(mapperService, newSearcher(reader, false));
-        for (int s = 0; s < shardCount(); s++) {
-            shardContexts.add(new EsPhysicalOperationProviders.DefaultShardContext(s, new NoOpReleasable(), context, AliasFilter.EMPTY));
-        }
-        shard = shardContexts.getFirst();
+        return segment + 1;
     }
 
     protected final IndexedByShardId<EsPhysicalOperationProviders.DefaultShardContext> shards() {
@@ -140,7 +162,10 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
 
     @After
     public void closeIndex() throws IOException {
-        IOUtils.close(reader, mapperService, directory);
+        List<Closeable> closeables = new ArrayList<>(readers);
+        closeables.add(mapperService);
+        closeables.addAll(directories);
+        IOUtils.close(closeables);
     }
 
     @Override

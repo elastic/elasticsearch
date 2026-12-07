@@ -246,7 +246,7 @@ setup:
   - do:
       esql.query:
         body:
-          query: 'FROM nested_expand | WHERE id != "2" | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 3 | STATS rows = COUNT(*), skus = COUNT_DISTINCT(items.sku)'
+          query: 'FROM nested_expand | WHERE id == "3" | NESTED_EXPAND items | KEEP id, items.sku | LIMIT 3 | STATS rows = COUNT(*), skus = COUNT_DISTINCT(items.sku)'
           pragma:
             page_size: 2
           accept_pragma_risks: true

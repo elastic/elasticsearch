@@ -87,14 +87,14 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     /** One row per child of each parent, in order, and one null row for a parent without children. */
-    private static List<List<Object>> expectedRows(List<Integer> parents) {
+    private List<List<Object>> expectedRows(List<Integer> parents) {
         List<List<Object>> expected = new ArrayList<>();
         for (int parent : parents) {
             if (parent % 4 == 0) {
                 expected.add(Arrays.asList(parent, null, null));
             }
             for (int j = 0; j < parent % 4; j++) {
-                expected.add(List.of(parent, 10L * parent + j, "n" + j));
+                expected.add(List.of(parent, price(parent, j), "n" + j));
             }
         }
         return expected;
@@ -267,6 +267,7 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     public void testBuffersAreReservedOncePerOperatorAndCapAtPageSize() {
+        assumeTrue("the bytes the idle operator holds for its readers depend on the data of each shard", shardCount() == 1);
         long small = breakerUsedWhileOperatorIdle(10);
         long large = breakerUsedWhileOperatorIdle(50);
         assertThat(large - small, equalTo(5L * Integer.BYTES * (16 - 10)));

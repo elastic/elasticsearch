@@ -45,9 +45,9 @@ import java.util.function.IntConsumer;
 /// #### ⚠ WARNING: The master side throttling cannot yet be fully unbounded
 ///
 /// A cluster state that assigns too many shards to a single node stalls that node's cluster state applier
-/// (elasticsearch-team#5797). Until that is resolved, [#validateMasterSideRecoveryLimits] checks that the master-side
-/// recovery limits stay bounded. `DataNodeRecoveryThrottlingSettingsTests` checks the built-in defaults with it, and
-/// serverless checks its own default settings.
+/// (elasticsearch-team#5797). Until that is resolved, the master-side recovery limits
+/// ([#CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS]) must stay at or below [#MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT] by default.
+/// `DataNodeRecoveryThrottlingSettingsTests` checks the built-in defaults, and serverless checks its own default settings.
 ///
 /// Target (incoming) and source (outgoing) recovery throttling each use distinct levers.
 ///
@@ -185,15 +185,19 @@ public final class DataNodeRecoveryThrottlingSettings {
         Setting.Property.NodeScope
     );
 
-    /// Highest value allowed for the master-side recovery limits (see [#validateMasterSideRecoveryLimits]).
-    /// See: elasticsearch-team#5797.
-    public static final int MAX_MASTER_SIDE_RECOVERY_LIMIT = 64;
+    /// Highest default value allowed for each of the [#CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS]. See: elasticsearch-team#5797.
+    ///
+    /// This is not a maximum on the settings themselves, both because the limit is temporary and so that individual projects
+    /// may still override these limits beyond it (for example, as a mitigation). Only the defaults we ship are checked
+    /// against it, by `DataNodeRecoveryThrottlingSettingsTests` and by serverless for its default settings.
+    public static final int MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT = 64;
 
-    /// The master-side recovery limits checked by [#validateMasterSideRecoveryLimits].
+    /// The master-side recovery limits that must stay at or below [#MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT] by default.
+    /// Negative values mean unbounded for the rebalance settings, so they are not allowed either.
     ///
     /// This does not include the settings of the stateless-only `StatelessThrottlingConcurrentRecoveriesAllocationDecider`,
     /// which live in the stateless plugin. This is fine, the decider can only throttle tighter than [ThrottlingAllocationDecider].
-    private static final List<Setting<Integer>> MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS = List.of(
+    public static final List<Setting<Integer>> CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS = List.of(
         ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_RECOVERIES_SETTING,
         ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING,
         ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING,
@@ -201,27 +205,6 @@ public final class DataNodeRecoveryThrottlingSettings {
         ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REBALANCE_SETTING,
         ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_FROZEN_REBALANCE_SETTING
     );
-
-    /// Checks that none of the master-side recovery limits in `settings` is unbounded or above [#MAX_MASTER_SIDE_RECOVERY_LIMIT].
-    ///
-    /// The bound is enforced here rather than as a maximum on the settings themselves, both because that limit is temporary
-    /// (elasticsearch-team#5797) and so that individual projects may still override these limits beyond it (for example,
-    /// as a mitigation). Callers apply this check only to the defaults they ship, such as the serverless default settings.
-    ///
-    /// @throws IllegalArgumentException naming every limit that is out of bounds.
-    public static void validateMasterSideRecoveryLimits(Settings settings) {
-        final List<String> outOfBounds = MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS.stream().filter(setting -> {
-            final int value = setting.get(settings);
-            // Negative values mean unbounded for the rebalance settings.
-            return value < 0 || value > MAX_MASTER_SIDE_RECOVERY_LIMIT;
-        }).map(setting -> setting.getKey() + "=" + setting.get(settings)).toList();
-
-        if (outOfBounds.isEmpty() == false) {
-            throw new IllegalArgumentException(
-                "master-side recovery limits " + outOfBounds + " must be between 0 and " + MAX_MASTER_SIDE_RECOVERY_LIMIT
-            );
-        }
-    }
 
     /// The target (incoming) side settings that jointly determine the [IncomingRecoveryLimits].
     private static final List<Setting<?>> INCOMING_RECOVERY_LIMITS_SETTINGS = List.of(

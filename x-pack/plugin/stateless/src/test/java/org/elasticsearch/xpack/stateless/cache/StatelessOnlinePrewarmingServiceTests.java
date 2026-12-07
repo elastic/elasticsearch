@@ -85,6 +85,7 @@ public class StatelessOnlinePrewarmingServiceTests extends ESTestCase {
             int regionSize = fakeNode.sharedCacheService.getRegionSize();
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -212,6 +213,7 @@ public class StatelessOnlinePrewarmingServiceTests extends ESTestCase {
             int regionSize = fakeNode.sharedCacheService.getRegionSize();
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),

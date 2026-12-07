@@ -5186,6 +5186,13 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
+         * A runtime field named under a nested path is read by {@code NESTED_EXPAND} and {@code NESTED_ANY} as a column of the
+         * parent. Nodes without this do not report which field caps are runtime fields, so a query over a cluster that lacks it is
+         * rejected as a whole.
+         */
+        NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
+
+        /**
          * Streaming execution on {@code POST /_query/stream}: the response streams a columns line, one line
          * per row and a last line (with {@code complete} and {@code next_offset}) as NDJSON as rows are produced.
          * Replaces {@link #STREAMING}: streaming no longer runs on {@code POST /_query}.

@@ -584,19 +584,19 @@ public class MultiClustersIT extends ESRestTestCase {
         refresh(client, index);
     }
 
-    private boolean supportsNestedExpand(RestClient client) throws IOException {
-        return clusterHasCapability(client, "POST", "/_query", List.of(), List.of("nested_expand")).orElse(false);
+    private boolean supportsNestedRuntimeFields(RestClient client) throws IOException {
+        return clusterHasCapability(client, "POST", "/_query", List.of(), List.of("nested_runtime_fields")).orElse(false);
     }
 
     public void testNestedExpandReadsRuntimeFieldOnEveryClusterOrIsRefusedAsAWhole() throws Exception {
-        assumeTrue("local cluster does not support NESTED_EXPAND", supportsNestedExpand(client()));
+        assumeTrue("local cluster does not support nested runtime fields", supportsNestedRuntimeFields(client()));
         String query = "FROM ne-local,*:ne-remote METADATA _index | NESTED_EXPAND items | KEEP _index, items.qty, items.calc "
             + "| SORT _index, items.qty";
         createNestedRuntimeIndex(client(), "ne-local", false);
         try (RestClient remoteClient = remoteClusterClient()) {
             createNestedRuntimeIndex(remoteClient, "ne-remote", false);
             try {
-                if (supportsNestedExpand(remoteClient)) {
+                if (supportsNestedRuntimeFields(remoteClient)) {
                     assertThat(
                         run(query, false).get("values"),
                         equalTo(
@@ -620,7 +620,7 @@ public class MultiClustersIT extends ESRestTestCase {
     }
 
     public void testRuntimeFieldUnderNestedPathCanBeTestedForNullOnTheRemote() throws Exception {
-        assumeTrue("not supported", capabilitiesSupportedNewAndOld(List.of("nested_expand")));
+        assumeTrue("not supported", capabilitiesSupportedNewAndOld(List.of("nested_runtime_fields")));
         createNestedRuntimeIndex(client(), "ne-local", true);
         try (RestClient remoteClient = remoteClusterClient()) {
             createNestedRuntimeIndex(remoteClient, "ne-remote", true);

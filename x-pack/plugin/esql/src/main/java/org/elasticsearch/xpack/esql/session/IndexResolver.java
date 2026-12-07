@@ -583,6 +583,18 @@ public class IndexResolver {
          * it is the {@code keyword} key of that name. Empty unless every node reads keys.
          */
         Set<String> keyNames() {
+            return keyNames(false);
+        }
+
+        /**
+         * The names that may be keys of a {@code flattened} field in nested scope. A leaf outside that scope, such as a runtime field
+         * of the parent, does not hide a key inside it: the namespace itself leaves out a name that an index maps as a field there.
+         */
+        Set<String> nestedKeyNames() {
+            return keyNames(true);
+        }
+
+        private Set<String> keyNames(boolean nestedScope) {
             if (namedFields == null || flattenedDataTypeEnabled == false || minTransportVersion == null) {
                 return Set.of();
             }
@@ -591,7 +603,7 @@ public class IndexResolver {
             }
             Set<String> keys = new HashSet<>();
             for (String name : namedFields.names()) {
-                if (name.indexOf('.') > 0 && isLeaf(name) == false) {
+                if (name.indexOf('.') > 0 && (nestedScope || isLeaf(name) == false)) {
                     keys.add(name);
                 }
             }
@@ -717,7 +729,7 @@ public class IndexResolver {
                     indexDedupCache,
                     true
                 ),
-                fieldsInfo.keyNames(),
+                fieldsInfo.nestedKeyNames(),
                 (name, fields) -> keyInScope(fields, name, true, true)
             )
             : null;

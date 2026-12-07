@@ -572,6 +572,66 @@ setup:
           query: 'FROM ne_flattened | NESTED_EXPAND items | KEEP items.qty, other.attrs.size | LIMIT 10'
 
 ---
+"A runtime field in one index does not hide a key of a nested flattened field in another":
+  - requires:
+      test_runner_features: [capabilities]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [flattened_keys]
+      reason: "flattened keys are behind a feature flag"
+  - do:
+      indices.create:
+        index: ne_flat_mix_a
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            runtime:
+              items.attrs.color:
+                type: keyword
+                script:
+                  source: "emit('blue')"
+            properties:
+              items:
+                type: nested
+                properties:
+                  qty:
+                    type: long
+  - do:
+      indices.create:
+        index: ne_flat_mix_b
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              items:
+                type: nested
+                properties:
+                  qty:
+                    type: long
+                  attrs:
+                    type: flattened
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_flat_mix_a", "_id": "a" } }
+          - { "items": [ { "qty": 2 } ] }
+          - { "index": { "_index": "ne_flat_mix_b", "_id": "b" } }
+          - { "items": [ { "qty": 1, "attrs": { "color": "red" } } ] }
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM ne_flat_mix_* | NESTED_EXPAND items | KEEP items.qty, items.attrs.color | SORT items.qty | LIMIT 10'
+  - match: { columns.1.name: items.attrs.color }
+  - match: { columns.1.type: keyword }
+  - match: { values: [[1, "red"], [2, "blue"]] }
+
+---
 "A column of the query named _doc does not replace the document NESTED_EXPAND reads":
   - do:
       allowed_warnings_regex:

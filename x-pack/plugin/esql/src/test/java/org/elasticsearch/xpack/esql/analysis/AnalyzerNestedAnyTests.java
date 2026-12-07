@@ -16,11 +16,13 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -29,6 +31,7 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -451,6 +454,30 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         assertThat(parent, hasSize(1));
         assertThat(parent.getFirst().name(), equalTo("items.calc"));
         assertThat(parent.getFirst().field(), not(instanceOf(NestedScopeField.class)));
+    }
+
+    public void testRuntimeFieldOfTheParentOnlyCountsWhereTheParentHasAChild() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1) | KEEP id");
+        List<Or> found = new ArrayList<>();
+        plan.forEachExpressionDown(Or.class, found::add);
+        And onRuntimeField = as(found.getFirst().left(), And.class);
+        NestedPredicate hasChild = as(onRuntimeField.right(), NestedPredicate.class);
+        assertThat(hasChild.path(), equalTo("items"));
+        assertThat(hasChild.body(), equalTo(Literal.TRUE));
+        assertThat(hasChild.inputs(), is(empty()));
+    }
+
+    public void testPredicateThatIsTrueForANullRuntimeFieldIsRejected() {
+        for (String body : List.of("items.calc IS NULL", "COALESCE(items.calc, 0) == 0")) {
+            nestedAnalyzer().error(
+                "FROM ne_rt_mix | WHERE NESTED_ANY(" + body + ") | KEEP id",
+                containsString("the predicate is true when the field is null")
+            );
+        }
+    }
+
+    public void testPredicateThatIsNullForANullRuntimeFieldIsAccepted() {
+        nestedAnalyzer().query("FROM ne_rt_mix | WHERE NESTED_ANY(NOT (items.calc > 1)) | KEEP id");
     }
 
     public void testRuntimeFieldAndNestedChildOfDifferentTypesIsRejected() {

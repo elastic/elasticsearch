@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -29,6 +30,7 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -190,7 +192,30 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             FieldAttribute parent = parents.get(attribute.id());
             return parent == null ? attribute : parent;
         });
-        return new Or(nested.source(), new Coalesce(nested.source(), onParent, List.of(Literal.FALSE)), predicate);
+        Expression whereMissing = body.transformUp(
+            Attribute.class,
+            attribute -> new Literal(attribute.source(), null, attribute.dataType())
+        );
+        if (whereMissing.foldable() && Boolean.TRUE.equals(whereMissing.fold(FoldContext.small()))) {
+            throw error(
+                nested,
+                "NESTED_ANY cannot read ["
+                    + parents.values().iterator().next().name()
+                    + "], a runtime field in some indices: the predicate is true when the field is null, which cannot be told apart"
+                    + " from an index that does not have it"
+            );
+        }
+        NestedPredicate hasChild = new NestedPredicate(
+            nested.source(),
+            reads.path(),
+            Literal.TRUE,
+            List.of(),
+            List.of(),
+            null,
+            predicate.configuration()
+        );
+        Expression onRuntimeField = new And(nested.source(), new Coalesce(nested.source(), onParent, List.of(Literal.FALSE)), hasChild);
+        return new Or(nested.source(), onRuntimeField, predicate);
     }
 
     /**

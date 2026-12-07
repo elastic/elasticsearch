@@ -502,6 +502,10 @@ setup:
           - { "id": "b1", "parent_value": 5, "items": [ { "qty": 1 } ] }
           - { "index": { "_index": "na_runtime_mixed_b", "_id": "b2" } }
           - { "id": "b2", "parent_value": 6, "items": [ { "qty": 1 } ] }
+          - { "index": { "_index": "na_runtime_mixed_a", "_id": "a3" } }
+          - { "id": "a3", "parent_value": 5, "items": [] }
+          - { "index": { "_index": "na_runtime_mixed_b", "_id": "b3" } }
+          - { "id": "b3", "parent_value": 5, "items": [] }
   - match: { errors: false }
   - do:
       esql.query:
@@ -516,7 +520,13 @@ setup:
         allow_partial_results: false
         body:
           query: 'FROM na_runtime_mixed_* | EVAL h = NESTED_ANY(items.calculated == 5) | KEEP id, h | SORT id | LIMIT 10'
-  - match: { values: [["a1", true], ["a2", false], ["b1", true], ["b2", false]] }
+  - match: { values: [["a1", true], ["a2", false], ["a3", false], ["b1", true], ["b2", false], ["b3", false]] }
+  - do:
+      catch: /the predicate is true when the field is null/
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_mixed_* | WHERE NESTED_ANY(items.calculated IS NULL) | KEEP id | LIMIT 10'
 
 ---
 "A LOOKUP JOIN column named like a nested child is not the runtime field of the parent":

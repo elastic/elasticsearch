@@ -75,7 +75,21 @@ def fillNullCurrentToCurrent = restTests.register("fillNullCurrentToCurrent") {
     includeTestsMatching fillNullTestPattern
   }
 }
+// The nested runtime field tests need both clusters to report which field caps are runtime fields. They run here against the
+// current version on both sides, and in the BWC matrix below, where an older remote has to refuse the query as a whole.
+def nestedRuntimeFieldsTestPattern = "org.elasticsearch.xpack.esql.ccq.MultiClustersIT.test*Runtime*"
+def nestedRuntimeFieldsCurrentToCurrent = restTests.register("nestedRuntimeFieldsCurrentToCurrent") {
+  systemProperty("tests.version.remote_cluster", currentVersion)
+  systemProperty("tests.version.local_cluster", currentVersion)
+  maxParallelForks = 1
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = sourceSets.javaRestTest.runtimeClasspath
+  filter {
+    includeTestsMatching nestedRuntimeFieldsTestPattern
+  }
+}
 tasks.named("check").configure {
+  dependsOn nestedRuntimeFieldsCurrentToCurrent
   dependsOn remoteDatasetInvisibleTest
   dependsOn currentToCurrent
   dependsOn fillNullCurrentToCurrent

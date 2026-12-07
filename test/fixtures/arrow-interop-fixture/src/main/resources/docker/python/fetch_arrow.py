@@ -39,19 +39,58 @@ lets tests keep a single table of expected values. Keep both scripts in sync. Th
 """
 import base64
 import decimal
-import gzip
+import io
 import json
 import math
 import os
 import sys
 import urllib.error
 import urllib.request
+import zlib
 
 import pyarrow as pa
 import pyarrow.ipc as ipc
 import shapely
 
 MAX_SAFE_INTEGER = 2**53 - 1
+
+
+class InflatingStream(io.RawIOBase):
+    """
+    Decompresses a gzip or deflate (zlib) HTTP response body as it is read, as urllib doesn't. Unlike gzip.GzipFile,
+    finish() makes sure that the compressed stream is complete and that its trailer (checksum) is valid, which reading
+    the Arrow stream up to its end marker doesn't do.
+    """
+
+    def __init__(self, source, wbits):
+        super().__init__()
+        self._source = source
+        self._inflater = zlib.decompressobj(wbits)
+        self._buffer = b""
+        self._source_done = False
+
+    def readable(self):
+        return True
+
+    def readinto(self, target):
+        while not self._buffer and not self._source_done:
+            chunk = self._source.read(65536)
+            if chunk:
+                self._buffer = self._inflater.decompress(chunk)
+            else:
+                self._source_done = True
+                self._buffer = self._inflater.flush()
+                if not self._inflater.eof:
+                    raise EOFError("Truncated compressed response")
+        n = min(len(target), len(self._buffer))
+        target[:n] = self._buffer[:n]
+        self._buffer = self._buffer[n:]
+        return n
+
+    def finish(self):
+        """Reads what is left of the response, failing if the compressed stream is truncated or corrupt."""
+        while self.read(65536):
+            pass
 
 
 def type_name(t):
@@ -254,7 +293,10 @@ def main():
     with response:
         # urllib doesn't decompress responses
         if content_encoding == "gzip":
-            stream = gzip.GzipFile(fileobj=response)
+            stream = InflatingStream(response, zlib.MAX_WBITS | 16)
+        elif content_encoding == "deflate":
+            # HTTP's "deflate" is the zlib format
+            stream = InflatingStream(response, zlib.MAX_WBITS)
         elif content_encoding is None or content_encoding == "identity":
             stream = response
         else:
@@ -276,6 +318,9 @@ def main():
             if abort_after > 0 and len(batch_sizes) >= abort_after:
                 aborted = True
                 break
+        if not aborted and isinstance(stream, InflatingStream):
+            # The Arrow stream ends with its own marker: also check the end of the compressed stream
+            stream.finish()
         # Leaving the block closes the connection
 
     columns = []

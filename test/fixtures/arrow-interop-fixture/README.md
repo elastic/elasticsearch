@@ -121,7 +121,7 @@ a single table of expected values for all languages:
 | Field                | Description |
 |----------------------|-------------|
 | `contentType`        | The `Content-Type` of the response, as the client got it (`null` if absent). |
-| `contentEncoding`    | The `Content-Encoding` of the response (`null` if absent, e.g. when the client didn't ask for compression). The clients decompress the stream themselves, whatever the encoding, as real clients do. |
+| `contentEncoding`    | The `Content-Encoding` of the response (`null` if absent, e.g. when the client didn't ask for compression). The clients decompress the stream themselves (`gzip` and `deflate` are supported), as real clients do. |
 | `aborted`            | Only if the client closed the connection because of `ARROW_ABORT_AFTER`: `true`. `batches` and `columns` only have what was read before. |
 | `batches`            | Number of rows of each record batch of the stream, in order. Its length is the number of batches, and its sum is the total number of rows. An empty result still has its `columns`, with empty `values`. |
 | `columns`            | One entry per field of the schema, in order. Duplicate names are possible, so this is an array and not an object. |

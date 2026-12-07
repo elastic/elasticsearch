@@ -19,10 +19,14 @@ import org.testcontainers.images.builder.ImageFromDockerfile;
 import org.testcontainers.utility.DockerImageName;
 
 import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 import static java.util.stream.Collectors.joining;
 
@@ -105,11 +109,8 @@ public final class ArrowInteropContainer extends DockerEnvironmentAwareTestConta
     /** Pause between two attempts to connect to the relay. */
     private static final long RELAY_RETRY_DELAY_MILLIS = 500;
 
-    /**
-     * Port of the relay used by the first attempt to connect to it, see {@link #awaitRelay}. Each attempt uses the next port.
-     * The relay is a container of its own, so these ports are not used by anything.
-     */
-    private static final int RELAY_PROBE_PORT = 50_000;
+    /** The sockets that hold the ports exposed by {@link #awaitRelay}, so that nothing else listens on them. Never closed. */
+    private static final List<ServerSocket> RESERVED_PROBE_PORTS = new CopyOnWriteArrayList<>();
 
     /** A client that doesn't terminate in this time is killed, and its {@link #fetch} fails. */
     private static final int CLIENT_TIMEOUT_SECONDS = 120;
@@ -158,6 +159,11 @@ public final class ArrowInteropContainer extends DockerEnvironmentAwareTestConta
      * uses, one per attempt. Testcontainers starts a new relay container for each failed attempt, and leaves the failed ones to be
      * removed when the JVM exits. Once the connection exists, exposing the actual port can't fail that way.
      * <p>
+     * Exposing a port makes the same port of the host reachable from the containers that use the relay. So that this can't reach
+     * a service that happens to listen on the port of an attempt, each attempt uses a free port of the loopback interface, which is
+     * held by a socket that never accepts connections. The socket of the attempt that succeeds is kept until the JVM exits, as the
+     * relay keeps forwarding that port until then; the ones of failed attempts are closed.
+     * <p>
      * Only connection failures are retried: other failures (such as the relay container not starting) can't be fixed by waiting.
      *
      * @param port the port that will be exposed, which is never used for an attempt
@@ -166,17 +172,25 @@ public final class ArrowInteropContainer extends DockerEnvironmentAwareTestConta
     private static void awaitRelay(int port) {
         long deadline = System.nanoTime() + RELAY_READY_TIMEOUT.toNanos();
         for (int attempt = 0;; attempt++) {
-            int probePort = RELAY_PROBE_PORT + attempt;
-            if (probePort == port) {
-                continue;
-            }
+            ServerSocket reserved = null;
             try {
-                Testcontainers.exposeHostPorts(Map.of(probePort, probePort));
-                return;
-            } catch (Exception e) {
-                // Testcontainers throws the IOException of the connection as is, without declaring it
-                if (e instanceof IOException == false) {
-                    throw e;
+                reserved = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                int probePort = reserved.getLocalPort();
+                if (probePort != port) {
+                    // Testcontainers throws the IOException of the connection as is, without declaring it
+                    Testcontainers.exposeHostPorts(Map.of(probePort, probePort));
+                    RESERVED_PROBE_PORTS.add(reserved);
+                    return;
+                }
+                reserved.close();
+                continue;
+            } catch (IOException e) {
+                if (reserved != null) {
+                    try {
+                        reserved.close();
+                    } catch (IOException closeFailure) {
+                        e.addSuppressed(closeFailure);
+                    }
                 }
                 if (System.nanoTime() - deadline > 0) {
                     throw new IllegalStateException(

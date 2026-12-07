@@ -179,6 +179,10 @@ function rawTimestamps(vector) {
 
 /** Checks that offsets are non-decreasing and within the buffer or child they index. */
 function checkOffsets(offsets, length, limit, path) {
+  // Past the end of a buffer, reads return undefined and every comparison below is false: a short buffer must not pass
+  if (length > 0 && offsets.length < length + 1) {
+    throw new Error(`Invalid column ${path}: ${offsets.length} offsets for ${length} values, expected ${length + 1}`);
+  }
   for (let i = 0; i < length; i++) {
     if (offsets[i] > offsets[i + 1]) {
       throw new Error(`Invalid column ${path}: offsets are decreasing at ${i}`);

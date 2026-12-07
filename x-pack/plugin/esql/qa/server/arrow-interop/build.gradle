@@ -47,7 +47,8 @@ tasks.named('javaRestTest') {
       // A daemon that accepts connections but doesn't answer must not hang the evaluation of the task inputs
       if (probe.waitFor(30, TimeUnit.SECONDS) == false) {
         probe.destroyForcibly()
-        return false
+        // Inconclusive, which is not the same as no Docker: a value that is never the same twice, so that nothing is reused
+        return 'timeout-' + UUID.randomUUID()
       }
       return probe.exitValue() == 0
     } catch (IOException e) {

@@ -429,7 +429,8 @@ public class ArrowInteropIT extends ESRestTestCase {
      * are the ones of a synchronous query, in the same batches.
      */
     public void testAsyncResult() throws Exception {
-        String query = "FROM arrow-interop | SORT i | KEEP i, l, d, k, b, t, mv";
+        // With a LIMIT: without one, the implicit limit warning could fail the request if the query completes in no time
+        String query = "FROM arrow-interop | SORT i | KEEP i, l, d, k, b, t, mv | LIMIT 100";
         Request start = new Request("POST", "/_query/async");
         start.setJsonEntity(
             Strings.toString(
@@ -761,7 +762,7 @@ public class ArrowInteropIT extends ESRestTestCase {
         List<Integer> numbers = IntStream.range(0, docCount).boxed().toList();
 
         for (ArrowInteropContainer client : clients()) {
-            for (String encoding : List.of("gzip", "identity")) {
+            for (String encoding : List.of("gzip", "deflate", "identity")) {
                 String description = " by " + client.language() + " with Accept-Encoding: " + encoding;
                 Map<String, Object> result = fetch(
                     client,
@@ -771,7 +772,11 @@ public class ArrowInteropIT extends ESRestTestCase {
                     Map.of("Accept-Encoding", encoding),
                     0
                 );
-                assertEquals("Content encoding seen" + description, encoding.equals("gzip") ? "gzip" : null, result.get("contentEncoding"));
+                assertEquals(
+                    "Content encoding seen" + description,
+                    encoding.equals("identity") ? null : encoding,
+                    result.get("contentEncoding")
+                );
                 assertThat("Batches decoded" + description, ((List<?>) result.get("batches")).size(), greaterThan(1));
                 assertEquals("Numbers decoded" + description, numbers, values(decodedColumns(result, List.of(), Set.of(), client), 0));
             }

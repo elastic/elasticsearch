@@ -13,6 +13,39 @@ If you are an Enterprise Search user and want to upgrade to Elastic 9.0, refer t
 It includes detailed steps, tooling, and resources to help you transition to supported alternatives in 9.x, such as Elasticsearch, the Open Web Crawler, and self-managed connectors.
 :::
 
+## 9.6.0 [connectors-9.6.0-release-notes]
+
+### Features and enhancements [connectors-9.6.0-features-enhancements]
+* Added a standalone Exchange Server connector (`exchange_server`) for on-premises Exchange. It uses the same EWS sync as the Outlook connector's Outlook Server mode, with a server-only configuration. [#4594](https://github.com/elastic/connectors/pull/4594), [#4347](https://github.com/elastic/connectors/issues/4347)
+* Rewrote the Microsoft Teams connector to use application-only authentication (client secret or certificate) with tenant-wide Graph application permissions and optional Document Level Security (DLS), replacing both the previous username and password authentication and delegated authentication. Delegated permissions are no longer accepted. Existing Teams connectors must be reconfigured with application credentials and admin-consented Graph application permissions before they can sync again. Permissions are not synced unless you enable DLS, so without it all indexed documents are visible to all users with access to the deployment. Upgrading removes previously indexed calendars, tabs, meeting recordings, and legacy Team Member documents on the next successful full sync. Refer to [Upgrading from earlier connector versions](/reference/search-connectors/es-connectors-teams.md#es-connectors-microsoft-teams-upgrade). [#4257](https://github.com/elastic/connectors/pull/4257), [#4145](https://github.com/elastic/connectors/issues/4145)
+* Added support for self-managed GitLab instances to the GitLab connector. Set a GitLab URL, with optional custom SSL certificate support. [#4986](https://github.com/elastic/connectors/pull/4986)
+* Added an **Attempt extraction for all file types** option to the Network Drive connector that skips file-extension filtering. The maximum file size limit still applies. [#4984](https://github.com/elastic/connectors/pull/4984)
+* Added support for personal access tokens (Bearer) to the Jira and Confluence Data Center connectors, for deployments where password-based basic authentication is disabled. [#4338](https://github.com/elastic/connectors/pull/4338), [#4339](https://github.com/elastic/connectors/pull/4339), [#3253](https://github.com/elastic/connectors/issues/3253)
+* Added a worker mode (`service.worker_mode`) that lets the connectors service handle all connectors of the types listed in `service.service_types`, without listing individual connector IDs in the configuration. [#4108](https://github.com/elastic/connectors/pull/4108)
+* Added concurrent user processing to the SharePoint Online access control sync, controlled by a new `acl_sync_concurrency` advanced setting (default 10). Lower it on throttled tenants. [#4439](https://github.com/elastic/connectors/pull/4439)
+
+### Fixes [connectors-9.6.0-fixes]
+* Fix Outlook and Exchange Server connectors loading whole folders into memory. Folders are now read in batches, which fixes memory growth and out-of-memory kills during full syncs of large mailboxes. [#4942](https://github.com/elastic/connectors/pull/4942)
+* Fix Outlook and Exchange Server connectors fetching the raw message from Exchange on every sync. It is now fetched only when **Index full raw email** is enabled. The default trimmed email may show bare email addresses and the received time instead of the original From and To display names and Date header. [#4943](https://github.com/elastic/connectors/pull/4943)
+* Fix SharePoint Online site pages not being found on non-English sites. Site pages are now fetched by URL. [#4926](https://github.com/elastic/connectors/pull/4926)
+* Fix SharePoint Online permission syncs failing when one drive item in a permissions batch no longer exists. The rest of the batch is now kept. [#4923](https://github.com/elastic/connectors/pull/4923)
+* Fix SharePoint Online requests failing for lists whose titles contain special characters. List titles are now escaped in every `GetByTitle` URL. [#5054](https://github.com/elastic/connectors/pull/5054)
+* Fix the SharePoint Server connector failing on list attachments whose URLs contain apostrophes. [#4920](https://github.com/elastic/connectors/pull/4920)
+* Fix basic sync rules with an invalid regular expression being accepted. They are now rejected. [#4882](https://github.com/elastic/connectors/pull/4882)
+* Fix the OneDrive connector not retrying throttled batch requests after their `Retry-After` interval. [#4921](https://github.com/elastic/connectors/pull/4921)
+* Fix Salesforce advanced sync rules missing `Id` and `LastModifiedDate`. They are now added unless the query selects them. [#4880](https://github.com/elastic/connectors/pull/4880)
+* Fix the ServiceNow connector paging records unstably. Paged records are now ordered by `sys_id` after `sys_created_on`. [#5055](https://github.com/elastic/connectors/pull/5055)
+* Fix the Google Drive connector syncing a file shared between users more than once. [#4902](https://github.com/elastic/connectors/pull/4902)
+* Fix the Google Drive connector not applying the size limit to exported Google Workspace files. [#4922](https://github.com/elastic/connectors/pull/4922)
+* Fix GitLab epics of subgroups whose paths differ only by `/` versus `_` overwriting each other. Epic document IDs now use the full group path. [#4919](https://github.com/elastic/connectors/pull/4919)
+* Fix Microsoft Teams channel and chat messages posted in the same millisecond in different channels or chats overwriting each other. Message document IDs are now scoped to their channel or chat. [#4918](https://github.com/elastic/connectors/pull/4918)
+* Fix the Box connector paging folder items and users by offset. They are now paged by marker. [#4870](https://github.com/elastic/connectors/pull/4870)
+* Fix the Notion connector not waiting for the `Retry-After` interval on rate-limited file downloads. [#5056](https://github.com/elastic/connectors/pull/5056)
+* Fix the Redis connector failing when the username or password contains special characters. They are now URL-encoded in the connection URL. [#4901](https://github.com/elastic/connectors/pull/4901)
+
+### Deprecations [connectors-9.6.0-deprecations]
+* The Outlook connector is deprecated and receives no new features. Outlook Cloud mode depends on EWS, which Exchange Online shuts down permanently on April 1, 2027. Until then it requires `EWSEnabled` and `EWSAllowedAppIDs`. Use `exchange_server` for on-premises Exchange. [#4595](https://github.com/elastic/connectors/pull/4595), [#4348](https://github.com/elastic/connectors/issues/4348)
+
 ## 9.5.7 [connectors-9.5.7-release-notes]
 
 ### Fixes [connectors-9.5.7-fixes]

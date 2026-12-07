@@ -945,6 +945,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                     ) {
                         assertThat(centroidData, notNullValue());
                         assertThat(centroidData.numCentroids(), equalTo(1));
+                        assertThat(centroidData.clusterSizes(), equalTo(new int[] { leafReader.maxDoc() }));
                     }
                     float[] vector = randomUnitRangeVector(dimensions);
                     KnnCollector collector = new TopKnnCollector(leafReader.maxDoc(), Integer.MAX_VALUE);
@@ -1000,6 +1001,7 @@ public class ESNextDiskASHVectorsFormatTests extends ESBaseKnnVectorsFormatTestC
                     assertNotNull(centroidData);
                     assertThat(centroidData.numCentroids(), equalTo(1));
                     assertThat(centroidData.centroids().size(), equalTo(1));
+                    assertThat(centroidData.clusterSizes(), equalTo(new int[] { slices }));
                 }
             }
         }

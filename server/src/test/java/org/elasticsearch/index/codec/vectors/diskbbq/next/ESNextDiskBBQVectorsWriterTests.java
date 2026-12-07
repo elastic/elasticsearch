@@ -8,6 +8,7 @@
  */
 package org.elasticsearch.index.codec.vectors.diskbbq.next;
 
+<<<<<<< HEAD
 import org.apache.lucene.codecs.KnnVectorsFormat;
 import org.apache.lucene.codecs.KnnVectorsReader;
 import org.apache.lucene.document.Document;
@@ -19,20 +20,14 @@ import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.index.NoMergePolicy;
+=======
+>>>>>>> 2c6bb7daa0ec546a260e9a48de00f819d0ed67e3
 import org.apache.lucene.index.VectorSimilarityFunction;
-import org.apache.lucene.store.Directory;
-import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.logging.LogConfigurator;
-import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
 import org.elasticsearch.test.ESTestCase;
 
-import java.util.Arrays;
-
-import static org.apache.lucene.tests.index.BaseKnnVectorsFormatTestCase.randomVector;
-import static org.hamcrest.Matchers.both;
+import static org.elasticsearch.index.codec.vectors.diskbbq.next.ClusterSizesTestFixture.assertClusterSizesAreLoaded;
 import static org.hamcrest.Matchers.greaterThan;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class ESNextDiskBBQVectorsWriterTests extends ESTestCase {
@@ -42,14 +37,16 @@ public class ESNextDiskBBQVectorsWriterTests extends ESTestCase {
     }
 
     public void testReadCentroidDataLoadsClusterSizesWithoutParents() throws Exception {
-        try (IVFVectorsReader.CentroidData<?> centroidData = readCentroidData(64, 16, 256)) {
-            assertNotNull(centroidData);
-            assertThat(centroidData.centroids().size(), lessThanOrEqualTo(16));
-            assertClusterSizesAreLoaded(centroidData, 256);
-        }
+        assertClusterSizesAreLoaded(
+            new ESNextDiskBBQVectorsFormat(64, 16, null),
+            VectorSimilarityFunction.EUCLIDEAN,
+            256,
+            centroidData -> assertThat(centroidData.centroids().size(), lessThanOrEqualTo(16))
+        );
     }
 
     public void testReadCentroidDataLoadsClusterSizesWithParents() throws Exception {
+<<<<<<< HEAD
         try (IVFVectorsReader.CentroidData<?> centroidData = readCentroidData(64, 2, 512)) {
             assertNotNull(centroidData);
             assertThat(centroidData.centroids().size(), greaterThan(2));
@@ -102,5 +99,13 @@ public class ESNextDiskBBQVectorsWriterTests extends ESTestCase {
         indexWriterConfig.setMaxBufferedDocs(numDocs + 1);
         indexWriterConfig.setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
         return indexWriterConfig;
+=======
+        assertClusterSizesAreLoaded(
+            new ESNextDiskBBQVectorsFormat(64, 2, null),
+            VectorSimilarityFunction.EUCLIDEAN,
+            512,
+            centroidData -> assertThat(centroidData.centroids().size(), greaterThan(2))
+        );
+>>>>>>> 2c6bb7daa0ec546a260e9a48de00f819d0ed67e3
     }
 }

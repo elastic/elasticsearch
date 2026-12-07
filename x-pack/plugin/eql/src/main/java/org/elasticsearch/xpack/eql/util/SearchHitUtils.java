@@ -16,6 +16,7 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchShardTarget;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +34,20 @@ public final class SearchHitUtils {
         for (ShardSearchFailure failure : failures) {
             shardFailures.put(failure.toString(), failure);
         }
+    }
+
+    public static List<ShardSearchFailure> mergeShardFailures(
+        Map<String, ShardSearchFailure> shardFailures,
+        List<ShardSearchFailure> fetched
+    ) {
+        if (fetched.isEmpty()) {
+            return List.copyOf(shardFailures.values());
+        }
+        Map<String, ShardSearchFailure> merged = new HashMap<>(shardFailures);
+        for (ShardSearchFailure failure : fetched) {
+            merged.putIfAbsent(failure.toString(), failure);
+        }
+        return List.copyOf(merged.values());
     }
 
     public static List<ShardSearchFailure> shardFailures(SearchResponse response) {

@@ -321,6 +321,8 @@ public abstract class TextFamilyFieldType extends StringFieldType {
 
     /**
      * Create an {@link IntervalsSource} for the given term.
+     * Every interval must span exactly one position: intervals queries rely on this to avoid expanding
+     * disjunctions of alternatives that have the same width.
      */
     public IntervalsSource termIntervals(BytesRef term, SearchExecutionContext context) {
         throw new IllegalArgumentException(
@@ -330,6 +332,8 @@ public abstract class TextFamilyFieldType extends StringFieldType {
 
     /**
      * Create an {@link IntervalsSource} for the given prefix.
+     * Every interval must span exactly one position: intervals queries rely on this to avoid expanding
+     * disjunctions of alternatives that have the same width.
      */
     public IntervalsSource prefixIntervals(BytesRef prefix, SearchExecutionContext context) {
         throw new IllegalArgumentException(
@@ -339,6 +343,8 @@ public abstract class TextFamilyFieldType extends StringFieldType {
 
     /**
      * Create a fuzzy {@link IntervalsSource} for the given term.
+     * Every interval must span exactly one position: intervals queries rely on this to avoid expanding
+     * disjunctions of alternatives that have the same width.
      */
     public IntervalsSource fuzzyIntervals(
         String term,
@@ -354,6 +360,8 @@ public abstract class TextFamilyFieldType extends StringFieldType {
 
     /**
      * Create a wildcard {@link IntervalsSource} for the given pattern.
+     * Every interval must span exactly one position: intervals queries rely on this to avoid expanding
+     * disjunctions of alternatives that have the same width.
      */
     public IntervalsSource wildcardIntervals(BytesRef pattern, SearchExecutionContext context) {
         throw new IllegalArgumentException(
@@ -363,6 +371,8 @@ public abstract class TextFamilyFieldType extends StringFieldType {
 
     /**
      * Create a regexp {@link IntervalsSource} for the given pattern.
+     * Every interval must span exactly one position: intervals queries rely on this to avoid expanding
+     * disjunctions of alternatives that have the same width.
      */
     public IntervalsSource regexpIntervals(BytesRef pattern, SearchExecutionContext context) {
         throw new IllegalArgumentException(
@@ -372,6 +382,8 @@ public abstract class TextFamilyFieldType extends StringFieldType {
 
     /**
      * Create a range {@link IntervalsSource} for the given ranges
+     * Every interval must span exactly one position: intervals queries rely on this to avoid expanding
+     * disjunctions of alternatives that have the same width.
      */
     public IntervalsSource rangeIntervals(
         BytesRef lowerTerm,

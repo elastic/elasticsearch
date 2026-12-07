@@ -330,11 +330,19 @@ public class PlainStringColumnLifecycleTests extends ESTestCase {
             StringColumnOptionsSelector.always(options),
             formatVersion
         );
+<<<<<<< HEAD
         final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodec(format))
             .setUseCompoundFile(false)
             .setMergePolicy(mergePolicy);
         iwc.getCodec().compoundFormat().setShouldUseCompoundFile(false);
         return iwc;
+=======
+        return new IndexWriterConfig().setCodec(columnarCodec(format))
+            .setUseCompoundFile(false)
+            .setMergePolicy(mergePolicy)
+            .setMaxBufferedDocs(Integer.MAX_VALUE)
+            .setRAMBufferSizeMB(IndexWriterConfig.DISABLE_AUTO_FLUSH);
+>>>>>>> 2c6bb7daa0ec546a260e9a48de00f819d0ed67e3
     }
 
     private static StringColumnOptions plain(boolean bounded) {

@@ -3370,6 +3370,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             // Reference that we use to know the size of the uploaded commit.
             var referenceVbcc = new VirtualBatchedCompoundCommit(
                 testHarness.shardId,
+                testHarness.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithGenerationalFiles.getLast().getGeneration() + 1,

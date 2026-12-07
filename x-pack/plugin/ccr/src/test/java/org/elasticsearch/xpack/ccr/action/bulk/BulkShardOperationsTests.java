@@ -16,6 +16,7 @@ import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardTestCase;
 import org.elasticsearch.index.translog.Translog;
@@ -32,6 +33,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.ccr.action.bulk.TransportBulkShardOperationsAction.rewriteOperationWithPrimaryTerm;
+import static org.hamcrest.Matchers.arrayContaining;
 import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -41,6 +43,23 @@ public class BulkShardOperationsTests extends IndexShardTestCase {
     private static final BytesReference SOURCE = new BytesArray("{}".getBytes(StandardCharsets.UTF_8));
 
     // test that we use the primary term on the follower when applying operations from the leader
+    public void testRewriteOperationKeepsIgnoredFields() {
+        long primaryTerm = randomLongBetween(1, 100);
+        var index = new Translog.Index(
+            Uid.encodeId("1"),
+            randomNonNegativeLong(),
+            primaryTerm,
+            randomLongBetween(1, 100),
+            new BytesArray("{\"known\":\"a\"}"),
+            null,
+            -1,
+            new String[] { "beyond_limit" }
+        );
+        var rewritten = (Translog.Index) rewriteOperationWithPrimaryTerm(index, primaryTerm + 1);
+        assertThat(rewritten.primaryTerm(), equalTo(primaryTerm + 1));
+        assertThat(rewritten.ignoredFields(), arrayContaining("beyond_limit"));
+    }
+
     public void testPrimaryTermFromFollower() throws IOException {
         final Settings settings = Settings.builder().put(CcrSettings.CCR_FOLLOWING_INDEX_SETTING.getKey(), true).build();
         final IndexShard followerPrimary = newStartedShard(true, settings, new FollowingEngineFactory());

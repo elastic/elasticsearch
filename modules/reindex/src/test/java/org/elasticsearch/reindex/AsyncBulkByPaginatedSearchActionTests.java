@@ -3722,6 +3722,63 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
+     * Assert a page trimmed by max_docs and split into several bulks counts as one batch.
+     */
+    public void testPageTrimmedByMaxDocsAndSplitIntoSeveralBulksCountsAsOneBatch() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final int maxDocs = between(4, 9);
+        testRequest.setMaxDocs(maxDocs);
+        final var page = page(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(client.bulks.size(), greaterThan(1));
+        assertThat(status.getCreated(), equalTo((long) maxDocs));
+        assertThat(status.getBatches(), equalTo(1));
+    }
+
+    /**
+     * Assert a page that is relocated after its first bulk was sent still counts as one batch once the remaining bulks are done.
+     */
+    public void testPageRelocatedAfterItsFirstBulkCountsAsOneBatch() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        worker.setHasNodeToRelocateToSupplier(() -> true);
+        client.bulkObserver = bulk -> {
+            if (client.bulks.size() == 1) {
+                testTask.requestRelocation();
+            }
+        };
+        final String pageScrollId = scrollId();
+        final var action = new PageAction();
+        action.setScroll(pageScrollId);
+        final int[] sizes = new int[9];
+        Arrays.fill(sizes, DOC_SOURCE_BYTES);
+        final var page = page(false, pageScrollId, sizes);
+
+        runPage(action, page);
+
+        safeGet(listener).getTaskResumeInfo().orElseThrow();
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3)));
+        assertThat(testTask.getStatus().getBatches(), equalTo(1));
+    }
+
+    /**
+     * Assert the rest of a page whose first bulk was already sent and counted is not counted again.
+     */
+    public void testRestOfAPageWhoseFirstBulkWasAlreadySentIsNotCountedAgain() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        final var page = page(9, DOC_SOURCE_BYTES);
+        page.consumable().consumeHits(3);
+
+        runPage(new PageAction(), page);
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3)));
+        assertThat(status.getBatches(), equalTo(0));
+    }
+
+    /**
      * Assert no bulk of a split page is delayed by the throttle, and the next page waits the page size divided by the rate.
      */
     public void testThrottleDelaysTheNextPageByTheWholePageAndNotTheBulksOfASplitPage() throws Exception {

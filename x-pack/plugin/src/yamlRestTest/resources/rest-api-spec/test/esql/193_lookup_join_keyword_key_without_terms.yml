@@ -201,7 +201,7 @@ setup:
 
 ---
 "keyword key with a normalizer and no doc values matches keys that are already normalized":
-  # Term queries can't run without doc values, so the key is still looked up in the terms dictionary as it is.
+  # The term-query path needs doc values to exclude multivalued keys.
   - do:
       esql.query:
         body:

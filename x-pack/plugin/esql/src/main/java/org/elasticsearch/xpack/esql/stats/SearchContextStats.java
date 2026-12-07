@@ -803,20 +803,11 @@ public class SearchContextStats implements SearchStats {
     @Override
     public boolean holdsValuesAsTerms(FieldName field) {
         for (SearchExecutionContext context : contexts) {
-            if (holdsValuesAsTerms(context, field.string()) == false) {
+            if (holdsValuesAsTerms(context.getFieldType(field.string())) == false) {
                 return false;
             }
         }
         return contexts.isEmpty() == false;
-    }
-
-    /**
-     * Whether seeking a value under {@code field} in the terms dictionary of the shard of {@code context} finds the documents
-     * a term query for it would. An alias has no terms under its own name, so it doesn't, whatever it points to.
-     */
-    public static boolean holdsValuesAsTerms(SearchExecutionContext context, String field) {
-        MappedFieldType fieldType = context.getFieldType(field);
-        return fieldType != null && fieldType.name().equals(field) && holdsValuesAsTerms(fieldType);
     }
 
     /**

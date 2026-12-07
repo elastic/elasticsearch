@@ -83,8 +83,8 @@ public interface SearchStats {
     }
 
     /**
-     * Whether seeking a value under {@code field} in the terms dictionary of every shard here finds the documents a term
-     * query for it would: see {@link SearchContextStats#holdsValuesAsTerms(SearchExecutionContext, String)}.
+     * Whether every shard here can look up {@code field} in its terms dictionary under the resolved field name.
+     * See {@link SearchContextStats#holdsValuesAsTerms(MappedFieldType)}.
      */
     default boolean holdsValuesAsTerms(FieldName field) {
         return false;

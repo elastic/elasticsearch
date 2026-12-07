@@ -1,7 +1,7 @@
 ---
 setup:
   - requires:
-      test_runner_features: [ capabilities ]
+      test_runner_features: [ capabilities, allowed_warnings ]
       capabilities:
         - method: POST
           path: /_query
@@ -222,4 +222,86 @@ setup:
       esql.query:
         body:
           query: 'FROM firewall | RENAME ip AS left_ip | LOOKUP JOIN lookup_alias ON left_ip == ip | KEEP left_ip, threat_level | SORT left_ip | LIMIT 10'
+  - match: { values: [ [ "192.0.2.1", null ], [ "198.51.100.2", "medium" ], [ "203.0.113.5", "high" ] ] }
+
+---
+"runtime keyword key that shadows a mapped keyword":
+  - do:
+      indices.create:
+        index: lookup_shadowed
+        body:
+          settings:
+            index.mode: lookup
+          mappings:
+            properties:
+              ip: { type: keyword }
+              alt_ip: { type: keyword }
+              threat_level: { type: keyword }
+            runtime:
+              ip:
+                type: keyword
+                script:
+                  source: |
+                    def ip = params._source.ip ?: params._source.alt_ip;
+                    if (ip != null) emit(ip);
+                    if (params._source.extra_ip != null) emit(params._source.extra_ip);
+  - do:
+      bulk:
+        index: lookup_shadowed
+        refresh: true
+        body:
+          - { "index": { } }
+          - { "ip": "203.0.113.5", "threat_level": "high" }
+          - { "index": { } }
+          - { "alt_ip": "198.51.100.2", "threat_level": "medium" }
+          - { "index": { } }
+          - { "alt_ip": "192.0.2.1", "extra_ip": "192.0.2.2", "threat_level": "multivalued" }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM firewall | LOOKUP JOIN lookup_shadowed ON ip | KEEP ip, threat_level | SORT ip | LIMIT 10'
+      allowed_warnings:
+        - "Line 1:17: evaluation of [LOOKUP JOIN lookup_shadowed ON ip] failed, treating result as null. Only first 20 failures recorded."
+        - "Line 1:17: java.lang.IllegalArgumentException: LOOKUP JOIN encountered multi-value"
+  - match: { values: [ [ "192.0.2.1", null ], [ "198.51.100.2", "medium" ], [ "203.0.113.5", "high" ] ] }
+
+---
+"keyword alias with no doc values on its target":
+  - do:
+      indices.create:
+        index: lookup_alias_no_doc_values
+        body:
+          settings:
+            index.mode: lookup
+          mappings:
+            properties:
+              ip_real: { type: keyword, doc_values: false }
+              ip: { type: alias, path: ip_real }
+              threat_level: { type: keyword }
+  - do:
+      bulk:
+        index: lookup_alias_no_doc_values
+        refresh: true
+        body:
+          - { "index": { } }
+          - { "ip_real": "203.0.113.5", "threat_level": "high" }
+          - { "index": { } }
+          - { "ip_real": "198.51.100.2", "threat_level": "medium" }
+          - { "index": { } }
+          - { "ip_real": [ "192.0.2.1", "192.0.2.2" ], "threat_level": "multivalued" }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM firewall | LOOKUP JOIN lookup_alias_no_doc_values ON ip | KEEP ip, threat_level | SORT ip | LIMIT 10'
+      allowed_warnings:
+        - "Line 1:17: evaluation of [LOOKUP JOIN lookup_alias_no_doc_values ON ip] failed, treating result as null. Only first 20 failures recorded."
+        - "Line 1:17: java.lang.IllegalArgumentException: LOOKUP JOIN encountered multi-value"
+  - match: { values: [ [ "192.0.2.1", null ], [ "198.51.100.2", "medium" ], [ "203.0.113.5", "high" ] ] }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM firewall | RENAME ip AS left_ip | LOOKUP JOIN lookup_alias_no_doc_values ON left_ip == ip | KEEP left_ip, threat_level | SORT left_ip | LIMIT 10'
+      allowed_warnings:
+        - "Line 1:40: evaluation of [LOOKUP JOIN lookup_alias_no_doc_values ON left_ip == ip] failed, treating result as null. Only first 20 failures recorded."
+        - "Line 1:40: java.lang.IllegalArgumentException: LOOKUP JOIN encountered multi-value"
   - match: { values: [ [ "192.0.2.1", null ], [ "198.51.100.2", "medium" ], [ "203.0.113.5", "high" ] ] }

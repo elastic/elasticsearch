@@ -233,7 +233,7 @@ public class LookupPhysicalPlanOptimizerTests extends MapperServiceTestCase {
     }
 
     /**
-     * With the stats of a real shard, the bulk lookup is used only for a key that holds its values as terms under its own name.
+     * With the stats of a real shard, the bulk lookup can use the terms of a field alias's target.
      */
     public void testBulkLookupFollowsTheMappingOfTheKey() throws IOException {
         assertBulkLookup(true, """
@@ -244,8 +244,11 @@ public class LookupPhysicalPlanOptimizerTests extends MapperServiceTestCase {
             { "_doc": { "properties": { "language_name": { "type": "keyword", "index": false } } } }""");
         assertBulkLookup(false, """
             { "_doc": { "runtime": { "language_name": { "type": "keyword" } } } }""");
-        assertBulkLookup(false, """
+        assertBulkLookup(true, """
             { "_doc": { "properties": { "language_name": { "type": "alias", "path": "name" }, "name": { "type": "keyword" } } } }""");
+        assertBulkLookup(false, """
+            { "_doc": { "properties": { "language_name": { "type": "alias", "path": "name" },
+              "name": { "type": "keyword", "index": false } } } }""");
     }
 
     private void assertBulkLookup(boolean expected, String lookupIndexMapping) throws IOException {

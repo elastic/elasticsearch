@@ -170,7 +170,39 @@ public final class GlobExpander {
      * that it is not the dataset.
      */
     public static FileList truncatedFileListOf(List<StorageEntry> entries, String pattern) {
-        return new GenericFileList(entries, pattern, null, List.of(), true);
+        return truncatedFileListOf(entries, pattern, null);
+    }
+
+    /**
+     * A truncated listing that still carries partition columns (and, until construction strips
+     * per-file evidence, values). Paged discovery uses this so {@code warnIfPartitionValuesDoNotFit}
+     * sees the resolver schema instead of treating a page as "listing agrees with none".
+     */
+    public static FileList truncatedFileListOf(List<StorageEntry> entries, String pattern, @Nullable PartitionMetadata partitionMetadata) {
+        return new GenericFileList(entries, pattern, partitionMetadata, List.of(), true);
+    }
+
+    /**
+     * One LIST page as a {@link FileList}. Partition columns and types come from the resolver
+     * {@code schema}; per-file values are reparsed from each path with the same parser
+     * {@link #detectPartitions} uses. The page does not re-detect the schema.
+     */
+    public static FileList pageFileListOf(
+        List<StorageEntry> entries,
+        String pattern,
+        @Nullable PartitionMetadata schema,
+        @Nullable PartitionConfig partitionConfig,
+        boolean truncated
+    ) {
+        FileList names = truncated ? truncatedFileListOf(entries, pattern) : fileListOf(entries, pattern);
+        // An empty page must not inherit the resolver sample's fileCount: valuedOver returns
+        // that sample unchanged, and GenericFileList then fails coversFileCount. The fit
+        // warning also treats missing metadata as "listing agrees with none".
+        if (schema == null || schema.isEmpty() || entries.isEmpty()) {
+            return names;
+        }
+        PartitionMetadata values = schema.valuedOver(names, partitionConfig);
+        return truncated ? truncatedFileListOf(entries, pattern, values) : fileListOf(entries, pattern, values);
     }
 
     /**
@@ -1980,7 +2012,7 @@ public final class GlobExpander {
         // the dataset. After a successful walk the bound keeps the first matching files in listing order.
         // A walk that withdraws still falls through to the bounded flat drain below.
         // A rejected walk (type mismatch, stray file) must re-list the superset. Re-applying the value filter
-        // would prune again and undo the rejection.
+        // or the folder post-filter would prune again and undo the rejection.
         boolean suppressValueFilter = false;
         WalkDiagnostics walkDiagnostics = precomputedWalkDiagnostics;
         if (walkComputed || wouldWalk(prefix, glob, hints, partitionConfig, folderRange)) {
@@ -2154,8 +2186,8 @@ public final class GlobExpander {
         // page is not promoted; a match may sit past the bound. Files the value filter drops are held aside. The
         // walk's proven-column and type checks do not run when the
         // walk withdraws, so a kept subset can hide a stray (the column is file data) or narrow a type. Those files
-        // go back. A closed range is then applied again, the same post-filter main already had — except on the
-        // inference-anchor path, where re-applying it would empty the listing.
+        // go back. A closed range is then applied again, the same post-filter main already had — except on an
+        // untrusted put-back or a rejected walk, where re-applying it would empty or re-prune the listing.
         PartitionValueFilter valueFilter = suppressValueFilter
             ? PartitionValueFilter.NONE
             : PartitionValueFilter.forGlob(glob, hints, partitionConfig, folderRange);
@@ -2166,8 +2198,9 @@ public final class GlobExpander {
         // when typed alone. That is a lower bound on what finishListing keeps: the pass drops a file only when
         // it is excluded both under the level's type and under its own. The files not counted stay in `matched`,
         // in listing order, and are reserved like the value-excluded files: both are held until the drain ends
-        // and are bounded by `maxListedObjects`.
-        FolderPostFilter postFilter = FolderPostFilter.forGlob(glob, hints, partitionConfig);
+        // and are bounded by `maxListedObjects`. A rejected walk keeps every file, so this count must not
+        // pretend the post-filter will drop them.
+        FolderPostFilter postFilter = suppressValueFilter ? FolderPostFilter.NONE : FolderPostFilter.forGlob(glob, hints, partitionConfig);
         String prefixStr = prefix.toString();
         ListingDrain drain = new ListingDrain(
             prefixStr,
@@ -2226,7 +2259,7 @@ public final class GlobExpander {
             drain.excludedExampleEntry,
             truncated,
             drain.reserved,
-            hints,
+            suppressValueFilter ? null : hints,
             partitionConfig,
             maxDiscoveredFiles,
             fileOrder,
@@ -2247,6 +2280,7 @@ public final class GlobExpander {
      * @param maxFiles the file-set bound the drain ran under; {@code matched} may still hold files the folder
      *                 post-filter drops, which the drain counted against neither the bound nor {@code maxDiscoveredFiles}
      * @param drainTruncated whether the drain stopped at the bound rather than reading to the end of the pattern
+     * @param hints {@code null} after a rejected walk: its re-list is the superset, which the closed-range pass would prune again
      */
     private static FileList finishListing(
         String pattern,
@@ -3791,7 +3825,8 @@ public final class GlobExpander {
 
     /**
      * True when listing this glob would walk or fan out instead of one prefix LIST.
-     * Paged discovery declines those shapes.
+     * Paged discovery declines those shapes. A leading globstar with a literal prefix is
+     * one recursive LIST, not a walk: {@link #needsRecursiveListing} already sets that flag.
      */
     public static boolean wouldWalkOrFanOut(
         @Nullable StoragePath prefix,
@@ -3799,23 +3834,41 @@ public final class GlobExpander {
         @Nullable List<PartitionFilterHint> hints,
         PartitionConfig partitionConfig
     ) {
-        if (globstarLeads(glob) || wouldWalk(prefix, glob, hints, partitionConfig, null)) {
+        return wouldWalkOrFanOut(prefix, glob, hints, partitionConfig, null);
+    }
+
+    /**
+     * Same as {@link #wouldWalkOrFanOut(StoragePath, String, List, PartitionConfig)}, with a
+     * folder range that wouldWalk treats as a closed prune over the whole listing.
+     */
+    public static boolean wouldWalkOrFanOut(
+        @Nullable StoragePath prefix,
+        String glob,
+        @Nullable List<PartitionFilterHint> hints,
+        PartitionConfig partitionConfig,
+        @Nullable FolderRangePredicate folderRange
+    ) {
+        if (wouldWalk(prefix, glob, hints, partitionConfig, folderRange)) {
             return true;
         }
-        return new GlobMatcher(glob).enumerateKeys(1) != null;
+        return wouldFanOut(glob);
+    }
+
+    /**
+     * Brace / fully-concrete expansion that lists by probing keys or prefix fan-out rather than
+     * one prefix LIST. A globstar or wildcard after a single literal prefix is not fan-out.
+     */
+    static boolean wouldFanOut(String glob) {
+        GlobMatcher matcher = new GlobMatcher(glob);
+        if (matcher.enumerateKeys(1) != null) {
+            return true;
+        }
+        return matcher.enumeratesMultiplePrefixes();
     }
 
     /** Whether a prefix LIST must recurse to satisfy {@code glob}. */
     public static boolean needsRecursiveListing(String glob) {
         return new GlobMatcher(glob).needsRecursion();
-    }
-
-    /**
-     * True when {@code glob} names a Hive {@code key=} folder. Finish-listing (detectPartitions,
-     * folder post-filter, value filter) still needs the whole prefix, so paged discovery declines.
-     */
-    public static boolean needsHivePartitionListing(String glob) {
-        return hiveKeyedGlob(glob);
     }
 
     /**
@@ -3877,8 +3930,9 @@ public final class GlobExpander {
     /**
      * Whether {@code glob} is a shape the partition walk can narrow: a leading {@code **}, or a leading Hive
      * {@code key=*} segment. {@code year=*}/{@code city=*} is the keyed form a multi-value hint no longer rewrites.
-     * A keyed glob may descend an unhinted leading {@code key=*} when a hinted key of that glob is still pending;
-     * a {@code **} glob still withdraws at the first unhinted level.
+     * A keyed glob may descend an unhinted leading {@code key=*} when a hinted key of that glob is still pending.
+     * A {@code **} glob crosses a bounded run of leading unhinted {@code key=value} levels, then withdraws if
+     * the hint has still not appeared.
      */
     private static boolean walkableGlob(String glob) {
         if (globstarLeads(glob)) {
@@ -4044,8 +4098,8 @@ public final class GlobExpander {
      * {@code listChildren}) never does. The filtered files have to detect every pruned column, and their types
      * have to match the files the filter dropped — a stray makes the column file data, and a dropped
      * {@code month=abc} is what keeps {@code month} a keyword. A failed check puts the files back;
-     * {@link #withoutFoldersOutsideClosedRange} is skipped on that untrusted put-back so a closed range
-     * cannot undo the superset.
+     * {@link #withoutFoldersOutsideClosedRange} is skipped on that untrusted put-back, and on a walk
+     * the caller already rejected, so a closed range cannot undo the superset.
      */
     private static boolean valueFilterTrusted(
         List<StorageEntry> filtered,

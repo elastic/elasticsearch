@@ -211,7 +211,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         );
     }
 
-    public void testPredicateComparedInAFilterIsEvaluatedByReadingTheChildren() {
+    public void testPredicateUnderIsNullInAFilterIsEvaluatedByReadingTheChildren() {
         NestedPredicate predicate = predicate(EQUALS_A);
         FilterExec filter = new FilterExec(Source.EMPTY, source(), new IsNull(Source.EMPTY, predicate));
 

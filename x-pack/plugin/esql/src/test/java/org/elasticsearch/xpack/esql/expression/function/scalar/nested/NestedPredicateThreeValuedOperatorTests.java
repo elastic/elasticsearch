@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.nested;
 
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -27,7 +28,15 @@ import static org.hamcrest.Matchers.equalTo;
  * includes a parent without children.
  */
 public class NestedPredicateThreeValuedOperatorTests extends NestedPredicateOperatorTestCase {
-    private static final ReferenceAttribute SCORE = new ReferenceAttribute(Source.EMPTY, "items.score", DataType.LONG);
+    private static final ReferenceAttribute SCORE = new ReferenceAttribute(
+        Source.EMPTY,
+        null,
+        "items.score",
+        DataType.LONG,
+        Nullability.TRUE,
+        null,
+        false
+    );
 
     @Override
     NestedPredicate predicate() {

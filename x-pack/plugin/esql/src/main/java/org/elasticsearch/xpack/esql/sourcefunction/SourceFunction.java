@@ -24,8 +24,9 @@ import java.util.List;
  * arguments returns a resolved leaf; a function whose columns are only knowable by looking returns an
  * <i>unresolved</i> leaf, which the ordinary analyzer then resolves. Not every stage, though: resolution runs
  * immediately after view expansion and before every stage that completes a relation, so a leaf a function
- * returns reaches all of those, but not view expansion, which has already run by then. A function wanting a view expanded returns that relation itself, and one naming a view is
- * refused rather than read as an index that does not exist.
+ * returns reaches all of those, but not view expansion, which has already run by then. A function wanting a
+ * view expanded returns that relation itself, and one naming a view is refused rather than read as an index
+ * that does not exist.
  * <p>
  * Three things a function cannot do, each of which something else owns. It cannot authorize: nothing here checks
  * a privilege, so a function reaching something access-controlled does that itself, and dispatching the action

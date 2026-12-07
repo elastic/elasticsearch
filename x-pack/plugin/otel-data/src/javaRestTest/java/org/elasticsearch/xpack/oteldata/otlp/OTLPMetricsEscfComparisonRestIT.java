@@ -148,7 +148,7 @@ public class OTLPMetricsEscfComparisonRestIT extends ESRestTestCase {
     private static final String SCOPE_VERSION = "1.0.0";
 
     /** Logged by {@link org.elasticsearch.xpack.oteldata.otlp.OTLPMetricsTransportAction} once per ESCF export. */
-    private static final String ESCF_BATCH_LOG = "built an ESCF batch of";
+    private static final String ESCF_BATCH_LOG = "built ESCF batches of";
     @ClassRule
     public static ElasticsearchCluster cluster = ElasticsearchCluster.local()
         .distribution(DistributionType.DEFAULT)

@@ -507,6 +507,15 @@ public class VerifierMetricsTests extends ESTestCase {
         // feature, since both are gathered only on a plan that verifies.
         assertFillNull(metrics.stats());
         assertEquals(0L, metrics.stats().get(FEATURES_PREFIX + FeatureMetric.FILLNULL));
+
+        // The session counts the marked rejection once, as the query fails for good.
+        verifier.recordFillNullRejection(e);
+        assertFillNull(metrics.stats(), FillNullMetric.REJECTED);
+
+        // An analyze-only request validates a view definition with a metrics-less verifier, which must not count the rejection as usage:
+        // the shared Metrics instance is still non-null, so the exclusion has to ride on the verifier, as recordFillNullUsage does.
+        verifier.withoutMetrics().recordFillNullRejection(e);
+        assertFillNull(metrics.stats(), FillNullMetric.REJECTED);
     }
 
     /** Asserts that exactly the given {@link FillNullMetric} counters are {@code 1} and every other is {@code 0}. */

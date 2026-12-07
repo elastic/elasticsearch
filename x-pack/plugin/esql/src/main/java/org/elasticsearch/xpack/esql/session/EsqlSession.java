@@ -84,7 +84,6 @@ import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerSettings;
 import org.elasticsearch.xpack.esql.analysis.ColumnDescription;
 import org.elasticsearch.xpack.esql.analysis.EnrichResolution;
-import org.elasticsearch.xpack.esql.analysis.FillNullLimitFailure;
 import org.elasticsearch.xpack.esql.analysis.InSubqueryResolver;
 import org.elasticsearch.xpack.esql.analysis.IpLocationResolution;
 import org.elasticsearch.xpack.esql.analysis.LetResolver;
@@ -198,7 +197,6 @@ import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
 import org.elasticsearch.xpack.esql.telemetry.FeatureMetric;
-import org.elasticsearch.xpack.esql.telemetry.FillNullMetric;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 import org.elasticsearch.xpack.esql.telemetry.QuerySourceCommand;
@@ -3834,7 +3832,7 @@ public class EsqlSession {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
             if (usedFilter == false) {
                 // if the initial request didn't have a filter, then just pass the exception back to the user
-                recordFillNullRejection(ve);
+                verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
                 // Retrying the index resolution with less index filtering. The time range of the query goes first: the request
@@ -3857,16 +3855,6 @@ public class EsqlSession {
             }
         } catch (Exception e) {
             listener.onFailure(e);
-        }
-    }
-
-    /**
-     * Counts a query that {@code esql.query.max_fillnull_fields} rejected, once, as the query fails for good. The verifier runs for every
-     * analysis attempt, and a query with an index filter is analyzed again without it, so it cannot count the rejection itself.
-     */
-    private void recordFillNullRejection(VerificationException failure) {
-        if (metrics != null && failure.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)) {
-            metrics.incFillNull(FillNullMetric.REJECTED);
         }
     }
 

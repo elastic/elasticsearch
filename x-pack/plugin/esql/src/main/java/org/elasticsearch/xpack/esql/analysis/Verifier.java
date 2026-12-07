@@ -13,6 +13,7 @@ import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.xpack.esql.LicenseAware;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
@@ -306,6 +307,19 @@ public class Verifier {
             }
         });
         used.forEach(metrics::incFillNull);
+    }
+
+    /**
+     * Counts, once, a query that the {@code esql.query.max_fillnull_fields} cap rejected, as it fails for good. Called from
+     * {@code EsqlSession#analyzeWithRetry} rather than from the cap check in {@link #verify}: the verifier runs for every analysis
+     * attempt, and a query with an index filter is analyzed again without it, so counting at the check would count it once per attempt.
+     * A no-op for a {@link #withoutMetrics()} verifier, whose diagnostic walks - the analyze-only view-definition pass - must not count
+     * as usage, just as {@link #recordFillNullUsage} is.
+     */
+    public void recordFillNullRejection(VerificationException failure) {
+        if (metrics != null && failure.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)) {
+            metrics.incFillNull(FillNullMetric.REJECTED);
+        }
     }
 
     /** Fails fast with a 4xx so older recipients never see the node and 5xx on deserialization. */

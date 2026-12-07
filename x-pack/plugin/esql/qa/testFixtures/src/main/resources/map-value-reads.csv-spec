@@ -1,12 +1,15 @@
-// A name under a column of a map-like type (flattened so far) means, in this order: the column of that name, else a read from the
-// value of the most specific map-like column in scope. Reading it from the index is an optimization where the map is a field of the
-// FROM. Only a name with no map in scope is unmapped, so the map answers before unmapped_fields does.
+// A name under a column of a map-like type (flattened so far) means, in this order: the column of that name, else an expression on
+// the most specific map-like column in scope, which reads the child from its value. Only a name with no map in scope is unmapped, so
+// the map answers before unmapped_fields does.
+//
+// A child that is not a column adds no column, and a command that takes the names of columns (KEEP, DROP, RENAME, MV_EXPAND) does
+// not take it. EVAL makes it a column.
 //
 // [attributes] is flattened in [flattened_paths_mapped] and in [flattened_paths_lookup]. [flattened_paths_keyword] has a keyword
 // [attributes.host] and no [attributes]. [flattened_paths_unmapped] has [attributes.host] only in _source.
 
-// Naming a child makes it a column, as naming an unmapped field does under load
-readFromARenamedMapInAnExpression
+// Naming a child reads it and adds no column
+whereOnAChildAddsNoColumn
 required_capability: flattened_keys
 required_capability: map_value_reads
 
@@ -16,16 +19,17 @@ FROM flattened_paths_mapped
 | KEEP id, a*
 ;
 
-id:keyword | a:flattened                         | a.host:keyword
-f1         | "{""env"":""prod"",""host"":""a""}" | a
+id:keyword | a:flattened
+f1         | "{""env"":""prod"",""host"":""a""}"
 ;
 
-keepMakesTheChildOfARenamedMapAColumn
+evalMakesTheChildOfARenamedMapAColumn
 required_capability: flattened_keys
 required_capability: map_value_reads
 
 FROM flattened_paths_mapped
 | RENAME attributes AS a
+| EVAL a.host = a.host
 | KEEP id, a.host
 | SORT id
 ;
@@ -58,27 +62,28 @@ required_capability: map_value_reads
 
 FROM flattened_paths_mapped
 | EVAL x = attributes, h = x.host
-| KEEP id, h, x.host
+| KEEP id, h
 | SORT id
 ;
 
-id:keyword | h:keyword | x.host:keyword
-f1         | a         | a
-f2         | c         | c
+id:keyword | h:keyword
+f1         | a
+f2         | c
 ;
 
 // The map is in scope after a SORT and a LIMIT
-fromAnswersAfterSortAndLimit
+readAfterSortAndLimit
 required_capability: flattened_keys
 required_capability: map_value_reads
 
 FROM flattened_paths_mapped
 | SORT id
 | LIMIT 1
-| KEEP id, attributes.host
+| EVAL h = attributes.host
+| KEEP id, h
 ;
 
-id:keyword | attributes.host:keyword
+id:keyword | h:keyword
 f1         | a
 ;
 
@@ -128,8 +133,8 @@ f1         | a
 f2         | c
 ;
 
-// The column [attributes.host] of the main index stays what it is. No column is called [attributes.zone] and the main index has no
-// map [attributes], so the name is read from the map that the join brought in.
+// The column [attributes.host] of the main index stays what it is. No column is called [attributes.zone], so the name is read from
+// the map that the join brought in.
 readFromTheMapOfALookupIndex
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -137,10 +142,11 @@ required_capability: join_lookup_v12
 
 FROM flattened_paths_keyword
 | LOOKUP JOIN flattened_paths_lookup ON id
-| KEEP id, attributes.host, attributes.zone
+| EVAL zone = attributes.zone
+| KEEP id, attributes.host, zone
 ;
 
-id:keyword | attributes.host:keyword | attributes.zone:keyword
+id:keyword | attributes.host:keyword | zone:keyword
 k1         | k                       | L
 ;
 
@@ -153,13 +159,14 @@ required_capability: join_lookup_v12
 FROM flattened_paths_mapped
 | DROP attributes*
 | LOOKUP JOIN flattened_paths_lookup ON id
-| KEEP id, attributes.host, attributes.zone
+| EVAL host = attributes.host, zone = attributes.zone
+| KEEP id, host, zone
 | SORT id
 ;
 
-id:keyword | attributes.host:keyword | attributes.zone:keyword
-f1         | L                       | L
-f2         | null                    | null
+id:keyword | host:keyword | zone:keyword
+f1         | L            | L
+f2         | null         | null
 ;
 
 // Under load too, the map in scope answers. Before children the name was the source field literally named [a.host], which
@@ -171,11 +178,12 @@ required_capability: map_value_reads
 SET unmapped_fields="load"\;
 FROM flattened_paths_mapped
 | RENAME attributes AS a
-| KEEP id, a.host
+| EVAL h = a.host
+| KEEP id, h
 | SORT id
 ;
 
-id:keyword | a.host:keyword
+id:keyword | h:keyword
 f1         | a
 f2         | c
 ;
@@ -190,11 +198,12 @@ SET unmapped_fields="nullify"\;
 FROM flattened_paths_mapped
 | RENAME attributes AS a
 | WHERE a.host == "a"
-| KEEP id, a.host, a.nope, nope
+| EVAL host = a.host, missing = a.nope
+| KEEP id, host, missing, nope
 ;
 
-id:keyword | a.host:keyword | a.nope:keyword | nope:null
-f1         | a              | null           | null
+id:keyword | host:keyword | missing:keyword | nope:null
+f1         | a            | null            | null
 ;
 
 // Changes a released result: without children the name is loaded from _source, where u1 has "d". Now the map that the join brings
@@ -207,10 +216,11 @@ required_capability: join_lookup_v12
 SET unmapped_fields="load"\;
 FROM flattened_paths_unmapped
 | LOOKUP JOIN flattened_paths_lookup ON id
-| KEEP id, attributes.host
+| EVAL h = attributes.host
+| KEEP id, h
 ;
 
-id:keyword | attributes.host:keyword
+id:keyword | h:keyword
 u1         | null
 ;
 
@@ -224,10 +234,11 @@ required_capability: enrich_load
 SET unmapped_fields="load"\;
 FROM flattened_paths_unmapped
 | ENRICH flattened_attributes_policy ON id
-| KEEP id, attributes.host
+| EVAL h = attributes.host
+| KEEP id, h
 ;
 
-id:keyword | attributes.host:keyword
+id:keyword | h:keyword
 u1         | null
 ;
 
@@ -253,11 +264,12 @@ required_capability: join_lookup_v12
 
 FROM flattened_paths_mapped
 | LOOKUP JOIN flattened_paths_lookup ON id
-| KEEP id, attributes.host, attributes.zone
+| EVAL host = attributes.host, zone = attributes.zone
+| KEEP id, host, zone
 | SORT id
 ;
 
-id:keyword | attributes.host:keyword | attributes.zone:keyword
-f1         | L                       | L
-f2         | null                    | null
+id:keyword | host:keyword | zone:keyword
+f1         | L            | L
+f2         | null         | null
 ;

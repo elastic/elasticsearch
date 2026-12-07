@@ -1348,6 +1348,7 @@ required_capability: flattened_keys
 
 SET unmapped_fields="nullify"\;
 FROM flattened_otel_logs
+| EVAL resource.attributes.host.name = resource.attributes.host.name
 | KEEP @timestamp, resource.attributes.host.name
 | SORT @timestamp ASC
 | LIMIT 3

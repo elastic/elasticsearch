@@ -1,5 +1,5 @@
 ---
-# Keys of maps: when a name under a map is a column, and when it is unknown. See MapLike for the rule.
+# Keys of maps: a key is an expression on its map and not a column, and where it is unknown. See MapLike for the rule.
 setup:
   - requires:
       test_runner_features: [ capabilities ]
@@ -29,22 +29,80 @@ setup:
           - { "id": "2", "attrs": { "host": "c" } }
 
 ---
-'naming a key makes it a column':
+'naming a key adds no column':
   - do:
       esql.query:
         body:
           query: 'FROM flat | WHERE attrs.host == "a" | KEEP id, attrs* | LIMIT 10'
-  - match: { columns: [ { name: id, type: keyword }, { name: attrs, type: flattened }, { name: attrs.host, type: keyword } ] }
+  - match: { columns: [ { name: id, type: keyword }, { name: attrs, type: flattened } ] }
   - length: { values: 1 }
+
+---
+'EVAL makes a key a column':
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat | EVAL attrs.host = attrs.host | KEEP id, attrs.host | SORT id | LIMIT 10'
+  - match: { columns: [ { name: id, type: keyword }, { name: attrs.host, type: keyword } ] }
+  - match: { values: [ [ "1", "a" ], [ "2", "c" ] ] }
 
 ---
 'a key is read from a map that a KEEP kept':
   - do:
       esql.query:
         body:
-          query: 'FROM flat | KEEP id, attrs | WHERE attrs.host == "a" | KEEP id, attrs.host | LIMIT 10'
-  - match: { columns: [ { name: id, type: keyword }, { name: attrs.host, type: keyword } ] }
+          query: 'FROM flat | KEEP id, attrs | WHERE attrs.host == "a" | EVAL h = attrs.host | KEEP id, h | LIMIT 10'
+  - match: { columns: [ { name: id, type: keyword }, { name: h, type: keyword } ] }
   - match: { values: [ [ "1", "a" ] ] }
+
+---
+'a grouping by a key is named like the key':
+  - do:
+      esql.query:
+        body:
+          query: 'FROM flat | STATS c = COUNT(*) BY attrs.host | SORT attrs.host | LIMIT 10'
+  - match: { columns: [ { name: c, type: long }, { name: attrs.host, type: keyword } ] }
+  - match: { values: [ [ 1, "a" ], [ 1, "c" ] ] }
+
+---
+'KEEP does not take a key':
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM flat | KEEP id, attrs.host | LIMIT 10'
+  - match: { error.type: verification_exception }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
+
+---
+'DROP does not take a key':
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM flat | DROP attrs.host | LIMIT 10'
+  - match: { error.type: verification_exception }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
+
+---
+'RENAME does not take a key':
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM flat | RENAME attrs.host AS h | LIMIT 10'
+  - match: { error.type: verification_exception }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
+
+---
+'MV_EXPAND does not take a key':
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'FROM flat | MV_EXPAND attrs.host | LIMIT 10'
+  - match: { error.type: verification_exception }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
 
 ---
 'a key is unknown after a DROP of its map':
@@ -67,19 +125,19 @@ setup:
   - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
 
 ---
-'a key is unknown after a RENAME of its map':
+'a key is unknown under the old name of a renamed map':
   - do:
       catch: bad_request
       esql.query:
         body:
-          query: 'FROM flat | RENAME attrs AS a | KEEP attrs.host | LIMIT 10'
+          query: 'FROM flat | RENAME attrs AS a | WHERE attrs.host == "a" | LIMIT 10'
   - match: { error.type: verification_exception }
   - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.host\\].*/" }
 
 ---
-'a DROP of a key leaves the map as it is':
+'a key is read from a renamed map':
   - do:
       esql.query:
         body:
-          query: 'FROM flat | DROP attrs.host | WHERE attrs.host == "a" | KEEP id, attrs.host | LIMIT 10'
-  - match: { values: [ [ "1", "a" ] ] }
+          query: 'FROM flat | RENAME attrs AS a | WHERE a.host == "a" | KEEP id | LIMIT 10'
+  - match: { values: [ [ "1" ] ] }

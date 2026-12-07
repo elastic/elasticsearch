@@ -70,14 +70,14 @@ setup:
           - { "attrs": "k" }
 
 ---
-"a key is a keyword column":
+"a key is a keyword":
   - do:
       esql.query:
         body:
-          query: 'FROM flat METADATA _id | KEEP _id, attrs.bar, attrs.host, attrs.host.name | SORT _id | LIMIT 10'
-  - match: { columns.1: { name: attrs.bar, type: keyword } }
-  - match: { columns.2: { name: attrs.host, type: keyword } }
-  - match: { columns.3: { name: attrs.host.name, type: keyword } }
+          query: 'FROM flat METADATA _id | EVAL bar = attrs.bar, host = attrs.host, name = attrs.host.name | KEEP _id, bar, host, name | SORT _id | LIMIT 10'
+  - match: { columns.1: { name: bar, type: keyword } }
+  - match: { columns.2: { name: host, type: keyword } }
+  - match: { columns.3: { name: name, type: keyword } }
   - match: { values: [ [ "f1", "a", null, "h" ], [ "f2", null, null, null ] ] }
 
 ---
@@ -85,9 +85,9 @@ setup:
   - do:
       esql.query:
         body:
-          query: 'FROM flat METADATA _id | KEEP _id, attrs.code, attrs.bar | SORT _id | LIMIT 10'
+          query: 'FROM flat METADATA _id | EVAL bar = attrs.bar | KEEP _id, attrs.code, bar | SORT _id | LIMIT 10'
   - match: { columns.1: { name: attrs.code, type: long } }
-  - match: { columns.2: { name: attrs.bar, type: keyword } }
+  - match: { columns.2: { name: bar, type: keyword } }
   - match: { values: [ [ "f1", 7, "a" ], [ "f2", 20, null ] ] }
   - do:
       esql.query:
@@ -194,13 +194,13 @@ setup:
   - match: { values: [ [ "f", "10.0.0.1" ], [ "i", "10.0.0.2" ], [ "k", "10.0.0.3" ] ] }
 
 ---
-"a key is a keyword beside a keyword root":
+"no key is read from a field that is flattened in one index and a keyword in another":
   - do:
+      catch: bad_request
       esql.query:
         body:
-          query: 'FROM flat, kw METADATA _id | KEEP _id, attrs.n | SORT _id | LIMIT 10'
-  - match: { columns.1: { name: attrs.n, type: keyword } }
-  - match: { values: [ [ "f1", "1" ], [ "f2", "10" ], [ "k1", null ] ] }
+          query: 'FROM flat, kw METADATA _id | EVAL n = attrs.n | KEEP _id, n | SORT _id | LIMIT 10'
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.n\\].*/" }
 
 ---
 "filters on a key":
@@ -319,11 +319,13 @@ setup:
 ---
 "a key with unmapped_fields set to load":
   - do:
+      warnings_regex:
+        - "Field \\[attrs\\] is unmapped in some indices and has no implicit conversion from KEYWORD; it is null in those indices"
       esql.query:
         body:
-          query: 'SET unmapped_fields="load"; FROM flat, unmapped METADATA _id | KEEP _id, attrs.bar | SORT _id | LIMIT 10'
-  - match: { columns.1: { name: attrs.bar, type: keyword } }
-  - match: { values: [ [ "f1", "a" ], [ "f2", null ], [ "u1", "e" ] ] }
+          query: 'SET unmapped_fields="load"; FROM flat, unmapped METADATA _id | EVAL bar = attrs.bar | KEEP _id, bar | SORT _id | LIMIT 10'
+  - match: { columns.1: { name: bar, type: keyword } }
+  - match: { values: [ [ "f1", "a" ], [ "f2", null ], [ "u1", null ] ] }
   - do:
       warnings_regex:
         - ".*evaluation of \\[FROM flat, typed, unmapped METADATA _id\\] failed, treating result as null.*"

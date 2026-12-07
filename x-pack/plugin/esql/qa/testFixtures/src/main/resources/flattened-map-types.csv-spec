@@ -24,6 +24,7 @@ keepMakesTheKeyAColumn
 required_capability: map_value_reads
 
 FROM flattened_paths_mapped
+| EVAL attributes.host = attributes.host
 | KEEP id, attributes.host
 | SORT id
 ;
@@ -56,6 +57,7 @@ required_capability: map_value_reads
 
 FROM flattened_paths_mapped, flattened_paths_keyword
 | RENAME attributes AS a
+| EVAL a.host = a.host
 | KEEP id, a.host
 | SORT id
 ;
@@ -133,6 +135,7 @@ required_capability: map_value_reads
 SET unmapped_fields="load"\;
 FROM flattened_paths_mapped
 | RENAME attributes AS a
+| EVAL a.host = a.host
 | KEEP id, a.host
 | SORT id
 ;
@@ -142,8 +145,9 @@ f1         | a
 f2         | c
 ;
 
-// Rule 1 and 6: FROM answers the name per shard, so the keys of one index sit beside the values that another has in _source
-keysFromFromAreAUnionUnderLoad
+// Changes a released result: the name is an expression on [attributes], which is null for the index that does not map it. Before
+// children, load read the name from _source there, and u1 had "d".
+loadOverIndicesWhereOnlySomeMapTheMap
 required_capability: map_value_reads
 
 SET unmapped_fields="load"\;
@@ -158,7 +162,6 @@ warningRegex:Field \[attributes\] is unmapped in some indices and has no implici
 id:keyword | host:keyword
 f1         | a
 f2         | c
-u1         | d
 ;
 
 // Rule 1 and 5: the key of one index and the keyword field of another are one child, without a rename too
@@ -231,7 +234,7 @@ id:keyword
 k1
 ;
 
-// KEEP makes the child from the lookup index a column
+// EVAL makes the child from the lookup index a column
 // The map in scope answers: after the command that is the [attributes] it brings in, and no longer the one of FROM. f2 has no match
 keysOfAMapFromALookupIndexKept
 required_capability: map_value_reads
@@ -239,6 +242,7 @@ required_capability: join_lookup_v12
 
 FROM flattened_paths_mapped
 | LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.zone = attributes.zone, attributes.host = attributes.host
 | KEEP id, attributes.zone, attributes.host
 | SORT id
 ;
@@ -305,6 +309,7 @@ required_capability: map_value_reads
 SET unmapped_fields="load"\;
 FROM flattened_paths_mapped
 | EVAL x = attributes
+| EVAL x.host = x.host
 | KEEP id, x.host
 | SORT id
 ;
@@ -327,8 +332,8 @@ id:keyword | x:keyword
 k1         | k
 ;
 
-// A FORK answers a name as the FROM under it does: the name reaches the index in each branch, where the index with the map
-// answers with its key and the unmapped index from _source. A FORK that changes nothing changes no result.
+// Above a FORK the name is an expression on [attributes], as it is above the FROM: null for the index that does not map the map.
+// A FORK that changes nothing changes no result.
 forkCarriesChildren
 required_capability: map_value_reads
 required_capability: fork_v9
@@ -344,7 +349,7 @@ warningRegex:Field \[attributes\] is unmapped in some indices and has no implici
 
 id:keyword | host:keyword
 f1         | a
-u1         | d
+u1         | null
 ;
 
 // Above the FORK the name is read from the value of [attributes], which both branches have

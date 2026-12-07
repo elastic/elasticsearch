@@ -13,35 +13,40 @@ import org.elasticsearch.xpack.esql.analysis.MapLike;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.RegexExtract;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
-import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * What a dotted name means when no column has it, see {@link MapLike}: a read from the value of the most specific map-like column in
- * scope whose name is a prefix of it. {@code RENAME attrs AS a | WHERE a.host == "x"} reads the key {@code host} of {@code a}, and so
- * do a name under a map that a {@code LOOKUP JOIN} or an {@code ENRICH} brought in, a name after a {@code STATS}, and a name above a
- * view or a union.
+ * What a dotted name means when no column has it, see {@link MapLike}: an expression on the most specific map-like column in scope
+ * whose name is a prefix of it, which reads the child from the value of that column. {@code RENAME attrs AS a | WHERE a.host == "x"}
+ * reads the key {@code host} of {@code a}, and so do a name under a map that a {@code LOOKUP JOIN} or an {@code ENRICH} brought in,
+ * a name after a {@code STATS}, and a name above a view or a union.
+ * <p>
+ * This rule replaces the name by that expression where the command takes an expression: in a {@code WHERE}, an {@code EVAL}, a
+ * {@code SORT}, a {@code STATS}, a {@code DISSECT} or a {@code GROK}. It adds no column, so after {@code WHERE a.host == "x"} the
+ * output has no {@code a.host}. A grouping {@code BY a.host} is named {@code a.host}, like every grouping expression is named by its
+ * text.
+ * <p>
+ * A command that takes the name of a column, such as {@code KEEP}, {@code DROP}, {@code RENAME} or {@code MV_EXPAND}, does not take
+ * a child, and the name stays an unknown column there. {@code EVAL h = a.host} makes the child a column.
  * <p>
  * The map in scope answers in every mode of {@code unmapped_fields}, and before it: {@link ResolveUnmapped}, which this rule wraps,
  * leaves a name under a map-like column of the input alone. Only a name with no such map is unmapped. That changes released results
  * of {@code nullify}, where the name was a {@code null}, and of {@code load} and {@code load_all}, where it was read from
  * {@code _source}.
- * <p>
- * Where the map is a field of an index of the command's own {@code FROM}, {@link ResolveUnmapped} reads the child from the index
- * instead, which gives the same and can be pushed down. This rule only acts on a plan that it left unchanged, so it reads from the
- * value what could not be read from an index.
- * <p>
- * Naming a child makes it a column, as naming an unmapped field does under {@code unmapped_fields="load"}: this rule puts an
- * {@code EVAL} with the read under the command that names it, so after {@code WHERE a.host == "x"} the output has {@code a.host}.
  */
 public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
@@ -53,7 +58,7 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
         if (afterUnmapped != plan) {
             return afterUnmapped;
         }
-        if (context.configuration() == null || context.configuration().flattenedKeys(context.minimumVersion()) == false) {
+        if (mapChildren(context) == false) {
             return plan;
         }
         // Top down, so that a command is only looked at when its input was resolved before this pass: the rules before this one had
@@ -61,66 +66,121 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
         return plan.transformDown(LogicalPlan.class, p -> p.childrenResolved() && p.resolved() == false ? resolve(p) : p);
     }
 
-    private static LogicalPlan resolve(LogicalPlan plan) {
-        if (plan instanceof UnaryPlan unary) {
-            LogicalPlan withColumns = withColumns(unary);
-            return withColumns == plan && plan instanceof Eval eval ? splitEval(eval) : withColumns;
+    /**
+     * Whether a name under a map-like column is a child of it.
+     */
+    public static boolean mapChildren(AnalyzerContext context) {
+        return context.configuration() != null && context.configuration().flattenedKeys(context.minimumVersion());
+    }
+
+    /**
+     * Whether {@code name}, which {@code plan} could not resolve, is the child of a map-like column of the input of {@code plan}.
+     * Such a name is not unmapped. In an {@code EVAL} the columns that its earlier fields define count as well: the fields of one
+     * {@code EVAL} work like a chain of {@code EVAL}s.
+     */
+    public static boolean isChildOfMapInScope(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
+        if (mapChildren(context) == false || plan instanceof UnaryPlan == false) {
+            return false;
         }
-        return plan;
+        List<Attribute> scope = new ArrayList<>(((UnaryPlan) plan).child().output());
+        if (mapColumn(name, scope) != null) {
+            return true;
+        }
+        if (plan instanceof Eval eval) {
+            for (Alias field : eval.fields()) {
+                if (field.resolved()) {
+                    define(scope, field);
+                }
+            }
+            return mapColumn(name, scope) != null;
+        }
+        return false;
+    }
+
+    private static LogicalPlan resolve(LogicalPlan plan) {
+        return switch (plan) {
+            case Eval eval -> inEval(eval);
+            case Aggregate aggregate -> inAggregate(aggregate);
+            // Every name in these commands is in the place of an expression
+            case Filter filter -> inExpressions(filter);
+            case OrderBy orderBy -> inExpressions(orderBy);
+            case RegexExtract regexExtract -> inExpressions(regexExtract);
+            // Every other command takes the names of columns, and a child is not a column
+            default -> plan;
+        };
+    }
+
+    private static LogicalPlan inExpressions(UnaryPlan plan) {
+        List<Attribute> scope = plan.child().output();
+        return plan.transformExpressionsOnly(UnresolvedAttribute.class, name -> read(name, scope));
     }
 
     /**
      * The fields of one {@code EVAL} are evaluated one after the other, like a chain of {@code EVAL}s, so in
-     * {@code EVAL a = attrs, h = a.host} the second field reads from the {@code a} of the first. This splits the {@code EVAL} before
-     * the first field that names a child of a column that an earlier field defines. The upper half then names a child of a column of
-     * its input, and gets it as any other command does.
+     * {@code EVAL a = attrs, h = a.host} the second field reads from the {@code a} of the first.
      */
-    private static LogicalPlan splitEval(Eval eval) {
+    private static LogicalPlan inEval(Eval eval) {
         List<Attribute> scope = new ArrayList<>(eval.child().output());
-        List<Alias> fields = eval.fields();
-        for (int i = 0; i < fields.size(); i++) {
-            Alias field = fields.get(i);
-            if (i > 0) {
-                List<Attribute> visible = scope;
-                if (field.anyMatch(e -> e instanceof UnresolvedAttribute name && valueRead(name, visible) != null)) {
-                    Eval lower = new Eval(eval.source(), eval.child(), fields.subList(0, i));
-                    return new Eval(eval.source(), lower, fields.subList(i, fields.size()));
-                }
+        List<Alias> fields = new ArrayList<>(eval.fields().size());
+        boolean changed = false;
+        for (Alias field : eval.fields()) {
+            Alias withReads = (Alias) field.transformDown(UnresolvedAttribute.class, name -> read(name, scope));
+            changed |= withReads != field;
+            fields.add(withReads);
+            if (withReads.resolved() == false) {
+                // What a later field sees under this name is not known yet. The fields up to here are resolved in this pass, and
+                // the rest in a later one.
+                fields.addAll(eval.fields().subList(fields.size(), eval.fields().size()));
+                break;
             }
-            if (field.resolved()) {
-                scope.removeIf(a -> a.name().equals(field.name()));
-                scope.add(field.toAttribute());
-            }
+            define(scope, withReads);
         }
-        return eval;
+        return changed ? new Eval(eval.source(), eval.child(), fields) : eval;
     }
 
     /**
-     * Makes each child that {@code plan} names a column of its input, under its name.
+     * A grouping that is the name of a child, as in {@code STATS ... BY a.host}, becomes a grouping expression under that name, and
+     * the aggregates refer to it by that name. Every other name of a child is inside a grouping expression or an aggregate function.
      */
-    private static LogicalPlan withColumns(UnaryPlan plan) {
-        List<Attribute> scope = plan.child().output();
-        Map<String, Alias> columns = new LinkedHashMap<>();
-        plan.forEachExpression(UnresolvedAttribute.class, name -> {
-            if (columns.containsKey(name.name()) == false) {
+    private static LogicalPlan inAggregate(Aggregate aggregate) {
+        List<Attribute> scope = aggregate.child().output();
+        Map<String, Alias> namedGroupings = new HashMap<>();
+        List<Expression> groupings = new ArrayList<>(aggregate.groupings().size());
+        boolean changed = false;
+        for (Expression grouping : aggregate.groupings()) {
+            Expression withReads;
+            if (grouping instanceof UnresolvedAttribute name) {
                 Expression read = valueRead(name, scope);
-                if (read != null) {
-                    columns.put(name.name(), new Alias(name.source(), name.name(), read));
-                }
+                withReads = read == null ? name : namedGroupings.computeIfAbsent(name.name(), n -> new Alias(name.source(), n, read));
+            } else {
+                withReads = grouping.transformDown(UnresolvedAttribute.class, name -> read(name, scope));
             }
-        });
-        if (columns.isEmpty()) {
-            return plan;
+            changed |= withReads != grouping;
+            groupings.add(withReads);
         }
-        LogicalPlan withColumns = plan.replaceChild(new Eval(plan.source(), plan.child(), List.copyOf(columns.values())));
-        if (withColumns instanceof ResolvingProject) {
-            // It resolves its command again against its new input, which now has the columns.
-            return withColumns;
+        List<NamedExpression> aggregates = new ArrayList<>(aggregate.aggregates().size());
+        for (NamedExpression agg : aggregate.aggregates()) {
+            NamedExpression withReads;
+            if (agg instanceof UnresolvedAttribute name) {
+                Alias grouping = namedGroupings.get(name.name());
+                withReads = grouping == null ? name : grouping.toAttribute();
+            } else {
+                withReads = (NamedExpression) agg.transformDown(UnresolvedAttribute.class, name -> read(name, scope));
+            }
+            changed |= withReads != agg;
+            aggregates.add(withReads);
         }
-        return withColumns.transformExpressionsOnly(UnresolvedAttribute.class, name -> {
-            Alias column = columns.get(name.name());
-            return column == null ? name : column.toAttribute();
-        });
+        return changed ? aggregate.with(groupings, aggregates) : aggregate;
+    }
+
+    private static void define(List<Attribute> scope, Alias field) {
+        scope.removeIf(a -> a.name().equals(field.name()));
+        scope.add(field.toAttribute());
+    }
+
+    private static Expression read(UnresolvedAttribute name, List<Attribute> scope) {
+        Expression read = valueRead(name, scope);
+        return read == null ? name : read;
     }
 
     /**

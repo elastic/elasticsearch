@@ -3895,6 +3895,7 @@ required_capability: views_with_no_branching
 required_capability: views_crud_as_index_actions
 
 FROM view_flattened_paths_mapped
+| EVAL attributes.host = attributes.host
 | KEEP attributes.host
 | SORT attributes.host
 ;
@@ -3913,6 +3914,7 @@ required_capability: views_with_no_branching
 required_capability: views_crud_as_index_actions
 
 FROM view_flattened_renamed
+| EVAL attrs.host = attrs.host
 | KEEP attrs.host
 | SORT attrs.host
 ;
@@ -3930,6 +3932,7 @@ required_capability: views_crud_as_index_actions
 
 FROM view_flattened_renamed
 | WHERE attrs.host == "a"
+| EVAL attrs.host = attrs.host
 | KEEP id, attrs.host
 ;
 
@@ -3947,6 +3950,7 @@ required_capability: views_crud_as_index_actions
 required_capability: subquery_in_from_command
 
 FROM view_flattened_subqueries
+| EVAL attrs.host = attrs.host, attrs.team = attrs.team
 | KEEP id, attrs.host, attrs.team
 | SORT id, attrs.host
 ;
@@ -3982,6 +3986,7 @@ required_capability: views_crud_as_index_actions
 
 FROM view_flattened_kept
 | WHERE attributes.host == "a"
+| EVAL attributes.host = attributes.host
 | KEEP id, attributes.host
 ;
 
@@ -3989,8 +3994,8 @@ id:keyword | attributes.host:keyword
 f1         | a
 ;
 
-// A key of a view's flattened column is a column of the view from the start, as a key of a flattened field is a column of its
-// index: a DROP between the view and the reference does not lose it
+// A key of a view's flattened column is read from that column, so a DROP of another column between the view and the reference
+// does not lose it
 flattenedKeyOfViewColumnAfterDrop
 required_capability: flattened_keys
 required_capability: map_value_reads
@@ -4000,6 +4005,7 @@ required_capability: views_crud_as_index_actions
 FROM view_flattened_renamed
 | DROP id
 | WHERE attrs.host == "a"
+| EVAL attrs.host = attrs.host
 | KEEP attrs.host
 ;
 
@@ -4016,6 +4022,7 @@ required_capability: views_crud_as_index_actions
 
 FROM view_flattened_renamed
 | RENAME attrs AS a
+| EVAL a.host = a.host
 | KEEP id, a.host
 | SORT id
 ;
@@ -4035,6 +4042,7 @@ required_capability: settings_scoped_at_view_boundaries
 
 SET unmapped_fields="load"\;
 FROM view_flattened_renamed
+| EVAL attrs.host = attrs.host
 | KEEP id, attrs.host
 | SORT id
 ;
@@ -4052,6 +4060,7 @@ required_capability: views_with_no_branching
 required_capability: views_crud_as_index_actions
 
 FROM view_flattened_two_levels
+| EVAL attrs.sub.team = attrs.sub.team, attrs.host = attrs.host
 | KEEP id, attrs.sub.team, attrs.host
 | SORT id
 ;

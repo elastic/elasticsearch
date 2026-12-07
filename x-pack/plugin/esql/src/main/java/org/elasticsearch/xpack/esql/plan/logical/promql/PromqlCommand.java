@@ -7,7 +7,9 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -29,6 +31,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.expression.function.TimestampAware;
 import org.elasticsearch.xpack.esql.expression.function.TimestampBoundsAware;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.parser.promql.PromqlLogicalPlanBuilder;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
@@ -45,7 +48,9 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
@@ -71,6 +76,15 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     public static final String RANGE = "range";
     public static final String INDEX = "index";
     public static final String DEFAULT_PROMQL_INDEX_PATTERN = "metrics-*";
+
+    /**
+     * Lets PromQL plans read and rewrite labels in {@code _timeseries} with the label container functions. Off in a release
+     * build until they are ready to ship; see {@link #enableTsMetaFunctions}.
+     */
+    public static final FeatureFlag TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG = new FeatureFlag(
+        "esql_promql_timeseries_metadata_functions"
+    );
+
     public static final Set<String> PROMQL_ALLOWED_PARAMS = Set.of(TIME, START, END, STEP, BUCKETS, SCRAPE_INTERVAL, INDEX);
 
     /** Synthetic column tagging each merge branch with its position, used for left-preferring dedup. */
@@ -404,7 +418,16 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         );
     }
 
-    public void verify(Failures failures, int maxBranches, String limitSource) {
+    /**
+     * Whether a translation may use the label container functions: only with {@link #TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG},
+     * and only when every node, as of {@code minimumVersion}, knows them.
+     */
+    public static boolean enableTsMetaFunctions(TransportVersion minimumVersion) {
+        return TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled()
+            && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
+    }
+
+    public void verify(Failures failures, int maxBranches, String limitSource, boolean containerFunctions) {
         LogicalPlan p = promqlPlan();
         boolean hasStep = step.value() != null;
         boolean hasRangeAndBuckets = start.value() != null && end.value() != null && buckets.value() != null;
@@ -458,8 +481,22 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         p.forEachDown(lp -> {
             switch (lp) {
                 case Selector s -> {
-                    if (s.labelMatchers().nameLabel() != null && s.labelMatchers().nameLabel().matcher().isRegex()) {
+                    // Every `__name__` matcher, not only the last: the parser takes the metric from the first one, so a
+                    // `{__name__!="m",__name__="n"}` would otherwise pass and read `m`.
+                    boolean regexName = false;
+                    boolean negativeName = false;
+                    for (LabelMatcher matcher : s.labelMatchers().matchers()) {
+                        if (LabelMatcher.NAME.equals(matcher.name())) {
+                            regexName |= matcher.matcher().isRegex();
+                            negativeName |= matcher.matcher() == LabelMatcher.Matcher.NEQ;
+                        }
+                    }
+                    if (regexName) {
                         failures.add(fail(s, "regex label selectors on __name__ are not supported at this time [{}]", s.sourceText()));
+                    }
+                    // `{__name__!="m"}` selects every metric but `m`; a selector reads exactly one metric field here
+                    if (negativeName) {
+                        failures.add(fail(s, "negative label selectors on __name__ are not supported at this time [{}]", s.sourceText()));
                     }
                     if (s.series() == null) {
                         failures.add(fail(s, "__name__ label selector is required at this time [{}]", s.sourceText()));
@@ -474,10 +511,10 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     }
                 }
                 case CountValuesAggregate countValues -> {
-                    verifyAcrossSeriesAggregate(countValues, failures);
+                    verifyAcrossSeriesAggregate(countValues, failures, containerFunctions);
                     verifyCountValues(countValues, failures);
                 }
-                case AcrossSeriesAggregate agg -> verifyAcrossSeriesAggregate(agg, failures);
+                case AcrossSeriesAggregate agg -> verifyAcrossSeriesAggregate(agg, failures, containerFunctions);
                 case AcrossSeriesReduction reduction -> {
                     for (Attribute grouping : reduction.groupings()) {
                         checkBuiltInColumnCollision(reduction, PromqlLabels.labelName(grouping), failures);
@@ -764,8 +801,8 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         );
     }
 
-    private void verifyAcrossSeriesAggregate(AcrossSeriesAggregate agg, Failures failures) {
-        if (agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT && usesWithoutGrouping(agg.child())) {
+    private void verifyAcrossSeriesAggregate(AcrossSeriesAggregate agg, Failures failures, boolean containerFunctions) {
+        if (containerFunctions == false && agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT && usesWithoutGrouping(agg.child())) {
             failures.add(fail(agg, "nested WITHOUT over WITHOUT is not supported at this time [{}]", agg.sourceText()));
         }
         // Reject labels whose name collides with a built-in output column.
@@ -923,7 +960,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
      * {@code UnionAll} during translation, so the verifier treats them all as top-level.
      */
     private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p) {
-        Set<VectorBinarySet> chain = new HashSet<>();
+        // By identity: an `or` equal to one of the chain but below a function, as in `(a or b) or abs(a or b)`, is not part
+        // of it, and each of two equal `or`s in the chain counts toward the operand limit.
+        Set<VectorBinarySet> chain = Collections.newSetFromMap(new IdentityHashMap<>());
         collectTopLevelUnionChain(p, chain);
         return chain;
     }
@@ -1061,12 +1100,14 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         }
         Set<String> left = metricNames(op.left());
         Set<String> right = metricNames(op.right());
-        return left.isEmpty() == false
-            && right.isEmpty() == false
-            && left.equals(right) == false
-            && child().output()
-                .stream()
-                .anyMatch(a -> a instanceof FieldAttribute f && f.isDimension() && LabelMatcher.NAME.equals(PromqlLabels.labelName(f)));
+        return left.isEmpty() == false && right.isEmpty() == false && left.equals(right) == false && storesMetricName();
+    }
+
+    /** Whether the source stores the metric name as a {@code __name__} dimension, as Prometheus remote write does. */
+    public boolean storesMetricName() {
+        return child().output()
+            .stream()
+            .anyMatch(a -> a instanceof FieldAttribute f && f.isDimension() && LabelMatcher.NAME.equals(PromqlLabels.labelName(f)));
     }
 
     private static Set<String> metricNames(LogicalPlan plan) {

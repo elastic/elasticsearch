@@ -15,10 +15,12 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /**
- * Shared filtered-LIMIT reader ramp used by the file and connector source factories.
- * Starts one producer, then doubles the cap when a unit EOFs or after {@link #PROGRESS_PAGES}
- * driver-processed pages while the observed limiter still has remaining rows. Pages are the
- * progress signal rather than elapsed time because I/O latency is too noisy to pick a stable
+ * Shared filtered-LIMIT reader ramp used by the file and connector source factories, for a LIMIT
+ * observed above an unpushed filter and, in the file factory, a LIMIT pushed behind a pushed filter.
+ * Starts one producer (or, for the pushed case, the producers the same LIMIT would start without the
+ * filter, see {@link #setInitialCap}), then doubles the cap when a unit EOFs or after
+ * {@link #PROGRESS_PAGES} driver-processed pages while the LIMIT still has remaining rows. Pages are
+ * the progress signal rather than elapsed time because I/O latency is too noisy to pick a stable
  * delay.
  * <p>
  * {@link #PROGRESS_PAGES} is provisional. Measure K=1/4/16 with a local uncommitted override of
@@ -61,6 +63,16 @@ final class FilteredLimitReaderRamp<T> {
     FilteredLimitReaderRamp(BooleanSupplier noFurther, Predicate<T> dropUnit) {
         this.noFurther = Objects.requireNonNull(noFurther, "noFurther");
         this.dropUnit = Objects.requireNonNull(dropUnit, "dropUnit");
+    }
+
+    /** Sets the starting cap. Must be called before any producer is submitted. */
+    void setInitialCap(int initialCap) {
+        if (initialCap < 1) {
+            throw new IllegalArgumentException("filtered limit ramp initial cap must be at least 1, got: " + initialCap);
+        }
+        synchronized (lock) {
+            this.cap = initialCap;
+        }
     }
 
     void setProgressPages(int pages) {

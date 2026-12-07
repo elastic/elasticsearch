@@ -1,6 +1,7 @@
 tsInfoBasicRemote
 required_capability: ts_info_command
 required_capability: metadata_fields_remote_test
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | SORT metric_name, dimensions;
 ignoreOrder:true
 
@@ -46,6 +47,7 @@ network.total_cost     | remote_cluster:k8s         | usd          | counter    
 tsInfoWithWhereRemote
 required_capability: ts_info_command
 required_capability: metadata_fields_remote_test
+request_time_filter: 2024-05-10T00:00:00.000Z,2024-05-10T00:30:00.000Z
 TS k8s | TS_INFO | WHERE metric_type == "counter" | SORT metric_name, dimensions;
 ignoreOrder:true
 

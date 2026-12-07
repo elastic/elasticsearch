@@ -511,4 +511,56 @@ setup:
   # One index owns the name as a nested child and the other as a runtime field. The predicate reads whichever that shard has.
   # Only the rows are the same everywhere.
   - match: { values: [["a1"], ["b1"]] }
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_mixed_* | EVAL h = NESTED_ANY(items.calculated == 5) | KEEP id, h | SORT id | LIMIT 10'
+  - match: { values: [["a1", true], ["a2", false], ["b1", true], ["b2", false]] }
 
+---
+"A LOOKUP JOIN column named like a nested child is not the runtime field of the parent":
+  - do:
+      indices.create:
+        index: na_join_orders
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  qty: { type: long }
+  - do:
+      indices.create:
+        index: na_join_lookup
+        body:
+          settings:
+            index:
+              mode: lookup
+          mappings:
+            properties:
+              id: { type: keyword }
+              items.qty: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "na_join_orders", "_id": "a" } }
+          - { "id": "a", "items": [ { "qty": 1 }, { "qty": 2 } ] }
+          - { "index": { "_index": "na_join_lookup", "_id": "a" } }
+          - { "id": "a", "items.qty": 99 }
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_join_orders | LOOKUP JOIN na_join_lookup ON id | WHERE NESTED_ANY(items.qty == 99) | KEEP id | LIMIT 10'
+  - length: { values: 0 }
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_join_orders | LOOKUP JOIN na_join_lookup ON id | WHERE NESTED_ANY(items.qty == 2) | KEEP id | LIMIT 10'
+  - match: { values: [["a"]] }

@@ -23,7 +23,6 @@ import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.license.MockLicenseState;
 import org.elasticsearch.license.RemoteClusterLicenseChecker;
@@ -41,6 +40,7 @@ import org.elasticsearch.transport.NoSuchRemoteClusterException;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xpack.core.ml.MachineLearningField;
+import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.StartDatafeedAction;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
 import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
@@ -62,11 +62,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.persistent.PersistentTasksCustomMetadata.INITIAL_ASSIGNMENT;
 import static org.elasticsearch.xpack.ml.job.task.OpenJobPersistentTasksExecutorTests.addJobTask;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
@@ -90,17 +92,13 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
         // flag-off rejection path (Messages.DATAFEED_ESQL_START_DISABLED) is covered in DatafeedEsqlGatesTests;
         // on a release build, verify with -Des.esql_datafeeds_feature_flag_enabled=false.
         assumeTrue("Only relevant when the ES|QL datafeeds feature flag is on", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
-        DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-datafeed", "job").setEsqlQuery("FROM logs")
-            .setGroupingInterval(TimeValue.timeValueHours(1))
-            .build();
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-datafeed", "job").setEsqlQuery("FROM logs").build();
         // Does not throw: the feature flag is on and the cluster is fully upgraded.
         TransportStartDatafeedAction.validateEsqlDatafeedEnabled(datafeed, currentCompatibleClusterState());
     }
 
     public void testStoredEsqlDatafeedOnMixedVersionClusterShouldRejectStart() {
-        DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-datafeed", "job").setEsqlQuery("FROM logs")
-            .setGroupingInterval(TimeValue.timeValueHours(1))
-            .build();
+        DatafeedConfig datafeed = new DatafeedConfig.Builder("esql-datafeed", "job").setEsqlQuery("FROM logs").build();
         ClusterState state = ClusterState.builder(new ClusterName("test"))
             .putCompatibilityVersions(
                 "older-node",
@@ -222,9 +220,9 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
         DatafeedConfig datafeed = newEsqlDatafeed().setHeaders(Map.of("h", "v")).setProjectRouting("_alias:prod-*").build();
         List<String> remote = List.of("east:logs-*");
         doAnswer(invocation -> {
-            invocation.<ActionListener<List<String>>>getArgument(6).onResponse(remote);
+            invocation.<ActionListener<List<String>>>getArgument(8).onResponse(remote);
             return null;
-        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any());
+        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         StartDatafeedAction.DatafeedParams params = new StartDatafeedAction.DatafeedParams("esql-datafeed", 0L);
         PlainActionFuture<List<String>> future = new PlainActionFuture<>();
@@ -248,6 +246,8 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
             isNull(),
             eq("time"),
             isNull(),
+            eq(newJob().getAnalysisConfig().getBucketSpan()),
+            isNull(),
             any(),
             eq("esql-datafeed")
         );
@@ -257,9 +257,9 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
         EsqlDatafeedQueryValidator validator = mock(EsqlDatafeedQueryValidator.class);
         DatafeedConfig datafeed = newEsqlDatafeed().build();
         doAnswer(invocation -> {
-            invocation.<ActionListener<List<String>>>getArgument(6).onFailure(new IllegalStateException("boom"));
+            invocation.<ActionListener<List<String>>>getArgument(8).onFailure(new IllegalStateException("boom"));
             return null;
-        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any());
+        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
 
         StartDatafeedAction.DatafeedParams params = new StartDatafeedAction.DatafeedParams("esql-datafeed", 0L);
         PlainActionFuture<List<String>> future = new PlainActionFuture<>();
@@ -327,9 +327,9 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
             RestStatus.BAD_REQUEST
         );
         doAnswer(invocation -> {
-            invocation.<ActionListener<List<String>>>getArgument(6).onFailure(probeFailure);
+            invocation.<ActionListener<List<String>>>getArgument(8).onFailure(probeFailure);
             return null;
-        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any());
+        }).when(validator).validateAtStart(any(), any(), any(), any(), any(), any(), any(), any(), any(), any());
         DatafeedConfigProvider datafeedConfigProvider = mock(DatafeedConfigProvider.class);
         doAnswer(invocation -> {
             invocation.<ActionListener<DatafeedConfig.Builder>>getArgument(2)
@@ -399,8 +399,7 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
     }
 
     private static DatafeedConfig.Builder newEsqlDatafeed() {
-        return new DatafeedConfig.Builder("esql-datafeed", "job_id").setEsqlQuery("FROM east:logs-*")
-            .setGroupingInterval(TimeValue.timeValueHours(1));
+        return new DatafeedConfig.Builder("esql-datafeed", "job_id").setEsqlQuery("FROM east:logs-*");
     }
 
     private static Job newJob() {
@@ -415,9 +414,7 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
     public void testStartEsqlDatafeedWithCrossProjectEnabledSkipsIndicesOptions() {
         assumeTrue("CPS feature flag must be enabled", CloudCredentialsExtension.ML_CROSS_PROJECT.isEnabled());
 
-        DatafeedConfig esqlDatafeed = new DatafeedConfig.Builder("esql-datafeed", "job_id").setEsqlQuery("FROM logs")
-            .setGroupingInterval(TimeValue.timeValueHours(1))
-            .build();
+        DatafeedConfig esqlDatafeed = new DatafeedConfig.Builder("esql-datafeed", "job_id").setEsqlQuery("FROM logs").build();
 
         CrossProjectModeDecider decider = new CrossProjectModeDecider(
             Settings.builder().put("serverless.cross_project.enabled", true).build()
@@ -440,9 +437,7 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
 
     public void testStartSkipsFactoryValidationOnlyForEsqlDatafeeds() {
         // The start action must not build an ES|QL extractor factory (it would run a second | DESCRIBE); the task node does.
-        DatafeedConfig esqlDatafeed = new DatafeedConfig.Builder("esql-datafeed", "job_id").setEsqlQuery("FROM logs")
-            .setGroupingInterval(TimeValue.timeValueHours(1))
-            .build();
+        DatafeedConfig esqlDatafeed = new DatafeedConfig.Builder("esql-datafeed", "job_id").setEsqlQuery("FROM logs").build();
         DatafeedConfig classicDatafeed = new DatafeedConfig.Builder("classic-datafeed", "job_id").setIndices(List.of("logs")).build();
 
         CrossProjectModeDecider notCrossProject = new CrossProjectModeDecider(Settings.EMPTY);
@@ -454,9 +449,7 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
     public void testStartValidatesEsqlDatafeedFactoryInCrossProjectMode() {
         // The master skips its | DESCRIBE in cross-project mode, so the factory creation must validate or errors surface as a timeout.
         assumeTrue("cross-project ML is off in this build", CloudCredentialsExtension.ML_CROSS_PROJECT.isEnabled());
-        DatafeedConfig esqlDatafeed = new DatafeedConfig.Builder("esql-datafeed", "job_id").setEsqlQuery("FROM logs")
-            .setGroupingInterval(TimeValue.timeValueHours(1))
-            .build();
+        DatafeedConfig esqlDatafeed = new DatafeedConfig.Builder("esql-datafeed", "job_id").setEsqlQuery("FROM logs").build();
         CrossProjectModeDecider crossProject = new CrossProjectModeDecider(
             Settings.builder().put("serverless.cross_project.enabled", true).build()
         );
@@ -474,6 +467,96 @@ public class TransportStartDatafeedActionTests extends ESTestCase {
 
         verify(params).setIndicesOptions(org.elasticsearch.action.support.IndicesOptions.STRICT_EXPAND_OPEN);
         assertThat(params.getIndicesOptions(), sameInstance(org.elasticsearch.action.support.IndicesOptions.STRICT_EXPAND_OPEN));
+    }
+
+    private static PersistentTasksCustomMetadata.PersistentTask<StartDatafeedAction.DatafeedParams> datafeedPersistentTask(
+        PersistentTasksCustomMetadata.Assignment assignment
+    ) {
+        return new PersistentTasksCustomMetadata.PersistentTask<>(
+            "datafeed-df1",
+            MlTasks.DATAFEED_TASK_NAME,
+            new StartDatafeedAction.DatafeedParams("df1", 0L),
+            1L,
+            assignment
+        );
+    }
+
+    @SuppressWarnings("unchecked")
+    public void testWaitForDatafeedStartedGivenTaskRemovedShouldFailWithConflictAndNotCancel() {
+        PersistentTasksService persistentTasksService = mock(PersistentTasksService.class);
+        doAnswer(invocation -> {
+            Predicate<PersistentTasksCustomMetadata.PersistentTask<?>> predicate = invocation.getArgument(1);
+            PersistentTasksService.WaitForPersistentTaskListener<StartDatafeedAction.DatafeedParams> listener = invocation.getArgument(3);
+            // the cluster state shows the task, then the ML node fails it and the master removes it
+            assertThat(predicate.test(datafeedPersistentTask(INITIAL_ASSIGNMENT)), is(false));
+            assertThat(predicate.test(null), is(true));
+            listener.onResponse(null);
+            return null;
+        }).when(persistentTasksService).waitForPersistentTaskCondition(eq("datafeed-df1"), any(Predicate.class), any(), any());
+        ThreadPool threadPool = mock(ThreadPool.class);
+        when(threadPool.getThreadContext()).thenReturn(new ThreadContext(Settings.EMPTY));
+        TransportStartDatafeedAction action = new TransportStartDatafeedAction(
+            Settings.EMPTY,
+            mock(TransportService.class),
+            threadPool,
+            mock(ClusterService.class),
+            mock(MockLicenseState.class),
+            persistentTasksService,
+            mock(ActionFilters.class),
+            mock(Client.class),
+            mock(JobConfigProvider.class),
+            mock(DatafeedConfigProvider.class),
+            mock(AnomalyDetectionAuditor.class),
+            xContentRegistry(),
+            mock(ProjectResolver.class),
+            mock(EsqlDatafeedQueryValidator.class)
+        );
+
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        action.waitForDatafeedStarted(
+            "datafeed-df1",
+            new StartDatafeedAction.DatafeedParams("df1", 0L),
+            ActionTestUtils.assertNoSuccessListener(failure::set)
+        );
+
+        assertThat(failure.get(), instanceOf(ElasticsearchStatusException.class));
+        assertThat(((ElasticsearchStatusException) failure.get()).status(), equalTo(RestStatus.CONFLICT));
+        verify(persistentTasksService, never()).sendRemoveRequest(any(), any(), any());
+    }
+
+    public void testPredicateGivenTaskNeverSeenShouldKeepWaiting() {
+        var predicate = new TransportStartDatafeedAction.DatafeedPredicate("df1");
+
+        assertThat(predicate.test(null), is(false));
+        assertThat(predicate.getException(), nullValue());
+    }
+
+    public void testPredicateGivenTaskRemovedAfterBeingSeenShouldFailWithConflict() {
+        var predicate = new TransportStartDatafeedAction.DatafeedPredicate("df1");
+
+        assertThat(predicate.test(datafeedPersistentTask(INITIAL_ASSIGNMENT)), is(false));
+        assertThat(predicate.test(datafeedPersistentTask(new PersistentTasksCustomMetadata.Assignment("node-1", ""))), is(false));
+        assertThat(predicate.test(null), is(true));
+
+        assertThat(predicate.getException(), instanceOf(ElasticsearchStatusException.class));
+        var e = (ElasticsearchStatusException) predicate.getException();
+        assertThat(e.status(), equalTo(RestStatus.CONFLICT));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "Could not start datafeed [df1]. Its persistent task was removed before the datafeed started. "
+                    + "Check the job audit messages and the ML node logs for the cause."
+            )
+        );
+    }
+
+    public void testPredicateGivenTaskReassignedDuringNodeChurnShouldKeepWaiting() {
+        var predicate = new TransportStartDatafeedAction.DatafeedPredicate("df1");
+
+        assertThat(predicate.test(datafeedPersistentTask(new PersistentTasksCustomMetadata.Assignment("node-1", ""))), is(false));
+        // a drained ML node leaves the task in cluster state with an INITIAL_ASSIGNMENT, never null
+        assertThat(predicate.test(datafeedPersistentTask(INITIAL_ASSIGNMENT)), is(false));
+        assertThat(predicate.getException(), nullValue());
     }
 
     public static TransportStartDatafeedAction.DatafeedTask createDatafeedTask(

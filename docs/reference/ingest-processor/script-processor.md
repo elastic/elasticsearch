@@ -1,5 +1,8 @@
 ---
 navigation_title: "Script"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/script-processor.html
 ---
@@ -9,7 +12,7 @@ mapped_pages:
 
 Runs an inline or stored [script](docs-content://explore-analyze/scripting.md) on incoming documents. The script runs in the [`ingest`](/reference/scripting-languages/painless/painless-ingest-processor-context.md) context.
 
-The script processor uses the [script cache](docs-content://explore-analyze/scripting/scripts-search-speed.md) to avoid recompiling the script for each incoming document. To improve performance, ensure the script cache is properly sized before using a script processor in production.
+The script processor uses the script cache to avoid recompiling the script for each incoming document. In {{stack}}, [size the script cache](docs-content://explore-analyze/scripting/scripts-search-speed.md) before using a script processor in production.
 
 $$$script-options$$$
 

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.stateless.commits;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.lucene.index.IndexFileNames;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
@@ -103,7 +104,7 @@ import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.
  * </p>
  *
  * */
-public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements Closeable, AbstractBatchedCompoundCommit {
+public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements Closeable, AbstractBatchedCompoundCommit, BlobUploadSource {
 
     private static final Logger logger = LogManager.getLogger(VirtualBatchedCompoundCommit.class);
 
@@ -115,6 +116,8 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     private final String nodeEphemeralId;
     private final Function<String, BlobLocation> uploadedBlobLocationsSupplier;
     private final NavigableSet<PendingCompoundCommit> pendingCompoundCommits;
+    // The directory of the Lucene commits, which all share the same instance
+    private final Directory directory;
     // TODO: the internal files should be added to the corresponding BlobReferences
     private final Map<String, BlobLocation> internalLocations = new ConcurrentHashMap<>();
     // Maps internal data (pending compound commits' headers, files, padding) to their offset in the virtual batched compound commit
@@ -154,6 +157,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
 
     public VirtualBatchedCompoundCommit(
         ShardId shardId,
+        Directory directory,
         String nodeEphemeralId,
         long primaryTerm,
         long generation,
@@ -164,6 +168,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     ) {
         this(
             shardId,
+            directory,
             nodeEphemeralId,
             primaryTerm,
             generation,
@@ -177,6 +182,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
 
     public VirtualBatchedCompoundCommit(
         ShardId shardId,
+        Directory directory,
         String nodeEphemeralId,
         long primaryTerm,
         long generation,
@@ -187,6 +193,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         UploadStreamHook uploadStreamHook
     ) {
         this.shardId = shardId;
+        this.directory = Objects.requireNonNull(directory);
         this.nodeEphemeralId = nodeEphemeralId;
         this.uploadedBlobLocationsSupplier = uploadedBlobLocationsSupplier;
         this.pendingCompoundCommits = new ConcurrentSkipListSet<>();
@@ -311,6 +318,13 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             return false;
         }
 
+        assert directory == reference.getDirectory()
+            : "the commits of a VBCC must share the same directory instance but got ["
+                + reference.getDirectory()
+                + "] instead of ["
+                + directory
+                + "]";
+
         final var ccTermAndGen = new PrimaryTermAndGeneration(reference.getPrimaryTerm(), reference.getGeneration());
         final boolean isFirstCommit = ccTermAndGen.equals(primaryTermAndGeneration);
 
@@ -329,7 +343,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             boolean shouldCopyGenerationalFile = isFirstCommit && isGenerationalFile(commitFile);
             if (isAdditionalFile || shouldCopyGenerationalFile) {
                 assert internalLocations.containsKey(commitFile) == false : commitFile;
-                var fileLength = reference.getDirectory().fileLength(commitFile);
+                var fileLength = directory.fileLength(commitFile);
                 internalFiles.add(new InternalFile(commitFile, fileLength));
                 internalFilesSize += fileLength;
 
@@ -343,7 +357,9 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                 if (blobLocation == null) {
                     blobLocation = uploadedBlobLocationsSupplier.apply(commitFile);
                     assert blobLocation != null : commitFile;
-                    assert blobLocation.getBatchedCompoundCommitTermAndGeneration().before(primaryTermAndGeneration);
+                    assert (blobLocation.blob() instanceof BccBlob bcc && bcc.termAndGeneration().before(primaryTermAndGeneration))
+                        || (blobLocation.blob() instanceof MergeBlob merge && merge.primaryTerm() <= primaryTermAndGeneration.primaryTerm())
+                        : "expected a MergeBlob or a BccBlob with a term/gen less than " + primaryTermAndGeneration;
                 }
                 referencedFiles.put(commitFile, blobLocation);
             }
@@ -351,7 +367,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         copiedGenerationalFilesSizeBytes.addAndGet(copiedGenerationalFilesSize);
 
         var replicatedContent = useInternalFilesReplicatedContent
-            ? getReplicatedContent(ccTermAndGen, currentOffset.get(), internalFiles, internalFilesSize, reference.getDirectory())
+            ? getReplicatedContent(ccTermAndGen, currentOffset.get(), internalFiles, internalFilesSize, directory)
             : ReplicatedContent.EMPTY;
         var replicatedContentHeader = replicatedContent.header();
         replicatedContentSizeBytes.addAndGet(replicatedContentHeader.dataSizeInBytes());
@@ -382,7 +398,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
 
         final long sizeInBytes = headerLength + replicatedContentHeader.dataSizeInBytes() + internalFilesSize + extraContentSize;
         if (logger.isDebugEnabled()) {
-            var referencedBlobs = referencedFiles.values().stream().map(location -> location.bccBlob().blobName()).distinct().count();
+            var referencedBlobs = referencedFiles.values().stream().map(BlobLocation::blobName).distinct().count();
             logger.debug(
                 """
                     {}{} appending commit ({} bytes). References external {} files in {} other CCs and adds
@@ -443,10 +459,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             var previousLocation = internalLocations.put(internalFile.name(), blobLocation);
             assert previousLocation == null : internalFile.name();
 
-            var previousOffset = internalDataReadersByOffset.put(
-                fileOffset,
-                new InternalFileReader(internalFile.name(), reference.getDirectory())
-            );
+            var previousOffset = internalDataReadersByOffset.put(fileOffset, new InternalFileReader(internalFile.name(), directory));
             assert previousOffset == null : internalFile.name();
             fileOffset += fileLength;
         }
@@ -463,10 +476,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             var previousFile = extraContent.put(extraFile.name(), blobLocation);
             assert previousFile == null : extraFile.name();
 
-            var previousOffset = internalDataReadersByOffset.put(
-                fileOffset,
-                new InternalFileReader(extraFile.name(), reference.getDirectory())
-            );
+            var previousOffset = internalDataReadersByOffset.put(fileOffset, new InternalFileReader(extraFile.name(), directory));
             assert previousOffset == null : extraFile.name();
             fileOffset += fileLength;
         }
@@ -538,16 +548,24 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                     + BlobCacheUtils.toPageAlignedSize(cc.sizeInBytes());
             assert it.hasNext() || pendingCompoundCommit.padding == 0 : "last pending compound commit should not have padding";
 
-            // Assert that all generational files are contained in the same VBCC (no reference to a previous VBCC or BCC)
             for (var commitFile : cc.commitFiles().entrySet()) {
+                // assert that all generational files are contained in the same BCC (no reference to a previous BCC or a merge blob)
                 assert isGenerationalFile(commitFile.getKey()) == false
-                    || commitFile.getValue().getBatchedCompoundCommitTermAndGeneration().equals(primaryTermAndGeneration)
+                    || commitFile.getValue().blob() instanceof BccBlob bcc && bcc.termAndGeneration().equals(primaryTermAndGeneration)
                     : "generational file "
                         + commitFile.getValue()
                         + " should be located in BCC "
                         + primaryTermAndGeneration
                         + " but got "
-                        + commitFile.getValue().getBatchedCompoundCommitTermAndGeneration();
+                        + commitFile.getValue().blob();
+                // a blob cannot have a term greater than the one from the commit that references the blob
+                assert commitFile.getValue().primaryTerm() <= primaryTermAndGeneration.primaryTerm()
+                    : "file "
+                        + commitFile.getKey()
+                        + " is located in "
+                        + commitFile.getValue().blob()
+                        + " which is from a term after the term of BCC "
+                        + primaryTermAndGeneration;
             }
 
             assert cc.commitFiles().keySet().containsAll(cc.internalFiles())
@@ -583,13 +601,14 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                     + cc.extraContent().keySet();
 
             // a blob location that refers to the whole CC, so that we can check that internal and extra content files are in these bounds
-            final var maxBlobLocation = Stream.concat(cc.commitFiles().entrySet().stream(), cc.extraContent().entrySet().stream())
+            final var maxBccBlobLocation = Stream.concat(cc.commitFiles().entrySet().stream(), cc.extraContent().entrySet().stream())
                 .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue, (value1, value2) -> value2))
                 .values()
                 .stream()
+                .filter(blobLocation -> blobLocation.blob() instanceof BccBlob)
                 .max((bl1, bl2) -> {
-                    final var bcc = bl1.getBatchedCompoundCommitTermAndGeneration();
-                    int cmp = bcc.compareTo(bl2.getBatchedCompoundCommitTermAndGeneration());
+                    final var bcc = ((BccBlob) bl1.blob()).termAndGeneration();
+                    int cmp = bcc.compareTo(((BccBlob) bl2.blob()).termAndGeneration());
                     if (cmp != 0) {
                         return cmp;
                     }
@@ -597,8 +616,8 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                 })
                 .get();
             final var ccLocation = new BlobLocation(
-                maxBlobLocation.bccBlob(),
-                maxBlobLocation.offset() + maxBlobLocation.fileLength() - cc.sizeInBytes(),
+                maxBccBlobLocation.blob(),
+                maxBccBlobLocation.offset() + maxBccBlobLocation.fileLength() - cc.sizeInBytes(),
                 cc.sizeInBytes()
             );
             assert cc.extraContent().values().stream().allMatch(location -> ccLocation.contains(location))
@@ -835,6 +854,43 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         return bccBlob.blobName();
     }
 
+    @Override
+    public BccBlob blob() {
+        return bccBlob;
+    }
+
+    @Override
+    public long length() {
+        return getTotalSizeInBytes();
+    }
+
+    @Override
+    public InputStream openStream() {
+        return getFrozenInputStreamForUpload();
+    }
+
+    @Override
+    public boolean supportsRangedStreams() {
+        return true;
+    }
+
+    @Override
+    public InputStream openRangedStream(long offset, long length) {
+        if (tryIncRef() == false) {
+            throw new AlreadyClosedException("cannot open a part of [" + bccBlob + "], the commit is closed");
+        }
+        try {
+            return getFrozenInputStreamForUpload(offset, length);
+        } finally {
+            decRef();
+        }
+    }
+
+    @Override
+    public ShardId shardId() {
+        return shardId;
+    }
+
     public ShardId getShardId() {
         return shardId;
     }
@@ -898,6 +954,13 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         return pendingCompoundCommits.last();
     }
 
+    /**
+     * @return the directory of the Lucene commits of this VBCC, which all share the same instance
+     */
+    public Directory getDirectory() {
+        return directory;
+    }
+
     @Override
     public void close() {
         assert Transports.assertNotTransportThread("can invoke lucene deletion policy");
@@ -950,6 +1013,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
      * @param output the output to write the bytes to
      * @throws IOException
      */
+    @Override
     public void getBytesByRange(final long offset, final long length, final OutputStream output) throws IOException {
         assert offset >= 0;
         assert length >= 0 : "invalid length " + length;
@@ -1085,7 +1149,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             return maxSeqNo;
         }
 
-        StatelessCommitRef getCommitReference() {
+        public StatelessCommitRef getCommitReference() {
             return reference;
         }
 

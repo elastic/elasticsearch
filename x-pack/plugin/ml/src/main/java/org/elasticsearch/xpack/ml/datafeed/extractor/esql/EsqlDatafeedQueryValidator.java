@@ -14,6 +14,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.crossproject.NoMatchingProjectException;
@@ -25,7 +26,6 @@ import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQuer
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.ExecutionMetadata;
 import org.elasticsearch.xpack.core.esql.action.EsqlQueryResponse;
 import org.elasticsearch.xpack.core.ml.datafeed.DatafeedConfig;
-import org.elasticsearch.xpack.core.ml.datafeed.DelayedDataCheckConfig;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.core.ml.utils.ExceptionsHelper;
@@ -102,21 +102,19 @@ public class EsqlDatafeedQueryValidator {
     }
 
     /**
-     * Returns the summary count field name that the ESQL query must output, or {@code null} if it is
-     * not required. The field is only required when the job configures a {@code summary_count_field_name}
-     * and the datafeed's delayed data check is enabled.
+     * Returns the summary count field name that the ES|QL query must output, or {@code null} if the job sets none. Autodetect reports
+     * a missing field for every row, so the column is required whether or not the delayed data check is enabled. Only an empty name
+     * is unset, as for autodetect and the delayed data counter.
      */
     @Nullable
-    public static String requiredSummaryCountField(DatafeedConfig datafeed, Job job) {
+    public static String requiredSummaryCountField(Job job) {
         String summaryCountField = job.getAnalysisConfig().getSummaryCountFieldName();
-        DelayedDataCheckConfig delayedDataCheckConfig = datafeed.getDelayedDataCheckConfig();
-        boolean delayedDataCheckEnabled = delayedDataCheckConfig != null && delayedDataCheckConfig.isEnabled();
-        return (Strings.hasText(summaryCountField) && delayedDataCheckEnabled) ? summaryCountField : null;
+        return Strings.isNullOrEmpty(summaryCountField) ? null : summaryCountField;
     }
 
     /**
      * Runs {@code esqlQuery | DESCRIBE} filtered to the required columns and checks that the time column is a date and the summary
-     * count column. Tolerates deferred source existence.
+     * count column, and that a bucketed time column fits {@code bucketSpan} and {@code frequency}. Tolerates deferred source existence.
      */
     public void validateQuery(
         Client client,
@@ -125,6 +123,8 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
+        TimeValue bucketSpan,
+        @Nullable TimeValue frequency,
         ActionListener<Boolean> listener,
         @Nullable String datafeedId
     ) {
@@ -135,6 +135,8 @@ public class EsqlDatafeedQueryValidator {
             projectRouting,
             timeField,
             summaryCountField,
+            bucketSpan,
+            frequency,
             Phase.PUT,
             listener.map(remoteSources -> Boolean.TRUE),
             datafeedId
@@ -154,10 +156,24 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
+        TimeValue bucketSpan,
+        @Nullable TimeValue frequency,
         ActionListener<List<String>> listener,
         @Nullable String datafeedId
     ) {
-        describe(client, headers, esqlQuery, projectRouting, timeField, summaryCountField, Phase.START, listener, datafeedId);
+        describe(
+            client,
+            headers,
+            esqlQuery,
+            projectRouting,
+            timeField,
+            summaryCountField,
+            bucketSpan,
+            frequency,
+            Phase.START,
+            listener,
+            datafeedId
+        );
     }
 
     /** PUT defers a source that does not exist, an unreachable remote and skipped clusters, as for a DSL datafeed. Start fails. */
@@ -174,6 +190,8 @@ public class EsqlDatafeedQueryValidator {
         @Nullable String projectRouting,
         String timeField,
         @Nullable String summaryCountField,
+        TimeValue bucketSpan,
+        @Nullable TimeValue frequency,
         Phase phase,
         ActionListener<List<String>> listener,
         @Nullable String datafeedId
@@ -191,7 +209,7 @@ public class EsqlDatafeedQueryValidator {
                         return;
                     }
                 }
-                checkResponse(response, timeField, summaryCountField, datafeedId);
+                checkResponse(response, timeField, summaryCountField, bucketSpan, frequency, datafeedId);
                 for (EsqlClusterInfo cluster : response.response().clusters()) {
                     String alias = cluster.clusterAlias();
                     if (alias.equals(EsqlClusterInfo.LOCAL_CLUSTER_ALIAS) || alias.equals(ProjectRoutingResolver.ORIGIN)) {
@@ -289,12 +307,15 @@ public class EsqlDatafeedQueryValidator {
 
     /**
      * The checks a {@code DESCRIBE} response must pass whenever a datafeed runs: no unavailable remote cluster, the time column as
-     * {@link #checkDescription} accepts it, and the summary count column. Shared by the datafeed start on the master and the task node.
+     * {@link #checkDescription} accepts it, the summary count column, a job summary count field when the time column is bucketed, and a
+     * time bucket that divides {@code bucketSpan} and {@code frequency}. Shared by the datafeed start on the master and the task node.
      */
     static TimeColumn checkResponse(
         EsqlQueryResponse response,
         String timeField,
         @Nullable String summaryCountField,
+        TimeValue bucketSpan,
+        @Nullable TimeValue frequency,
         @Nullable String datafeedId
     ) {
         List<String> unavailable = unavailableClustersWithoutDescription(response);
@@ -308,7 +329,63 @@ public class EsqlDatafeedQueryValidator {
                 )
             );
         }
-        return checkDescription(EsqlQueryDescription.from(response.response()), timeField, summaryCountField, datafeedId);
+        TimeColumn timeColumn = checkDescription(EsqlQueryDescription.from(response.response()), timeField, summaryCountField, datafeedId);
+        // A bucketed time column is how DESCRIBE shows aggregated rows, as for a DSL datafeed with aggregations. Autodetect then needs
+        // the row weight. DESCRIBE has no aggregation flag, so raw rows with EVAL @timestamp = DATE_TRUNC(...) are rejected too, and
+        // STATS ... BY @timestamp without BUCKET has no interval and passes.
+        if (timeColumn.bucketMillis() > 0 && summaryCountField == null) {
+            throw ExceptionsHelper.badRequestException(
+                Messages.getMessage(
+                    Messages.DATAFEED_ESQL_AGGREGATED_REQUIRES_SUMMARY_COUNT_FIELD,
+                    esqlDatafeedSubject(datafeedId),
+                    timeField
+                )
+            );
+        }
+        checkTimeBucketFitsJob(timeColumn.bucketMillis(), timeField, bucketSpan, frequency, datafeedId);
+        return timeColumn;
+    }
+
+    /**
+     * The datafeed windows are aligned to the time bucket and each row is posted at its bucket start, so a bucket must not cross a
+     * job bucket and a realtime cycle must end on a bucket boundary. The same rules apply to the histogram interval of a datafeed
+     * with aggregations.
+     */
+    static void checkTimeBucketFitsJob(
+        long timeBucketMillis,
+        String timeField,
+        TimeValue bucketSpan,
+        @Nullable TimeValue frequency,
+        @Nullable String datafeedId
+    ) {
+        if (timeBucketMillis <= 0) {
+            return;
+        }
+        String subject = esqlDatafeedSubject(datafeedId);
+        // The interval has no configured unit, so toString() gives the readable form (15m), where getStringRep() gives 900000ms.
+        String interval = TimeValue.timeValueMillis(timeBucketMillis).toString();
+        if (bucketSpan.millis() % timeBucketMillis != 0) {
+            throw ExceptionsHelper.badRequestException(
+                Messages.getMessage(
+                    Messages.DATAFEED_ESQL_TIME_BUCKET_NOT_DIVISOR_OF_BUCKET_SPAN,
+                    subject,
+                    timeField,
+                    interval,
+                    bucketSpan.getStringRep()
+                )
+            );
+        }
+        if (frequency != null && frequency.millis() % timeBucketMillis != 0) {
+            throw ExceptionsHelper.badRequestException(
+                Messages.getMessage(
+                    Messages.DATAFEED_ESQL_FREQUENCY_NOT_MULTIPLE_OF_TIME_BUCKET,
+                    subject,
+                    frequency.getStringRep(),
+                    interval,
+                    timeField
+                )
+            );
+        }
     }
 
     /**
@@ -377,7 +454,8 @@ public class EsqlDatafeedQueryValidator {
 
     private static boolean isCalendarUnit(String interval) {
         ParsedInterval parsed = ParsedInterval.parse(interval);
-        return parsed != null && (parsed.unit.equals("month") || parsed.unit.equals("quarter") || parsed.unit.equals("year"));
+        return parsed != null
+            && (parsed.unit.equals("week") || parsed.unit.equals("month") || parsed.unit.equals("quarter") || parsed.unit.equals("year"));
     }
 
     /** The singular unit of an interval as {@code DESCRIBE} writes it, and its size, or -1 when the form is not {@code <size> <unit>}. */
@@ -400,7 +478,8 @@ public class EsqlDatafeedQueryValidator {
     /**
      * Parses an interval as {@code DESCRIBE} writes it, {@code <size> <unit>} with a plural unit when the size is not 1, for example
      * {@code 1 hour} or {@code 90 minutes}. Empty for a calendar interval ({@code month}, {@code quarter}, {@code year}) or a unit
-     * this parser does not know, because its length depends on the date. A {@code day} or {@code week} is fixed because
+     * this parser does not know, because its length depends on the date. A {@code week} is empty too: ES|QL rounds it to Monday, but
+     * the datafeed windows are multiples of the interval from the Unix epoch, which was a Thursday. A {@code day} is fixed because
      * {@link #timeBucketMillis} rejects a bucket that is not in UTC.
      */
     static OptionalLong fixedIntervalMillis(String interval) {
@@ -411,28 +490,24 @@ public class EsqlDatafeedQueryValidator {
             case "minute" -> TimeUnit.MINUTES.toMillis(1);
             case "hour" -> TimeUnit.HOURS.toMillis(1);
             case "day" -> TimeUnit.DAYS.toMillis(1);
-            case "week" -> TimeUnit.DAYS.toMillis(7);
             default -> 0;
         };
         return unitMillis == 0 || parsed.size <= 0 ? OptionalLong.empty() : OptionalLong.of(Math.multiplyExact(parsed.size, unitMillis));
     }
 
     /**
-     * An ES|QL datafeed update needs the probe when its project routing or credential changed, or when it newly requires a summary
-     * count column. Other updates cannot change the probe outcome. A PUT always probes and does not use this method.
+     * An ES|QL datafeed update needs the probe when its project routing, credential or frequency changed. Other updates cannot change
+     * the probe outcome. A PUT always probes and does not use this method.
      */
-    public static boolean updateNeedsProbe(DatafeedConfig current, DatafeedConfig updated, Job job) {
+    public static boolean updateNeedsProbe(DatafeedConfig current, DatafeedConfig updated) {
         if (updated.getEsqlQuery() == null) {
             return false;
         }
         boolean searchScopeChanged = Objects.equals(current.getProjectRouting(), updated.getProjectRouting()) == false
             || Objects.equals(credentialId(current), credentialId(updated)) == false;
-        if (searchScopeChanged) {
-            return true;
-        }
-        String requiredBefore = requiredSummaryCountField(current, job);
-        String requiredAfter = requiredSummaryCountField(updated, job);
-        return requiredAfter != null && Objects.equals(requiredBefore, requiredAfter) == false;
+        // The frequency must stay a multiple of the time column's interval.
+        boolean frequencyChanged = Objects.equals(current.getFrequency(), updated.getFrequency()) == false;
+        return searchScopeChanged || frequencyChanged;
     }
 
     @Nullable
@@ -556,23 +631,19 @@ public class EsqlDatafeedQueryValidator {
                 throw new IllegalArgumentException(
                     missingTimeColumnMessage(timeField, datafeedId)
                         + " "
-                        + Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_MISSING_SUMMARY_COUNT_COLUMN, requiredSummaryCountField)
+                        + Messages.getMessage(Messages.DATAFEED_ESQL_MISSING_SUMMARY_COUNT_COLUMN, requiredSummaryCountField)
                 );
             }
             if (foundTimeField == false) {
                 throw new IllegalArgumentException(missingTimeColumnMessage(timeField, datafeedId));
             }
             throw new IllegalArgumentException(
-                Messages.getMessage(Messages.DATAFEED_ESQL_DELAYED_DATA_MISSING_SUMMARY_COUNT_COLUMN, requiredSummaryCountField)
+                Messages.getMessage(Messages.DATAFEED_ESQL_MISSING_SUMMARY_COUNT_COLUMN, requiredSummaryCountField)
             );
         }
         if (requiredSummaryCountField != null && isIntegerCountColumnType(summaryCountColumnType) == false) {
             throw new IllegalArgumentException(
-                Messages.getMessage(
-                    Messages.DATAFEED_ESQL_DELAYED_DATA_SUMMARY_COUNT_NOT_INTEGER,
-                    requiredSummaryCountField,
-                    summaryCountColumnType
-                )
+                Messages.getMessage(Messages.DATAFEED_ESQL_SUMMARY_COUNT_NOT_INTEGER, requiredSummaryCountField, summaryCountColumnType)
             );
         }
     }

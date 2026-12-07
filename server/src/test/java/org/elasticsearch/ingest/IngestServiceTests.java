@@ -1789,6 +1789,85 @@ public class IngestServiceTests extends ESTestCase {
         verify(listener, times(1)).onResponse(null);
     }
 
+    /**
+     * A pipeline processor runs another pipeline and, when that pipeline only has synchronous processors, calls its handler back on the
+     * calling thread. If writing the finished document back onto the index request then fails (here because the document holds a value
+     * that cannot be serialized), the document must fail exactly once, and no processor or pipeline may have its metrics finished twice.
+     */
+    public void testSourceWriteFailureAfterInlinePipelineProcessor() throws Exception {
+        // the pipeline processor resolves the pipeline to call through IngestService#getPipeline(String), which needs a project resolver
+        // that the IngestService used by these tests does not have, so a mock answers with the real pipeline instead
+        final Pipeline[] pipelineToReturn = new Pipeline[1];
+        final IngestService pipelineIngestService = mock(IngestService.class);
+        when(pipelineIngestService.getPipeline(anyString())).thenAnswer(inv -> pipelineToReturn[0]);
+        IngestService ingestService = createWithProcessors(
+            Map.of(
+                "pipeline",
+                (factories, tag, description, config, projectId) -> new PipelineProcessor(
+                    tag,
+                    description,
+                    (params) -> new TemplateScript(params) {
+                        @Override
+                        public String execute() {
+                            return "inner";
+                        }
+                    },
+                    false,
+                    pipelineIngestService
+                ),
+                "unwritable",
+                // a Character, as a script could produce with charAt, has no XContent writer
+                (factories, tag, description, config, projectId) -> new FakeProcessor(
+                    "unwritable",
+                    tag,
+                    description,
+                    ingestDocument -> ingestDocument.setFieldValue("char", 'x')
+                )
+            )
+        );
+        var projectId = randomProjectIdOrDefault();
+        ClusterState clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .putProjectMetadata(ProjectMetadata.builder(projectId).build())
+            .build();
+        ClusterState previousClusterState = clusterState;
+        clusterState = executePut(projectId, putJsonPipelineRequest("outer", "{\"processors\": [{\"pipeline\" : {}}]}"), clusterState);
+        clusterState = executePut(projectId, putJsonPipelineRequest("inner", "{\"processors\": [{\"unwritable\" : {}}]}"), clusterState);
+        ingestService.applyClusterState(new ClusterChangedEvent("", clusterState, previousClusterState));
+        pipelineToReturn[0] = ingestService.getPipeline(projectId, "inner");
+
+        final IndexRequest indexRequest = new IndexRequest("_index").id("_id")
+            .source(Map.of())
+            .setPipeline("outer")
+            .setFinalPipeline("_none");
+        final AtomicInteger failureCount = new AtomicInteger();
+        final AtomicInteger completionCount = new AtomicInteger();
+        ingestService.executeBulkRequest(
+            projectId,
+            1,
+            List.of(indexRequest),
+            indexReq -> {},
+            (s) -> null,
+            (slot, targetIndex, e) -> fail("Should not be redirecting failures"),
+            (slot, e, status) -> {
+                failureCount.incrementAndGet();
+                assertThat(e, instanceOf(IllegalArgumentException.class));
+                assertThat(e.getMessage(), containsString("cannot write xcontent for unknown value of type class java.lang.Character"));
+            },
+            IngestMemoryAccountant.NOOP,
+            ActionListener.running(completionCount::incrementAndGet)
+        );
+        assertThat(failureCount.get(), equalTo(1));
+        assertThat(completionCount.get(), equalTo(1));
+
+        // every metric is finished exactly once, and no processor or pipeline counts the failure as its own
+        final IngestStats ingestStats = ingestService.stats();
+        assertStats(ingestStats.totalStats(), 1, 1, 0);
+        assertStats(getPipeline(ingestStats.pipelineStats(), projectId, "outer").stats(), 1, 0, 0);
+        assertStats(getPipeline(ingestStats.pipelineStats(), projectId, "inner").stats(), 1, 0, 0);
+        assertProcessorStats(0, ingestStats, projectId, "outer", 1, 0, 0);
+        assertProcessorStats(0, ingestStats, projectId, "inner", 1, 0, 0);
+    }
+
     public void testDynamicTemplates() throws Exception {
         IngestService ingestService = createWithProcessors(
             Map.of(

@@ -44,6 +44,7 @@ import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.elasticsearch.Build;
 import org.elasticsearch.ElasticsearchSecurityException;
+import org.elasticsearch.action.search.SearchSliceMissingException;
 import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.settings.Setting;
@@ -96,6 +97,7 @@ import org.elasticsearch.index.mapper.MappingParser;
 import org.elasticsearch.index.mapper.MappingParserContext;
 import org.elasticsearch.index.mapper.SimpleMappedFieldType;
 import org.elasticsearch.index.mapper.SourceLoader;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.ValueFetcher;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.blockloader.ConstantNull;
@@ -3812,11 +3814,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
             if (context != null && context.getIndexSettings().isSliceEnabled()) {
                 final SliceSelection slices = context.sliceSelection();
                 if (slices.isRestricted() == false) {
-                    throw new IllegalArgumentException(
-                        "to perform knn search on field ["
-                            + name()
-                            + "], the slices to search must be selected by name: its index is slice-enabled"
-                    );
+                    throw new SearchSliceMissingException("knn search on field [" + name() + "]");
                 }
                 if (indexOptions instanceof BBQIVFIndexOptions && resolved instanceof ResolvedVector.Bits == false) {
                     sliceIds = toSliceIds(slices);
@@ -4348,6 +4346,19 @@ public class DenseVectorFieldMapper extends FieldMapper {
             return ParseResult.INDEXED;
         }
         if (fieldType().dims == null) {
+            // The byte length of an encoded vector doesn't determine its dimensions, e.g. float vectors accept both float32 and
+            // bfloat16 encodings, so only arrays of numbers can be used to infer them.
+            if (Token.VALUE_STRING == context.parser().currentToken()
+                && indexCreatedVersion.onOrAfter(IndexVersions.DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS)) {
+                throw new IllegalArgumentException(
+                    "Field ["
+                        + fullPath()
+                        + "] of type ["
+                        + typeName()
+                        + "] has no [dims] and cannot infer them from an encoded vector; set [dims] in the mapping or index the first "
+                        + "vector as an array of numbers"
+                );
+            }
             int dims = fieldType().element.parseDimensionCount(context);
             context.updateMapping(fullPath(), builder -> ((Builder) builder).dimensionsFromDocument(dims));
             return ParseResult.INDEXED;
@@ -4435,7 +4446,7 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * and mappings still waiting for their dimensions.
      */
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         final DenseVectorFieldType ft = fieldType();
         final ElementType elementType = ft.element.elementType();
         return ft.indexed && ft.dims != null && (elementType == ElementType.FLOAT || elementType == ElementType.BFLOAT16);
@@ -4451,9 +4462,11 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * elements of these vectors straight to float, as the row path does, instead of to double. An omitted {@code element_type}
      * defaults to {@code float}, or to {@code bfloat16} in {@code vectordb} index mode, which are both included.
      *
-     * <p>With synthetic source, the row path copies the text of a vector to {@code _ignored_source} when the vector or an object
-     * around it has {@code synthetic_source_keep: all}, and when it is in an array of objects that keep arrays, by their own
-     * {@code synthetic_source_keep: arrays} or the index's. A batch with such a vector falls back to the row path, but from the
+     * <p>With synthetic source, the row path copies the text of a vector to {@code _ignored_source} when an object around it has
+     * {@code synthetic_source_keep: all}, and when it is in an array of objects that keep arrays, by their own
+     * {@code synthetic_source_keep: arrays} or the index's. {@code synthetic_source_keep} on the vector itself is ignored, as these
+     * paths are only read with {@link IndexSettings#INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING} on or in a strict columnar mode,
+     * which rejects it; see {@link #sourceKeepMode()}. A batch with such a vector falls back to the row path, but from the
      * source rebuilt from the batch, where an element parsed to float would be written out widened to double, such as
      * {@code 0.012299999594688416} for {@code 0.0123}. So these vectors are left out, and their elements are parsed as doubles,
      * which keep their text. An object that keeps arrays leaves out its vectors whether or not a document holds it in an array.
@@ -4492,17 +4505,16 @@ public class DenseVectorFieldMapper extends FieldMapper {
             for (Map.Entry<?, ?> entry : properties.entrySet()) {
                 if (entry.getValue() instanceof Map<?, ?> fieldMapping) {
                     final String path = prefix + entry.getKey();
-                    final Object keepMode = fieldMapping.get(Mapper.SYNTHETIC_SOURCE_KEEP_PARAM);
                     if (CONTENT_TYPE.equals(fieldMapping.get("type"))) {
                         final Object elementType = fieldMapping.get("element_type");
-                        if ((elementType == null
+                        // synthetic_source_keep on the vector itself is ignored, so it never keeps the vector's text
+                        if (elementType == null
                             || ElementType.FLOAT.toString().equals(elementType)
-                            || ElementType.BFLOAT16.toString().equals(elementType))
-                            // a vector parses its array itself, so only keeping all source keeps its text
-                            && Mapper.SourceKeepMode.ALL.toString().equals(keepMode) == false) {
+                            || ElementType.BFLOAT16.toString().equals(elementType)) {
                             paths.add(path);
                         }
                     } else {
+                        final Object keepMode = fieldMapping.get(Mapper.SYNTHETIC_SOURCE_KEEP_PARAM);
                         final Object objectKeepMode = keepMode != null ? keepMode : indexKeepMode;
                         if (Mapper.SourceKeepMode.NONE.toString().equals(objectKeepMode)) {
                             collectFloatElementPaths(fieldMapping, path + ".", indexKeepMode, paths);
@@ -4647,7 +4659,8 @@ public class DenseVectorFieldMapper extends FieldMapper {
      * {@code XContentParser#floatValue} converts a JSON number. Anything but a number is left for the row path to reject.
      *
      * <p>The coordinating node parses the elements of a vector its mapping already knows straight to float, as the row path does,
-     * so a {@code DOUBLE} element holds such a float exactly and narrowing it is exact. A vector the coordinating node did not
+     * and keeps them as {@code FLOAT} elements, or, while some node in the cluster cannot read 4-byte float elements, as
+     * {@code DOUBLE} elements that hold such a float exactly, so narrowing them is exact. A vector the coordinating node did not
      * know as one, such as one mapped dynamically by this very bulk, has its elements parsed as doubles: narrowing those rounds
      * twice, which on the rare doubles that are float midpoints may give a float one ulp off the row path's.
      */
@@ -4811,6 +4824,19 @@ public class DenseVectorFieldMapper extends FieldMapper {
                 return format.toString();
             }
         };
+    }
+
+    /**
+     * Returns {@code NONE}, whatever the mapping sets, for a synthetic source index with
+     * {@link IndexSettings#INDEX_MAPPING_EXCLUDE_SOURCE_VECTORS_SETTING}: the vector is rebuilt from the index, so storing its text in
+     * {@code _ignored_source} would only duplicate it.
+     */
+    @Override
+    public Optional<SourceKeepMode> sourceKeepMode() {
+        if (excludeSourceVectorsSetting && fieldType().isSyntheticSource) {
+            return Optional.of(SourceKeepMode.NONE);
+        }
+        return super.sourceKeepMode();
     }
 
     @Override

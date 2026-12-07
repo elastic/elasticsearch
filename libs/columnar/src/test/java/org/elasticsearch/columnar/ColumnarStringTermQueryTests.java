@@ -567,7 +567,9 @@ public class ColumnarStringTermQueryTests extends ESTestCase {
     }
 
     public void testAFieldWithoutBinaryDocValuesIsNotScanned() throws IOException {
-        final ScanBudget refusing = searcher -> { throw new AssertionError("a field without binary doc values has nothing to budget"); };
+        final ScanBudget refusing = searcher -> (leaf, values) -> {
+            throw new AssertionError("a field without binary doc values has nothing to budget");
+        };
         try (Directory dir = newDirectory()) {
             final IndexWriterConfig iwc = new IndexWriterConfig().setCodec(columnarCodecForField("unrelated", ColumnarFieldType.STRING))
                 .setMergePolicy(new LogDocMergePolicy());

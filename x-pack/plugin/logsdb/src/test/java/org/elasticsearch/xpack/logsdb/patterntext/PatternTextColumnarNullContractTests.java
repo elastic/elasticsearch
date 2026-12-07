@@ -8,7 +8,7 @@
 package org.elasticsearch.xpack.logsdb.patterntext;
 
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.index.mapper.AbstractColumnarNullContractTestCase;
+import org.elasticsearch.index.mapper.AbstractColumnarContractTestCase;
 import org.elasticsearch.index.mapper.IndexingStrategy;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.logsdb.LogsDBPlugin;
@@ -18,7 +18,7 @@ import java.util.Collection;
 import java.util.EnumSet;
 import java.util.List;
 
-public class PatternTextColumnarNullContractTests extends AbstractColumnarNullContractTestCase {
+public class PatternTextColumnarNullContractTests extends AbstractColumnarContractTestCase {
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {

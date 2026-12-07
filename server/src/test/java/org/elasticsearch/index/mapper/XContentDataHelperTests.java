@@ -26,12 +26,14 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.common.bytes.BytesReferenceTestUtils.equalBytes;
@@ -297,6 +299,98 @@ public class XContentDataHelperTests extends ESTestCase {
                 Map.of("object_field", Map.of("nested_object_field", randomAlphaOfLength(5)))
             )
         );
+    }
+
+    /**
+     * A plain value is written as it is, so the parser configuration, which can be costly to make when it filters, is not asked for.
+     * This holds for the two parts of the field too, which are merged into an array that is assembled, not parsed.
+     */
+    public void testWriteMergedDoesNotMakeTheParserConfigurationForPlainValues() throws IOException {
+        for (Object value : List.of(randomAlphaOfLength(5), randomInt(), randomBoolean(), randomDouble())) {
+            int[] made = new int[1];
+            Map<String, Object> written = writeMergedWithSupplier(() -> {
+                made[0]++;
+                return XContentParserConfiguration.EMPTY;
+            }, value, value);
+            assertEquals(List.of(value, value), written.get("foo"));
+            assertThat(made[0], equalTo(0));
+        }
+    }
+
+    /**
+     * An object is parsed with the configuration, so its filter applies: only the included key is written, and the configuration is
+     * made for it.
+     */
+    public void testWriteMergedMakesTheParserConfigurationForObjectsAndFiltersThem() throws IOException {
+        Map<String, Object> object = Map.of("keep", randomAlphaOfLength(5), "drop", randomAlphaOfLength(5));
+        int[] made = new int[1];
+        String plain = randomAlphaOfLength(5);
+        // A plain value ahead of the objects, which is written as it is, without the configuration, and then two objects.
+        Map<String, Object> written = writeMergedWithSupplier(() -> {
+            made[0]++;
+            return XContentParserConfiguration.EMPTY.withFiltering(null, Set.of("keep"), null, true);
+        }, plain, object, object);
+        assertEquals(List.of(plain, Map.of("keep", object.get("keep")), Map.of("keep", object.get("keep"))), written.get("foo"));
+        assertThat("once for each of the objects, and not for the plain value", made[0], equalTo(2));
+    }
+
+    /**
+     * A part that is an array as a whole is parsed, so that it is flattened and filtered, even when it holds only scalars: the
+     * configuration is made for it. This differs from two scalar parts, which are merged into an array without it.
+     */
+    public void testWriteMergedMakesTheParserConfigurationForAnArrayOfScalars() throws IOException {
+        List<Object> array = List.of(randomAlphaOfLength(5), randomAlphaOfLength(5));
+        String scalar = randomAlphaOfLength(5);
+        int[] made = new int[1];
+        // The array is flattened into the values of the field, as the field has two parts.
+        Map<String, Object> written = writeMergedWithSupplier(() -> {
+            made[0]++;
+            return XContentParserConfiguration.EMPTY;
+        }, array, scalar);
+        assertEquals(List.of(array.get(0), array.get(1), scalar), written.get("foo"));
+        assertThat(made[0], equalTo(1));
+    }
+
+    /**
+     * Whether a part is parsed depends on how it was stored, not on what it holds: a single scalar that a mapper stored as XContent, as
+     * {@link XContentDataHelper#encodeXContentBuilder} does for a value that it keeps whole, is parsed, so the configuration is made
+     * for it.
+     */
+    public void testWriteMergedMakesTheParserConfigurationForAScalarStoredAsXContent() throws IOException {
+        String scalar = randomAlphaOfLength(5);
+        XContentType xContentType = randomFrom(XContentType.values());
+        XContentBuilder stored = XContentFactory.contentBuilder(xContentType);
+        stored.value(scalar);
+        int[] made = new int[1];
+
+        XContentBuilder destination = XContentFactory.contentBuilder(xContentType);
+        destination.startObject();
+        XContentDataHelper.writeMerged(() -> {
+            made[0]++;
+            return XContentParserConfiguration.EMPTY;
+        }, destination, "foo", List.of(XContentDataHelper.encodeXContentBuilder(stored)));
+        destination.endObject();
+
+        assertEquals(scalar, XContentHelper.convertToMap(BytesReference.bytes(destination), false, xContentType).v2().get("foo"));
+        assertThat(made[0], equalTo(1));
+    }
+
+    private Map<String, Object> writeMergedWithSupplier(Supplier<XContentParserConfiguration> parserConfig, Object... parts)
+        throws IOException {
+        var xContentType = randomFrom(XContentType.values());
+        var destination = XContentFactory.contentBuilder(xContentType);
+        destination.startObject();
+        XContentDataHelper.writeMerged(parserConfig, destination, "foo", encodeParts(xContentType, parts));
+        destination.endObject();
+        return XContentHelper.convertToMap(BytesReference.bytes(destination), false, xContentType).v2();
+    }
+
+    private List<BytesRef> encodeParts(XContentType xContentType, Object[] parts) throws IOException {
+        List<BytesRef> encoded = new ArrayList<>();
+        for (Object part : parts) {
+            encoded.add(encodeSingleValue(part, xContentType));
+        }
+        return encoded;
     }
 
     private void testWriteMergedWithMixedValues(Object value, List<Object> multipleValues) throws IOException {

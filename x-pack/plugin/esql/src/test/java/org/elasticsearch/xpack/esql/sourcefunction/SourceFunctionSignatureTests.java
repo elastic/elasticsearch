@@ -115,25 +115,25 @@ public class SourceFunctionSignatureTests extends ESTestCase {
     /** An argument where one shape is shorthand for the other: both spellings pass, and the arity still binds. */
     public void testEitherShapeIsAcceptedWhereBothAreDeclared() {
         SourceFunctionSignature signature = SourceFunctionSignature.of(
-            string("data source"),
-            either("definition", SourceFunctionSignature.Kind.STRING, SourceFunctionSignature.Kind.NAMED_VALUES)
+            string("name"),
+            either("value", SourceFunctionSignature.Kind.STRING, SourceFunctionSignature.Kind.NAMED_VALUES)
         );
 
         signature.check(call(aString(), aString()));
         signature.check(call(aString(), aMap()));
 
         ParsingException e = expectThrows(ParsingException.class, () -> signature.check(call(aString())));
-        assertThat(e.getMessage(), containsString("[thing] takes [data source, definition], found [1]"));
+        assertThat(e.getMessage(), containsString("[thing] takes [name, value], found [1]"));
     }
 
     /** Where both shapes are declared, the refusal names both rather than whichever was declared first. */
     public void testTheRefusalNamesEveryShapeThePositionAccepts() {
         SourceFunctionSignature signature = SourceFunctionSignature.of(
-            either("definition", SourceFunctionSignature.Kind.STRING, SourceFunctionSignature.Kind.NAMED_VALUES)
+            either("value", SourceFunctionSignature.Kind.STRING, SourceFunctionSignature.Kind.NAMED_VALUES)
         );
 
         ParsingException e = expectThrows(ParsingException.class, () -> signature.check(call(aConstant(DataType.INTEGER, 1))));
-        assertThat(e.getMessage(), containsString("[thing] expects a string or a {...} for [definition]"));
+        assertThat(e.getMessage(), containsString("[thing] expects a string or a {...} for [value]"));
     }
 
     /**
@@ -141,15 +141,15 @@ public class SourceFunctionSignatureTests extends ESTestCase {
      * than on the query that reaches it.
      */
     public void testAnArgumentAcceptingNoShapeIsRefused() {
-        IllegalStateException e = expectThrows(IllegalStateException.class, () -> either("definition"));
-        assertThat(e.getMessage(), containsString("argument [definition] accepts no shape at all"));
+        IllegalStateException e = expectThrows(IllegalStateException.class, () -> either("value"));
+        assertThat(e.getMessage(), containsString("argument [value] accepts no shape at all"));
     }
 
     /** Making a multi-shape argument optional keeps both shapes, rather than collapsing it to one of them. */
     public void testAnOptionalArgumentKeepsEveryShapeItAccepted() {
         SourceFunctionSignature signature = SourceFunctionSignature.of(
-            string("data source"),
-            optional(either("definition", SourceFunctionSignature.Kind.STRING, SourceFunctionSignature.Kind.NAMED_VALUES))
+            string("name"),
+            optional(either("value", SourceFunctionSignature.Kind.STRING, SourceFunctionSignature.Kind.NAMED_VALUES))
         );
 
         signature.check(call(aString()));

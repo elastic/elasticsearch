@@ -103,9 +103,9 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
     }
 
     public void testCallWithPayload() {
-        SourceFunctionInvocation call = onlyCall("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": \"s3://bucket/data/*.parquet\"})");
+        SourceFunctionInvocation call = onlyCall("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": \"some/value\"})");
         assertThat(call.name(), equalTo("EXAMPLE"));
-        assertThat(argumentValues(call), equalTo(List.of("my_source", "res")));
+        assertThat(argumentValues(call), equalTo(List.of("a_name", "res")));
         assertThat(call.string(1), equalTo("res"));
     }
 
@@ -115,25 +115,25 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
      * difference — while a one-child union would reach the optimizer and every rule that matches on one.
      */
     public void testALoneCallStandsAloneRatherThanUnderAUnion() {
-        as(query("FROM EXAMPLE(\"my_source\", \"res\")"), UnresolvedSourceFunctionRelation.class);
+        as(query("FROM EXAMPLE(\"a_name\", \"res\")"), UnresolvedSourceFunctionRelation.class);
     }
 
     /** The name is kept as typed, for diagnostics; the registry is what matches without regard to case. */
     public void testNameIsCaseInsensitive() {
-        assertThat(onlyCall("from example(\"my_source\", \"res\", {\"x\": 1})").name(), equalTo("example"));
-        assertThat(onlyCall("FROM DaTaSeT(\"my_source\", \"res\", {\"x\": 1})").name(), equalTo("DaTaSeT"));
+        assertThat(onlyCall("from example(\"a_name\", \"res\", {\"x\": 1})").name(), equalTo("example"));
+        assertThat(onlyCall("FROM ExAmPlE(\"a_name\", \"res\", {\"x\": 1})").name(), equalTo("ExAmPlE"));
     }
 
     /**
      * A value parameter is one of {@code constant}'s alternatives, so it arrives folded to whatever the request
-     * bound — which is how a request passes a data source it does not want written into the query text.
+     * bound — which is how a request passes a value it does not want written into the query text.
      */
     public void testABoundParameterIsAnArgument() {
         SourceFunctionInvocation call = onlyCall(
             "FROM EXAMPLE(?p, \"res\")",
-            new QueryParams(List.of(new QueryParam("p", "my_source", DataType.KEYWORD, ParserUtils.ParamClassification.VALUE)))
+            new QueryParams(List.of(new QueryParam("p", "a_name", DataType.KEYWORD, ParserUtils.ParamClassification.VALUE)))
         );
-        assertThat(argumentValues(call), equalTo(List.of("my_source", "res")));
+        assertThat(argumentValues(call), equalTo(List.of("a_name", "res")));
     }
 
     /**
@@ -148,10 +148,10 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
 
     /**
      * The identifier form is {@code doubleParameter} rather than a constant, and it is not admitted: it folds to
-     * an {@code UnresolvedAttribute} named "null" with no error recorded, which would quietly name a data source.
+     * an {@code UnresolvedAttribute} named "null" with no error recorded, which would quietly read as a name.
      */
     public void testAnIdentifierParameterIsNotAnArgument() {
-        expectError("FROM EXAMPLE(??p, {\"resource\": \"x\"})", "mismatched input '??p'");
+        expectError("FROM EXAMPLE(??p, {\"key\": \"x\"})", "mismatched input '??p'");
     }
 
     /**
@@ -166,10 +166,10 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
             ParsingException.class,
             () -> query(
                 "FROM EXAMPLE(?p, \"res\")",
-                new QueryParams(List.of(new QueryParam("p", "my_source", DataType.KEYWORD, ParserUtils.ParamClassification.IDENTIFIER)))
+                new QueryParams(List.of(new QueryParam("p", "a_name", DataType.KEYWORD, ParserUtils.ParamClassification.IDENTIFIER)))
             )
         );
-        assertThat(e.getMessage(), containsString("Query parameter [?p] [my_source] declared as an identifier, cannot be used as a value"));
+        assertThat(e.getMessage(), containsString("Query parameter [?p] [a_name] declared as an identifier, cannot be used as a value"));
     }
 
     /** And the pattern classification, which folds to the other unresolved shape and is named as what it is. */
@@ -210,7 +210,7 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
      * the misleading cause does not.
      */
     public void testUnboundParameterInPayloadIsNotReadAsNull() {
-        ParsingException e = expectThrows(ParsingException.class, () -> query("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": ?p})"));
+        ParsingException e = expectThrows(ParsingException.class, () -> query("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": ?p})"));
         assertThat(e.getMessage(), not(containsString("to null")));
     }
 
@@ -220,39 +220,33 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
      * long is a biased representation, so passing it through would hand on a different number.
      */
     public void testPayloadValueTypesOutsideJson() {
-        expectError("FROM EXAMPLE(\"my_source\", \"res\", {\"x\": 1 day})", "[EXAMPLE] cannot set [x] to a value of type [date_period]");
+        expectError("FROM EXAMPLE(\"a_name\", \"res\", {\"x\": 1 day})", "[EXAMPLE] cannot set [x] to a value of type [date_period]");
+        expectError("FROM EXAMPLE(\"a_name\", \"res\", {\"x\": 3 hours})", "[EXAMPLE] cannot set [x] to a value of type [time_duration]");
         expectError(
-            "FROM EXAMPLE(\"my_source\", \"res\", {\"x\": 3 hours})",
-            "[EXAMPLE] cannot set [x] to a value of type [time_duration]"
-        );
-        expectError(
-            "FROM EXAMPLE(\"my_source\", \"res\", {\"x\": 18446744073709551615})",
+            "FROM EXAMPLE(\"a_name\", \"res\", {\"x\": 18446744073709551615})",
             "[EXAMPLE] cannot set [x] to a value of type [unsigned_long]"
         );
         expectError(
-            "FROM EXAMPLE(\"my_source\", \"res\", {\"spec\": {\"x\": 1 day}})",
+            "FROM EXAMPLE(\"a_name\", \"res\", {\"spec\": {\"x\": 1 day}})",
             "[EXAMPLE] cannot set [spec.x] to a value of type [date_period]"
         );
     }
 
     public void testPayloadValueTypesInsideJson() {
         assertThat(
-            onlyCall("FROM EXAMPLE(\"my_source\", \"res\", {\"s\": \"x\", \"i\": 1, \"d\": 2.5, \"b\": true})").namedValues(2),
+            onlyCall("FROM EXAMPLE(\"a_name\", \"res\", {\"s\": \"x\", \"i\": 1, \"d\": 2.5, \"b\": true})").namedValues(2),
             equalTo(Map.of("s", "x", "i", 1, "d", 2.5, "b", true))
         );
         assertThat(
-            onlyCall("FROM EXAMPLE(\"my_source\", \"res\", {\"l\": 9223372036854775807})").namedValues(2),
+            onlyCall("FROM EXAMPLE(\"a_name\", \"res\", {\"l\": 9223372036854775807})").namedValues(2),
             equalTo(Map.of("l", Long.MAX_VALUE))
         );
     }
 
     /** A payload diagnostic points at the key, since a value may carry no position of its own. */
     public void testPayloadDiagnosticCarriesAPosition() {
-        ParsingException e = expectThrows(
-            ParsingException.class,
-            () -> query("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": null})")
-        );
-        assertThat(e.getMessage(), startsWith("line 1:35:"));
+        ParsingException e = expectThrows(ParsingException.class, () -> query("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": null})"));
+        assertThat(e.getMessage(), startsWith("line 1:32:"));
     }
 
     /**
@@ -262,23 +256,20 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
      * `FROM foo (FROM bar)` for a call to a function named foo.
      */
     public void testSpaceBeforeTheParenthesisIsNotACall() {
-        expectError("FROM EXAMPLE (my_source, {\"resource\": \"x\"})", "mismatched input '('");
+        expectError("FROM EXAMPLE (a_name, {\"key\": \"x\"})", "mismatched input '('");
     }
 
-    public void testQuotedDataSourceName() {
-        assertThat(
-            argumentValues(onlyCall("FROM EXAMPLE(\"my source\", \"res\", {\"resource\": \"x\"})")),
-            equalTo(List.of("my source", "res"))
-        );
+    public void testAQuotedNameMayHoldASpace() {
+        assertThat(argumentValues(onlyCall("FROM EXAMPLE(\"a name\", \"res\", {\"key\": \"x\"})")), equalTo(List.of("a name", "res")));
     }
 
     /**
-     * Neither identifier form is an argument. A data source is not an index pattern and nothing else in ES|QL
+     * Neither identifier form is an argument. An argument is not an index pattern and nothing else in ES|QL
      * writes one bare, so admitting it would have been the only place a non-index name went unquoted.
      */
     public void testAnIdentifierIsNotAnArgument() {
-        expectError("FROM EXAMPLE(my_source, \"res\")", "mismatched input 'my_source'");
-        expectError("FROM EXAMPLE(`my source`, \"res\")", "mismatched input '`my source`'");
+        expectError("FROM EXAMPLE(a_name, \"res\")", "mismatched input 'a_name'");
+        expectError("FROM EXAMPLE(`a name`, \"res\")", "mismatched input '`a name`'");
     }
 
     /**
@@ -315,22 +306,20 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
 
     /** An empty payload is a payload: a function may require one and still accept it empty. */
     public void testEmptyPayloadIsStillAPayload() {
-        assertThat(onlyCall("FROM EXAMPLE(\"my_source\", \"res\", {})").namedValues(2), equalTo(Map.of()));
+        assertThat(onlyCall("FROM EXAMPLE(\"a_name\", \"res\", {})").namedValues(2), equalTo(Map.of()));
     }
 
     public void testNestedPayload() {
         assertThat(
-            onlyCall("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\", \"partition_spec\": {\"kind\": \"hive\"}})").namedValues(
-                2
-            ),
-            equalTo(Map.of("resource", "x", "partition_spec", Map.of("kind", "hive")))
+            onlyCall("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\", \"nested\": {\"kind\": \"first\"}})").namedValues(2),
+            equalTo(Map.of("key", "x", "nested", Map.of("kind", "first")))
         );
     }
 
     public void testListValueInPayload() {
         assertThat(
-            onlyCall("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\", \"file_exclusions\": [\"a\", \"b\"]})").namedValues(2),
-            equalTo(Map.of("resource", "x", "file_exclusions", List.of("a", "b")))
+            onlyCall("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\", \"list\": [\"a\", \"b\"]})").namedValues(2),
+            equalTo(Map.of("key", "x", "list", List.of("a", "b")))
         );
     }
 
@@ -349,12 +338,12 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
      */
     public void testANullElementInAParameterListSurvivesTheFold() {
         SourceFunctionInvocation call = onlyCall(
-            "FROM EXAMPLE(\"my_source\", \"res\", {\"file_exclusions\": ?p})",
+            "FROM EXAMPLE(\"a_name\", \"res\", {\"list\": ?p})",
             new QueryParams(List.of(new QueryParam("p", Arrays.asList("a", null), DataType.KEYWORD, ParserUtils.ParamClassification.VALUE)))
         );
 
-        assertThat(call.namedValues(2).keySet(), contains("file_exclusions"));
-        assertThat((List<?>) call.namedValues(2).get("file_exclusions"), contains("a", null));
+        assertThat(call.namedValues(2).keySet(), contains("list"));
+        assertThat((List<?>) call.namedValues(2).get("list"), contains("a", null));
     }
 
     /**
@@ -363,38 +352,38 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
      * FROM_MODE can read.
      */
     public void testHeterogeneousSourceList() {
-        assertThat(calls("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\"}), foo, bar*"), hasSize(1));
-        assertThat(calls("FROM foo, EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\"}), bar*"), hasSize(1));
-        assertThat(calls("FROM remote:foo, EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\"})"), hasSize(1));
+        assertThat(calls("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\"}), foo, bar*"), hasSize(1));
+        assertThat(calls("FROM foo, EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\"}), bar*"), hasSize(1));
+        assertThat(calls("FROM remote:foo, EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\"})"), hasSize(1));
     }
 
     /** The patterns and the call both survive, side by side under one union — which is what heterogeneous means. */
     public void testHeterogeneousSourceListKeepsBothSides() {
-        UnionAll union = as(query("FROM foo, bar*, EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\"})"), UnionAll.class);
+        UnionAll union = as(query("FROM foo, bar*, EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\"})"), UnionAll.class);
         assertThat(union.children(), hasSize(2));
         assertThat(as(union.children().get(0), UnresolvedRelation.class).indexPattern().indexPattern(), equalTo("foo,bar*"));
         assertThat(
             argumentValues(as(union.children().get(1), UnresolvedSourceFunctionRelation.class).call()),
-            equalTo(List.of("my_source", "res"))
+            equalTo(List.of("a_name", "res"))
         );
     }
 
     /** METADATA names reach the leaf, so a source function carries them exactly as a pattern does. */
     public void testFollowedByMetadata() {
-        UnresolvedSourceFunctionRelation leaf = onlyLeaf("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\"}) METADATA _index");
+        UnresolvedSourceFunctionRelation leaf = onlyLeaf("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\"}) METADATA _index");
         assertThat(leaf.metadataFields().stream().map(NamedExpression::name).toList(), equalTo(List.of("_index")));
     }
 
     public void testFollowedByPipe() {
         assertThat(
-            argumentValues(onlyCall("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\"}) | LIMIT 1")),
-            equalTo(List.of("my_source", "res"))
+            argumentValues(onlyCall("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\"}) | LIMIT 1")),
+            equalTo(List.of("a_name", "res"))
         );
     }
 
     public void testTwoCallsInOneSourceList() {
         List<SourceFunctionInvocation> found = calls(
-            "FROM EXAMPLE(\"a\", \"res\", {\"resource\": \"x\"}), EXAMPLE(\"b\", \"res\", {\"resource\": \"y\"})"
+            "FROM EXAMPLE(\"a\", \"res\", {\"key\": \"x\"}), EXAMPLE(\"b\", \"res\", {\"key\": \"y\"})"
         );
         assertThat(found, hasSize(2));
         assertThat(found.stream().map(call -> call.string(0)).toList(), equalTo(List.of("a", "b")));
@@ -423,7 +412,7 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
      * function accepts is its signature's business, not the grammar's, so nothing here refuses this.
      */
     public void testAPayloadStandsInAnyPosition() {
-        assertThat(onlyCall("FROM EXAMPLE({\"resource\": \"x\"})").arguments(), hasSize(1));
+        assertThat(onlyCall("FROM EXAMPLE({\"key\": \"x\"})").arguments(), hasSize(1));
         assertThat(onlyCall("FROM EXAMPLE({\"a\": 1}, \"a_name\")").arguments(), hasSize(2));
         assertThat(onlyCall("FROM EXAMPLE({\"a\": 1}, {\"b\": 2})").arguments(), hasSize(2));
 
@@ -434,35 +423,32 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
 
     /** An optional argument is the last one a signature declares, so a call may stop before it. */
     public void testOptionsMayBeOmitted() {
-        SourceFunctionInvocation call = onlyCall("FROM EXAMPLE(\"my_source\", \"s3://bucket/a.parquet\")");
-        assertThat(call.string(0), equalTo("my_source"));
-        assertThat(call.string(1), equalTo("s3://bucket/a.parquet"));
+        SourceFunctionInvocation call = onlyCall("FROM EXAMPLE(\"a_name\", \"some/path\")");
+        assertThat(call.string(0), equalTo("a_name"));
+        assertThat(call.string(1), equalTo("some/path"));
         assertThat(call.namedValues(2), nullValue());
     }
 
     public void testPayloadKeysMustBeQuoted() {
-        expectError("FROM EXAMPLE(\"my_source\", \"res\", {resource: \"x\"})", "mismatched input 'resource'");
+        expectError("FROM EXAMPLE(\"a_name\", \"res\", {key: \"x\"})", "mismatched input 'key'");
     }
 
     public void testPayloadValueCannotBeNull() {
-        expectError("FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": null})", "[EXAMPLE] sets [resource] to null");
+        expectError("FROM EXAMPLE(\"a_name\", \"res\", {\"key\": null})", "[EXAMPLE] sets [key] to null");
     }
 
     public void testNestedPayloadValueCannotBeNull() {
-        expectError(
-            "FROM EXAMPLE(\"my_source\", \"res\", {\"partition_spec\": {\"kind\": null}})",
-            "[EXAMPLE] sets [partition_spec.kind] to null"
-        );
+        expectError("FROM EXAMPLE(\"a_name\", \"res\", {\"nested\": {\"kind\": null}})", "[EXAMPLE] sets [nested.kind] to null");
     }
 
     /** A repeated key whose first value is a scalar is already refused before the payload is folded. */
     public void testPayloadKeySetTwiceWithScalarValues() {
         expectError(
-            "FROM EXAMPLE(\"my_source\", \"res\", {\"resource\": \"x\", \"resource\": \"y\"})",
-            "Duplicated named parameters with the same name [resource] is not supported"
+            "FROM EXAMPLE(\"a_name\", \"res\", {\"key\": \"x\", \"key\": \"y\"})",
+            "Duplicated named parameters with the same name [key] is not supported"
         );
         expectError(
-            "FROM EXAMPLE(\"my_source\", \"res\", {\"spec\": {\"kind\": \"hive\", \"kind\": \"none\"}})",
+            "FROM EXAMPLE(\"a_name\", \"res\", {\"spec\": {\"kind\": \"first\", \"kind\": \"none\"}})",
             "Duplicated named parameters with the same name [kind] is not supported"
         );
     }
@@ -473,7 +459,7 @@ public class SourceFunctionParserTests extends AbstractStatementParserTests {
      */
     public void testPayloadKeySetTwiceWithNestedValues() {
         expectError(
-            "FROM EXAMPLE(\"my_source\", \"res\", {\"spec\": {\"kind\": \"hive\"}, \"spec\": {\"kind\": \"none\"}})",
+            "FROM EXAMPLE(\"a_name\", \"res\", {\"spec\": {\"kind\": \"first\"}, \"spec\": {\"kind\": \"none\"}})",
             "[EXAMPLE] sets [spec] more than once"
         );
     }

@@ -613,7 +613,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
      * <p>
      * What kind of constant a particular position accepts is the function's signature's question, so
      * nothing is refused here for being the wrong type. A value parameter is already bound to a literal by the
-     * time it arrives, which is why a request may pass a data source it does not write into the query.
+     * time it arrives, which is why a request may pass a value it does not write into the query.
      */
     private SourceFunctionArgument sourceFunctionArgument(String function, EsqlBaseParser.SourceFunctionArgumentContext ctx) {
         Source source = source(ctx);
@@ -657,8 +657,8 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
     }
 
     /**
-     * The value types a payload may carry. A payload is meant to be the JSON a dataset registration
-     * carries, so it is confined to what an XContent parse of that JSON could have produced. ES|QL's
+     * The value types a payload may carry. A payload folds to the same plain map an XContent parse of the
+     * equivalent JSON would produce, so it is confined to the types such a parse could have produced. ES|QL's
      * {@code constant} rule is wider than that: {@code 1 day} yields a {@link java.time.Period}, which no JSON
      * parse produces and which normalizing would have to invent a value for. An integer past
      * {@link Long#MAX_VALUE} is held as {@code UNSIGNED_LONG}, and that one is recoverable -- {@code
@@ -680,7 +680,7 @@ public class LogicalPlanBuilder extends ExpressionBuilder {
      * Folds a source function's payload to the plain nested map its function validates.
      * <p>
      * A value is a constant of one of {@link #SOURCE_FUNCTION_VALUE_TYPES} or a nested map, and
-     * nothing else: a dataset definition nests, and it is read while the plan is built, so there is
+     * nothing else: a payload may nest, and it is read while the plan is built, so there is
      * nothing an expression in it could be evaluated against. {@link BytesRef} normalizes to
      * {@link String}, inside a list as well as at top level, so the folded map has the shape an XContent
      * parse of the same JSON would produce. Every level is unmodifiable, including the nested ones.

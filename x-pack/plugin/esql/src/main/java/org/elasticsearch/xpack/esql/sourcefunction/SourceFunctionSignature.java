@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -30,8 +31,9 @@ public record SourceFunctionSignature(List<Argument> arguments) {
 
     /**
      * What one argument is called, which shapes it accepts, and whether it may be omitted. A set rather than one
-     * kind because a position may legitimately take either — a definition whose only interesting field may be
-     * written on its own — and because which shapes a position takes is independent of where that position is.
+     * kind because a position may legitimately take more than one -- a {@code {...}} whose only interesting value
+     * may also be written on its own as a string -- and because which shapes a position takes is independent of
+     * where that position is.
      */
     public record Argument(String name, Set<Kind> kinds, boolean required) {
         public Argument {
@@ -89,7 +91,7 @@ public record SourceFunctionSignature(List<Argument> arguments) {
 
     /** A required argument the caller may write in any of the given shapes. */
     public static Argument either(String name, Kind... kinds) {
-        return new Argument(name, Set.of(kinds), true);
+        return new Argument(name, Set.copyOf(Arrays.asList(kinds)), true);
     }
 
     /**

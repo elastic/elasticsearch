@@ -77,8 +77,8 @@ public sealed interface SourceFunctionArgument {
         }
 
         /**
-         * The keys and nothing else. These values are whatever the user wrote inside the braces, which for a
-         * definition includes credentials, and a record's generated {@code toString} renders all of them.
+         * The keys and nothing else. These values are whatever the user wrote inside the braces, which may
+         * include a credential, and a record's generated {@code toString} renders all of them.
          */
         @Override
         public String toString() {

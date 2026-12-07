@@ -356,11 +356,6 @@ tests:
   - :x-pack:qa:multi-project:xpack-rest-tests-with-multiple-projects:yamlRestTest
   method: "test {yaml=security/authz/90_tsdb_fls_hidden_timestamp_id/GET with the _id returned by search when field level security hides @timestamp}"
   issue: https://github.com/elastic/elasticsearch/issues/163725
-- class: org.elasticsearch.index.mapper.UnmappedFieldsTests
-  tasks:
-  - :server:test
-  method: testAllFieldsLoaderReleasesItsReservationWhenItFails
-  issue: https://github.com/elastic/elasticsearch/issues/163868
 - class: org.elasticsearch.multi_cluster.MultiClusterYamlTestSuiteIT
   tasks:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
@@ -604,11 +599,6 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testILMDownsampleMasterFailover
   issue: https://github.com/elastic/elasticsearch/issues/168697
-- class: org.elasticsearch.index.SliceRoutingRequiredIT
-  tasks:
-  - :server:internalClusterTest
-  method: testPlainIndexCreatedAfterSliceEnabledIndexDoesNotRequireRouting
-  issue: https://github.com/elastic/elasticsearch/issues/168714
 - class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -624,16 +614,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testReadChargesRequestBreaker
   issue: https://github.com/elastic/elasticsearch/issues/168834
-- class: org.elasticsearch.xpack.esql.qa.single_node.CrossIndexModeGenerativeIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
-  method: test
-  issue: https://github.com/elastic/elasticsearch/issues/167507
-- class: org.elasticsearch.xpack.esql.datasources.StreamingParallelParsingCoordinatorTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testLeftoverEmptyPollDoesNotFlipExhausted
-  issue: https://github.com/elastic/elasticsearch/issues/168861
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
   - :qa:mixed-cluster:v9.5.8#yamlRestTest
@@ -641,18 +621,6 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/167785
-- class: org.elasticsearch.xpack.esql.qa.mixed.MixedClusterEsqlOldCoordinatorSpecApproximationTsIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.2.8#csvSpecTestsOldCoordinator
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.3.8#csvSpecTestsOldCoordinator
-  method: test {csv-spec:approximation-ts.Exact stats by group and time bucket}
-  issue: https://github.com/elastic/elasticsearch/issues/168892
-- class: org.elasticsearch.xpack.esql.ccq.MultiClusterSpecApproximationTsIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.2.8#csvSpecTests#oldToNew
-  - :x-pack:plugin:esql:qa:server:multi-clusters:v9.3.8#csvSpecTests#oldToNew
-  method: test {csv-spec:approximation-ts.Exact stats by group and time bucket}
-  issue: https://github.com/elastic/elasticsearch/issues/168894
 - class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -683,11 +651,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testStressWithRelocationFailures
   issue: https://github.com/elastic/elasticsearch/issues/168956
-- class: org.elasticsearch.index.SliceRoutingRequiredIT
-  tasks:
-  - :server:internalClusterTest
-  method: testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting
-  issue: https://github.com/elastic/elasticsearch/issues/168962
 - class: org.elasticsearch.get.MultiGetCircuitBreakerIT
   tasks:
   - :server:internalClusterTest
@@ -719,3 +682,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#yamlRestTest
   method: test {yaml=esql/230_folding/MV_SORT with invalid non-foldable order}
   issue: https://github.com/elastic/elasticsearch/issues/169075
+- class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testLargeStreamIsDeletedInSeveralBulks
+  issue: https://github.com/elastic/elasticsearch/issues/169087

@@ -19,8 +19,10 @@ import org.hamcrest.Matcher;
 import org.hamcrest.TypeSafeMatcher;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 
@@ -56,17 +58,33 @@ public abstract class AbstractEntitlementsIT extends ESRestTestCase {
         );
     };
 
+    private final String className;
+    private final String methodName;
     private final String actionName;
     private final boolean expectAllowed;
 
-    AbstractEntitlementsIT(String actionName, boolean expectAllowed) {
-        this.actionName = actionName;
+    AbstractEntitlementsIT(String className, String methodName, boolean expectAllowed) {
+        this.className = className;
+        this.methodName = methodName;
+        this.actionName = className + "." + methodName;
         this.expectAllowed = expectAllowed;
+    }
+
+    /**
+     * Makes one test for each method name of each class name.
+     */
+    static Iterable<Object[]> parameters(Map<String, Set<String>> methodNamesByClass) {
+        List<Object[]> parameters = new ArrayList<>();
+        methodNamesByClass.forEach(
+            (className, methodNames) -> methodNames.forEach(methodName -> parameters.add(new Object[] { className, methodName }))
+        );
+        return parameters;
     }
 
     private Response executeCheck() throws IOException {
         var request = new Request("GET", "/_entitlement_check");
-        request.addParameter("action", actionName);
+        request.addParameter("class", className);
+        request.addParameter("method", methodName);
         return client().performRequest(request);
     }
 

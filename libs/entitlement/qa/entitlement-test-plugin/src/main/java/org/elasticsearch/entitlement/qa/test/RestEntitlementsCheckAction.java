@@ -26,6 +26,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -54,7 +55,8 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         Integer fromJavaVersion
     ) {}
 
-    private static final Map<String, CheckAction> checkActions = collectTests(
+    // the actions of each class, by class name and then by method name
+    private static final Map<String, Map<String, CheckAction>> checkActions = collectTests(
         FileCheckActions.class,
         FileStoreActions.class,
         JvmActions.class,
@@ -74,14 +76,16 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         URLConnectionNetworkActions.class
     );
 
-    private static Map<String, CheckAction> collectTests(Class<?>... testClasses) {
-        List<Entry<String, CheckAction>> entries = new ArrayList<>();
+    private static Map<String, Map<String, CheckAction>> collectTests(Class<?>... testClasses) {
+        Map<String, Map<String, CheckAction>> actionsByClass = new HashMap<>();
         for (Class<?> testClass : testClasses) {
+            List<Entry<String, CheckAction>> entries = new ArrayList<>();
             getTestEntries(entries, testClass, a -> a.fromJavaVersion() == null || Runtime.version().feature() >= a.fromJavaVersion());
+            @SuppressWarnings({ "unchecked", "rawtypes" })
+            Entry<String, CheckAction>[] entriesArray = entries.toArray(new Entry[0]);
+            actionsByClass.put(testClass.getSimpleName(), Map.ofEntries(entriesArray));
         }
-        @SuppressWarnings({ "unchecked", "rawtypes" })
-        Entry<String, CheckAction>[] entriesArray = entries.toArray(new Entry[0]);
-        return Map.ofEntries(entriesArray);
+        return Map.copyOf(actionsByClass);
     }
 
     private final Environment environment;
@@ -189,36 +193,39 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
         throw new AssertionError("Entitlement test method [" + method + "] must have no parameters or 1 parameter (Environment)");
     }
 
-    public static Set<String> getCheckActionsAllowedInPlugins() {
-        return checkActions.entrySet()
-            .stream()
-            .filter(kv -> kv.getValue().expectedAccess().equals(PLUGINS) || kv.getValue().expectedAccess().equals(ALWAYS_ALLOWED))
-            .map(Map.Entry::getKey)
-            .collect(Collectors.toSet());
+    public static Map<String, Set<String>> getCheckActionsAllowedInPlugins() {
+        return getCheckActions(action -> action.expectedAccess().equals(PLUGINS) || action.expectedAccess().equals(ALWAYS_ALLOWED));
     }
 
-    public static Set<String> getAlwaysAllowedCheckActions() {
-        return checkActions.entrySet()
-            .stream()
-            .filter(kv -> kv.getValue().expectedAccess().equals(ALWAYS_ALLOWED))
-            .map(Map.Entry::getKey)
-            .collect(Collectors.toSet());
+    public static Map<String, Set<String>> getAlwaysAllowedCheckActions() {
+        return getCheckActions(action -> action.expectedAccess().equals(ALWAYS_ALLOWED));
     }
 
-    public static Set<String> getAlwaysDeniedCheckActions() {
-        return checkActions.entrySet()
-            .stream()
-            .filter(kv -> kv.getValue().expectedAccess().equals(ALWAYS_DENIED))
-            .map(Map.Entry::getKey)
-            .collect(Collectors.toSet());
+    public static Map<String, Set<String>> getAlwaysDeniedCheckActions() {
+        return getCheckActions(action -> action.expectedAccess().equals(ALWAYS_DENIED));
     }
 
-    public static Set<String> getDeniableCheckActions() {
-        return checkActions.entrySet()
-            .stream()
-            .filter(kv -> kv.getValue().expectedAccess().equals(ALWAYS_ALLOWED) == false)
-            .map(Map.Entry::getKey)
-            .collect(Collectors.toSet());
+    public static Map<String, Set<String>> getDeniableCheckActions() {
+        return getCheckActions(action -> action.expectedAccess().equals(ALWAYS_ALLOWED) == false);
+    }
+
+    /**
+     * Returns the method names of the actions that match, by class name.
+     * A class with no action that matches is left out.
+     */
+    private static Map<String, Set<String>> getCheckActions(Predicate<CheckAction> filter) {
+        Map<String, Set<String>> methodNamesByClass = new HashMap<>();
+        checkActions.forEach((className, actions) -> {
+            Set<String> methodNames = actions.entrySet()
+                .stream()
+                .filter(kv -> filter.test(kv.getValue()))
+                .map(Map.Entry::getKey)
+                .collect(Collectors.toSet());
+            if (methodNames.isEmpty() == false) {
+                methodNamesByClass.put(className, methodNames);
+            }
+        });
+        return methodNamesByClass;
     }
 
     private static final String NOT_ENTITLED_EXCEPTION_NAME = "org.elasticsearch.entitlement.bridge.NotEntitledException";
@@ -245,14 +252,23 @@ public class RestEntitlementsCheckAction extends BaseRestHandler {
     @Override
     protected RestChannelConsumer prepareRequest(RestRequest request, NodeClient client) {
         logger.debug("RestEntitlementsCheckAction rest handler [{}]", request.path());
-        var actionName = request.param("action");
-        if (Strings.isNullOrEmpty(actionName)) {
-            throw new IllegalArgumentException("Missing action parameter");
+        var className = request.param("class");
+        if (Strings.isNullOrEmpty(className)) {
+            throw new IllegalArgumentException("Missing class parameter");
         }
-        var checkAction = checkActions.get(actionName);
+        var methodName = request.param("method");
+        if (Strings.isNullOrEmpty(methodName)) {
+            throw new IllegalArgumentException("Missing method parameter");
+        }
+        var classActions = checkActions.get(className);
+        if (classActions == null) {
+            throw new IllegalArgumentException(Strings.format("Unknown class [%s]", className));
+        }
+        var checkAction = classActions.get(methodName);
         if (checkAction == null) {
-            throw new IllegalArgumentException(Strings.format("Unknown action [%s]", actionName));
+            throw new IllegalArgumentException(Strings.format("Unknown method [%s] in class [%s]", methodName, className));
         }
+        var actionName = className + "." + methodName;
 
         return channel -> {
             logger.info("Calling check action [{}]", actionName);

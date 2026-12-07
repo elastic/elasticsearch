@@ -13,7 +13,7 @@ mapped_pages:
 The `ip_location` processor adds information about the geographical location of an IPv4 or IPv6 address.
 
 $$$ip-location-automatic-updates$$$
-By default, the processor uses the GeoLite2 City, GeoLite2 Country, and GeoLite2 ASN IP geolocation databases from [MaxMind](http://dev.maxmind.com/geoip/geoip2/geolite2/), shared under the CC BY-SA 4.0 license. {{es}} automatically downloads these databases from the [Elastic GeoIP endpoint](https://geoip.elastic.co/v1/database?elastic_geoip_service_tos=agree) when you save a pipeline with a `geoip` or `ip_location` processor. Allow time for the download before testing geolocation. In Serverless, use these automatically managed databases.
+By default, the processor uses the GeoLite2 City, GeoLite2 Country, and GeoLite2 ASN IP geolocation databases from [MaxMind](http://dev.maxmind.com/geoip/geoip2/geolite2/), shared under the CC BY-SA 4.0 license. {{es}} automatically downloads these databases from the [Elastic GeoIP endpoint](https://geoip.elastic.co/v1/database?elastic_geoip_service_tos=agree) when you save a pipeline with a `geoip` or `ip_location` processor. Allow time for the download before testing geolocation. In {{serverless-full}}, use these automatically managed databases.
 
 :::{note}
 :applies_to: serverless: unavailable
@@ -36,7 +36,7 @@ $$$ingest-ip-location-options$$$
 | `first_only` | no | `true` | If `true` only first found ip geolocation data, will be returned, even if `field` contains array |
 | `download_database_on_pipeline_creation` | no | `true` | If `true`, creating the pipeline triggers the download of a missing database. If `false`, the download starts when the pipeline is set as an index's `default_pipeline` or `final_pipeline`. In {{stack}}, this option applies when `ingest.geoip.downloader.eager.download` is `false`. |
 
-Available properties depend on the database selected with `database_file`. In Serverless, the lists for GeoLite2 City, GeoLite2 Country, and GeoLite2 ASN apply.
+Available properties depend on the database selected with `database_file`. In {{serverless-short}}, the lists for GeoLite2 City, GeoLite2 Country, and GeoLite2 ASN apply.
 
 * If a GeoLite2 City or GeoIP2 City database is used, then the following fields may be added under the `target_field`: `ip`, `country_iso_code`, `country_name`, `country_in_european_union`, `registered_country_iso_code`, `registered_country_name`, `registered_country_in_european_union`, `continent_code`, `continent_name`, `region_iso_code`, `region_name`, `city_name`, `postal_code`, `timezone`, `location`, and `accuracy_radius`. The fields actually added depend on what has been found and which properties were configured in `properties`.
 * If a GeoLite2 Country or GeoIP2 Country database is used, then the following fields may be added under the `target_field`: `ip`, `country_iso_code`, `country_name`, `country_in_european_union`, `registered_country_iso_code`, `registered_country_name`, `registered_country_in_european_union`, `continent_code`, and `continent_name`. The fields actually added depend on what has been found and which properties were configured in `properties`.

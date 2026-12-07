@@ -209,7 +209,7 @@ The username is redacted in the response.
 
 The watchdog interrupts expressions that take too long to run. When interrupted, the Redact processor fails with an error.
 
-Elastic manages the watchdog timeout in Serverless. In {{stack}}, you can configure the watchdog using the [Grok watchdog settings](/reference/ingest-processor/grok-processor.md#grok-watchdog-options).
+Elastic manages the watchdog timeout in {{serverless-full}}. In {{stack}}, you can configure the watchdog using the [Grok watchdog settings](/reference/ingest-processor/grok-processor.md#grok-watchdog-options).
 
 
 ## Licensing [redact-licensing]

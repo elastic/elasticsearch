@@ -361,7 +361,7 @@ This can be useful to reference as the built-in patterns change across versions.
 
 The grok watchdog interrupts expressions that take too long to run. When this happens, the processor fails with an exception.
 
-Elastic manages the watchdog timeout in Serverless. In {{stack}}, you can configure the watchdog using the following settings.
+Elastic manages the watchdog timeout in {{serverless-full}}. In {{stack}}, you can configure the watchdog using the following settings.
 
 $$$grok-watchdog-options$$$
 

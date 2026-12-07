@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -86,7 +87,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (nested == null) {
                 return p;
             }
-            if (context.minimumVersion().supports(NestedPredicate.VERSION) == false) {
+            if (context.minimumVersion().supports(NestedPredicate.VERSION) == false
+                || context.minimumVersion().supports(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD) == false) {
                 throw error(nested, "NESTED_ANY requires all nodes to support nested predicates");
             }
             if (p instanceof Filter == false && p instanceof Eval == false) {
@@ -132,7 +134,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             null,
             configuration
         );
-        return orRuntimeParents(nested, body, reads, input.output(), predicate);
+        return orRuntimeParents(nested, body, reads, input, predicate);
     }
 
     /**
@@ -145,13 +147,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         NestedAny nested,
         Expression body,
         Reads reads,
-        List<Attribute> output,
+        LogicalPlan input,
         NestedPredicate predicate
     ) {
         Map<NameId, FieldAttribute> parents = new LinkedHashMap<>();
         List<String> onlyChildren = new ArrayList<>();
         for (Attribute child : reads.children().values()) {
-            FieldAttribute parent = runtimeParent(output, child.name());
+            FieldAttribute parent = runtimeParent(input, child.name());
             if (parent == null) {
                 onlyChildren.add(child.name());
                 continue;
@@ -189,13 +191,17 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return new Or(nested.source(), onParent, predicate);
     }
 
-    /** The parent column of {@code name}, present when an index defines that nested name as a runtime field. */
-    private static FieldAttribute runtimeParent(List<Attribute> output, String name) {
-        for (Attribute attribute : output) {
+    /**
+     * The parent column of {@code name}, present when an index defines that nested name as a runtime field. A column of a
+     * LOOKUP JOIN index is not one, as its documents are not the rows being read.
+     */
+    private static FieldAttribute runtimeParent(LogicalPlan input, String name) {
+        for (Attribute attribute : input.output()) {
             if (attribute instanceof FieldAttribute field
                 && field.synthetic() == false
                 && field.field() instanceof NestedScopeField == false
-                && field.name().equals(name)) {
+                && field.name().equals(name)
+                && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
                 return field;
             }
         }

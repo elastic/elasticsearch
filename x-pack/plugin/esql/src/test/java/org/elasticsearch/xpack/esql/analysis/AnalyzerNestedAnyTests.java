@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.analysis;
 
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.fieldcaps.FieldCapabilities;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
@@ -483,6 +484,15 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
+    public void testNodeThatDoesNotReportRuntimeFieldsIsRejected() {
+        TransportVersion beforeRuntimeFields = TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
+        assumeTrue("nested predicates are older than runtime fields in field caps", beforeRuntimeFields.supports(NestedPredicate.VERSION));
+        nestedAnalyzer(beforeRuntimeFields).error(
+            "FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1)",
+            containsString("NESTED_ANY requires all nodes to support nested predicates")
+        );
+    }
+
     public void testUndeclaredNameInsideTheBodyIsNotInScope() {
         nestedAnalyzer().statementError(
             "SET unmapped_fields=\"load\"; FROM ne | WHERE NESTED_ANY(items.undeclared == \"a\")",
@@ -534,7 +544,7 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
     }
 
     private TestAnalyzer nestedAnalyzer() {
-        return nestedAnalyzer(minimumVersionAtLeast(NestedPredicate.VERSION));
+        return nestedAnalyzer(minimumVersionAtLeast(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD));
     }
 
     private static TestAnalyzer nestedAnalyzer(TransportVersion minimumVersion) {

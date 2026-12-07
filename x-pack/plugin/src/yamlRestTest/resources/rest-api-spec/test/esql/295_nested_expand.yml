@@ -1560,3 +1560,45 @@ setup:
           query: 'FROM ne_code_leaf, ne_code_object | NESTED_EXPAND items | WHERE items.code == "x" | KEEP items.code, items.code.label | LIMIT 10'
   - length: { values: 1 }
   - match: { values.0: ["x", null] }
+
+---
+"A LOOKUP JOIN column named like a nested child does not replace the child":
+  - do:
+      indices.create:
+        index: ne_join_orders
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  qty: { type: long }
+  - do:
+      indices.create:
+        index: ne_join_lookup
+        body:
+          settings:
+            index:
+              mode: lookup
+          mappings:
+            properties:
+              id: { type: keyword }
+              items.qty: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "ne_join_orders", "_id": "a" } }
+          - { "id": "a", "items": [ { "qty": 1 }, { "qty": 2 } ] }
+          - { "index": { "_index": "ne_join_lookup", "_id": "a" } }
+          - { "id": "a", "items.qty": 99 }
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_join_orders | LOOKUP JOIN ne_join_lookup ON id | NESTED_EXPAND items | KEEP id, items.qty | SORT items.qty | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0: ["a", 1] }
+  - match: { values.1: ["a", 2] }

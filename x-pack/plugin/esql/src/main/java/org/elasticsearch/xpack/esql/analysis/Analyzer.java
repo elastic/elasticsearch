@@ -2068,6 +2068,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<String> paths = new ArrayList<>();
             List<Alias> parentValues = new ArrayList<>();
             List<Alias> merged = new ArrayList<>();
+            Map<String, FieldAttribute> runtimeParents = runtimeFieldsOfTheParent(childrenOutput, path, expand.child());
             for (FieldAttribute child : children) {
                 String relative = child.name().substring(NestedScopeField.PREFIX.length() + path.length() + 1);
                 String childName = path + "." + relative;
@@ -2081,7 +2082,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
                 expanded.add(expandedChild);
                 paths.add(relative);
-                FieldAttribute parentField = runtimeFieldOfTheParent(childrenOutput, childName);
+                FieldAttribute parentField = runtimeParents.get(childName);
                 if (parentField != null) {
                     if (parentField.dataType() != expandedChild.dataType()) {
                         throw nestedExpandError(
@@ -2124,20 +2125,22 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * The column of the parent documents named {@code name}, what an index that defines it as a runtime field gives, or
-         * {@code null} when there is none.
+         * The columns of the parent documents under {@code path}, by name: what an index that defines a name under the collection
+         * as a runtime field gives. A column of a LOOKUP JOIN index is not one, as its documents are not the rows being read.
          */
-        @Nullable
-        private static FieldAttribute runtimeFieldOfTheParent(List<Attribute> output, String name) {
+        private static Map<String, FieldAttribute> runtimeFieldsOfTheParent(List<Attribute> output, String path, LogicalPlan input) {
+            Map<String, FieldAttribute> parents = new HashMap<>();
+            String prefix = path + ".";
             for (Attribute attribute : output) {
                 if (attribute instanceof FieldAttribute field
                     && field.synthetic() == false
                     && field.field() instanceof NestedScopeField == false
-                    && field.name().equals(name)) {
-                    return field;
+                    && field.name().startsWith(prefix)
+                    && NestedRowChecks.fromLookupIndex(input, field.id()) == false) {
+                    parents.putIfAbsent(field.name(), field);
                 }
             }
-            return null;
+            return parents;
         }
 
         private static boolean inNestedPath(String attributeName, String path) {

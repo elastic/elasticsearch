@@ -3043,3 +3043,21 @@ PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00.000Z" end="2024-
 
 result:double | step:datetime | _timeseries:keyword
 ;
+
+// A zero offset is no offset at every step, as in Prometheus. Rows from Prometheus.
+zero_offset_range_function_range
+required_capability: promql_command_v0
+required_capability: fix_promql_time_bucket_v2
+required_capability: fix_promql_zero_offset
+required_capability: fix_ts_block_loader_passthrough_aliasing
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:20:00.000Z" result=(max by (cluster) (max_over_time(network.eth0.tx[10m] offset 0s)))
+| SORT step, cluster;
+
+result:double | step:datetime            | cluster:keyword
+409.0         | 2024-05-10T00:10:00.000Z | prod
+908.0         | 2024-05-10T00:10:00.000Z | qa
+472.0         | 2024-05-10T00:10:00.000Z | staging
+1014.0        | 2024-05-10T00:20:00.000Z | prod
+1709.0        | 2024-05-10T00:20:00.000Z | qa
+1141.0        | 2024-05-10T00:20:00.000Z | staging
+;

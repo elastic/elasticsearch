@@ -501,11 +501,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testUnpromotableRegisterCommitForRecoveryTracksAllBlobsPessimisticallyAndWaitsUntilShardStarts
   issue: https://github.com/elastic/elasticsearch/issues/166734
-- class: org.elasticsearch.xpack.esql.into.IntoPageWriterTests
-  tasks:
-  - :x-pack:plugin:esql:test
-  method: testCrankyBreakerReleasesAndStatsMatchWrittenRows
-  issue: https://github.com/elastic/elasticsearch/issues/166741
 - class: org.elasticsearch.xpack.esql.action.ExternalSerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -516,11 +511,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:eql.sampleSimpleIpAsKey}
   issue: https://github.com/elastic/elasticsearch/issues/167064
-- class: org.elasticsearch.xpack.esql.action.IntoIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testShardFailureAfterBulkIsNotRetried
-  issue: https://github.com/elastic/elasticsearch/issues/167131
 - class: org.elasticsearch.xpack.esql.action.IntoIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -556,11 +546,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDisableThrottlingUsingTheSetting
   issue: https://github.com/elastic/elasticsearch/issues/163114
-- class: org.elasticsearch.xpack.security.SecurityPluginTests
-  tasks:
-  - :x-pack:plugin:security:internalClusterTest
-  method: testThatPluginIsLoaded
-  issue: https://github.com/elastic/elasticsearch/issues/167800
 - class: org.elasticsearch.xpack.stateless.commits.StatelessCommitServiceTests
   tasks:
   - :x-pack:plugin:stateless:test
@@ -581,11 +566,6 @@ tests:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
   method: test {csv-spec:subquery_with_ts_source.subqueryInFromWithTsSubqueryAndInlineStatsInSubquery}
   issue: https://github.com/elastic/elasticsearch/issues/168280
-- class: org.elasticsearch.xpack.security.transport.CrossClusterSigningConfigReloaderIntegTests
-  tasks:
-  - :x-pack:plugin:security:internalClusterTest
-  method: testAddSecureSettingsConfigRuntime
-  issue: https://github.com/elastic/elasticsearch/issues/168282
 - class: org.elasticsearch.xpack.esql.heap_attack.HeapAttackUnmappedLoadAllIT
   tasks:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
@@ -718,11 +698,6 @@ tests:
   - :server:internalClusterTest
   method: testSourceIsReleasedWhenShardFailsAfterCharging
   issue: https://github.com/elastic/elasticsearch/issues/168997
-- class: org.elasticsearch.xpack.stateless.shutdown.SigtermTerminationHandlerTests
-  tasks:
-  - :x-pack:plugin:stateless-sigterm:test
-  method: testMissingShutdownRecordOnFirstPollIsNotReady
-  issue: https://github.com/elastic/elasticsearch/issues/168999
 - class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
@@ -744,3 +719,8 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/169047
+- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.5.8#yamlRestTest
+  method: test {yaml=esql/230_folding/MV_SORT with invalid non-foldable order}
+  issue: https://github.com/elastic/elasticsearch/issues/169075

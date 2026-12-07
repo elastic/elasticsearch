@@ -27,8 +27,10 @@ import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Releasable;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyMap;
@@ -41,6 +43,8 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
 
     private final Settings nodeGcsSettings;
     private final GoogleCloudStorageClientBuilder clientBuilder;
+    private final Executor closeExecutor;
+
     // A map of projectId to clients holder. Adding to and removing from the map happen only in the applier thread.
     private final Map<ProjectId, PerProjectClientsHolder> perProjectClientsHolders;
     private final ClusterClientsHolder clusterClientsHolder;
@@ -50,6 +54,7 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
     public GoogleCloudStorageClientsManager(
         ClusterService clusterService,
         GoogleCloudStorageClientBuilder clientBuilder,
+        Executor closeExecutor,
         boolean supportsMultipleProjects
     ) {
         final Settings nodeSettings = clusterService.getSettings();
@@ -58,6 +63,7 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
             .normalizePrefix(GCS_SETTING_PREFIX)
             .build();
         this.clientBuilder = clientBuilder;
+        this.closeExecutor = closeExecutor;
         if (supportsMultipleProjects) {
             this.perProjectClientsHolders = ConcurrentCollections.newConcurrentMap();
         } else {
@@ -75,6 +81,8 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
         final Map<ProjectId, ProjectMetadata> currentProjects = event.state().metadata().projects();
 
         final var updatedPerProjectClients = new HashMap<ProjectId, PerProjectClientsHolder>();
+        final var toClose = new ArrayList<PerProjectClientsHolder>();
+
         for (var project : currentProjects.values()) {
             // Skip the default project, it is tracked separately with clusterClientsHolder and
             // updated differently with the ReloadablePlugin interface
@@ -130,16 +138,23 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
             assert ProjectId.DEFAULT.equals(projectId) == false;
             var old = perProjectClientsHolders.put(projectId, updatedPerProjectClients.get(projectId));
             if (old != null) {
-                old.close();
+                toClose.add(old);
             }
         }
         // Removed projects
         for (var projectId : perProjectClientsHolders.keySet()) {
             if (currentProjects.containsKey(projectId) == false) {
                 assert ProjectId.DEFAULT.equals(projectId) == false;
-                perProjectClientsHolders.remove(projectId).close();
+                toClose.add(perProjectClientsHolders.remove(projectId));
             }
         }
+
+        // Close outside the cluster applier thread to not block it.
+        closeExecutor.execute(() -> {
+            for (var holder : toClose) {
+                holder.close();
+            }
+        });
     }
 
     void refreshAndClearCacheForClusterClients(Map<String, GoogleCloudStorageClientSettings> clientsSettings) {
@@ -212,7 +227,7 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
          * latest settings. Clients are cached by a composite repositoryName key.
          */
         protected volatile Map<String, RefCountedStorage> clientCache = emptyMap();
-        private volatile boolean closed = false;
+        private boolean closed = false;
 
         /**
          * Get the current client settings for all clients in this holder.
@@ -253,7 +268,6 @@ public class GoogleCloudStorageClientsManager implements ClusterStateApplier {
 
                 if (closed) {
                     // Not adding a new client once the clients holder is closed since there won't be anything to close it.
-                    // This only happens on node shutdown or when a project is deleted.
                     throw new AlreadyClosedException("This clients holder is closed");
                 }
 

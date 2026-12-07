@@ -51,7 +51,12 @@ public class GoogleCloudStoragePlugin extends Plugin implements RepositoryPlugin
         ClusterService clusterService,
         boolean supportsMultipleProjects
     ) {
-        return new GoogleCloudStorageClientsManager(clusterService, clientBuilder, supportsMultipleProjects);
+        return new GoogleCloudStorageClientsManager(
+            clusterService,
+            clientBuilder,
+            clusterService.threadPool().generic(),
+            supportsMultipleProjects
+        );
     }
 
     // Exposed for tests.

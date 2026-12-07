@@ -16,44 +16,19 @@ import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 public class RefCountedStorageTests extends ESTestCase {
     public void testCallsShutdownAndMarksClosed() {
-        var shutdown = new AtomicBoolean(false);
-
-        var httpTransport = new HttpTransport() {
-            @Override
-            protected LowLevelHttpRequest buildRequest(String method, String url) throws IOException {
-                return null;
-            }
-
-            @Override
-            public void shutdown() throws IOException {
-                shutdown.set(true);
-            }
-        };
+        var httpTransport = new ShutdownTrackingHttpTransport();
         var refCountedStorage = new RefCountedStorage(httpTransport, null);
         refCountedStorage.close();
 
         assertNull(refCountedStorage.getReference());
-        assertTrue(shutdown.get());
+        assertTrue(httpTransport.shutdown);
     }
 
     public void testMultipleReferences() {
-        var shutdown = new AtomicBoolean(false);
-
-        var httpTransport = new HttpTransport() {
-            @Override
-            protected LowLevelHttpRequest buildRequest(String method, String url) throws IOException {
-                return null;
-            }
-
-            @Override
-            public void shutdown() throws IOException {
-                shutdown.set(true);
-            }
-        };
+        var httpTransport = new ShutdownTrackingHttpTransport();
         var refCountedStorage = new RefCountedStorage(httpTransport, null);
 
         int count = randomIntBetween(0, 100);
@@ -62,25 +37,14 @@ public class RefCountedStorageTests extends ESTestCase {
                 // do some work
             }
         }
+        assertFalse(httpTransport.shutdown);
 
         refCountedStorage.close();
-        assertTrue(shutdown.get());
+        assertTrue(httpTransport.shutdown);
     }
 
     public void testReferencesHeldAfterClose() {
-        var shutdown = new AtomicBoolean(false);
-
-        var httpTransport = new HttpTransport() {
-            @Override
-            protected LowLevelHttpRequest buildRequest(String method, String url) throws IOException {
-                return null;
-            }
-
-            @Override
-            public void shutdown() throws IOException {
-                shutdown.set(true);
-            }
-        };
+        var httpTransport = new ShutdownTrackingHttpTransport();
         var refCountedStorage = new RefCountedStorage(httpTransport, null);
 
         int count = randomIntBetween(1, 100);
@@ -90,11 +54,25 @@ public class RefCountedStorageTests extends ESTestCase {
         }
 
         refCountedStorage.close();
-        assertFalse(shutdown.get());
+        assertFalse(httpTransport.shutdown);
 
         for (int i = 0; i < count; i++) {
             refs.get(i).close();
         }
-        assertTrue(shutdown.get());
+        assertTrue(httpTransport.shutdown);
+    }
+
+    public static class ShutdownTrackingHttpTransport extends HttpTransport {
+        public boolean shutdown = false;
+
+        @Override
+        protected LowLevelHttpRequest buildRequest(String method, String url) throws IOException {
+            return null;
+        }
+
+        @Override
+        public void shutdown() {
+            shutdown = true;
+        }
     }
 }

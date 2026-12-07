@@ -769,7 +769,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                         bytesDeleted.addAndGet(next.getSize());
                         return next.getName();
                     }
-                });
+                }, storageRef);
                 deleteResult = deleteResult.add(blobsDeleted.get(), bytesDeleted.get());
                 meteredPage = meteredPage.getNextPage();
             } while (meteredPage != null);
@@ -954,7 +954,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
      *
      * @param blobNames names of the blobs to delete
      */
-    void deleteBlobs(OperationPurpose purpose, Iterator<String> blobNames) throws IOException {
+    void deleteBlobs(OperationPurpose purpose, Iterator<String> blobNames, @Nullable StorageReference storageRef) throws IOException {
         if (blobNames.hasNext() == false) {
             return;
         }
@@ -978,8 +978,13 @@ class GoogleCloudStorageBlobStore implements BlobStore {
 
         final var batchResults = new ArrayList<DeleteResult>(MAX_DELETES_PER_BATCH);
         final var batchFailures = new ArrayList<DeleteFailure>(MAX_DELETES_PER_BATCH);
+
+        StorageReference toRelease = storageRef == null ? client() : null;
+        if (storageRef == null) {
+            storageRef = toRelease;
+        }
         while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
-            try (var storageRef = client()) {
+            try (toRelease) {
                 // create a new batch from failed and new items, failed first
                 final var batch = storageRef.storage().batch();
                 for (var failure : batchFailures) {
@@ -1035,7 +1040,6 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                 }
             }
         }
-
     }
 
     private static BaseServiceException unwrapServiceException(Throwable t) {

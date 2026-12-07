@@ -1052,4 +1052,24 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
             .query("PROMQL index=remote_write step=1h result=(" + promql + ")");
         return logicalOptimizer.optimize(analyzed);
     }
+
+    /**
+     * A Prometheus signature leaves the metric name out of default matching and of {@code ignoring (...)}: aggregates grouping
+     * {@code by (__name__, ...)} join on their other labels rather than fold into one aggregate keyed by the name, and the
+     * arithmetic drops the name from the result.
+     */
+    public void testMatchSignatureLeavesTheMetricNameOut() {
+        assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
+        for (String promql : List.of(
+            "sum by (__name__, instance) (node_memory_MemAvailable_bytes) / sum by (__name__, instance) (node_memory_MemTotal_bytes)",
+            "sum by (__name__, instance) (node_memory_MemAvailable_bytes) / ignoring (job) group_left "
+                + "sum by (__name__, instance) (node_memory_MemTotal_bytes)"
+        )) {
+            LogicalPlan plan = planPrometheusLayout(promql);
+            assertThat(promql, plan.collect(HashJoin.class), hasSize(1));
+            List<String> output = plan.output().stream().map(Attribute::name).toList();
+            assertThat(promql + " " + output, output.stream().noneMatch(name -> name.endsWith(LabelMatcher.NAME)), equalTo(true));
+        }
+    }
+
 }

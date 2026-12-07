@@ -183,7 +183,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         } else if (match.filter() == VectorMatch.Filter.IGNORING) {
             outputLabels = new HashSet<>(leftLabels);
             outputLabels.removeAll(match.filterLabels());
-        } else if (leftLabels.equals(rightLabels)) {
+        } else if (leftLabels.equals(rightLabels) && (dropMetricName == false || leftLabels.contains(LabelMatcher.NAME) == false)) {
             return leftAttrs;
         } else {
             // Default matching between different label sets: a pair matches only where the labels one side lacks are
@@ -210,9 +210,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     }
 
     /**
-     * Whether both operands declare concrete label sets that differ by name. Prometheus default matching compares each
-     * pair's actual label sets, so such operands cannot fold into one aggregate over shared grouping keys; they
-     * translate as a join, which yields the empty vector unless the differing labels are null on both sides.
+     * Whether both operands declare concrete label sets that differ by name, or that name {@code __name__}. Prometheus default
+     * matching compares each pair's actual label sets without the metric name, so such operands cannot fold into one
+     * aggregate over shared grouping keys; they translate as a join, which yields the empty vector unless the differing
+     * labels are null on both sides.
      */
     public boolean hasMismatchedLabelSets() {
         if (match != VectorMatch.NONE || PromqlPlan.returnsScalar(left()) || PromqlPlan.returnsScalar(right())) {
@@ -223,7 +224,16 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (hasPackedLabels(leftAttrs) || hasPackedLabels(rightAttrs)) {
             return false;
         }
-        return extractLabelNames(leftAttrs).equals(extractLabelNames(rightAttrs)) == false;
+        // Operands naming __name__ hold a series per metric, which one shared aggregate keys apart while the signature of
+        // default matching leaves the name out: they match on the join too.
+        return extractLabelNames(leftAttrs).equals(extractLabelNames(rightAttrs)) == false
+            || namesMetricName(leftAttrs)
+            || namesMetricName(rightAttrs);
+    }
+
+    /** Whether an operand names {@code __name__} among its labels, as an aggregate grouping {@code by (__name__)} does. */
+    private static boolean namesMetricName(List<Attribute> attrs) {
+        return attrs.stream().anyMatch(attribute -> LabelMatcher.NAME.equals(PromqlLabels.labelName(attribute)));
     }
 
     /** Whether the operand carries a packed {@code _timeseries} column, i.e. does not name every label it exposes. */
@@ -422,6 +432,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         var names = new TreeSet<>(left.schema().labels());
         names.addAll(right.schema().labels());
         names.removeAll(match.filterLabels());
+        // A Prometheus signature holds the metric name only where on(...) lists it.
+        names.remove(LabelMatcher.NAME);
         return List.copyOf(names);
     }
 

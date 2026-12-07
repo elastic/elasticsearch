@@ -5337,6 +5337,12 @@ public class EsqlCapabilities {
          */
         SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
 
+        /**
+         * PromQL default matching and {@code ignoring (...)} leave the metric name out of the match signature, as Prometheus
+         * does, also between operands that group {@code by (__name__, ...)}.
+         */
+        FIX_PROMQL_MATCH_SIGNATURE_WITHOUT_METRIC_NAME,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

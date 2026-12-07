@@ -267,12 +267,16 @@ public class HttpResponseCompressionBenchmark {
             encoder.writeOutbound(Unpooled.wrappedBuffer(body));
             encoder.finish();
             final ByteBuf compressed = Unpooled.buffer();
-            ByteBuf part;
-            while ((part = encoder.readOutbound()) != null) {
-                compressed.writeBytes(part);
-                part.release();
+            try {
+                ByteBuf part;
+                while ((part = encoder.readOutbound()) != null) {
+                    compressed.writeBytes(part);
+                    part.release();
+                }
+                return ByteBufUtil.getBytes(compressed);
+            } finally {
+                compressed.release();
             }
-            return ByteBufUtil.getBytes(compressed);
         }
     }
 

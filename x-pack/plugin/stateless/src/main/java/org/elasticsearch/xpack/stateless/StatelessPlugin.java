@@ -27,8 +27,11 @@ import org.elasticsearch.cluster.coordination.PreVoteCollector;
 import org.elasticsearch.cluster.coordination.stateless.AtomicRegisterPreVoteCollector;
 import org.elasticsearch.cluster.coordination.stateless.SingleNodeReconfigurator;
 import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamLifecycle;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.MetadataCreateDataStreamService;
 import org.elasticsearch.cluster.metadata.MetadataCreateIndexService;
 import org.elasticsearch.cluster.metadata.MetadataMappingService;
@@ -2033,6 +2036,12 @@ public class StatelessPlugin extends Plugin
      * Resolves whether this shard's mapping has a {@code @timestamp} field.
      * The result is frozen at search-directory creation; mapping changes after shard open are intentionally stale until
      * relocation or restart.
+     * <p>
+     * An open index asks {@link MapperService}. A closed index has no mapper service, so any stored {@code @timestamp}
+     * field counts. We mostly care about closed data streams, which require that field to be a date. A regular closed
+     * index whose {@code @timestamp} is not a date has no timestamp range, so backfill uses
+     * {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP} instead of unknown. That edge case is left unhandled on
+     * purpose, so the check stays simple.
      */
     static boolean hasTimestampField(IndicesService indicesService, ShardId shardId) {
         final IndexService indexService = indicesService.indexService(shardId.getIndex());
@@ -2040,7 +2049,26 @@ public class StatelessPlugin extends Plugin
             return false;
         }
         final MapperService mapperService = indexService.mapperService();
-        return mapperService != null && mapperService.mappingLookup().getTimestampFieldType() != null;
+        if (mapperService != null) {
+            return mapperService.mappingLookup().getTimestampFieldType() != null;
+        }
+        final IndexMetadata indexMetadata = indexService.getMetadata();
+        return indexMetadata.getState() == IndexMetadata.State.CLOSE && hasTimestampFieldInMapping(indexMetadata.mapping());
+    }
+
+    /**
+     * Whether the stored mapping declares a {@code @timestamp} field, of any type.
+     * <p>
+     * Closed data streams require this field to be a date. A regular closed index whose {@code @timestamp} is not a
+     * date is an edge case: backfill stores {@link SharedBlobCacheService#MINIMAL_CACHE_TIMESTAMP} instead of unknown.
+     * The type is not checked, so the check stays simple.
+     */
+    static boolean hasTimestampFieldInMapping(@Nullable MappingMetadata mapping) {
+        if (mapping == null) {
+            return false;
+        }
+        return mapping.sourceAsMap().get("properties") instanceof Map<?, ?> properties
+            && properties.containsKey(DataStream.TIMESTAMP_FIELD_NAME);
     }
 
     protected IndexBlobStoreCacheDirectory createIndexBlobStoreCacheDirectory(

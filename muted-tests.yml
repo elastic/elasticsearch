@@ -728,3 +728,8 @@ tests:
   - :server:internalClusterTest
   method: testSourceIsReleasedWhenShardFailsAfterCharging
   issue: https://github.com/elastic/elasticsearch/issues/168997
+- class: org.elasticsearch.xpack.stateless.shutdown.SigtermTerminationHandlerTests
+  tasks:
+  - :x-pack:plugin:stateless-sigterm:test
+  method: testMissingShutdownRecordOnFirstPollIsNotReady
+  issue: https://github.com/elastic/elasticsearch/issues/168999

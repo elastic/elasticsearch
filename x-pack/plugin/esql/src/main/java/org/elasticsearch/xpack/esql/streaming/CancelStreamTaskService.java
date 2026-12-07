@@ -10,12 +10,14 @@ package org.elasticsearch.xpack.esql.streaming;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.client.internal.OriginSettingClient;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.logging.LogManager;
@@ -25,6 +27,7 @@ import org.elasticsearch.tasks.TaskManager;
 import org.elasticsearch.xpack.esql.action.EsqlStreamQueryRequestTask;
 
 import java.util.Objects;
+import java.util.function.Supplier;
 
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 
@@ -112,14 +115,20 @@ public class CancelStreamTaskService {
     }
 
     private void cancelAndMark(EsqlStreamQueryRequestTask task, Client storeClient, String id, ActionListener<Boolean> listener) {
+        // The task manager completes this listener in the context of the caller, but with the response headers of the thread that ended
+        // the task added, such as the warnings of the POST. They are not for the caller: its context is restored without them.
+        final Supplier<ThreadContext.StoredContext> contextOfTheCaller = client.threadPool().getThreadContext().newRestorableContext(false);
         taskManager.cancelTaskAndDescendants(
             task,
             CANCEL_REASON,
             true,
-            ActionListener.wrap(ignored -> markCanceled(storeClient, id, listener), e -> {
-                logger.warn(() -> Strings.format("failed to cancel the stream task of stream [%s]", id), e);
-                listener.onFailure(e);
-            })
+            new ContextPreservingActionListener<>(
+                contextOfTheCaller,
+                ActionListener.wrap(ignored -> markCanceled(storeClient, id, listener), e -> {
+                    logger.warn(() -> Strings.format("failed to cancel the stream task of stream [%s]", id), e);
+                    listener.onFailure(e);
+                })
+            )
         );
     }
 

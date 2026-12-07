@@ -54,6 +54,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_PRIMARY_TERM;
 import static org.elasticsearch.index.seqno.SequenceNumbers.UNASSIGNED_SEQ_NO;
@@ -170,6 +171,14 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertCancelWaitsForTheTaskToEnd(task);
     }
 
+    public void testResponseHeadersOfTheThreadThatEndsTheTaskDoNotReachTheCaller() throws Exception {
+        EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), false);
+        PlainActionFuture<Map<String, List<String>>> responseHeaders = new PlainActionFuture<>();
+        service.cancel(task.streamId(), responseHeaders.map(cancelled -> threadPool.getThreadContext().getResponseHeaders()));
+        endTaskOnAThreadWith(task, context -> context.addResponseHeader("Warning", "a warning of the POST"));
+        assertThat(responseHeaders.actionGet(), equalTo(Map.of()));
+    }
+
     // ---- projects ----
 
     public void testStreamTaskOfTheSameProjectIsCancelled() {
@@ -190,6 +199,15 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertThat(cancelInProject("project-b", task.streamId()), is(false));
         assertThat(readInProjects, equalTo(List.of("project-b")));
         assertThat(task.isCancelled(), is(false));
+    }
+
+    public void testStoredStreamIsReadAgainInTheProjectOfTheCallerAfterTheTaskEnded() throws Exception {
+        EsqlStreamQueryRequestTask task = registerStreamTask(Map.of(), false, "project-a");
+        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
+        startCancelInProject("project-a", task.streamId(), result);
+        endTaskOnAThreadWith(task, context -> context.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, "project-of-another-request"));
+        assertThat(result.actionGet(), is(true));
+        assertThat(readInProjects, equalTo(List.of("project-a", "project-a")));
     }
 
     public void testStreamTaskWithoutProjectBelongsToTheDefaultProject() {
@@ -341,11 +359,27 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
         assertThat(result.actionGet(), is(true));
     }
 
+    private void endTaskOnAThreadWith(EsqlStreamQueryRequestTask task, Consumer<ThreadContext> context) throws InterruptedException {
+        assertThat(task.isCancelled(), is(true));
+        Thread endsTheTask = new Thread(() -> {
+            context.accept(threadPool.getThreadContext());
+            taskManager.unregister(task);
+        });
+        endsTheTask.start();
+        endsTheTask.join();
+    }
+
     private EsqlStreamQueryRequestTask registerStreamTaskInProject(@Nullable String project) {
         return registerStreamTask(Map.of(), true, project);
     }
 
     private boolean cancelInProject(@Nullable String project, StreamId streamId) {
+        PlainActionFuture<Boolean> result = new PlainActionFuture<>();
+        startCancelInProject(project, streamId, result);
+        return result.actionGet();
+    }
+
+    private void startCancelInProject(@Nullable String project, StreamId streamId, ActionListener<Boolean> result) {
         ThreadContext threadContext = threadPool.getThreadContext();
         ProjectResolver resolver = projectOfTheRequestHeader(threadContext);
         CancelStreamTaskService multiProject = new CancelStreamTaskService(taskManager, storeClient(resolver), resolver);
@@ -353,9 +387,7 @@ public class CancelStreamTaskServiceTests extends ESTestCase {
             if (project != null) {
                 threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, project);
             }
-            PlainActionFuture<Boolean> result = new PlainActionFuture<>();
             multiProject.cancel(streamId, result);
-            return result.actionGet();
         }
     }
 

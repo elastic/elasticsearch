@@ -41,8 +41,8 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 
 /// Helpers for stateless tests that disrupt the cluster with a [ServiceDisruptionScheme] while a workload runs, then heal it and check
-/// the workload's invariants, as [StatelessAckedIndexingIT] does. They are static so that tests with different base classes, such as
-/// the reshard disruption tests, can share them.
+/// the workload's invariants, as [StatelessAckedIndexingIT] does. They are static so that the disruptive tests can share them without
+/// adding to `AbstractStatelessPluginIntegTestCase`.
 public final class StatelessDisruptions {
 
     private StatelessDisruptions() {}

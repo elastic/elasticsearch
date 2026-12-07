@@ -50,8 +50,8 @@ import static org.elasticsearch.xpack.esql.planner.TranslatorHandler.TRANSLATOR_
  * predicate; one that needs a recheck is pushed and still evaluated; anything else stays in memory. Only the conjuncts of the
  * predicate that Lucene can run on every shard are pushed; with any left out the query is a superset and the predicate is still
  * evaluated. A {@code true} predicate, as in {@code NESTED_ANY(items, true)}, matches any child document.
- * {@code NOT NESTED_ANY(<predicate>)} is pushed as
- * {@code NOT nested(<predicate>)} only when the translation is exact: negating a superset would drop parents that match.
+ * {@code NOT NESTED_ANY(<predicate>)} is pushed as {@code NOT nested(<predicate>)} only when the translation is exact: negating
+ * a superset would drop parents that match.
  */
 public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     FilterExec,
@@ -109,25 +109,28 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
             return null;
         }
         NestedPredicate.ChildConjuncts childConjuncts = predicate.childConjuncts();
-        List<Expression> conjuncts = childConjuncts.conjuncts();
+        List<Expression> conjuncts = childConjuncts.conjuncts()
+            .stream()
+            .filter(conjunct -> Literal.TRUE.equals(conjunct) == false)
+            .toList();
         List<Expression> pushable = new ArrayList<>();
         Translatable translatable = Translatable.YES;
         for (Expression conjunct : conjuncts) {
-            Translatable conjunctTranslatable = Literal.TRUE.equals(conjunct) ? Translatable.YES : translatable(conjunct, children);
+            Translatable conjunctTranslatable = translatable(conjunct, children);
             if (conjunctTranslatable.finish() != FinishedTranslatable.NO && queryable(conjunct, stats)) {
                 pushable.add(conjunct);
                 translatable = translatable.merge(conjunctTranslatable);
             }
         }
-        if (pushable.isEmpty()) {
+        if (pushable.isEmpty() && (conjuncts.isEmpty() == false || childConjuncts.complete() == false)) {
             return null;
         }
         if (childConjuncts.complete() == false || pushable.size() < conjuncts.size()) {
             translatable = translatable.merge(Translatable.RECHECK);
         }
-        Expression childPredicate = Predicates.combineAnd(pushable);
-        boolean matchAll = Literal.TRUE.equals(childPredicate);
-        Query child = matchAll ? new MatchAll(predicate.source()) : TRANSLATOR_HANDLER.asQuery(children, childPredicate);
+        Query child = pushable.isEmpty()
+            ? new MatchAll(predicate.source())
+            : TRANSLATOR_HANDLER.asQuery(children, Predicates.combineAnd(pushable));
         QueryBuilder nested = new NestedQuery(predicate.source(), predicate.path(), child, ScoreMode.None).toQueryBuilder();
         return new Translation(nested, translatable);
     }

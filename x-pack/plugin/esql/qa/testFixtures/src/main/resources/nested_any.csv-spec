@@ -119,7 +119,7 @@ aConditionLucenePushesBesideOneItDoesNot
 required_capability: fn_nested_any
 
 FROM nested_orders
-| WHERE NESTED_ANY(items.sku == "c" AND items.qty + 1 > 2)
+| WHERE NESTED_ANY(items.sku == "c" AND items.qty > LENGTH(items.sku))
 | KEEP id
 ;
 
@@ -131,11 +131,26 @@ aPushedConditionIsRecheckedAgainstTheOneItDoesNotPush
 required_capability: fn_nested_any
 
 FROM nested_orders
-| WHERE NESTED_ANY(items.sku == "a" AND items.qty + 1 > 2)
+| WHERE NESTED_ANY(items.sku == "a" AND items.qty > LENGTH(items.sku))
 | KEEP id
 ;
 
 id:keyword
+;
+
+aNegatedPartiallyPushableConditionKeepsEveryParentWithoutAMatchingChild
+required_capability: fn_nested_any
+
+FROM nested_orders
+| WHERE NOT NESTED_ANY(items.sku == "a" AND items.qty > LENGTH(items.sku))
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+2
+3
 ;
 
 stackedFiltersEachReadTheChildren

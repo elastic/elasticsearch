@@ -44,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
+import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateTests.withParentFieldConjunct;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -56,7 +57,7 @@ import static org.hamcrest.Matchers.sameInstance;
 public class NestedPredicateLuceneTests extends ESTestCase {
     private static final LucenePushdownPredicates CHILDREN = PushNestedPredicateToSource.childFields(new EsqlFlags(true));
     private static final String EQUALS_A = "items.sku == \"a\"";
-    private static final String UNTRANSLATABLE = "items.qty + 1 > 2";
+    private static final String UNTRANSLATABLE = "items.qty > LENGTH(items.sku)";
 
     public void testAQueryableChildTranslatesToAnExactNestedQuery() {
         NestedPredicate predicate = predicate(EQUALS_A);
@@ -220,7 +221,7 @@ public class NestedPredicateLuceneTests extends ESTestCase {
     }
 
     public void testConjunctsThatAreAllUntranslatableDoNotTranslate() {
-        NestedPredicate predicate = predicate(UNTRANSLATABLE + " AND items.qty * 2 > 3");
+        NestedPredicate predicate = predicate(UNTRANSLATABLE + " AND items.qty < LENGTH(items.sku) + 3");
 
         assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, stats(queryableAsRead(predicate))), is(nullValue()));
     }
@@ -289,6 +290,70 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         FilterExec filter = new FilterExec(Source.EMPTY, scan(), new Not(Source.EMPTY, predicate));
 
         assertThat(new PushNestedPredicateToSource().apply(filter, context(queryableAsRead(predicate))), equalTo(filter));
+    }
+
+    public void testAConjunctOnAParentFieldIsLeftOutOfTheSupersetQuery() {
+        NestedPredicate predicate = withParentFieldConjunct(predicate(EQUALS_A));
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            stats(queryableAsRead(predicate))
+        );
+
+        assertThat(translation.exact(), is(false));
+        assertIsTheNestedQueryForSkuA(translation.query());
+    }
+
+    public void testANegatedPredicateWithAConjunctOnAParentFieldIsNotPushed() {
+        NestedPredicate predicate = withParentFieldConjunct(predicate(EQUALS_A));
+
+        assertThat(PushNestedPredicateToSource.push(predicate, true, CHILDREN, stats(queryableAsRead(predicate))), is(nullValue()));
+    }
+
+    public void testEveryTranslatableConjunctIsPushedBesideAnUntranslatableOne() {
+        String pushable = EQUALS_A + " AND items.qty > 1";
+        NestedPredicate partial = predicate(pushable + " AND " + UNTRANSLATABLE);
+        NestedPredicate full = predicate(pushable);
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            partial,
+            CHILDREN,
+            stats(queryableAsRead(partial))
+        );
+
+        assertThat(translation.exact(), is(false));
+        assertThat(
+            translation.query(),
+            equalTo(PushNestedPredicateToSource.translate(full, CHILDREN, stats(queryableAsRead(full))).query())
+        );
+    }
+
+    public void testApplyingTheRuleToItsOwnOutputChangesNothing() {
+        NestedPredicate predicate = predicate(EQUALS_A + " AND " + UNTRANSLATABLE);
+        LocalPhysicalOptimizerContext context = context(queryableAsRead(predicate));
+        PhysicalPlan once = new PushNestedPredicateToSource().apply(new FilterExec(Source.EMPTY, scan(), predicate), context);
+
+        assertThat(new PushNestedPredicateToSource().apply(once, context), equalTo(once));
+    }
+
+    public void testATrueConjunctBesideATranslatableOneTranslatesToTheNestedQueryOfTheTranslatableOne() {
+        NestedPredicate predicate = predicate(EQUALS_A + " AND true");
+
+        PushNestedPredicateToSource.Translation translation = PushNestedPredicateToSource.translate(
+            predicate,
+            CHILDREN,
+            stats(queryableAsRead(predicate))
+        );
+
+        assertThat(translation.exact(), is(true));
+        assertIsTheNestedQueryForSkuA(translation.query());
+    }
+
+    public void testATrueConjunctBesideAnUntranslatableOneDoesNotTranslate() {
+        NestedPredicate predicate = predicate("true AND " + UNTRANSLATABLE);
+
+        assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, stats(queryableAsRead(predicate))), is(nullValue()));
     }
 
     private static NestedPredicate withUnionTypedInput(NestedPredicate predicate, String fieldName) {

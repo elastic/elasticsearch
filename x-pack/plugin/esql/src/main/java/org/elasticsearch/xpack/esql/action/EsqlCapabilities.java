@@ -4243,6 +4243,15 @@ public class EsqlCapabilities {
         PROMQL_SET_OPERATOR_UNION,
 
         /**
+         * PromQL {@code or} keeps one row per step and label set, the left operand's. It matched its operands on every
+         * column an operand's plan carried, not only on the step and the labels of the result: the values of the operands
+         * of a binary operator between two aggregates, as in {@code sum(a) / sum(b) or vector(0)}, or the labels a
+         * {@code topk by (...)} ranks within. No other operand has those columns, so its series stayed in the result
+         * beside the left operand's, or the query failed where two operands carried such a column in different types.
+         */
+        FIX_PROMQL_OR_MATCHES_ON_RESULT_LABELS,
+
+        /**
          * Support for PromQL {@code histogram_quantile()} over classic histograms where {@code le} is not an explicit
          * child output.
          */
@@ -4379,6 +4388,13 @@ public class EsqlCapabilities {
         FIX_PROMQL_TOPK_OVER_AGGREGATE,
 
         /**
+         * Fix PromQL {@code scalar()} of a vector reading nothing but the step, such as {@code scalar(vector(time()))}: it is
+         * that expression at every step, rather than an aggregate over the documents of the index, which answered
+         * {@code NaN} alone and failed beside a vector.
+         */
+        FIX_PROMQL_SCALAR_OF_STEP_EXPRESSION,
+
+        /**
          * Support for the PromQL {@code label_replace} and {@code label_join} metadata-manipulation functions, when the
          * derived destination label is consumed by an enclosing {@code by(...)} aggregation. The destination may be a new
          * label or may overwrite a stored label (a dimension or {@code __name__}).
@@ -4440,6 +4456,12 @@ public class EsqlCapabilities {
          * failing to plan.
          */
         FIX_PROMQL_COUNT_VALUES_ABSENT_METRIC(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * Fix PromQL {@code clamp}, {@code clamp_min} and {@code clamp_max} over a metric no index maps: like Prometheus, no
+         * element, rather than failing with {@code 'field' must not be null in clamp()}.
+         */
+        FIX_PROMQL_CLAMP_UNMAPPED_METRIC(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * Fix PromQL {@code offset 0s}, {@code offset 0m} and the like: like Prometheus, a zero offset is no offset, rather than
@@ -5243,6 +5265,16 @@ public class EsqlCapabilities {
          * https://github.com/elastic/elasticsearch/issues/166793
          */
         FIX_TS_GROUP_BY_SAME_DIMENSION_TWICE,
+
+        /**
+         * Under {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, a {@code STATS} grouping alias whose definition
+         * reads an unmapped field of the same name, as in {@code BY tag = TO_UPPER(tag)}, loads or nullifies that field instead of
+         * failing with "Unknown column". So does a bare grouping with the name of an aliased grouping, as in
+         * {@code BY tag = TO_UPPER(x), tag}, and a reference outside the {@code STATS}, as in a subquery or a {@code FORK} branch, that has
+         * the name of an alias that a {@code STATS} defines.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/165752">#165752</a>.
+         */
+        OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
 
         /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand

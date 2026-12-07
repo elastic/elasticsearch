@@ -40,12 +40,12 @@ public class StatelessAckedIndexingIT extends AbstractStatelessPluginIntegTestCa
         createIndex(INDEX_NAME, indexSettings(between(1, 3), between(1, 2)).build());
         ensureGreen(INDEX_NAME);
 
-        final AckedWriteTracker tracker = new AckedWriteTracker(INDEX_NAME, randomBoolean());
+        final AckedWriteTracker tracker = new AckedWriteTracker(INDEX_NAME);
         tracker.indexDocs(nodes, between(0, 3));
         tracker.assertAckedDocsReadable(nodes);
 
         for (int round = between(1, 3); round > 0; round--) {
-            final ServiceDisruptionScheme scheme = StatelessDisruptions.randomDisruptionScheme(random(), nodes);
+            final ServiceDisruptionScheme scheme = StatelessDisruptions.randomDisruptionScheme();
             logger.info("--> starting disruption [{}]", scheme);
             setDisruptionScheme(scheme);
             scheme.startDisrupting();
@@ -59,6 +59,5 @@ public class StatelessAckedIndexingIT extends AbstractStatelessPluginIntegTestCa
             tracker.indexDocs(nodes, between(1, 3));
             tracker.assertAckedDocsReadable(nodes);
         }
-        logger.info("--> [{}] acked docs, failed writes by type {}", tracker.ackedDocCount(), tracker.failuresByType());
     }
 }

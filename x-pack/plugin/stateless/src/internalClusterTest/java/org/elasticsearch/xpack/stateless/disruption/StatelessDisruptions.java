@@ -7,8 +7,6 @@
 
 package org.elasticsearch.xpack.stateless.disruption;
 
-import com.carrotsearch.randomizedtesting.generators.RandomPicks;
-
 import org.elasticsearch.action.admin.cluster.health.ClusterHealthResponse;
 import org.elasticsearch.action.admin.cluster.reroute.ClusterRerouteUtils;
 import org.elasticsearch.cluster.coordination.Coordinator;
@@ -29,36 +27,22 @@ import org.elasticsearch.test.disruption.ServiceDisruptionScheme;
 import org.elasticsearch.test.disruption.SlowClusterStateProcessing;
 import org.elasticsearch.transport.TransportSettings;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Random;
 import java.util.Set;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.elasticsearch.test.ESIntegTestCase.internalCluster;
 import static org.elasticsearch.test.ESTestCase.TEST_REQUEST_TIMEOUT;
 import static org.elasticsearch.test.ESTestCase.assertBusy;
+import static org.elasticsearch.test.ESTestCase.between;
+import static org.elasticsearch.test.ESTestCase.random;
+import static org.elasticsearch.test.ESTestCase.randomFrom;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.is;
 
 /// Helpers for stateless tests that disrupt the cluster with a [ServiceDisruptionScheme] while a workload runs, then heal it and check
-/// the workload's invariants. They are static, so that any test can use them whatever its base class:
-///
-/// ```java
-/// @Override
-/// protected Settings.Builder nodeSettings() {
-///     return super.nodeSettings().put(StatelessDisruptions.fastFaultDetectionSettings());
-/// }
-///
-/// final ServiceDisruptionScheme scheme = StatelessDisruptions.randomDisruptionScheme(random(), nodes);
-/// setDisruptionScheme(scheme);
-/// scheme.startDisrupting();
-/// // run the workload
-/// StatelessDisruptions.heal(scheme);
-/// // check the workload's invariants
-/// ```
+/// the workload's invariants, as [StatelessAckedIndexingIT] does. They are static so that tests with different base classes, such as
+/// the reshard disruption tests, can share them.
 public final class StatelessDisruptions {
 
     private StatelessDisruptions() {}
@@ -88,50 +72,36 @@ public final class StatelessDisruptions {
             .build();
     }
 
-    /// Creates, without registering or starting it, one of the existing schemes at random, applicable to the given nodes:
-    /// - a network partition that splits the nodes into two sides, possibly with a bridge node that can reach both sides;
-    /// - a network partition that cuts one of the nodes off from every other node in the cluster, including nodes not in the list;
-    /// - slow cluster state processing on one of the nodes;
-    /// - a blocked or busy master service, if the elected master is one of the nodes.
-    ///
-    /// Restricting the nodes lets a test protect a node, such as a coordinating node that it sends all its requests through.
-    public static ServiceDisruptionScheme randomDisruptionScheme(Random random, List<String> nodes) {
-        // copied into a HashSet by the random partitions, whose iteration order, unlike that of an immutable set, depends only on the
-        // node names, so that a seed reproduces the partitions
-        final String[] targets = nodes.toArray(String[]::new);
-        final List<Supplier<ServiceDisruptionScheme>> candidates = new ArrayList<>();
-        if (targets.length >= 2) {
-            candidates.add(() -> new NetworkDisruption(TwoPartitions.random(random, targets), randomNetworkLinkDisruptionType(random)));
-        }
-        if (targets.length >= 3) {
-            candidates.add(() -> new NetworkDisruption(Bridge.random(random, targets), randomNetworkLinkDisruptionType(random)));
-        }
-        if (internalCluster().size() >= 2) {
-            candidates.add(
-                () -> new NetworkDisruption(isolate(RandomPicks.randomFrom(random, targets)), randomNetworkLinkDisruptionType(random))
-            );
-        }
-        candidates.add(() -> new SlowClusterStateProcessing(RandomPicks.randomFrom(random, targets), random));
-        if (nodes.contains(internalCluster().getMasterName())) {
-            candidates.add(() -> new BlockMasterServiceOnMaster(random));
-            candidates.add(() -> new BusyMasterServiceDisruption(random, Priority.HIGH));
-        }
-        return RandomPicks.randomFrom(random, candidates).get();
+    /// Creates, without registering or starting it, one of the existing schemes at random: a network partition, a network partition
+    /// with a bridge node that can reach both sides, a node cut off from all other nodes, slow cluster state processing on one node,
+    /// or a blocked or busy master service. The cluster must have at least three nodes.
+    public static ServiceDisruptionScheme randomDisruptionScheme() {
+        final String[] nodes = internalCluster().getNodeNames();
+        assert nodes.length >= 3 : "a bridge partition needs at least three nodes but there are " + nodes.length;
+        return switch (between(0, 5)) {
+            case 0 -> new NetworkDisruption(TwoPartitions.random(random(), nodes), randomNetworkLinkDisruptionType());
+            case 1 -> new NetworkDisruption(Bridge.random(random(), nodes), randomNetworkLinkDisruptionType());
+            case 2 -> new NetworkDisruption(isolate(randomFrom(nodes)), randomNetworkLinkDisruptionType());
+            case 3 -> new SlowClusterStateProcessing(random());
+            case 4 -> new BlockMasterServiceOnMaster(random());
+            case 5 -> new BusyMasterServiceDisruption(random(), Priority.HIGH);
+            default -> throw new AssertionError("unexpected disruption");
+        };
     }
 
-    /// A random way of disrupting network links: dropping requests, disconnecting, or delaying requests by 1s to 10s. The delays are
-    /// shorter than the [NetworkDisruption.NetworkDelay] defaults so that a test can run several disruptions in a reasonable time.
-    public static NetworkLinkDisruptionType randomNetworkLinkDisruptionType(Random random) {
-        return switch (random.nextInt(3)) {
+    /// Dropping requests, disconnecting, or delaying requests by 1s to 10s, which is shorter than the [NetworkDisruption.NetworkDelay]
+    /// defaults so that a test can run several disruptions in a reasonable time.
+    private static NetworkLinkDisruptionType randomNetworkLinkDisruptionType() {
+        return switch (between(0, 2)) {
             case 0 -> NetworkDisruption.UNRESPONSIVE;
             case 1 -> NetworkDisruption.DISCONNECT;
-            case 2 -> NetworkDisruption.NetworkDelay.random(random, TimeValue.timeValueSeconds(1), TimeValue.timeValueSeconds(10));
+            case 2 -> NetworkDisruption.NetworkDelay.random(random(), TimeValue.timeValueSeconds(1), TimeValue.timeValueSeconds(10));
             default -> throw new AssertionError("unexpected network link disruption type");
         };
     }
 
     /// Partitions that cut the given node off from every other node in the cluster.
-    public static TwoPartitions isolate(String node) {
+    private static TwoPartitions isolate(String node) {
         final Set<String> otherNodes = Stream.of(internalCluster().getNodeNames())
             .filter(otherNode -> otherNode.equals(node) == false)
             .collect(Collectors.toSet());

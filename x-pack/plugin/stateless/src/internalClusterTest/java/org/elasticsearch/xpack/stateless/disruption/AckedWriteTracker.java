@@ -16,15 +16,12 @@ import org.elasticsearch.action.get.MultiGetResponse;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.search.SearchHit;
 
-import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -43,7 +40,6 @@ import static org.elasticsearch.test.ESTestCase.randomInt;
 import static org.elasticsearch.test.ESTestCase.randomNonNegativeLong;
 import static org.elasticsearch.test.ESTestCase.safeSleep;
 import static org.elasticsearch.test.ESTestCase.startInParallel;
-import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertNoFailures;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -57,10 +53,9 @@ import static org.hamcrest.Matchers.oneOf;
 /// A write counts as acknowledged only if it returned a successful response. A write that failed with an [ElasticsearchException],
 /// including a timeout, may or may not have happened, so the tracker asserts nothing about it; any other exception fails the test, as
 /// it is more likely a bug in the test than an outcome of the disruption. Every write uses a new document id, so a document can only
-/// be missing or have the value of its single write.
+/// be missing or have the value of its single write. The ids are only new while nothing else writes to the index.
 ///
-/// Requests go through the nodes that a caller passes to each method, so the caller decides which nodes coordinate them, for instance
-/// only the nodes that are still in the cluster after a node was replaced.
+/// Requests go through the nodes that a caller passes to each method, so the caller decides which nodes coordinate them.
 public final class AckedWriteTracker {
 
     private static final Logger logger = LogManager.getLogger(AckedWriteTracker.class);
@@ -68,25 +63,17 @@ public final class AckedWriteTracker {
     /// The timeout for writes while the cluster is disrupted, short so that a write that cannot complete does not hold up its indexer.
     private static final TimeValue DISRUPTED_WRITE_TIMEOUT = TimeValue.timeValueSeconds(1);
 
-    /// The most documents to fetch with one search, well below the default `index.max_result_window`.
-    private static final int SEARCH_BATCH_SIZE = 1000;
-
     /// The value an acknowledged document must have, and the node its write went through, for failure messages.
-    public record AckedDoc(String field, long value, String node) {}
+    private record AckedDoc(String field, long value, String node) {}
 
     private final String index;
-    private final boolean createOnly;
     private final List<String> fieldNames = IntStream.rangeClosed(0, randomInt(10)).mapToObj(n -> "f" + n).toList();
     private final AtomicInteger idGenerator = new AtomicInteger();
     private final Map<String, AckedDoc> ackedDocs = new ConcurrentHashMap<>();
-    private final Map<String, Integer> failuresByType = new ConcurrentHashMap<>();
 
-    /// @param index      the index to write to, which must exist. The tracker's ids are only new while nothing else writes to the
-    ///                   index, so use one tracker per index and no other writers.
-    /// @param createOnly whether to send writes as create operations, which fail rather than overwrite an existing document
-    public AckedWriteTracker(String index, boolean createOnly) {
+    /// @param index the index to write to, which must exist
+    public AckedWriteTracker(String index) {
         this.index = index;
-        this.createOnly = createOnly;
     }
 
     /// Indexes documents through each of the nodes in parallel and asserts that every write is acknowledged. Use it while the
@@ -95,23 +82,9 @@ public final class AckedWriteTracker {
         logger.info("--> indexing [{}] docs through each of {}", docsPerNode, viaNodes);
         startInParallel(viaNodes.size(), i -> {
             for (int n = 0; n < docsPerNode; n++) {
-                final AckedDoc doc = randomDoc(viaNodes.get(i));
                 final String id = nextId();
-                final DocWriteResponse response;
-                try {
-                    response = prepareIndex(id, doc).get();
-                } catch (ElasticsearchException e) {
-                    // A shard can still move after the cluster healed. If the coordinating node retries a create on the new primary
-                    // after the first attempt succeeded on the old one, the retry finds the document that the first attempt created.
-                    // Only that attempt can have created it, since every write uses a new id.
-                    if (createOnly == false || ExceptionsHelper.unwrapCause(e) instanceof VersionConflictEngineException == false) {
-                        throw e;
-                    }
-                    logger.debug(() -> Strings.format("--> retried create of doc [%s] found its first attempt", id), e);
-                    ackedDocs.put(id, doc);
-                    continue;
-                }
-                onAcked(id, doc, response);
+                final AckedDoc doc = randomDoc(viaNodes.get(i));
+                onAcked(id, doc, prepareIndex(id, doc).get());
             }
         });
     }
@@ -120,58 +93,46 @@ public final class AckedWriteTracker {
     /// each write may fail or time out, and each indexer pauses briefly between writes to bound the number of documents.
     public void indexFor(List<String> viaNodes, TimeValue duration) {
         logger.info("--> indexing for [{}] through each of {}", duration, viaNodes);
+        final int ackedBefore = ackedDocs.size();
+        final Map<String, Integer> failuresByCause = new ConcurrentHashMap<>();
         final long deadlineNanos = System.nanoTime() + duration.nanos();
         startInParallel(viaNodes.size(), i -> {
             while (System.nanoTime() < deadlineNanos) {
-                indexDocToleratingFailure(viaNodes.get(i));
-                safeSleep(randomInt(50));
+                final String id = nextId();
+                final AckedDoc doc = randomDoc(viaNodes.get(i));
+                final DocWriteResponse response;
+                try {
+                    response = prepareIndex(id, doc).setTimeout(DISRUPTED_WRITE_TIMEOUT).get(DISRUPTED_WRITE_TIMEOUT);
+                } catch (ElasticsearchException e) {
+                    // The write may or may not have happened, so assert nothing about it.
+                    failuresByCause.merge(ExceptionsHelper.unwrapCause(e).getClass().getSimpleName(), 1, Integer::sum);
+                    logger.debug(() -> Strings.format("--> write of doc [%s] through [%s] failed", id, doc.node()), e);
+                    continue;
+                } finally {
+                    safeSleep(randomInt(50));
+                }
+                onAcked(id, doc, response);
             }
         });
-    }
-
-    private void indexDocToleratingFailure(String node) {
-        final AckedDoc doc = randomDoc(node);
-        final String id = nextId();
-        final DocWriteResponse response;
-        try {
-            response = prepareIndex(id, doc).setTimeout(DISRUPTED_WRITE_TIMEOUT).get(DISRUPTED_WRITE_TIMEOUT);
-        } catch (ElasticsearchException e) {
-            // The write may or may not have happened, so assert nothing about it.
-            failuresByType.merge(ExceptionsHelper.unwrapCause(e).getClass().getSimpleName(), 1, Integer::sum);
-            logger.debug(() -> Strings.format("--> write of doc [%s] through [%s] failed", id, node), e);
-            return;
-        }
-        onAcked(id, doc, response);
-    }
-
-    private AckedDoc randomDoc(String node) {
-        return new AckedDoc(randomFrom(fieldNames), randomNonNegativeLong(), node);
+        logger.info("--> [{}] writes acked while disrupted, failed writes by cause {}", ackedDocs.size() - ackedBefore, failuresByCause);
     }
 
     private String nextId() {
         return Integer.toString(idGenerator.incrementAndGet());
     }
 
+    private AckedDoc randomDoc(String node) {
+        return new AckedDoc(randomFrom(fieldNames), randomNonNegativeLong(), node);
+    }
+
     private IndexRequestBuilder prepareIndex(String id, AckedDoc doc) {
-        return client(doc.node()).prepareIndex(index).setId(id).setCreate(createOnly).setSource(Map.of(doc.field(), doc.value()));
+        return client(doc.node()).prepareIndex(index).setId(id).setSource(Map.of(doc.field(), doc.value()));
     }
 
     private void onAcked(String id, AckedDoc doc, DocWriteResponse response) {
-        // A write with a new id can only be an update if the coordinating node retried it after its first attempt had succeeded, and a
-        // create operation would fail instead.
-        assertThat(response.getResult(), createOnly ? is(CREATED) : is(oneOf(CREATED, UPDATED)));
+        // a write with a new id is an update only if the coordinating node retried it after its first attempt succeeded
+        assertThat(response.getResult(), is(oneOf(CREATED, UPDATED)));
         ackedDocs.put(id, doc);
-        logger.trace("--> acked doc [{}] through [{}]", id, doc.node());
-    }
-
-    /// The number of acknowledged writes so far.
-    public int ackedDocCount() {
-        return ackedDocs.size();
-    }
-
-    /// The number of failed writes so far, by the type of their cause, to show which failure paths a test exercised.
-    public Map<String, Integer> failuresByType() {
-        return Map.copyOf(failuresByType);
     }
 
     /// Asserts that every acknowledged document is readable with its acknowledged value through each of the nodes, both with a
@@ -187,7 +148,7 @@ public final class AckedWriteTracker {
             return;
         }
         final Map<String, AckedDoc> expected = Map.copyOf(ackedDocs);
-        logger.info("--> checking [{}] acked docs with real-time gets through {}", expected.size(), viaNodes);
+        logger.info("--> checking [{}] acked docs with real-time gets and searches through {}", expected.size(), viaNodes);
         for (String node : viaNodes) {
             for (MultiGetItemResponse item : multiGetWithoutFailures(node, expected.keySet())) {
                 final AckedDoc doc = expected.get(item.getId());
@@ -196,32 +157,23 @@ public final class AckedWriteTracker {
             }
         }
 
-        logger.info("--> checking [{}] acked docs with searches through {}", expected.size(), viaNodes);
         assertNoFailures(client().admin().indices().prepareRefresh(index).get());
-        final List<String> ids = new ArrayList<>(expected.keySet());
+        final List<String> expectedIds = expected.keySet().stream().sorted().toList();
         for (String node : viaNodes) {
-            for (int from = 0; from < ids.size(); from += SEARCH_BATCH_SIZE) {
-                final List<String> batch = ids.subList(from, Math.min(from + SEARCH_BATCH_SIZE, ids.size()));
-                assertResponse(
-                    client(node).prepareSearch(index)
-                        .setPreference("_local")
-                        .setQuery(QueryBuilders.idsQuery().addIds(batch.toArray(String[]::new)))
-                        .setSize(batch.size())
-                        .setTrackTotalHits(true),
-                    response -> {
-                        assertNoFailures(response);
-                        assertHitCount(response, batch.size());
-                        final Set<String> found = new HashSet<>();
-                        for (SearchHit hit : response.getHits().getHits()) {
-                            found.add(hit.getId());
-                            assertValue(hit.getId(), expected.get(hit.getId()), node, hit.getSourceAsMap());
-                        }
-                        final Set<String> missing = new HashSet<>(batch);
-                        missing.removeAll(found);
-                        assertThat("acked docs not found by search through [" + node + "]", missing, equalTo(Set.of()));
+            assertResponse(
+                client(node).prepareSearch(index)
+                    .setPreference("_local")
+                    .setQuery(QueryBuilders.idsQuery().addIds(expectedIds.toArray(String[]::new)))
+                    .setSize(expectedIds.size()),
+                response -> {
+                    assertNoFailures(response);
+                    for (SearchHit hit : response.getHits().getHits()) {
+                        assertValue(hit.getId(), expected.get(hit.getId()), node, hit.getSourceAsMap());
                     }
-                );
-            }
+                    final List<String> foundIds = Arrays.stream(response.getHits().getHits()).map(SearchHit::getId).sorted().toList();
+                    assertThat("acked docs found by search through [" + node + "]", foundIds, equalTo(expectedIds));
+                }
+            );
         }
     }
 

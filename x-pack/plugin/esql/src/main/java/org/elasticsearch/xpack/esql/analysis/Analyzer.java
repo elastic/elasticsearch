@@ -1657,10 +1657,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             // References against the stored labels (childrenOutput): a vector selector always matches on the labels as they
             // are stored, regardless of any relabeling applied downstream.
-            Function<UnresolvedAttribute, Expression> storedScope = ua -> ResolveRefs.maybeResolveAttribute(ua, childrenOutput, log);
+            Function<UnresolvedAttribute, Expression> storedScope = ua -> promqlLabel(
+                ua.name(),
+                ResolveRefs.maybeResolveAttribute(ua, childrenOutput, log),
+                childrenOutput
+            );
+
+            // A label a node names apart from the dimension holding it (see namedLabel) is one attribute for the whole command.
+            Map<String, Attribute> named = new HashMap<>();
 
             if (derived.isEmpty()) {
-                return promql.withPromqlPlan(promqlPlan.transformExpressionsDown(UnresolvedAttribute.class, storedScope))
+                return promql.withPromqlPlan(promqlPlan.transformDown(node -> resolvePromqlNode(node, storedScope, childrenOutput, named)))
                     .transformExpressionsOnly(UnresolvedAttribute.class, storedScope);
             }
 
@@ -1676,16 +1683,76 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // above it only.
             LogicalPlan resolvedPlan = promqlPlan.transformDown(node -> {
                 if (node instanceof Selector) {
-                    return node.transformExpressionsOnly(UnresolvedAttribute.class, storedScope);
+                    return resolvePromqlNode(node, storedScope, childrenOutput, named);
                 }
                 List<Attribute> scope = shadowedResolutionScope(childrenOutput, activeDerivedLabels(node));
-                return node.transformExpressionsOnly(UnresolvedAttribute.class, ua -> ResolveRefs.maybeResolveAttribute(ua, scope, log));
+                return resolvePromqlNode(
+                    node,
+                    ua -> promqlLabel(ua.name(), ResolveRefs.maybeResolveAttribute(ua, scope, log), scope),
+                    childrenOutput,
+                    named
+                );
             });
 
             // The command's own output contract sees the full derived label set: every derived label, same nearest-wins collapse.
             List<Attribute> outputScope = shadowedResolutionScope(childrenOutput, collapseByName(derived));
             return promql.withPromqlPlan(resolvedPlan)
                 .transformExpressionsOnly(UnresolvedAttribute.class, ua -> ResolveRefs.maybeResolveAttribute(ua, outputScope, log));
+        }
+
+        /**
+         * Resolves a PromQL node's references: a selector's metric against the stored fields as they are and its matchers
+         * as labels (see {@link #promqlLabel}), which read the stored label. Any other node names its labels (see
+         * {@link #namedLabel}).
+         */
+        private static LogicalPlan resolvePromqlNode(
+            LogicalPlan node,
+            Function<UnresolvedAttribute, Expression> labelScope,
+            List<Attribute> childrenOutput,
+            Map<String, Attribute> named
+        ) {
+            if (node instanceof Selector selector) {
+                Expression series = selector.series();
+                return node.transformExpressionsOnly(
+                    UnresolvedAttribute.class,
+                    ua -> ua == series ? ResolveRefs.maybeResolveAttribute(ua, childrenOutput, log) : labelScope.apply(ua)
+                );
+            }
+            return node.transformExpressionsOnly(UnresolvedAttribute.class, ua -> namedLabel(ua, labelScope.apply(ua), named));
+        }
+
+        /**
+         * A PromQL label reference that resolved to a metric binds to the dimension of that label name instead: Prometheus remote
+         * write maps both labels and metrics as passthrough objects, with metrics on top, so a metric named like a label
+         * ({@code status}) would otherwise shadow the label under its bare name.
+         */
+        private static Expression promqlLabel(String name, Expression resolved, List<Attribute> scope) {
+            if (resolved instanceof FieldAttribute field && field.isMetric()) {
+                for (Attribute candidate : scope) {
+                    if (candidate instanceof FieldAttribute dimension
+                        && dimension.isDimension()
+                        && PromqlLabels.labelName(dimension).equals(name)) {
+                        return dimension;
+                    }
+                }
+            }
+            return resolved;
+        }
+
+        /**
+         * The attribute of a label a node names, as a grouping does. The node outputs the label under the name the query
+         * gives it, so a label bound to a dimension of another name ({@code status} to {@code labels.status}, see
+         * {@link #promqlLabel}) is a reference of the label's own name, and the translation reads the dimension for it by
+         * that name.
+         */
+        private static Expression namedLabel(UnresolvedAttribute ua, Expression label, Map<String, Attribute> named) {
+            if (label instanceof FieldAttribute dimension && dimension.name().equals(ua.name()) == false) {
+                return named.computeIfAbsent(
+                    ua.name(),
+                    name -> new ReferenceAttribute(ua.source(), null, name, dimension.dataType(), dimension.nullable(), new NameId(), false)
+                );
+            }
+            return label;
         }
 
         /**

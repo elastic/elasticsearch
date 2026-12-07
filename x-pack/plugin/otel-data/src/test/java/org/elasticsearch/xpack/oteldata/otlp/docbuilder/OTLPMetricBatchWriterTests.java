@@ -18,6 +18,7 @@ import org.apache.lucene.document.column.ObjectTupleCursor;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumnKind;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
@@ -29,10 +30,12 @@ import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.oteldata.otlp.datapoint.DataPointGroupingContext;
+import org.elasticsearch.xpack.oteldata.otlp.datapoint.TargetIndex;
 import org.elasticsearch.xpack.oteldata.otlp.proto.BufferedByteStringAccessor;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -51,8 +54,12 @@ import static org.elasticsearch.xpack.oteldata.otlp.OtlpUtils.keyValueArray;
 import static org.elasticsearch.xpack.oteldata.otlp.OtlpUtils.keyValueBytes;
 import static org.elasticsearch.xpack.oteldata.otlp.OtlpUtils.keyValueList;
 import static org.hamcrest.Matchers.containsInAnyOrder;
+import static org.hamcrest.Matchers.equalTo;
 
-public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
+public class OTLPMetricBatchWriterTests extends MetricDocumentTestCase {
+
+    private static final String DEFAULT_TARGET = "metrics-generic.otel-default";
+    private static final String FOO_TARGET = "metrics-foo.otel-default";
 
     @Override
     protected boolean producesTsid() {
@@ -61,34 +68,41 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
 
     @Override
     protected List<Document> buildDocuments(MappingHints defaultMappingHints, DataPointGroupingContext context) throws IOException {
-        List<Map<String, String>> dynamicTemplates = new ArrayList<>();
-        List<Map<String, Map<String, String>>> dynamicTemplateParams = new ArrayList<>();
-        try (
-            OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(BytesRefRecycler.NON_RECYCLING_INSTANCE, defaultMappingHints)
-        ) {
+        try (OTLPMetricBatchWriter batchWriter = new OTLPMetricBatchWriter(BytesRefRecycler.NON_RECYCLING_INSTANCE, defaultMappingHints)) {
             for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
-                assertTrue(batchBuilder.buildMetricRows(resourceGroup, (group, t, p) -> {
-                    dynamicTemplates.add(t);
-                    dynamicTemplateParams.add(p);
-                }));
+                assertTrue(batchWriter.writeMetricRows(resourceGroup));
             }
-            try (EscfBatch batch = batchBuilder.build()) {
+            Map<TargetIndex, EscfBatch> batches = batchWriter.build();
+            try {
                 List<Document> documents = new ArrayList<>();
-                for (int row = 0; row < batch.docCount(); row++) {
+                for (OTLPMetricBatchWriter.MetricRow row : batchWriter.rows()) {
+                    EscfBatch batch = batches.get(row.targetIndex());
                     XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
-                    SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+                    SourceRowToXContent.writeRow(batch.row(row.rowIndex()), batch.schema(), builder);
                     ObjectPath doc = ObjectPath.createFromXContent(JsonXContent.jsonXContent, BytesReference.bytes(builder));
-                    documents.add(new Document(doc, dynamicTemplates.get(row), dynamicTemplateParams.get(row), null));
+                    documents.add(new Document(doc, row.dynamicTemplates(), row.dynamicTemplateParams(), null));
                 }
                 return documents;
+            } finally {
+                Releasables.close(batches.values());
             }
         }
     }
 
-    /** Writes every resource group of {@code context} into {@code batchBuilder}, asserting each is eligible. */
-    private static void buildAllRows(OTLPMetricBatchBuilder batchBuilder, DataPointGroupingContext context) {
-        for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
-            assertTrue(batchBuilder.buildMetricRows(resourceGroup, (group, t, p) -> {}));
+    /** Writes every resource group of {@code context}, asserting each is eligible, and returns the batch of their sole target index. */
+    private static EscfBatch buildSingleBatch(DataPointGroupingContext context) {
+        try (
+            OTLPMetricBatchWriter batchWriter = new OTLPMetricBatchWriter(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
+            )
+        ) {
+            for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
+                assertTrue(batchWriter.writeMetricRows(resourceGroup));
+            }
+            Map<TargetIndex, EscfBatch> batches = batchWriter.build();
+            assertEquals(1, batches.size());
+            return batches.values().iterator().next();
         }
     }
 
@@ -159,12 +173,7 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(request);
 
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        buildAllRows(batchBuilder, context);
-        EscfBatch batch = batchBuilder.build();
+        EscfBatch batch = buildSingleBatch(context);
 
         assertEquals(1, batch.docCount());
         assertFalse(readLongColumn(batch, "@timestamp").isEmpty());
@@ -200,12 +209,7 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(request);
 
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        buildAllRows(batchBuilder, context);
-        EscfBatch batch = batchBuilder.build();
+        EscfBatch batch = buildSingleBatch(context);
 
         assertEquals(2, batch.docCount());
         List<String> names = readStringColumn(batch, "resource.attributes.service.name");
@@ -252,12 +256,7 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(request);
 
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        buildAllRows(batchBuilder, context);
-        EscfBatch batch = batchBuilder.build();
+        EscfBatch batch = buildSingleBatch(context);
 
         assertEquals(1, batch.docCount());
         assertEquals(List.of("prod"), readStringColumn(batch, "attributes.env"));
@@ -306,12 +305,7 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(request);
 
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        buildAllRows(batchBuilder, context);
-        EscfBatch batch = batchBuilder.build();
+        EscfBatch batch = buildSingleBatch(context);
 
         assertEquals(1, batch.docCount());
         assertEquals(List.of("first"), readStringColumn(batch, "resource.attributes.host"));
@@ -335,12 +329,7 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(request);
 
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        buildAllRows(batchBuilder, context);
-        EscfBatch batch = batchBuilder.build();
+        EscfBatch batch = buildSingleBatch(context);
 
         assertEquals(1, batch.docCount());
         // The dotted metric name "gauge.0" must produce a column at path "metrics.gauge.0".
@@ -421,12 +410,7 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
 
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(request);
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        buildAllRows(batchBuilder, context);
-        EscfBatch batch = batchBuilder.build();
+        EscfBatch batch = buildSingleBatch(context);
 
         assertEquals(3, batch.docCount());
         assertEquals(List.of("svc", "svc", "svc"), readStringColumn(batch, "resource.attributes.service.name"));
@@ -468,12 +452,7 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
             .build();
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(request);
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        buildAllRows(batchBuilder, context);
-        EscfBatch batch = batchBuilder.build();
+        EscfBatch batch = buildSingleBatch(context);
 
         assertEquals(1, batch.docCount());
         assertEquals(List.of("s"), readStringColumn(batch, "scope.name"));
@@ -495,39 +474,165 @@ public class OTLPMetricBatchBuilderTests extends MetricDocumentTestCase {
             .build();
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(request);
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
-            assertFalse(batchBuilder.buildMetricRows(resourceGroup, (group, t, p) -> {}));
+        try (
+            OTLPMetricBatchWriter batchWriter = new OTLPMetricBatchWriter(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
+            )
+        ) {
+            for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
+                assertFalse(batchWriter.writeMetricRows(resourceGroup));
+            }
         }
+    }
+
+    /**
+     * A resource group whose data points are routed to two data streams, both by a data-point attribute within one scope and by
+     * a scope attribute for a whole scope, is written as one batch per data stream. Each row lands in the batch of its data
+     * stream at the row index recorded for it, and carries the resource and scope fields of its own groups, even though the
+     * resource and the first scope have rows in both batches.
+     */
+    public void testRowsAreWrittenToTheBatchOfTheirTargetIndex() throws IOException {
+        DataPointGroupingContext context = groupDataPoints(
+            List.of(keyValue("service.name", "svc"), keyValue("host.id", 7L)),
+            List.of(
+                scopeMetrics(
+                    "s1",
+                    List.of(keyValue("lib", "a")),
+                    createDoubleDataPoint(nowNanos, 0, List.of(keyValue("core", "0"), keyValue("data_stream.dataset", "foo"))),
+                    createDoubleDataPoint(nowNanos, 0, List.of(keyValue("core", "1")))
+                ),
+                scopeMetrics(
+                    "s2",
+                    List.of(keyValue("lib", "b"), keyValue("data_stream.dataset", "foo")),
+                    createDoubleDataPoint(nowNanos, 0, List.of(keyValue("core", "2")))
+                )
+            )
+        );
+
+        Map<String, List<Integer>> rowIndicesByTarget = new HashMap<>();
+        Map<String, List<ObjectPath>> docsByTarget = new HashMap<>();
+        try (OTLPMetricBatchWriter writer = newWriter()) {
+            for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
+                assertTrue(writer.writeMetricRows(resourceGroup));
+            }
+            assertThat(writer.rows().size(), equalTo(3));
+            for (OTLPMetricBatchWriter.MetricRow row : writer.rows()) {
+                rowIndicesByTarget.computeIfAbsent(row.targetIndex().index(), k -> new ArrayList<>()).add(row.rowIndex());
+            }
+            Map<TargetIndex, EscfBatch> batches = writer.build();
+            try {
+                for (Map.Entry<TargetIndex, EscfBatch> entry : batches.entrySet()) {
+                    docsByTarget.put(entry.getKey().index(), readRows(entry.getValue()));
+                }
+            } finally {
+                Releasables.close(batches.values());
+            }
+        }
+
+        assertThat(docsByTarget.keySet(), containsInAnyOrder(DEFAULT_TARGET, FOO_TARGET));
+        assertThat(rowIndicesByTarget.get(DEFAULT_TARGET), equalTo(List.of(0)));
+        assertThat(rowIndicesByTarget.get(FOO_TARGET), containsInAnyOrder(0, 1));
+
+        List<ObjectPath> defaultDocs = docsByTarget.get(DEFAULT_TARGET);
+        assertThat(defaultDocs.size(), equalTo(1));
+        assertRow(defaultDocs.get(0), "generic.otel", "s1", "a", "1");
+
+        List<ObjectPath> fooDocs = docsByTarget.get(FOO_TARGET);
+        assertThat(fooDocs.size(), equalTo(2));
+        for (ObjectPath doc : fooDocs) {
+            String core = doc.evaluate("attributes.core");
+            if (core.equals("0")) {
+                assertRow(doc, "foo.otel", "s1", "a", "0");
+            } else {
+                assertRow(doc, "foo.otel", "s2", "b", "2");
+            }
+        }
+    }
+
+    /**
+     * A resource attribute that can't be expressed as a column is only found when filling the resource fields, once the rows of
+     * every target index have been committed; the writer then reports the whole resource group as ineligible.
+     */
+    public void testIneligibleResourceAttributeRejectsRowsOfEveryTarget() {
+        DataPointGroupingContext context = groupDataPoints(
+            List.of(keyValueBytes("payload", new byte[] { 1, 2, 3 })),
+            List.of(
+                scopeMetrics(
+                    "s",
+                    List.of(),
+                    createDoubleDataPoint(nowNanos, 0, List.of(keyValue("data_stream.dataset", "foo"))),
+                    createDoubleDataPoint(nowNanos)
+                )
+            )
+        );
+        try (OTLPMetricBatchWriter writer = newWriter()) {
+            for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
+                assertFalse(writer.writeMetricRows(resourceGroup));
+            }
+        }
+    }
+
+    private static OTLPMetricBatchWriter newWriter() {
+        return new OTLPMetricBatchWriter(BytesRefRecycler.NON_RECYCLING_INSTANCE, MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM);
+    }
+
+    private DataPointGroupingContext groupDataPoints(List<KeyValue> resourceAttributes, List<ScopeMetrics> scopeMetrics) {
+        DataPointGroupingContext context = newContext();
+        context.groupDataPoints(
+            ExportMetricsServiceRequest.newBuilder().addResourceMetrics(createResourceMetrics(resourceAttributes, scopeMetrics)).build()
+        );
+        return context;
+    }
+
+    private static ScopeMetrics scopeMetrics(String name, List<KeyValue> attributes, NumberDataPoint... dataPoints) {
+        return ScopeMetrics.newBuilder()
+            .setScope(InstrumentationScope.newBuilder().setName(name).addAllAttributes(attributes))
+            .addMetrics(createGaugeMetric("cpu", "1", List.of(dataPoints)))
+            .build();
+    }
+
+    private static void assertRow(ObjectPath doc, String dataset, String scopeName, String scopeLib, String core) throws IOException {
+        assertThat(doc.evaluate("data_stream.dataset"), equalTo(dataset));
+        assertThat(doc.evaluate("resource.attributes.service\\.name"), equalTo("svc"));
+        assertThat(doc.evaluate("resource.attributes.host\\.id"), equalTo(7));
+        assertThat(doc.evaluate("scope.name"), equalTo(scopeName));
+        assertThat(doc.evaluate("scope.attributes.lib"), equalTo(scopeLib));
+        assertThat(doc.evaluate("attributes.core"), equalTo(core));
+    }
+
+    private static List<ObjectPath> readRows(EscfBatch batch) throws IOException {
+        List<ObjectPath> docs = new ArrayList<>();
+        for (int row = 0; row < batch.docCount(); row++) {
+            XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON);
+            SourceRowToXContent.writeRow(batch.row(row), batch.schema(), builder);
+            docs.add(ObjectPath.createFromXContent(JsonXContent.jsonXContent, BytesReference.bytes(builder)));
+        }
+        return docs;
     }
 
     /** Builds a one-row batch from a single gauge data point carrying {@code dataPointAttributes}. */
     private EscfBatch buildSingleRow(KeyValue... dataPointAttributes) throws Exception {
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(gaugeRequest(dataPointAttributes));
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        buildAllRows(batchBuilder, context);
-        return batchBuilder.build();
+        return buildSingleBatch(context);
     }
 
     /** Asserts that a data point carrying {@code dataPointAttributes} cannot be written as ESCF columns. */
     private void assertRowIneligible(KeyValue... dataPointAttributes) throws Exception {
         DataPointGroupingContext context = newContext();
         context.groupDataPoints(gaugeRequest(dataPointAttributes));
-        OTLPMetricBatchBuilder batchBuilder = new OTLPMetricBatchBuilder(
-            BytesRefRecycler.NON_RECYCLING_INSTANCE,
-            MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
-        );
-        for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
-            assertFalse(batchBuilder.buildMetricRows(resourceGroup, (group, t, p) -> fail("an ineligible row must not be committed")));
+        try (
+            OTLPMetricBatchWriter batchWriter = new OTLPMetricBatchWriter(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                MappingHints.DEFAULT_EXPONENTIAL_HISTOGRAM
+            )
+        ) {
+            for (DataPointGroupingContext.ResourceGroup resourceGroup : context.resourceGroups()) {
+                assertFalse(batchWriter.writeMetricRows(resourceGroup));
+            }
+            assertEquals("an ineligible row must not be committed", List.of(), batchWriter.rows());
         }
-        assertEquals(0, batchBuilder.docCount());
     }
 
     private ExportMetricsServiceRequest gaugeRequest(KeyValue... dataPointAttributes) {

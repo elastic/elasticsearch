@@ -35,7 +35,7 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     private final boolean isSimulating;
     private boolean isReconciling;
     private boolean ignoreDisable;
-    private SimulatedShardStarter simulatedShardStarter = SimulatedShardStarter.NEVER_STOPS;
+    private AllocationProgressStrategy allocationProgressStrategy = AllocationProgressStrategy.NEVER_STOPS;
 
     /**
      * Creates a new {@link RoutingAllocation}
@@ -119,13 +119,13 @@ final class MutableRoutingAllocation extends RoutingAllocation {
     }
 
     @Override
-    public void setSimulatedShardStarter(SimulatedShardStarter simulatedShardStarter) {
-        this.simulatedShardStarter = simulatedShardStarter;
+    public void setAllocationProgressStrategy(AllocationProgressStrategy allocationProgressStrategy) {
+        this.allocationProgressStrategy = allocationProgressStrategy;
     }
 
     @Override
-    public SimulatedShardStarter simulatedShardStarter() {
-        return simulatedShardStarter;
+    public AllocationProgressStrategy allocationProgressStrategy() {
+        return allocationProgressStrategy;
     }
 
     @Override

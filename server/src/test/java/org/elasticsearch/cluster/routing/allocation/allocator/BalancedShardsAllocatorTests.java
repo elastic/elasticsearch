@@ -35,9 +35,9 @@ import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.routing.allocation.AllocateUnassignedDecision;
+import org.elasticsearch.cluster.routing.allocation.AllocationProgressStrategy;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
 import org.elasticsearch.cluster.routing.allocation.ShardAllocationDecision;
-import org.elasticsearch.cluster.routing.allocation.SimulatedShardStarter;
 import org.elasticsearch.cluster.routing.allocation.TestRoutingAllocationFactory;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
@@ -839,7 +839,7 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         return new ShardsAllocator() {
             @Override
             public void allocate(RoutingAllocation allocation) {
-                allocation.setSimulatedShardStarter(SimulatedShardStarter.stopsAfterFirstChange());
+                allocation.setAllocationProgressStrategy(AllocationProgressStrategy.stopsAfterFirstChange());
                 delegate.allocate(allocation);
             }
 
@@ -1400,7 +1400,7 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
             }
         }).build().mutableCloneForSimulation();
         final var movesApplied = new AtomicInteger();
-        allocation.setSimulatedShardStarter(startingShardsInline(allocation, movesApplied));
+        allocation.setAllocationProgressStrategy(startingShardsInline(allocation, movesApplied));
 
         new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER).allocate(allocation);
 
@@ -1431,7 +1431,7 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
             }
         }).build().mutableCloneForSimulation();
         final var movesApplied = new AtomicInteger();
-        allocation.setSimulatedShardStarter(startingShardsInline(allocation, movesApplied));
+        allocation.setAllocationProgressStrategy(startingShardsInline(allocation, movesApplied));
 
         new BalancedShardsAllocator(BalancerSettings.DEFAULT, TEST_WRITE_LOAD_FORECASTER).allocate(allocation);
 
@@ -1441,8 +1441,8 @@ public class BalancedShardsAllocatorTests extends ESAllocationTestCase {
         assertThat(rebalanceDecisions.get(), greaterThan(0));
     }
 
-    private static SimulatedShardStarter startingShardsInline(RoutingAllocation allocation, AtomicInteger movesApplied) {
-        return new SimulatedShardStarter() {
+    private static AllocationProgressStrategy startingShardsInline(RoutingAllocation allocation, AtomicInteger movesApplied) {
+        return new AllocationProgressStrategy() {
             @Override
             public boolean startsShardsInline() {
                 return true;

@@ -22,8 +22,8 @@ import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
+import org.elasticsearch.cluster.routing.allocation.AllocationProgressStrategy;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
-import org.elasticsearch.cluster.routing.allocation.SimulatedShardStarter;
 import org.elasticsearch.cluster.routing.allocation.TestRoutingAllocationFactory;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDecider;
@@ -124,7 +124,7 @@ public class BalancedShardsAllocatorInvalidWeightsTests extends ESTestCase {
             final var allocation = TestRoutingAllocationFactory.forClusterState(clusterState)
                 .allocationDeciders(allocationDecider)
                 .mutable();
-            allocation.setSimulatedShardStarter(SimulatedShardStarter.stopsAfterFirstChange());
+            allocation.setAllocationProgressStrategy(AllocationProgressStrategy.stopsAfterFirstChange());
             assertInvalidWeightsMessageIsLogged(() -> allocator.allocate(allocation));
             // A shard on the nominated node should have been moved (we stop after 1 move by default)
             assertEquals(1, allocation.routingNodes().getRelocatingShardCount());

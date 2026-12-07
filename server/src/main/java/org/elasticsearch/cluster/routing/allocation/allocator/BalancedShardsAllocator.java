@@ -30,11 +30,11 @@ import org.elasticsearch.cluster.routing.UnassignedInfo;
 import org.elasticsearch.cluster.routing.UnassignedInfo.AllocationStatus;
 import org.elasticsearch.cluster.routing.allocation.AllocateUnassignedDecision;
 import org.elasticsearch.cluster.routing.allocation.AllocationDecision;
+import org.elasticsearch.cluster.routing.allocation.AllocationProgressStrategy;
 import org.elasticsearch.cluster.routing.allocation.MoveDecision;
 import org.elasticsearch.cluster.routing.allocation.NodeAllocationResult;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
 import org.elasticsearch.cluster.routing.allocation.ShardAllocationDecision;
-import org.elasticsearch.cluster.routing.allocation.SimulatedShardStarter;
 import org.elasticsearch.cluster.routing.allocation.WriteLoadForecaster;
 import org.elasticsearch.cluster.routing.allocation.decider.AllocationDeciders;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
@@ -372,7 +372,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
          * shard as soon as it is initialized, otherwise a change is left in flight until the allocator returns, so no decision can
          * follow a change in the same pass.
          */
-        private final SimulatedShardStarter shardStarter;
+        private final AllocationProgressStrategy progressStrategy;
         private boolean changedSinceShouldContinueWasAsked = false;
         /** Set once the simulation has said that the allocator should make no more changes. */
         private boolean stopped = false;
@@ -398,7 +398,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
             nodes = Collections.unmodifiableMap(buildModelFromAssigned(balancingWeights.diskUsageIgnored()));
             this.nodeSorters = balancingWeights.createNodeSorters(nodesArray(), this);
             this.balancingWeights = balancingWeights;
-            this.shardStarter = allocation.simulatedShardStarter();
+            this.progressStrategy = allocation.allocationProgressStrategy();
             this.logInvalidWeights = logInvalidWeights;
             this.balancedShardsAllocatorMetrics = balancedShardsAllocatorMetrics;
         }
@@ -906,7 +906,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
         boolean shouldContinue() {
             if (changedSinceShouldContinueWasAsked) {
                 changedSinceShouldContinueWasAsked = false;
-                if (shardStarter.shouldContinue() == false) {
+                if (progressStrategy.shouldContinue() == false) {
                     stopped = true;
                 }
             }
@@ -918,7 +918,7 @@ public class BalancedShardsAllocator implements ShardsAllocator {
          * the next pass can decide with the effect of the change in place, or because the simulation has said to stop.
          */
         private boolean endsPassAfterChange() {
-            return shardStarter.startsShardsInline() || shouldContinue() == false;
+            return progressStrategy.startsShardsInline() || shouldContinue() == false;
         }
 
         /**
@@ -928,10 +928,10 @@ public class BalancedShardsAllocator implements ShardsAllocator {
          */
         private ShardRouting shardMoved(ShardRouting initializingShard) {
             changedSinceShouldContinueWasAsked = true;
-            final ShardRouting started = shardStarter.shardMoved(initializingShard);
-            assert (started != initializingShard) == shardStarter.startsShardsInline()
+            final ShardRouting started = progressStrategy.shardMoved(initializingShard);
+            assert (started != initializingShard) == progressStrategy.startsShardsInline()
                 : "startsShardsInline=["
-                    + shardStarter.startsShardsInline()
+                    + progressStrategy.startsShardsInline()
                     + "] but shard ["
                     + initializingShard
                     + "] was started=["

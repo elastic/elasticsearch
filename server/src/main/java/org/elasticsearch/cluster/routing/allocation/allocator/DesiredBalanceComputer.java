@@ -22,9 +22,9 @@ import org.elasticsearch.cluster.routing.RoutingNode;
 import org.elasticsearch.cluster.routing.RoutingNodes;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
+import org.elasticsearch.cluster.routing.allocation.AllocationProgressStrategy;
 import org.elasticsearch.cluster.routing.allocation.RoutingAllocation;
 import org.elasticsearch.cluster.routing.allocation.ShardAllocationDecision;
-import org.elasticsearch.cluster.routing.allocation.SimulatedShardStarter;
 import org.elasticsearch.cluster.routing.allocation.allocator.DesiredBalanceShardsAllocator.ShardAllocationExplainer;
 import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand;
 import org.elasticsearch.cluster.routing.allocation.decider.Decision;
@@ -35,6 +35,7 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.time.TimeProvider;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.common.xcontent.ChunkedToXContentHelper;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
@@ -50,8 +51,6 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -374,44 +373,21 @@ public class DesiredBalanceComputer {
         final long computationStartedTime = timeProvider.relativeTimeInMillis();
         // Every shard the allocator initializes is started at once, so that its simulated effect is there for the next decision. Without
         // this the allocator is stopped at its first change and the loop below starts it.
-        final var startedInline = new AtomicInteger();
-        final var newlyCreatedShardAssigned = new AtomicBoolean(false);
+        final var earlyTermination = new EarlyTermination(
+            isFresh,
+            desiredBalanceInput,
+            computationStartedTime,
+            maxBalanceComputationTimeDuringIndexCreationMillis
+        );
+        final DesiredBalanceAllocationProgressStrategy progressStrategy;
         final boolean startShardsInline = this.startShardsInline;
         if (startShardsInline) {
-            routingAllocation.setSimulatedShardStarter(new SimulatedShardStarter() {
-                @Override
-                public boolean startsShardsInline() {
-                    return true;
-                }
-
-                @Override
-                public boolean shouldContinue() {
-                    // The conditions on which the computation loop below ends an iteration early, which it can only check between calls
-                    // of the allocator, and so would not meet while one call makes many moves: newer input to yield to, and the time
-                    // allowed for assigning the shards of newly created indices.
-                    return isFresh.test(desiredBalanceInput)
-                        && (newlyCreatedShardAssigned.get() == false
-                            || timeProvider.relativeTimeInMillis()
-                                - computationStartedTime < maxBalanceComputationTimeDuringIndexCreationMillis);
-                }
-
-                @Override
-                public ShardRouting shardMoved(ShardRouting initializingShard) {
-                    if (initializingShard.unassignedInfo() != null
-                        && initializingShard.unassignedInfo().reason() == UnassignedInfo.Reason.INDEX_CREATED) {
-                        newlyCreatedShardAssigned.set(true);
-                    }
-                    clusterInfoSimulator.simulateShardStarted(initializingShard);
-                    final var started = routingNodes.startShard(initializingShard, changes, 0L);
-                    routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());
-                    startedInline.incrementAndGet();
-                    return started;
-                }
-            });
+            progressStrategy = new StartsShardsInline(routingAllocation, clusterInfoSimulator, earlyTermination, timeProvider);
         } else {
-            // the allocator stops at its first change, which the loop below starts
-            routingAllocation.setSimulatedShardStarter(SimulatedShardStarter.stopsAfterFirstChange());
+            // the allocator stops at its first change, which is left initializing for collectChanges to start
+            progressStrategy = new StopsAfterFirstChange(routingAllocation, clusterInfoSimulator);
         }
+        routingAllocation.setAllocationProgressStrategy(progressStrategy);
         if (lastComputeRunConverged) {
             // mark our first effort at compute since a convergence,
             // so that a logging period for non-convergence warning are based from this time
@@ -423,7 +399,6 @@ public class DesiredBalanceComputer {
 
         int i = 0;
         boolean hasChanges = false;
-        boolean assignedNewlyCreatedPrimaryOrReplicaShards = false;
         while (true) {
             if (hasChanges) {
                 // Not the first iteration, so every remaining unassigned shard has been ignored, perhaps due to throttling. We must bring
@@ -444,31 +419,7 @@ public class DesiredBalanceComputer {
             delegateAllocator.allocate(routingAllocation);
             assert routingNodes.unassigned().isEmpty(); // any unassigned shards should now be ignored
 
-            hasChanges = false;
-            for (final var routingNode : routingNodes) {
-                for (final var shardRouting : routingNode) {
-                    if (shardRouting.initializing()) {
-                        hasChanges = true;
-                        if (shardRouting.unassignedInfo() != null
-                            && shardRouting.unassignedInfo().reason() == UnassignedInfo.Reason.INDEX_CREATED) {
-                            // TODO: we could include more cases that would cause early publishing of desired balance in case of a long
-                            // computation. e.g.:
-                            // - other reasons for an unassigned shard such as NEW_INDEX_RESTORED
-                            assignedNewlyCreatedPrimaryOrReplicaShards = true;
-                        }
-                        clusterInfoSimulator.simulateShardStarted(shardRouting);
-                        routingNodes.startShard(shardRouting, changes, 0L);
-                    }
-                }
-            }
-
-            // Shards started inline are no longer initializing, but they are changes all the same.
-            if (startedInline.getAndSet(0) > 0) {
-                hasChanges = true;
-            }
-            if (newlyCreatedShardAssigned.get()) {
-                assignedNewlyCreatedPrimaryOrReplicaShards = true;
-            }
+            hasChanges = progressStrategy.collectChanges();
 
             i += 1;
             numIterationsSinceLastConverged += 1;
@@ -517,32 +468,32 @@ public class DesiredBalanceComputer {
                 lastComputeRunConverged = true;
                 break;
             }
-            if (isFresh.test(desiredBalanceInput) == false) {
-                // we run at least one iteration, but if another reroute happened meanwhile
-                // then publish the interim state and restart the calculation
-                logger.debug(
-                    "Desired balance computation for [{}] interrupted after [{}] and [{}] iterations as newer cluster state received. "
-                        + "Publishing intermediate desired balance and restarting computation",
-                    desiredBalanceInput.index(),
-                    TimeValue.timeValueMillis(currentTime - computationStartedTime).toString(),
-                    i
-                );
-                finishReason = DesiredBalance.ComputationFinishReason.YIELD_TO_NEW_INPUT;
-                break;
-            }
-
-            if (assignedNewlyCreatedPrimaryOrReplicaShards
-                && currentTime - computationStartedTime >= maxBalanceComputationTimeDuringIndexCreationMillis) {
-                logger.info(
-                    "Desired balance computation for [{}] interrupted after [{}] and [{}] iterations "
-                        + "in order to not delay assignment of newly created index shards for more than [{}]. "
-                        + "Publishing intermediate desired balance and restarting computation",
-                    desiredBalanceInput.index(),
-                    TimeValue.timeValueMillis(currentTime - computationStartedTime).toString(),
-                    i,
-                    TimeValue.timeValueMillis(maxBalanceComputationTimeDuringIndexCreationMillis).toString()
-                );
-                finishReason = DesiredBalance.ComputationFinishReason.STOP_EARLY;
+            final var earlyFinishReason = earlyTermination.check(currentTime, progressStrategy.assignedNewlyCreatedShards());
+            if (earlyFinishReason != null) {
+                switch (earlyFinishReason) {
+                    case YIELD_TO_NEW_INPUT -> {
+                        // we run at least one iteration, but if another reroute happened meanwhile
+                        // then publish the interim state and restart the calculation
+                        logger.debug(
+                            "Desired balance computation for [{}] interrupted after [{}] and [{}] iterations as newer cluster state "
+                                + "received. Publishing intermediate desired balance and restarting computation",
+                            desiredBalanceInput.index(),
+                            TimeValue.timeValueMillis(currentTime - computationStartedTime).toString(),
+                            i
+                        );
+                    }
+                    case STOP_EARLY -> logger.info(
+                        "Desired balance computation for [{}] interrupted after [{}] and [{}] iterations "
+                            + "in order to not delay assignment of newly created index shards for more than [{}]. "
+                            + "Publishing intermediate desired balance and restarting computation",
+                        desiredBalanceInput.index(),
+                        TimeValue.timeValueMillis(currentTime - computationStartedTime).toString(),
+                        i,
+                        TimeValue.timeValueMillis(maxBalanceComputationTimeDuringIndexCreationMillis).toString()
+                    );
+                    default -> throw new AssertionError("unexpected early finish reason [" + earlyFinishReason + "]");
+                }
+                finishReason = earlyFinishReason;
                 break;
             }
 
@@ -761,6 +712,167 @@ public class DesiredBalanceComputer {
     // visible for testing
     boolean hasEnoughIterations(int currentIteration) {
         return true;
+    }
+
+    /**
+     * The {@link AllocationProgressStrategy} of one computation. It also starts the shards that the allocator has initialized, either as
+     * it initializes them or, for a strategy that leaves them in flight, when asked to {@link #collectChanges}, so that the computation
+     * loop need not know which of the two it is using.
+     */
+    abstract static class DesiredBalanceAllocationProgressStrategy implements AllocationProgressStrategy {
+
+        final RoutingAllocation routingAllocation;
+        final ClusterInfoSimulator clusterInfoSimulator;
+        private boolean newlyCreatedShardAssigned = false;
+
+        DesiredBalanceAllocationProgressStrategy(RoutingAllocation routingAllocation, ClusterInfoSimulator clusterInfoSimulator) {
+            this.routingAllocation = routingAllocation;
+            this.clusterInfoSimulator = clusterInfoSimulator;
+        }
+
+        /**
+         * Starts a shard the allocator has initialized, in the routing nodes and in the simulated cluster info.
+         *
+         * @return the started shard routing
+         */
+        final ShardRouting startShard(ShardRouting initializingShard) {
+            if (initializingShard.unassignedInfo() != null
+                && initializingShard.unassignedInfo().reason() == UnassignedInfo.Reason.INDEX_CREATED) {
+                // TODO: we could include more cases that would cause early publishing of desired balance in case of a long
+                // computation. e.g.:
+                // - other reasons for an unassigned shard such as NEW_INDEX_RESTORED
+                newlyCreatedShardAssigned = true;
+            }
+            clusterInfoSimulator.simulateShardStarted(initializingShard);
+            return routingAllocation.routingNodes().startShard(initializingShard, routingAllocation.changes(), 0L);
+        }
+
+        /**
+         * Starts any shard the allocator left initializing and tells the caller whether the allocator changed anything since the last
+         * call, whether or not it left a shard initializing.
+         */
+        abstract boolean collectChanges();
+
+        /** Whether a shard of a newly created index has been started. Does not reset. */
+        final boolean assignedNewlyCreatedShards() {
+            return newlyCreatedShardAssigned;
+        }
+    }
+
+    /**
+     * Starts every shard as the allocator initializes it, so that its simulated effect is there for the next decision, and so that a single
+     * call of the allocator can make many changes.
+     */
+    static class StartsShardsInline extends DesiredBalanceAllocationProgressStrategy {
+
+        private final EarlyTermination earlyTermination;
+        private final TimeProvider timeProvider;
+        private boolean startedSinceCollected = false;
+
+        StartsShardsInline(
+            RoutingAllocation routingAllocation,
+            ClusterInfoSimulator clusterInfoSimulator,
+            EarlyTermination earlyTermination,
+            TimeProvider timeProvider
+        ) {
+            super(routingAllocation, clusterInfoSimulator);
+            this.earlyTermination = earlyTermination;
+            this.timeProvider = timeProvider;
+        }
+
+        @Override
+        public boolean startsShardsInline() {
+            return true;
+        }
+
+        @Override
+        public boolean shouldContinue() {
+            // The conditions on which the computation loop ends an iteration early, which it can only check between calls of the
+            // allocator, and so would not meet while one call makes many moves.
+            return earlyTermination.check(timeProvider.relativeTimeInMillis(), assignedNewlyCreatedShards()) == null;
+        }
+
+        @Override
+        public ShardRouting shardMoved(ShardRouting initializingShard) {
+            final var started = startShard(initializingShard);
+            routingAllocation.setSimulatedClusterInfo(clusterInfoSimulator.getClusterInfo());
+            startedSinceCollected = true;
+            return started;
+        }
+
+        @Override
+        boolean collectChanges() {
+            // Shards started inline are no longer initializing, but they are changes all the same.
+            final boolean changesMade = startedSinceCollected;
+            startedSinceCollected = false;
+            return changesMade;
+        }
+    }
+
+    /**
+     * Leaves the shards the allocator initializes in flight and stops it at its first change, which {@link #collectChanges} then starts.
+     */
+    static class StopsAfterFirstChange extends DesiredBalanceAllocationProgressStrategy {
+
+        StopsAfterFirstChange(RoutingAllocation routingAllocation, ClusterInfoSimulator clusterInfoSimulator) {
+            super(routingAllocation, clusterInfoSimulator);
+        }
+
+        @Override
+        public boolean startsShardsInline() {
+            return false;
+        }
+
+        @Override
+        public boolean shouldContinue() {
+            return false;
+        }
+
+        @Override
+        public ShardRouting shardMoved(ShardRouting initializingShard) {
+            return initializingShard;
+        }
+
+        @Override
+        boolean collectChanges() {
+            boolean changesMade = false;
+            for (final var routingNode : routingAllocation.routingNodes()) {
+                for (final var shardRouting : routingNode) {
+                    if (shardRouting.initializing()) {
+                        changesMade = true;
+                        startShard(shardRouting);
+                    }
+                }
+            }
+            return changesMade;
+        }
+    }
+
+    /**
+     * When a computation should end its current iteration early: to yield to newer input, or so as not to delay the assignment of the shards
+     * of newly created indices for more than the allowance. Shared by the computation loop, which checks between calls of the allocator,
+     * and by {@link StartsShardsInline}, which checks within a call.
+     */
+    record EarlyTermination(
+        Predicate<DesiredBalanceInput> isFresh,
+        DesiredBalanceInput desiredBalanceInput,
+        long computationStartedTime,
+        long maxBalanceComputationTimeDuringIndexCreationMillis
+    ) {
+
+        /**
+         * @return why the computation should end now, or {@code null} if it should go on
+         */
+        @Nullable
+        DesiredBalance.ComputationFinishReason check(long now, boolean assignedNewlyCreatedShards) {
+            if (isFresh.test(desiredBalanceInput) == false) {
+                return DesiredBalance.ComputationFinishReason.YIELD_TO_NEW_INPUT;
+            }
+            if (assignedNewlyCreatedShards && now - computationStartedTime >= maxBalanceComputationTimeDuringIndexCreationMillis) {
+                return DesiredBalance.ComputationFinishReason.STOP_EARLY;
+            }
+            return null;
+        }
     }
 
     private static Map<ShardId, ShardAssignment> collectShardAssignments(RoutingNodes routingNodes) {

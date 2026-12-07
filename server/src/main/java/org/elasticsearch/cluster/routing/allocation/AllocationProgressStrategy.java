@@ -12,15 +12,15 @@ package org.elasticsearch.cluster.routing.allocation;
 import org.elasticsearch.cluster.routing.ShardRouting;
 
 /**
- * How an allocator is told that a shard has been assigned or relocated, and asked whether it should go on making changes. A simulation
- * can use it to start each shard as soon as the allocator initializes it (a new copy or a relocation target), instead of leaving it in
- * flight until the allocator returns, so that the allocator can decide further changes against the simulated result of the earlier ones,
- * and a single {@code allocate()} makes many changes.
+ * How an allocator is told that a shard has been assigned or relocated, and asked whether it should go on making changes. Real
+ * allocation leaves each shard in flight and never stops the allocator. A simulation can instead start each shard as soon as the
+ * allocator initializes it (a new copy or a relocation target), so that the allocator can decide further changes against the simulated
+ * result of the earlier ones, and a single {@code allocate()} makes many changes.
  */
-public interface SimulatedShardStarter {
+public interface AllocationProgressStrategy {
 
     /** Never stops the allocator and leaves shards as they are, as when allocating for real. */
-    SimulatedShardStarter NEVER_STOPS = new SimulatedShardStarter() {
+    AllocationProgressStrategy NEVER_STOPS = new AllocationProgressStrategy() {
         @Override
         public ShardRouting shardMoved(ShardRouting initializingShard) {
             return initializingShard;
@@ -41,7 +41,7 @@ public interface SimulatedShardStarter {
      * Leaves shards in flight, and stops the allocator once it has made a change, because a simulation that does not start shards must see
      * a change before it decides on another. It relies on the allocator asking {@link #shouldContinue()} only after a change.
      */
-    SimulatedShardStarter STOPS_AFTER_FIRST_CHANGE = new SimulatedShardStarter() {
+    AllocationProgressStrategy STOPS_AFTER_FIRST_CHANGE = new AllocationProgressStrategy() {
         @Override
         public ShardRouting shardMoved(ShardRouting initializingShard) {
             return initializingShard;
@@ -58,8 +58,8 @@ public interface SimulatedShardStarter {
         }
     };
 
-    /** The starter to use when shards are not started inline, see {@link #STOPS_AFTER_FIRST_CHANGE}. */
-    static SimulatedShardStarter stopsAfterFirstChange() {
+    /** The strategy to use when shards are not started inline, see {@link #STOPS_AFTER_FIRST_CHANGE}. */
+    static AllocationProgressStrategy stopsAfterFirstChange() {
         return STOPS_AFTER_FIRST_CHANGE;
     }
 

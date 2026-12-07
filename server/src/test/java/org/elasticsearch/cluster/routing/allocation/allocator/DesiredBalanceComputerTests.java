@@ -1380,6 +1380,47 @@ public class DesiredBalanceComputerTests extends ESAllocationTestCase {
             .build();
     }
 
+    /** A cluster state with a single primary initializing on node-0, as the allocator leaves it when it assigns a shard. */
+    private static ClusterState clusterStateWithInitializingShard() {
+        final var indexMetadata = IndexMetadata.builder("index").settings(indexSettings(IndexVersion.current(), 1, 0)).build();
+        final var shardId = new ShardId(indexMetadata.getIndex(), 0);
+        return twoNodeClusterState(indexMetadata, newShardRouting(shardId, "node-0", null, true, INITIALIZING));
+    }
+
+    public void testStopsAfterFirstChangeReportsEachChangeOnceWhenCollecting() {
+        final var allocation = routingAllocationOf(clusterStateWithInitializingShard()).mutableCloneForSimulation();
+        final var strategy = new DesiredBalanceComputer.StopsAfterFirstChange(allocation, new ClusterInfoSimulator(allocation));
+
+        // the shard is left initializing by the allocator, and collecting starts it
+        assertTrue(strategy.collectChanges());
+        assertFalse(allocation.routingNodes().node("node-0").iterator().next().initializing());
+
+        // nothing is initializing now, so there is nothing more to report
+        assertFalse(strategy.collectChanges());
+    }
+
+    public void testStartsShardsInlineReportsEachChangeOnceWhenCollecting() {
+        final var clusterState = clusterStateWithInitializingShard();
+        final var allocation = routingAllocationOf(clusterState).mutableCloneForSimulation();
+        final var strategy = new DesiredBalanceComputer.StartsShardsInline(
+            allocation,
+            new ClusterInfoSimulator(allocation),
+            new DesiredBalanceComputer.EarlyTermination(ignored -> true, createInput(clusterState), 0L, Long.MAX_VALUE),
+            TimeProviderUtils.create(() -> 0L)
+        );
+
+        // nothing has been started yet
+        assertFalse(strategy.collectChanges());
+
+        // the shard is started when the allocator reports it, so it is a change although nothing is left initializing
+        final var initializing = allocation.routingNodes().node("node-0").iterator().next();
+        assertTrue(strategy.shardMoved(initializing).started());
+        assertTrue(strategy.collectChanges());
+
+        // the change has been reported, so it is not reported again
+        assertFalse(strategy.collectChanges());
+    }
+
     public void testComputeConsideringShardSizes() {
 
         var discoveryNodesBuilder = DiscoveryNodes.builder().add(newNode("node-0")).add(newNode("node-1")).add(newNode("node-2"));

@@ -104,7 +104,7 @@ final class ImmutableRoutingAllocation extends RoutingAllocation {
     }
 
     @Override
-    public void setSimulatedShardStarter(SimulatedShardStarter simulatedShardStarter) {
+    public void setAllocationProgressStrategy(AllocationProgressStrategy allocationProgressStrategy) {
         assert false : "This should never be called on an immutable routing allocation";
     }
 }

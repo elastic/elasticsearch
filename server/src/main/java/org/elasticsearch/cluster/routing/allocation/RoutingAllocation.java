@@ -413,14 +413,14 @@ public abstract sealed class RoutingAllocation permits ImmutableRoutingAllocatio
     /**
      * Sets how the allocator is told of the shards it assigns and relocates, and asked whether to stop making changes.
      */
-    public abstract void setSimulatedShardStarter(SimulatedShardStarter simulatedShardStarter);
+    public abstract void setAllocationProgressStrategy(AllocationProgressStrategy allocationProgressStrategy);
 
     /**
      * @return how the allocator is told of the shards it assigns and relocates, and asked whether to stop making changes. By default it is
      *         never stopped and the shards it initializes are left in flight.
      */
-    public SimulatedShardStarter simulatedShardStarter() {
-        return SimulatedShardStarter.NEVER_STOPS;
+    public AllocationProgressStrategy allocationProgressStrategy() {
+        return AllocationProgressStrategy.NEVER_STOPS;
     }
 
     public RoutingAllocation immutableClone() {

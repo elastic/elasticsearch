@@ -16,11 +16,16 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 
 /**
  * Holds reindex-related dynamic cluster settings
  */
 public final class ReindexSettings {
+
+    private static final Logger logger = LogManager.getLogger(ReindexSettings.class);
 
     /**
      * Keep-alive for point-in-time search contexts used during reindexing.
@@ -50,8 +55,25 @@ public final class ReindexSettings {
         Property.NodeScope
     );
 
+    /**
+     * The most bytes a single worker puts into one bulk request. A search page that would build a bigger bulk is split into several
+     * bulks, so none of them is larger than the coordinating node will admit. The value is capped at half of the coordinating
+     * indexing pressure limit, because a bulk is admitted on its real memory use, which is larger than the estimate used here.
+     * A single document over the limit still goes in a bulk of its own.
+     */
+    public static final Setting<ByteSizeValue> REINDEX_BULK_MAX_SIZE_SETTING = Setting.byteSizeSetting(
+        "cluster.reindex.bulk_max_size",
+        ByteSizeValue.of(32, ByteSizeUnit.MB),
+        ByteSizeValue.ofBytes(1),
+        ByteSizeValue.ofBytes(Long.MAX_VALUE),
+        Property.Dynamic,
+        Property.NodeScope
+    );
+
     private volatile TimeValue pitKeepAlive;
     private volatile long memoryAccountingThresholdInBytes;
+    private final long ceilingInBytes;
+    private volatile long bulkBudgetInBytes;
 
     /**
      * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated
@@ -62,14 +84,29 @@ public final class ReindexSettings {
         // This uses the static default and skips dynamic updates.
         this.pitKeepAlive = REINDEX_PIT_KEEP_ALIVE_SETTING.get(Settings.EMPTY);
         this.memoryAccountingThresholdInBytes = REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING.get(Settings.EMPTY).getBytes();
+        this.ceilingInBytes = Long.MAX_VALUE;
+        this.bulkBudgetInBytes = REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.EMPTY).getBytes();
     }
 
     /**
      * {@link ClusterSettings#initializeAndWatch} keeps the value of the settings updated
      */
     public ReindexSettings(ClusterSettings clusterSettings) {
+        this.ceilingInBytes = Long.MAX_VALUE;
+        this.bulkBudgetInBytes = REINDEX_BULK_MAX_SIZE_SETTING.get(Settings.EMPTY).getBytes();
         clusterSettings.initializeAndWatch(REINDEX_PIT_KEEP_ALIVE_SETTING, this::setPitKeepAlive);
         clusterSettings.initializeAndWatch(REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING, this::setMemoryAccountingThreshold);
+    }
+
+    /**
+     * Also watches {@link #REINDEX_BULK_MAX_SIZE_SETTING}, capping it at half of the coordinating limit of {@code indexingPressure}.
+     */
+    public ReindexSettings(ClusterSettings clusterSettings, IndexingPressure indexingPressure) {
+        // The ceiling must be set first because initializeAndWatch runs the bulk size consumer straight away.
+        this.ceilingInBytes = indexingPressure.coordinatingLimit() / 2;
+        clusterSettings.initializeAndWatch(REINDEX_PIT_KEEP_ALIVE_SETTING, this::setPitKeepAlive);
+        clusterSettings.initializeAndWatch(REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING, this::setMemoryAccountingThreshold);
+        clusterSettings.initializeAndWatch(REINDEX_BULK_MAX_SIZE_SETTING, this::setBulkMaxSize);
     }
 
     /**
@@ -92,5 +129,21 @@ public final class ReindexSettings {
 
     private void setMemoryAccountingThreshold(ByteSizeValue memoryAccountingThreshold) {
         this.memoryAccountingThresholdInBytes = memoryAccountingThreshold.getBytes();
+    }
+
+    /**
+     * The most bytes a worker puts into one bulk request, which is the configured bulk size capped at the ceiling.
+     * This is the only place the setting is read.
+     */
+    public long bulkBudgetInBytes() {
+        return bulkBudgetInBytes;
+    }
+
+    private void setBulkMaxSize(ByteSizeValue bulkMaxSize) {
+        long configured = bulkMaxSize.getBytes();
+        if (configured > ceilingInBytes) {
+            logger.debug("[{}] of [{}] bytes is capped at [{}] bytes", REINDEX_BULK_MAX_SIZE_SETTING.getKey(), configured, ceilingInBytes);
+        }
+        this.bulkBudgetInBytes = Math.min(configured, ceilingInBytes);
     }
 }

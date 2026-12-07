@@ -112,7 +112,7 @@ public class ReindexPlugin extends Plugin implements ActionPlugin, ExtensiblePlu
         components.add(
             new PluginComponentBinding<>(ReindexRelocationNodePicker.class, getReindexRelocationNodePicker(services.environment()))
         );
-        components.add(new ReindexSettings(services.clusterService().getClusterSettings()));
+        components.add(new ReindexSettings(services.clusterService().getClusterSettings(), services.indexingPressure()));
         if (DiscoveryNode.canContainData(services.environment().settings())) {
             // the .tasks cleanup service only needs to run on data nodes (which are the nodes hosting the primary)
             components.add(
@@ -135,6 +135,7 @@ public class ReindexPlugin extends Plugin implements ActionPlugin, ExtensiblePlu
         settings.add(TransportReindexAction.REMOTE_CLUSTER_BLOCKLIST);
         settings.add(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING);
         settings.add(ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING);
+        settings.add(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING);
         settings.add(TaskResultsCleanupService.TASK_RESULTS_RETENTION_PERIOD_SETTING);
         settings.add(TaskResultsCleanupService.TASK_RESULTS_CLEANUP_INTERVAL_SETTING);
         settings.addAll(ReindexSslConfig.getSettings());

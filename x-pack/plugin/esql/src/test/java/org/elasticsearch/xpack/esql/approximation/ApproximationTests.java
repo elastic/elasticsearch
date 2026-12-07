@@ -13,6 +13,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -428,9 +429,13 @@ public class ApproximationTests extends ApproximationTestCase {
         assertThat(mainPlan, hasPlan(Aggregate.class, withAggs(Sum.class)));
     }
 
-    public void testPlans_timeSeries_largeDataNoFilters() {
+    /**
+     * The rows without any value of the aggregated metrics are filtered out before the time-series aggregate
+     * (see IgnoreNullMetrics), so the rows reaching it are counted with that filter.
+     */
+    public void testPlans_timeSeries_largeDataSparseMetrics() {
         assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
-        // This test simulates a source count of 10^9.
+        // This test simulates a source count of 10^9, of which 10^8 rows have a value of the metric.
 
         LogicalPlan originalPlan = getLogicalPlan("TS k8s | STATS SUM(RATE(network.total_bytes_in))");
         LogicalPlan mainPlan = ApproximationPlan.get(
@@ -447,16 +452,31 @@ public class ApproximationTests extends ApproximationTestCase {
         assertThat(subplan, hasPlan(Aggregate.class, withAggs(Count.class)));
         assertThat(subplan, hasPlan(EsRelation.class, relation -> relation.indexMode() == IndexMode.STANDARD));
 
-        // Source count of 10^9. No filtering, so all rows reach the time-series aggregate, and no more subplans.
-        mainPlan = approximation.newMainPlan(mainPlan, newCountResult(1_000_000_000));
+        // Source count of 10^9. Only the rows with a value of the metric reach the time-series aggregate, so start
+        // with a count plan with sampling with probability 10^4 / 10^9, that counts those rows, on a regular source.
+        approximation.newMainPlan(mainPlan, newCountResult(1_000_000_000));
+        subplan = approximation.firstSubPlan();
+        assertThat(subplan, hasPlan(Filter.class, filter -> filter.condition() instanceof IsNotNull));
+        assertThat(subplan, not(hasPlan(TimeSeriesAggregate.class)));
+        assertThat(subplan, hasPlan(SampledAggregate.class, withProbability(1e-5), withAggs(CountApproximate.class)));
+        assertThat(subplan, hasPlan(EsRelation.class, relation -> relation.indexMode() == IndexMode.STANDARD));
+
+        // Sampled-corrected count of 10^8 (so actual count of 1000), so increase the sample probability.
+        approximation.newMainPlan(mainPlan, newCountResult(100_000_000));
+        subplan = approximation.firstSubPlan();
+        assertThat(subplan, hasPlan(SampledAggregate.class, withProbability(1e-4), withAggs(CountApproximate.class)));
+
+        // Sampled-corrected count of 10^8 (so actual count of 10_000), so no more subplans.
+        mainPlan = approximation.newMainPlan(mainPlan, newCountResult(100_000_000));
         subplan = approximation.firstSubPlan();
         assertThat(subplan, nullValue());
 
-        // The main plan should sample time series in the time-series aggregate with probability 10^5 / 10^9. The aggregate
-        // after it has the same probability, and corrects for the sampling of time series.
+        // The main plan should sample time series in the time-series aggregate with probability 10^5 / 10^8, instead
+        // of 10^5 / 10^9 when counting all source rows. The aggregate after it has the same probability, and corrects
+        // for the sampling of time series.
         assertThat(mainPlan, not(hasPlan(TimeSeriesAggregate.class)));
-        assertThat(mainPlan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(1e-4)));
-        assertThat(mainPlan, hasPlan(SampledAggregate.class, withProbability(1e-4), withAggs(Sum.class)));
+        assertThat(mainPlan, hasPlan(SampledTimeSeriesAggregate.class, withTimeSeriesProbability(1e-3)));
+        assertThat(mainPlan, hasPlan(SampledAggregate.class, withProbability(1e-3), withAggs(Sum.class)));
     }
 
     public void testPlans_timeSeries_largeDataAfterFiltering() {
@@ -480,9 +500,10 @@ public class ApproximationTests extends ApproximationTestCase {
         // Source count of 10^12.
         approximation.newMainPlan(mainPlan, newCountResult(1_000_000_000_000L));
         // There's filtering, so start with a count plan with sampling with probability 10^4 / 10^12. It counts the
-        // rows that reach the time-series aggregate, on a regular source.
+        // rows that reach the time-series aggregate (with a value of the metric), on a regular source.
         subplan = approximation.firstSubPlan();
         assertThat(subplan, hasPlan(Filter.class));
+        assertThat(subplan, hasPlan(Filter.class, filter -> filter.condition() instanceof IsNotNull));
         assertThat(subplan, not(hasPlan(Aggregate.class)));
         assertThat(subplan, hasPlan(SampledAggregate.class, withProbability(1e-8), withAggs(CountApproximate.class)));
         assertThat(subplan, hasPlan(EsRelation.class, relation -> relation.indexMode() == IndexMode.STANDARD));

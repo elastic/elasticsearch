@@ -24,12 +24,14 @@ import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.IgnoreNullMetrics;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
 import org.elasticsearch.xpack.esql.plan.logical.SampledAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.local.CopyingLocalSupplier;
@@ -278,15 +280,21 @@ public class Approximation implements ApproximationDriver {
                 if (plan instanceof Aggregate aggregate) {
                     // The STATS function should be replaced by a STATS COUNT(*).
                     encounteredStats.set(true);
+                    // The rows without any metric value don't reach a time-series aggregate, because they're
+                    // filtered out on the data nodes (see IgnoreNullMetrics). That rule doesn't apply to the
+                    // count, which replaces the time-series aggregate, so the rows are filtered out here.
+                    LogicalPlan input = aggregate instanceof TimeSeriesAggregate timeSeriesAggregate
+                        ? IgnoreNullMetrics.filteredInput(timeSeriesAggregate)
+                        : aggregate.child();
                     String aggName = Attribute.rawTemporaryName("count");
                     if (sampleProbability == 1.0) {
                         List<NamedExpression> aggregations = List.of(new Alias(Source.EMPTY, aggName, COUNT_ALL_ROWS_EXACT));
-                        plan = new Aggregate(Source.EMPTY, aggregate.child(), List.of(), aggregations);
+                        plan = new Aggregate(Source.EMPTY, input, List.of(), aggregations);
                     } else {
                         List<NamedExpression> aggregations = List.of(new Alias(Source.EMPTY, aggName, COUNT_ALL_ROWS_APPROXIMATE));
                         plan = new SampledAggregate(
                             Source.EMPTY,
-                            aggregate.child(),
+                            input,
                             List.of(),
                             aggregations,
                             aggregations,

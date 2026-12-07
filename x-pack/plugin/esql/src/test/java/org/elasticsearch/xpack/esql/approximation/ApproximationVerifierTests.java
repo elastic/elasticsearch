@@ -229,7 +229,7 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
                     null,
                     null,
                     List.of(
-                        new ApproximationVerifier.QueryProperties(true, true, null),
+                        new ApproximationVerifier.QueryProperties(true, false, null),
                         new ApproximationVerifier.QueryProperties(false, false, null)
                     )
                 )
@@ -241,7 +241,7 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
                 new ApproximationVerifier.QueryProperties(
                     null,
                     null,
-                    Arrays.asList(new ApproximationVerifier.QueryProperties(false, true, null), null)
+                    Arrays.asList(new ApproximationVerifier.QueryProperties(false, false, null), null)
                 )
             )
         );
@@ -357,10 +357,13 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
     public void testVerify_timeSeries() {
         assumeTrue("needs approximation of time series", EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled());
         // The rows are counted up to the time-series aggregate, so only the commands before it determine
-        // whether the rows are preserved.
+        // whether the rows are preserved. The rows without any value of the aggregated metrics are filtered
+        // out before the time-series aggregate (see IgnoreNullMetrics), so aggregating the counter metric
+        // network.total_bytes_in doesn't preserve rows. The field network.cost isn't a metric, so its rows
+        // aren't filtered out.
         assertThat(
             verifyTimeSeries("TS k8s | STATS SUM(RATE(network.total_bytes_in)) BY cluster, TBUCKET(1h)"),
-            equalTo(new ApproximationVerifier.QueryProperties(true, true, null))
+            equalTo(new ApproximationVerifier.QueryProperties(true, false, null))
         );
         assertThat(
             verifyTimeSeries("TS k8s | STATS AVG(network.cost)"),

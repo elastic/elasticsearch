@@ -52,9 +52,17 @@ import java.util.Set;
 public final class IgnoreNullMetrics extends OptimizerRules.OptimizerRule<TimeSeriesAggregate> {
     @Override
     public LogicalPlan rule(TimeSeriesAggregate agg) {
+        LogicalPlan input = filteredInput(agg);
+        return input == agg.child() ? agg : agg.replaceChild(input);
+    }
+
+    /**
+     * Returns the input of the time-series aggregate, without the rows in which all metrics are null.
+     */
+    public static LogicalPlan filteredInput(TimeSeriesAggregate agg) {
         Set<Attribute> metrics = metrics(agg);
         if (metrics.isEmpty()) {
-            return agg;
+            return agg.child();
         }
         Expression conditional = null;
         for (Attribute metric : metrics) {
@@ -66,7 +74,7 @@ public final class IgnoreNullMetrics extends OptimizerRules.OptimizerRule<TimeSe
                 conditional = new Or(agg.source(), conditional, new IsNotNull(agg.source(), metric));
             }
         }
-        return agg.replaceChild(new Filter(agg.source(), agg.child(), conditional));
+        return new Filter(agg.source(), agg.child(), conditional);
     }
 
     /**

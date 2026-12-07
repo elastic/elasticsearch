@@ -548,6 +548,6 @@ public class RestTestBasePlugin implements Plugin<Project> {
             transformSpec.getParameters().setAsFiletreeOutput(false);
         });
     }
-    
+
     public abstract static class RestIntegTestThrottle implements BuildService<BuildServiceParameters.None> {}
 }

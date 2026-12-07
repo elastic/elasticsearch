@@ -763,6 +763,8 @@ public final class LuceneSliceQueue {
 
     private static WeightAndCache weight(ShardContext ctx, Query query, ScoreMode scoreMode, PartitioningStrategy partitioning) {
         final boolean intraSegment = partitioning == PartitioningStrategy.DOC || partitioning == PartitioningStrategy.TIME_SERIES;
+        // A filter with exclusions to confirm on every doc, like NOT LIKE on a doc-values-only field, is scored as one conjunction.
+        query = TwoPhaseExclusionQuery.wrap(query);
         try {
             if (scoreMode == ScoreMode.COMPLETE_NO_SCORES && intraSegment) {
                 DocPartitioningQueryCache queryCache = new DocPartitioningQueryCache(ctx.searcher().getQueryCache());

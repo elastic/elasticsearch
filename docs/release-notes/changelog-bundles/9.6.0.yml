@@ -3568,7 +3568,7 @@ changelogs:
     type: enhancement
     issues: []
   - pr: 162471
-    summary: Make delta() independent of partial-state merge order
+    summary: Make `DELTA` results independent of the order in which partial results are merged
     area: ES|QL
     type: bug
     issues:
@@ -3688,7 +3688,7 @@ changelogs:
     issues:
       - 163537
   - pr: 163615
-    summary: Approximate `ts_info`
+    summary: Apply the `LIMIT` to `TS_INFO` early to speed up queries and reduce memory use
     area: ES|QL
     type: enhancement
     issues: []
@@ -3746,12 +3746,12 @@ changelogs:
     issues:
       - 163402
   - pr: 163934
-    summary: Read METRICS_INFO fields from doc values
+    summary: Read `METRICS_INFO` fields from doc values
     area: ES|QL
     type: enhancement
     issues: []
   - pr: 163965
-    summary: Dedup info commands' series per shard
+    summary: Fix `TS_INFO` and `METRICS_INFO` missing time series from some shards
     area: ES|QL
     type: bug
     issues: []
@@ -3804,7 +3804,7 @@ changelogs:
     issues:
       - 164372
   - pr: 164470
-    summary: Fix TS_INFO and METRICS_INFO memory accounting
+    summary: Improve memory accounting for `TS_INFO` and `METRICS_INFO`
     area: ES|QL
     type: enhancement
     issues: []
@@ -3824,7 +3824,7 @@ changelogs:
       - 164556
       - 164558
   - pr: 164741
-    summary: Fix case-insensitive queries on wildcard fields
+    summary: Fix case-insensitive queries on `wildcard` fields
     area: Search
     type: bug
     issues:
@@ -3846,7 +3846,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 164881
-    summary: Use METRICS_INFO instead TS_INFO when possible
+    summary: Rewrite `TS_INFO` queries to use `METRICS_INFO` when possible
     area: ES|QL
     type: enhancement
     issues: []
@@ -3990,7 +3990,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 165894
-    summary: Make MIN and MAX skip NaN on statistics and scan paths
+    summary: Make `MIN` and `MAX` skip `NaN` values
     area: ES|QL
     type: bug
     issues: []
@@ -4120,7 +4120,7 @@ changelogs:
     issues:
       - 166510
   - pr: 166666
-    summary: Fix `t_test` losing values of sample b when used as a sub-aggregation
+    summary: Fix `t_test` aggregation losing values of sample B when used as a sub-aggregation
     area: Search
     type: bug
     issues:
@@ -4147,7 +4147,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 166747
-    summary: Detect re-election without no-master state
+    summary: Fix master election detection when a node is re-elected before it applies a no-master state
     area: Cluster Coordination
     type: bug
     issues:
@@ -4158,7 +4158,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 166786
-    summary: "Resolve a reference to a repeated STATS grouping alias to the last grouping of that name, also when that grouping is an unmapped field"
+    summary: Resolve references to a repeated `STATS` grouping alias to the last grouping with that name, including when it's an unmapped field
     area: ES|QL
     type: bug
     issues:
@@ -4176,12 +4176,12 @@ changelogs:
     issues:
       - 166709
   - pr: 166903
-    summary: Verify full-text functions in STATS filters
+    summary: Verify full-text functions in `STATS` filters
     area: ES|QL
     type: bug
     issues: []
   - pr: 166907
-    summary: "[Inference API] Fix Vertex AI tool result merged with user text"
+    summary: Fix Vertex AI tool results being merged with user text
     area: Inference
     type: bug
     issues:
@@ -4198,7 +4198,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 166985
-    summary: Fix case conversion comparisons with multi-valued constants
+    summary: Fix `TO_LOWER` and `TO_UPPER` comparisons with multi-valued constants
     area: ES|QL
     type: bug
     issues:
@@ -4209,7 +4209,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 167044
-    summary: Fix final reduce when batched node responses have no aggregations
+    summary: Fix the final reduce when batched node responses have no aggregations
     area: Search
     type: bug
     issues:
@@ -4221,45 +4221,45 @@ changelogs:
     issues:
       - 163057
   - pr: 167474
-    summary: "Return empty when exclusions cancel every concrete index in FROM, such as `FROM x,-x` and `FROM nomatch*,-x`"
+    summary: Return an empty result when exclusions cancel out every concrete index in `FROM`, such as `FROM x,-x` and `FROM nomatch*,-x`
     area: ES|QL
     type: bug
     issues:
       - 147862
   - pr: 167494
-    summary: "Keep and validate the other arguments of TO_LONG, TO_INTEGER and TO_IP on union types"
+    summary: Keep and validate the other arguments of `TO_LONG`, `TO_INTEGER` and `TO_IP` on union types
     area: ES|QL
     type: bug
     issues: []
   - pr: 167512
-    summary: Fix index count of partially unmapped types
+    summary: Fix the index count in type conflict errors for partially unmapped fields
     area: ES|QL
     type: bug
     issues: []
   - pr: 167534
-    summary: "[Inference] Don't retry 413s for EIS document extraction"
+    summary: Stop retrying HTTP 413 errors for EIS document extraction
     area: Inference
     type: bug
     issues: []
   - pr: 167564
-    summary: "Convert epoch_second/epoch_millis declared dates arithmetically. Out-of-range values now report \"epoch value [x] is out of range for the declared date type\"."
+    summary: Convert `epoch_second` and `epoch_millis` dates arithmetically, and report a clear error for out-of-range values
     area: ES|QL
     type: bug
     issues: []
   - pr: 167697
-    summary: Stop no-op ILM step-info updates for indices on a missing policy from publishing unchanged cluster states and keeping the master queue busy
+    summary: Stop no-op ILM step-info updates for indices with a missing policy from publishing unchanged cluster states
     area: Data streams
     type: bug
     issues:
       - 165096
   - pr: 167847
-    summary: Handle unwrapped stream size error when inflating models
+    summary: Return a circuit breaker error when a model definition exceeds the maximum stream size
     area: Machine Learning
     type: bug
     issues:
       - 159563
   - pr: 168029
-    summary: Memory-map the doc values skip files
+    summary: Memory-map the doc values skip index files
     area: Codec
     type: bug
     issues: []

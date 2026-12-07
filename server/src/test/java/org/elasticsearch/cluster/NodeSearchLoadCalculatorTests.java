@@ -413,6 +413,67 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     }
 
     /**
+     * This test changes the replica count and asserts the charges are updated
+     */
+    public void testSimulatedChargeUsesUpdatedReplicaCount() {
+        final int previousReplicas = randomIntBetween(1, 6);
+        final int currentReplicas = randomValueOtherThan(previousReplicas, () -> randomIntBetween(1, 6));
+        final IndexMetadata previousIndex = buildIndexMetadata(1, previousReplicas);
+        final IndexMetadata currentIndex = IndexMetadata.builder(previousIndex).numberOfReplicas(currentReplicas).build();
+        final ShardId shardId = new ShardId(currentIndex.getIndex(), 0);
+        final String measuredNode = randomIdentifier();
+        final String otherNode = randomValueOtherThan(measuredNode, ESTestCase::randomIdentifier);
+        final String targetNode = randomValueOtherThanMany(Set.of(measuredNode, otherNode)::contains, ESTestCase::randomIdentifier);
+        final String primaryNode = randomValueOtherThanMany(
+            Set.of(measuredNode, otherNode, targetNode)::contains,
+            ESTestCase::randomIdentifier
+        );
+        final SearchCopyDemand measured = positiveSearchCopyDemand();
+        final SearchCopyDemand otherMeasured = positiveSearchCopyDemand();
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(measuredNode, shardId),
+            measured,
+            new ClusterInfo.NodeAndShard(otherNode, shardId),
+            otherMeasured
+        );
+        final Metadata previousMetadata = Metadata.builder().put(previousIndex, false).build();
+        final Map<ShardId, SearchCopyDemand> shardDemands = NodeSearchLoadCalculator.shardDemands(searchCopyDemands);
+        final Map<ShardId, SearchCopyDemand> stalePerReplicaDemands = NodeSearchLoadCalculator.perReplicaDemands(
+            shardDemands,
+            previousMetadata
+        );
+        final Metadata currentMetadata = Metadata.builder().put(currentIndex, false).build();
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
+            new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+                routingNodes(
+                    currentIndex,
+                    buildPrimary(currentIndex, 0, primaryNode),
+                    buildSearchCopy(currentIndex, 0, measuredNode, STARTED),
+                    buildSearchCopy(currentIndex, 0, otherNode, STARTED)
+                ),
+                searchCopyDemands,
+                Map.of(measuredNode, randomNodeSearchCapacity(), otherNode, randomNodeSearchCapacity()),
+                currentMetadata,
+                shardDemands,
+                stalePerReplicaDemands
+            );
+
+        calculation.onShardStarted(buildSearchCopy(currentIndex, 0, targetNode, INITIALIZING));
+
+        final SearchCopyDemand shardDemand = shardDemands.get(shardId);
+        final NodeSearchLoadCalculator.NodeLoad targetLoad = calculation.calculation().nodeLoads().get(targetNode);
+        assertThat(targetLoad.cpuCharge(), equalTo(shardDemand.cpuDemand() / currentReplicas));
+        assertThat(targetLoad.threadCharge(), equalTo(shardDemand.threadDemand() / currentReplicas));
+        final NodeSearchLoadCalculator.NodeLoad measuredLoad = calculation.calculation().nodeLoads().get(measuredNode);
+        assertThat(measuredLoad.cpuCharge(), equalTo(measured.cpuDemand()));
+        assertThat(measuredLoad.threadCharge(), equalTo(measured.threadDemand()));
+    }
+
+    private static SearchCopyDemand positiveSearchCopyDemand() {
+        return new SearchCopyDemand(randomDoubleBetween(0.1d, 1_000d, true), randomDoubleBetween(0.1d, 1_000d, true));
+    }
+
+    /**
      * Removing every measured copy should leave a zero charge.
      * This test is only required because maths such as {@code 0.3 + 0.6 - 0.3 - 0.6} is slightly negative in double arithmetic.
      * Relocating one of two non-zero copies must leave the charge of the copy that stayed.

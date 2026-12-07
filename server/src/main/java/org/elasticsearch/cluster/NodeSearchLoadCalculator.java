@@ -110,7 +110,7 @@ public final class NodeSearchLoadCalculator {
         private final Map<String, NodeSearchCapacity> nodeSearchCapacities;
         private final Metadata metadata;
         private final Map<ShardId, SearchCopyDemand> shardDemands;
-        // Immutable per-shard demands. Replaced only when a shard id is first recorded.
+        // Replaced when a shard id is first recorded or when the number of replicas of a shard changes
         private Map<ShardId, SearchCopyDemand> perReplicaDemands = Map.of();
         private final Map<String, NodeState> nodes;
         // We cache the node loads for optimisation purposes. Whenever a shard moves or is started, then we clear this
@@ -144,6 +144,8 @@ public final class NodeSearchLoadCalculator {
                 this.shardDemands = shardDemands;
                 this.perReplicaDemands = perReplicaDemands;
             }
+            // A reroute can change number_of_replicas without refreshing ClusterInfo, so a precomputed share may use the old divisor.
+            reconcilePerReplicaDemands();
             this.nodes = Maps.newHashMapWithExpectedSize(routingNodes.size());
 
             // A search copy may belong to a shard that is not in the precomputed map, either because there were no measurements
@@ -257,20 +259,55 @@ public final class NodeSearchLoadCalculator {
         }
 
         private SearchCopyDemand perReplicaShare(ShardId shardId) {
-            final SearchCopyDemand perReplicaDemand = perReplicaDemands.get(shardId);
-            assert perReplicaDemand != null : "per-replica demand was not recorded for [" + shardId + "]";
-            return perReplicaDemand;
+            final SearchCopyDemand stored = perReplicaDemands.get(shardId);
+            assert stored != null : "per-replica demand was not recorded for [" + shardId + "]";
+            final SearchCopyDemand current = perReplicaDemand(shardId);
+            if (current.equals(stored)) {
+                return stored;
+            }
+            replacePerReplicaDemand(shardId, current);
+            return current;
         }
 
-        /** Records the per-replica share the first time {@code shardId} is placed. Later placements reuse the map. */
+        /** Records the per-replica share the first time {@code shardId} is placed. */
         private void recordShard(ShardId shardId) {
             if (perReplicaDemands.containsKey(shardId)) {
                 return;
             }
+            replacePerReplicaDemand(shardId, perReplicaDemand(shardId));
+        }
+
+        /**
+         * A stored share is {@code shardDemand / number_of_replicas} from the metadata that produced it. Replace it when the
+         * current metadata would divide by a different count.
+         */
+        private void reconcilePerReplicaDemands() {
+            if (perReplicaDemands == null || perReplicaDemands.isEmpty()) {
+                return;
+            }
+            Map<ShardId, SearchCopyDemand> updated = null;
+            for (Map.Entry<ShardId, SearchCopyDemand> entry : perReplicaDemands.entrySet()) {
+                final SearchCopyDemand current = perReplicaDemand(entry.getKey());
+                if (current.equals(entry.getValue()) == false) {
+                    if (updated == null) {
+                        updated = Maps.newHashMapWithExpectedSize(perReplicaDemands.size());
+                        updated.putAll(perReplicaDemands);
+                    }
+                    updated.put(entry.getKey(), current);
+                }
+            }
+            if (updated != null) {
+                perReplicaDemands = Map.copyOf(updated);
+                calculation = null;
+            }
+        }
+
+        private void replacePerReplicaDemand(ShardId shardId, SearchCopyDemand demand) {
             final Map<ShardId, SearchCopyDemand> extended = Maps.newHashMapWithExpectedSize(perReplicaDemands.size() + 1);
             extended.putAll(perReplicaDemands);
-            extended.put(shardId, perReplicaDemand(shardId));
+            extended.put(shardId, demand);
             perReplicaDemands = Map.copyOf(extended);
+            calculation = null;
         }
 
         private NodeLoad nodeLoad(String nodeId, double cpuCharge, double threadCharge) {

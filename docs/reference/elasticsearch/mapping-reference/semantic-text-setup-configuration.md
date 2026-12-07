@@ -49,9 +49,12 @@ PUT my-index-000001
 ```
 % TEST[skip:Requires {{infer}} endpoint]
 
+The following tables show the default model for a `semantic_text` field.
 
-
-The default {{infer}} endpoint varies by deployment type and version. The following table shows the default model and where it runs. **Index version** is the version of the index when it was created, not the current version of the cluster. {{es}} selects the default when you map a `semantic_text` field and stores it in the field mapping, so upgrading the cluster doesn't change the endpoint of an existing field. A field you add later to an existing index gets the default for the current cluster version, except that `.jina-embeddings-v5-text-small` is only selected for indices created on 9.4 or later. Older indices get `.elser-2-elastic` instead when it's available.
+- **`semantic_text` field mapped** is the cluster version when you map the field.
+- **Cloud Connect when the field is mapped** applies to {{ece}}, {{eck}}, and self-managed clusters. It shows whether the cluster is connected to EIS through [Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md) at that time.
+- **Model** is the model used by the default {{infer}} endpoint.
+- **Runs on** is where the model runs: [EIS](docs-content://explore-analyze/elastic-inference/eis.md) or a {{ml}} node, through the `elasticsearch` service.
 
 :::::{applies-switch}
 
@@ -59,11 +62,15 @@ The default {{infer}} endpoint varies by deployment type and version. The follow
 
 On {{ech}}:
 
-| Index version | Model | Runs on |
+| `semantic_text` field mapped | Model | Runs on |
 | --- | --- | --- |
 | {applies_to}`stack: ga 9.4+` | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
 | {applies_to}`stack: ga =9.3` | `.elser-2-elastic` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md#elser-on-eis) |
 | {applies_to}`stack: ga 9.0-9.2` | `.elser-2-elasticsearch` | {{ml}} node, through the `elasticsearch` service |
+
+:::{important}
+If you map a `semantic_text` field on an index created before 9.4 while the cluster is 9.4 or later, the field uses `.elser-2-elastic` instead of `.jina-embeddings-v5-text-small`.
+:::
 
 ::::
 
@@ -77,20 +84,21 @@ On {{serverless-full}}, the default is `.jina-embeddings-v5-text-small`, which r
 
 On {{ece}}, {{eck}}, and self-managed clusters, the default depends on whether the cluster is connected to EIS through [Cloud Connect](docs-content://explore-analyze/elastic-inference/connect-self-managed-cluster-to-eis.md):
 
-| Index version | Cloud Connect | Model | Runs on |
+| `semantic_text` field mapped | Cloud Connect when the field is mapped | Model | Runs on |
 | --- | --- | --- | --- |
 | {applies_to}`stack: ga 9.4+` | Connected | `.jina-embeddings-v5-text-small` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md) |
 | {applies_to}`stack: ga =9.3` | Connected | `.elser-2-elastic` | [EIS](docs-content://explore-analyze/elastic-inference/eis.md#elser-on-eis) |
 | {applies_to}`stack: ga 9.0+` | Not connected | `.elser-2-elasticsearch` | {{ml}} node, through the `elasticsearch` service |
 
+:::{important}
+If you map a `semantic_text` field on an index created before 9.4 while the cluster is 9.4 or later and connected to EIS, the field uses `.elser-2-elastic` instead of `.jina-embeddings-v5-text-small`.
+:::
+
 ::::
 
 :::::
 
-:::{note}
-:applies_to: {"stack": "ga 9.4+", "serverless": "ga"}
-To set a different default than the one in the tables, set `index.semantic_text.default_inference_id` when you create the index or in an index template. You can't change this setting on an existing index.
-:::
+{applies_to}`stack: ga 9.4+` {applies_to}`serverless: ga` To set a different default than the one in the tables, set `index.semantic_text.default_inference_id` when you create the index or in an index template. You can't change this setting on an existing index.
 
 If you use the default {{infer}} endpoint, it might be updated to a newer version and use a different embedding model than the previous default endpoints. Queries that target these indices together can produce unexpected ranking results.
 For details, refer to [potential issues when mixing embedding models across indices](#default-endpoint-considerations).

@@ -54,6 +54,21 @@ public class CsvAssertTests extends ESTestCase {
         CsvAssert.assertData(expected, actual, true, false, null);
     }
 
+    /**
+     * A column that expects {@code {any}} is no group key. Ordering the actual rows by it would reverse them against the expected rows,
+     * which a range column orders by its lower bound, and reject results that are right.
+     */
+    public void testIgnoreOrderDoesNotOrderByAColumnThatExpectsAnyValue() {
+        TestResults expected = new TestResults(
+            List.of("v", "k"),
+            List.of(Type.DOUBLE, Type.KEYWORD),
+            new ArrayList<>(List.of(List.of(new Range(1.0, 2.0), CsvTestUtils.ANY), List.of(new Range(3.0, 4.0), CsvTestUtils.ANY)))
+        );
+        List<List<Object>> actual = new ArrayList<>(List.of(List.of(1.5, "z"), List.of(3.5, "a")));
+
+        CsvAssert.assertData(expected, actual, true, false, null);
+    }
+
     public void testIgnoreOrderStillFindsAValueOutsideTheRange() {
         TestResults expected = results(new Range(0.166579, 0.166583), 0.0);
         List<List<Object>> actual = rows(0.0, 0.2);

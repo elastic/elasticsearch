@@ -349,7 +349,8 @@ public final class CsvAssert {
         if (ignoreOrder) {
             Comparator<List<Object>> comparator = resultRowComparator(
                 expected.columnTypes(),
-                rangeColumns(expected.values(), expected.columnTypes().size())
+                rangeColumns(expected.values(), expected.columnTypes().size()),
+                wildcardColumns(expected.values(), expected.columnTypes().size())
             );
             expected.values().sort(comparator);
             actualValues.sort(comparator);
@@ -560,16 +561,19 @@ public final class CsvAssert {
      * {@link #sortKey(Object) lower-bound sort key} could order the expected rows differently from the actual values that fall in the
      * range and pair the wrong rows, e.g. {@code [(1..5, a), (1..5, b)]} against {@code [(4, a), (2, b)]}: the first sorts by the group
      * key to {@code [a, b]} while the second sorts by the number to {@code [2, 4]}, i.e. {@code [b, a]}.
+     * <p>
+     * A column that expects {@link CsvTestUtils#ANY} in some row is no group key: any actual value is right, so the actual rows must not
+     * be ordered by it. It is left out of the comparison altogether.
      */
-    private static Comparator<List<Object>> resultRowComparator(List<Type> types, boolean[] rangeColumns) {
+    private static Comparator<List<Object>> resultRowComparator(List<Type> types, boolean[] rangeColumns, boolean[] wildcardColumns) {
         List<Integer> fieldOrder = new ArrayList<>(types.size());
         for (int field = 0; field < types.size(); field++) {
-            if (rangeColumns[field] == false) {
+            if (rangeColumns[field] == false && wildcardColumns[field] == false) {
                 fieldOrder.add(field);
             }
         }
         for (int field = 0; field < types.size(); field++) {
-            if (rangeColumns[field]) {
+            if (rangeColumns[field] && wildcardColumns[field] == false) {
                 fieldOrder.add(field);
             }
         }
@@ -629,6 +633,20 @@ public final class CsvAssert {
             }
         }
         return rangeColumns;
+    }
+
+    /** Flags every column that expects {@link CsvTestUtils#ANY} in any expected row: the actual rows must not be ordered by these. */
+    private static boolean[] wildcardColumns(List<List<Object>> expectedRows, int columns) {
+        boolean[] wildcardColumns = new boolean[columns];
+        for (List<Object> row : expectedRows) {
+            for (int column = 0; column < row.size() && column < columns; column++) {
+                Object cell = row.get(column);
+                if (CsvTestUtils.ANY.equals(cell) || (cell instanceof List<?> list && list.contains(CsvTestUtils.ANY))) {
+                    wildcardColumns[column] = true;
+                }
+            }
+        }
+        return wildcardColumns;
     }
 
     /** A cell holds a range if it is one, or is a multivalue that contains one. */

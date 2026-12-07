@@ -63,6 +63,40 @@ public final class NodeSearchLoadCalculator {
             .calculation();
     }
 
+    /** Sums measured copy demand onto each shard. */
+    static Map<ShardId, SearchCopyDemand> shardDemands(Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands) {
+        if (searchCopyDemands.isEmpty()) {
+            return Map.of();
+        }
+        final Map<ShardId, SearchCopyDemand> shardDemands = new HashMap<>();
+        for (Map.Entry<ClusterInfo.NodeAndShard, SearchCopyDemand> entry : searchCopyDemands.entrySet()) {
+            final ShardId shardId = entry.getKey().shardId();
+            final SearchCopyDemand demand = entry.getValue();
+            shardDemands.compute(shardId, (ignored, existing) -> existing == null ? demand : existing.addTo(demand));
+        }
+        return Map.copyOf(shardDemands);
+    }
+
+    /**
+     * Divides each shard's measured demand by {@code index.number_of_replicas}. Shards whose index has fewer than one replica are
+     * omitted; placing one of those copies still fails the calculator's assertion.
+     */
+    static Map<ShardId, SearchCopyDemand> perReplicaDemands(Map<ShardId, SearchCopyDemand> shardDemands, Metadata metadata) {
+        if (shardDemands.isEmpty()) {
+            return Map.of();
+        }
+        final Map<ShardId, SearchCopyDemand> perReplicaDemands = Maps.newHashMapWithExpectedSize(shardDemands.size());
+        for (Map.Entry<ShardId, SearchCopyDemand> entry : shardDemands.entrySet()) {
+            final int replicas = metadata.findIndex(entry.getKey().getIndex()).map(IndexMetadata::getNumberOfReplicas).orElse(0);
+            if (replicas < 1) {
+                continue;
+            }
+            final SearchCopyDemand demand = entry.getValue();
+            perReplicaDemands.put(entry.getKey(), new SearchCopyDemand(demand.cpuDemand() / replicas, demand.threadDemand() / replicas));
+        }
+        return Map.copyOf(perReplicaDemands);
+    }
+
     /**
      * The result of {@link #calculate(RoutingNodes)}, kept up to date as simulated shard starts are reported instead of being
      * recomputed from every shard each time it is read.
@@ -89,11 +123,32 @@ public final class NodeSearchLoadCalculator {
             Map<String, NodeSearchCapacity> nodeSearchCapacities,
             Metadata metadata
         ) {
+            this(routingNodes, searchCopyDemands, nodeSearchCapacities, metadata, null, null);
+        }
+
+        IncrementalRoutingNodeSearchLoadCalculation(
+            RoutingNodes routingNodes,
+            Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands,
+            Map<String, NodeSearchCapacity> nodeSearchCapacities,
+            Metadata metadata,
+            Map<ShardId, SearchCopyDemand> shardDemands,
+            Map<ShardId, SearchCopyDemand> perReplicaDemands
+        ) {
             this.searchCopyDemands = searchCopyDemands;
             this.nodeSearchCapacities = nodeSearchCapacities;
             this.metadata = metadata;
-            this.shardDemands = shardDemands(searchCopyDemands);
+            if (shardDemands == null || (shardDemands.isEmpty() && perReplicaDemands.isEmpty() && searchCopyDemands.isEmpty() == false)) {
+                this.shardDemands = shardDemands(searchCopyDemands);
+                this.perReplicaDemands = perReplicaDemands(this.shardDemands, metadata);
+            } else {
+                this.shardDemands = shardDemands;
+                this.perReplicaDemands = perReplicaDemands;
+            }
             this.nodes = Maps.newHashMapWithExpectedSize(routingNodes.size());
+
+            // A search copy may belong to a shard that is not in the precomputed map, either because there were no measurements
+            // or the index was omitted
+            Map<ShardId, SearchCopyDemand> missingShards = null;
             for (RoutingNode routingNode : routingNodes) {
                 NodeState nodeState = null;
                 for (ShardRouting shardRouting : routingNode) {
@@ -102,16 +157,33 @@ public final class NodeSearchLoadCalculator {
                             nodeState = new NodeState();
                             nodes.put(routingNode.nodeId(), nodeState);
                         }
-                        recordShard(shardRouting.shardId());
-                        final SearchCopyDemand searchCopyDemand = searchCopyDemand(routingNode.nodeId(), shardRouting.shardId());
-                        final boolean added = nodeState.add(
-                            shardRouting.shardId(),
-                            searchCopyDemand.cpuDemand(),
-                            searchCopyDemand.threadDemand()
+                        final ShardId shardId = shardRouting.shardId();
+                        if (this.perReplicaDemands.containsKey(shardId) == false
+                            && (missingShards == null || missingShards.containsKey(shardId) == false)) {
+                            if (missingShards == null) {
+                                missingShards = new HashMap<>();
+                            }
+                            missingShards.put(shardId, perReplicaDemand(shardId));
+                        }
+                        final SearchCopyDemand searchCopyDemand = searchCopyDemand(
+                            routingNode.nodeId(),
+                            shardId,
+                            missingShards == null ? Map.of() : missingShards
                         );
-                        assert added : "search copy of " + shardRouting.shardId() + " is already placed on [" + routingNode.nodeId() + "]";
+                        final boolean added = nodeState.add(shardId, searchCopyDemand.cpuDemand(), searchCopyDemand.threadDemand());
+                        assert added : "search copy of " + shardId + " is already placed on [" + routingNode.nodeId() + "]";
                     }
                 }
+            }
+
+            // Any missing shards are collected and merged once, instead of copying the whole perReplicaDemands map on every shard
+            if (missingShards != null) {
+                final Map<ShardId, SearchCopyDemand> extended = Maps.newHashMapWithExpectedSize(
+                    this.perReplicaDemands.size() + missingShards.size()
+                );
+                extended.putAll(this.perReplicaDemands);
+                extended.putAll(missingShards);
+                this.perReplicaDemands = Map.copyOf(extended);
             }
         }
 
@@ -164,10 +236,23 @@ public final class NodeSearchLoadCalculator {
 
         /** Measured demand published for this node and shard, otherwise the per-replica share. */
         private SearchCopyDemand searchCopyDemand(String nodeId, ShardId shardId) {
+            return searchCopyDemand(nodeId, shardId, Map.of());
+        }
+
+        private SearchCopyDemand searchCopyDemand(String nodeId, ShardId shardId, Map<ShardId, SearchCopyDemand> pendingShards) {
+            // Return the measured search load if it exists
             final SearchCopyDemand measured = searchCopyDemands.get(new ClusterInfo.NodeAndShard(nodeId, shardId));
             if (measured != null) {
                 return measured;
             }
+
+            // It's possible that the shard hasn't been measured yet, so we return it from the pendingShards map
+            final SearchCopyDemand pending = pendingShards.get(shardId);
+            if (pending != null) {
+                return pending;
+            }
+
+            // The shard hasn't been measured nor seen, so we return the average search load for this shard
             return perReplicaShare(shardId);
         }
 
@@ -186,16 +271,6 @@ public final class NodeSearchLoadCalculator {
             extended.putAll(perReplicaDemands);
             extended.put(shardId, perReplicaDemand(shardId));
             perReplicaDemands = Map.copyOf(extended);
-        }
-
-        private static Map<ShardId, SearchCopyDemand> shardDemands(Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands) {
-            final Map<ShardId, SearchCopyDemand> shardDemands = new HashMap<>();
-            for (Map.Entry<ClusterInfo.NodeAndShard, SearchCopyDemand> entry : searchCopyDemands.entrySet()) {
-                final ShardId shardId = entry.getKey().shardId();
-                final SearchCopyDemand demand = entry.getValue();
-                shardDemands.compute(shardId, (ignored, existing) -> existing == null ? demand : existing.addTo(demand));
-            }
-            return Map.copyOf(shardDemands);
         }
 
         private NodeLoad nodeLoad(String nodeId, double cpuCharge, double threadCharge) {

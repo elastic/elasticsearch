@@ -70,6 +70,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     );
     static final TransportVersion SHARD_SEARCH_LOAD_IN_CLUSTER_INFO = TransportVersion.fromName("shard_search_load_in_cluster_info");
     static final TransportVersion SEARCH_LOAD_METRICS_IN_CLUSTER_INFO = TransportVersion.fromName("search_load_metrics_in_cluster_info");
+    static final TransportVersion SEARCH_SHARD_DEMANDS_IN_CLUSTER_INFO = TransportVersion.fromName("search_shard_demands_in_cluster_info");
 
     private final Map<String, DiskUsage> leastAvailableSpaceUsage;
     private final Map<String, DiskUsage> mostAvailableSpaceUsage;
@@ -88,10 +89,14 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     // per-shard search-lane requirement in vCPU, populated by a SearchLaneRequirementsCollector and read by an allocation decider.
     final Map<ShardId, Double> shardSearchLaneRequirements;
     final Map<ShardId, Double> shardSearchLoads;
-    // per-copy search demand
-    final Map<NodeAndShard, SearchCopyDemand> searchCopyDemands;
-    // per-node search capacity
+    // The search CPU and thread budget of each node
     final Map<String, NodeSearchCapacity> nodeSearchCapacities;
+    // The measured search demand of one shard copy on one node
+    final Map<NodeAndShard, SearchCopyDemand> searchCopyDemands;
+    // searchCopyDemands summed by shard
+    final Map<ShardId, SearchCopyDemand> shardDemands;
+    // shardDemands divided by index.number_of_replicas. This is the charge for a copy that has no measurement of its own.
+    final Map<ShardId, SearchCopyDemand> perReplicaDemands;
     final NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads;
     // max heap size per node ID
     final Map<String, ByteSizeValue> maxHeapSizePerNode;
@@ -113,6 +118,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             Map.of(),
             Map.of(),
             Set.of(),
+            Map.of(),
+            Map.of(),
             Map.of(),
             Map.of(),
             Map.of(),
@@ -146,6 +153,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
      * @param shardSearchLoads the search load per shard, for an allocation decider
      * @param searchCopyDemands per-copy search demand keyed by node and shard
      * @param nodeSearchCapacities per-node search capacity keyed by node id
+     * @param shardDemands summed measured demand per shard
+     * @param perReplicaDemands the averaged shardDemand per replica
      */
     public ClusterInfo(
         Map<String, DiskUsage> leastAvailableSpaceUsage,
@@ -167,7 +176,9 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<ShardId, Double> shardSearchLaneRequirements,
         Map<ShardId, Double> shardSearchLoads,
         Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
-        Map<String, NodeSearchCapacity> nodeSearchCapacities
+        Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        Map<ShardId, SearchCopyDemand> shardDemands,
+        Map<ShardId, SearchCopyDemand> perReplicaDemands
     ) {
         this(
             leastAvailableSpaceUsage,
@@ -191,6 +202,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             shardSearchLoads,
             searchCopyDemands,
             nodeSearchCapacities,
+            shardDemands,
+            perReplicaDemands,
             NodeSearchLoadCalculator.NodeSearchLoads.EMPTY
         );
     }
@@ -217,6 +230,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         Map<ShardId, Double> shardSearchLoads,
         Map<NodeAndShard, SearchCopyDemand> searchCopyDemands,
         Map<String, NodeSearchCapacity> nodeSearchCapacities,
+        Map<ShardId, SearchCopyDemand> shardDemands,
+        Map<ShardId, SearchCopyDemand> perReplicaDemands,
         NodeSearchLoadCalculator.NodeSearchLoads nodeSearchLoads
     ) {
         this.leastAvailableSpaceUsage = Map.copyOf(leastAvailableSpaceUsage);
@@ -240,6 +255,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         this.shardSearchLoads = Map.copyOf(shardSearchLoads);
         this.searchCopyDemands = Map.copyOf(searchCopyDemands);
         this.nodeSearchCapacities = Map.copyOf(nodeSearchCapacities);
+        this.shardDemands = Map.copyOf(shardDemands);
+        this.perReplicaDemands = Map.copyOf(perReplicaDemands);
         this.nodeSearchLoads = nodeSearchLoads;
     }
 
@@ -315,6 +332,13 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             this.searchCopyDemands = Map.of();
             this.nodeSearchCapacities = Map.of();
         }
+        if (in.getTransportVersion().supports(SEARCH_SHARD_DEMANDS_IN_CLUSTER_INFO)) {
+            this.shardDemands = in.readImmutableMap(ShardId::new, SearchCopyDemand::new);
+            this.perReplicaDemands = in.readImmutableMap(ShardId::new, SearchCopyDemand::new);
+        } else {
+            this.shardDemands = Map.of();
+            this.perReplicaDemands = Map.of();
+        }
         this.nodeSearchLoads = NodeSearchLoadCalculator.NodeSearchLoads.EMPTY;
     }
 
@@ -354,6 +378,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             shardSearchLoads,
             searchCopyDemands,
             nodeSearchCapacities,
+            shardDemands,
+            perReplicaDemands,
             nodeSearchLoads
         );
     }
@@ -419,6 +445,10 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         if (out.getTransportVersion().supports(SEARCH_LOAD_METRICS_IN_CLUSTER_INFO)) {
             out.writeMap(this.searchCopyDemands, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
             out.writeMap(this.nodeSearchCapacities, StreamOutput::writeString, StreamOutput::writeWriteable);
+        }
+        if (out.getTransportVersion().supports(SEARCH_SHARD_DEMANDS_IN_CLUSTER_INFO)) {
+            out.writeMap(this.shardDemands, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
+            out.writeMap(this.perReplicaDemands, StreamOutput::writeWriteable, StreamOutput::writeWriteable);
         }
     }
 
@@ -486,7 +516,7 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             endArray() // end "reserved_sizes"
             // NOTE: We don't serialize estimatedHeapUsages/nodeUsageStatsForThreadPools/shardWriteLoads/maxHeapSizePerNode/
             // nodeIdsWriteLoadHotspotting/estimatedShardHeapUsages/nodeCacheSizeAndCommitments/shardCacheRequirements/shardSearchLoads/
-            // searchCopyDemands/nodeSearchCapacities at
+            // searchCopyDemands/nodeSearchCapacities/shardDemands/perReplicaDemands at
             // this stage, to avoid committing to API
             // payloads until the features are settled
         );
@@ -605,6 +635,20 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
     }
 
     /**
+     * Summed measured search demand of each shard. This only changes on the next cluster-info refresh.
+     */
+    public Map<ShardId, SearchCopyDemand> getShardDemands() {
+        return shardDemands;
+    }
+
+    /**
+     * {@link #getShardDemands()} divided by {@code index.number_of_replicas}
+     */
+    public Map<ShardId, SearchCopyDemand> getPerReplicaDemands() {
+        return perReplicaDemands;
+    }
+
+    /**
      * Returns the per-node search load
      */
     public NodeSearchLoadCalculator.NodeSearchLoads getNodeSearchLoads() {
@@ -696,7 +740,9 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             && shardSearchLaneRequirements.equals(that.shardSearchLaneRequirements)
             && shardSearchLoads.equals(that.shardSearchLoads)
             && searchCopyDemands.equals(that.searchCopyDemands)
-            && nodeSearchCapacities.equals(that.nodeSearchCapacities);
+            && nodeSearchCapacities.equals(that.nodeSearchCapacities)
+            && shardDemands.equals(that.shardDemands)
+            && perReplicaDemands.equals(that.perReplicaDemands);
     }
 
     @Override
@@ -721,7 +767,9 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
             shardSearchLaneRequirements,
             shardSearchLoads,
             searchCopyDemands,
-            nodeSearchCapacities
+            nodeSearchCapacities,
+            shardDemands,
+            perReplicaDemands
         );
     }
 
@@ -856,6 +904,8 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
         private Map<ShardId, Double> shardSearchLoads = Map.of();
         private Map<NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of();
         private Map<String, NodeSearchCapacity> nodeSearchCapacities = Map.of();
+        private Map<ShardId, SearchCopyDemand> shardDemands = Map.of();
+        private Map<ShardId, SearchCopyDemand> perReplicaDemands = Map.of();
 
         public ClusterInfo build() {
             return new ClusterInfo(
@@ -878,7 +928,9 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
                 shardSearchLaneRequirements,
                 shardSearchLoads,
                 searchCopyDemands,
-                nodeSearchCapacities
+                nodeSearchCapacities,
+                shardDemands,
+                perReplicaDemands
             );
         }
 
@@ -979,6 +1031,16 @@ public class ClusterInfo implements ChunkedToXContent, Writeable, ExpectedShardS
 
         public Builder nodeSearchCapacities(Map<String, NodeSearchCapacity> nodeSearchCapacities) {
             this.nodeSearchCapacities = nodeSearchCapacities;
+            return this;
+        }
+
+        public Builder shardDemands(Map<ShardId, SearchCopyDemand> shardDemands) {
+            this.shardDemands = shardDemands;
+            return this;
+        }
+
+        public Builder perReplicaDemands(Map<ShardId, SearchCopyDemand> perReplicaDemands) {
+            this.perReplicaDemands = perReplicaDemands;
             return this;
         }
     }

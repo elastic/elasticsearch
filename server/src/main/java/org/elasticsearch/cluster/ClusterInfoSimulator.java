@@ -64,7 +64,9 @@ public class ClusterInfoSimulator {
             allocation.routingNodes(),
             allocation.clusterInfo().getSearchCopyDemands(),
             allocation.clusterInfo().getNodeSearchCapacities(),
-            allocation.metadata()
+            allocation.metadata(),
+            allocation.clusterInfo().getShardDemands(),
+            allocation.clusterInfo().getPerReplicaDemands()
         );
     }
 

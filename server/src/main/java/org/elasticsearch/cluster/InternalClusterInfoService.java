@@ -606,6 +606,11 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                 writeLoadConstraintSettings.getQueueLatencyThreshold(),
                 writeLoadConstraintSettings.getHotspotUtilizationThreshold()
             );
+            final Map<ShardId, SearchCopyDemand> shardDemands = NodeSearchLoadCalculator.shardDemands(searchCopyDemands);
+            final Map<ShardId, SearchCopyDemand> perReplicaDemands = NodeSearchLoadCalculator.perReplicaDemands(
+                shardDemands,
+                clusterStateSupplier.get().metadata()
+            );
 
             final var newClusterInfo = new ClusterInfo(
                 leastAvailableSpaceUsages,
@@ -627,7 +632,9 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
                 shardSearchLaneRequirements,
                 indicesStatsSummary.shardSearchLoads(),
                 searchCopyDemands,
-                nodeSearchCapacities
+                nodeSearchCapacities,
+                shardDemands,
+                perReplicaDemands
             );
             currentClusterInfo = newClusterInfo;
             return newClusterInfo;

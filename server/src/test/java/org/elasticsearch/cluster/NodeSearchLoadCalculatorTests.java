@@ -299,6 +299,46 @@ public class NodeSearchLoadCalculatorTests extends ESTestCase {
     }
 
     /**
+     * Tests that the per-replica average search loads computed when the cluster-info refreshes are reused,
+     * even after a simulated relocation.
+     */
+    public void testPrecomputedPerReplicaDemandsAreReused() {
+        final int numberOfReplicas = randomIntBetween(1, 6);
+        final IndexMetadata indexMetadata = buildIndexMetadata(1, numberOfReplicas);
+        final String sourceNodeName = randomIdentifier();
+        final String targetNodeName = randomValueOtherThan(sourceNodeName, ESTestCase::randomIdentifier);
+        final ShardId shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final SearchCopyDemand measured = randomSearchcopyDemand();
+        final ShardRouting sourceCopy = buildSearchCopy(indexMetadata, 0, sourceNodeName, STARTED);
+        final Metadata metadata = Metadata.builder().put(indexMetadata, false).build();
+        final Map<ClusterInfo.NodeAndShard, SearchCopyDemand> searchCopyDemands = Map.of(
+            new ClusterInfo.NodeAndShard(sourceNodeName, shardId),
+            measured
+        );
+        final Map<ShardId, SearchCopyDemand> shardDemands = NodeSearchLoadCalculator.shardDemands(searchCopyDemands);
+        final Map<ShardId, SearchCopyDemand> perReplicaDemands = NodeSearchLoadCalculator.perReplicaDemands(shardDemands, metadata);
+        final NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation calculation =
+            new NodeSearchLoadCalculator.IncrementalRoutingNodeSearchLoadCalculation(
+                routingNodes(indexMetadata, buildPrimary(indexMetadata, 0, randomIdentifier()), sourceCopy),
+                searchCopyDemands,
+                Map.of(sourceNodeName, randomNodeSearchCapacity()),
+                metadata,
+                shardDemands,
+                perReplicaDemands
+            );
+
+        assertThat(calculation.calculation().perReplicaDemands(), sameInstance(perReplicaDemands));
+
+        calculation.onShardStarted(
+            sourceCopy.relocate(targetNodeName, randomLongBetween(0, 1_000), RecoveryPriority.RELOCATION_CAN_REMAIN_NO)
+                .getTargetRelocatingShard()
+        );
+
+        assertThat(calculation.calculation().perReplicaDemands(), sameInstance(perReplicaDemands));
+        assertThat(calculation.calculation().nodeLoads().get(targetNodeName).cpuCharge(), equalTo(measured.cpuDemand() / numberOfReplicas));
+    }
+
+    /**
      * Removing every measured copy should leave a zero charge.
      * This test is only required because maths such as {@code 0.3 + 0.6 - 0.3 - 0.6} is slightly negative in double arithmetic
      */

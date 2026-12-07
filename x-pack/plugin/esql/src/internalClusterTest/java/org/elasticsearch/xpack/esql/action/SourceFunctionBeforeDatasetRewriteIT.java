@@ -14,7 +14,6 @@ import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
-import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.SourceCommand;
@@ -105,7 +104,7 @@ public class SourceFunctionBeforeDatasetRewriteIT extends AbstractExternalDataSo
         }
 
         @Override
-        protected List<SourceFunction> sourceFunctions(DatasetDefinitionValidator datasetDefinitionValidator) {
+        protected List<SourceFunction> sourceFunctions() {
             return List.of(new Named());
         }
     }

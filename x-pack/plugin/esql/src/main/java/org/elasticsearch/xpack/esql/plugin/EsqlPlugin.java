@@ -135,7 +135,6 @@ import org.elasticsearch.xpack.esql.datasources.LocalFileAccess;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheService;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.dataset.CloseDatasetAction;
-import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator;
 import org.elasticsearch.xpack.esql.datasources.dataset.DatasetService;
 import org.elasticsearch.xpack.esql.datasources.dataset.DeleteDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.dataset.GetDatasetAction;
@@ -702,13 +701,15 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             crudValidators,
             dataSourceModule.externalSourceMetrics()
         );
-        // Here rather than beside the function registry above, because DATASET needs the one definition validator
-        // and that is built from the plugins' validators, which are not collected until crudValidators above.
+        // Here rather than beside the function registry above, because DATASET is built from the dataset service's
+        // definition validator, which needs the plugins' validators collected into crudValidators above. DATASET is
+        // added by the dataset code that owns it rather than through the hooks, which stay free of any one function's
+        // collaborators. Snapshot-only because a dataset described where it is read has no permission model yet;
+        // DatasetSourceFunction's javadoc says what is missing.
+        List<SourceFunction> snapshotOnly = new ArrayList<>(snapshotSourceFunctions());
+        snapshotOnly.add(new DatasetSourceFunction(datasetService.definitionValidator()));
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
-            new SourceFunctionRegistry(
-                sourceFunctions(datasetService.definitionValidator()),
-                snapshotSourceFunctions(datasetService.definitionValidator())
-            ),
+            new SourceFunctionRegistry(sourceFunctions(), snapshotOnly),
             services.threadPool().executor(ThreadPool.Names.SEARCH)
         );
 
@@ -1152,7 +1153,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     }
 
     /**
-     * The source functions this node registers on every build. None yet.
+     * The source functions this node registers. None by default.
      * <p>
      * A seam rather than a constant so that a function can be registered without the facility naming one, and so
      * that a test can register a set of its own: {@code SourceFunctionFacilityIT} overrides this to drive the
@@ -1161,23 +1162,22 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
      * protected hook on this plugin is {@link #loadMetricsCollectors} and {@code getLicenseState}, both overridden
      * by test subclasses.
      * <p>
-     * A function needing collaborators is constructed with them here, which is why the registry takes
-     * already-constructed functions rather than names: a function is handed what it needs at registration, and the
-     * facility itself never acquires anything. What a function can be handed is bounded by this signature, so one
-     * wanting something else {@code createComponents} builds gets it by widening this method to take that.
+     * The registry takes already-constructed functions rather than names, so that the facility itself never
+     * acquires anything a function needs. This hook takes no arguments and never will: a function built from
+     * something {@code createComponents} makes is constructed there, by the code that owns that thing, and added
+     * beside what this returns. Widening the hook would tie every source function to one function's collaborators.
      */
-    protected List<SourceFunction> sourceFunctions(DatasetDefinitionValidator datasetDefinitionValidator) {
+    protected List<SourceFunction> sourceFunctions() {
         return List.of();
     }
 
     /**
      * The source functions only a snapshot build registers, kept apart from the released ones rather than marked
      * on the function, as {@code EsqlFunctionRegistry} keeps its own two sets apart. A name here is unavailable
-     * on a release build in the way a name nobody registered is unavailable. {@link DatasetSourceFunction} is here
-     * because a dataset described where it is read has no permission model yet; its javadoc says what is missing.
+     * on a release build in the way a name nobody registered is unavailable.
      */
-    protected List<SourceFunction> snapshotSourceFunctions(DatasetDefinitionValidator datasetDefinitionValidator) {
-        return List.of(new DatasetSourceFunction(datasetDefinitionValidator));
+    protected List<SourceFunction> snapshotSourceFunctions() {
+        return List.of();
     }
 
     @Override

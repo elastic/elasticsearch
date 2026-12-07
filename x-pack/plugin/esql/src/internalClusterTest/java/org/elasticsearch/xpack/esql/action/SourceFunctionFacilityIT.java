@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidator;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
@@ -63,7 +62,7 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
     /** Registers the test functions in place of this node's set, so the facility stands alone in these tests. */
     public static final class EsqlWithTestSourceFunction extends EsqlPluginWithEnterpriseOrTrialLicense {
         @Override
-        protected List<SourceFunction> sourceFunctions(DatasetDefinitionValidator datasetDefinitionValidator) {
+        protected List<SourceFunction> sourceFunctions() {
             return List.of(new Letters(), new Indexed());
         }
     }

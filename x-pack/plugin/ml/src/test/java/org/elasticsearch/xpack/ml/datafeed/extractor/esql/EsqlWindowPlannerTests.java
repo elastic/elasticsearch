@@ -120,16 +120,56 @@ public class EsqlWindowPlannerTests extends ESTestCase {
         assertThat(planner.next(), equalTo(new SearchInterval(timeSpan, timeSpan + timeSpan / 2)));
     }
 
-    public void testSplitSubBucketWindowLengthShouldBeKeptInTheNextBucket() {
+    public void testDenseSplitSubBucketWindowLengthShouldBeKeptInTheNextBucket() {
         long timeSpan = SPAN / 3;
         EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 2 * SPAN, SPAN, true, timeSpan, 1);
         planner.next();
         planner.splitCurrent();
         long half = timeSpan / 2;
-        List<SearchInterval> windows = drain(planner);
+        List<SearchInterval> windows = new ArrayList<>();
+        while (planner.hasNext()) {
+            SearchInterval window = planner.next();
+            windows.add(window);
+            // Each half window holds more than half the row limit, so the length does not grow back.
+            planner.onWindowRead(window, 6_000, 10_000);
+        }
         assertThat(windows.get(0), equalTo(new SearchInterval(0, half)));
         SearchInterval firstOfNextBucket = windows.stream().filter(window -> window.startMs() >= SPAN).findFirst().get();
         assertThat(firstOfNextBucket, equalTo(new SearchInterval(SPAN, SPAN + half)));
+    }
+
+    public void testSparseWindowsAfterASplitShouldGrowBackToTheMaximumSpan() {
+        long timeSpan = 8;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, SPAN, SPAN, false, timeSpan, 1);
+        // A dense spike at time 0 halves the window down to 1 ms.
+        SearchInterval window = planner.next();
+        while (window.endMs() - window.startMs() > 1) {
+            planner.splitCurrent();
+            window = planner.next();
+        }
+        assertThat(window, equalTo(new SearchInterval(0, 1)));
+        planner.onWindowRead(window, 10_000, 10_000);
+        // The requeued halves [1, 2), [2, 4) and [4, 8) are read without rows.
+        assertThat(planner.next(), equalTo(new SearchInterval(1, 2)));
+        planner.onWindowRead(new SearchInterval(1, 2), 0, 10_000);
+        assertThat(planner.next(), equalTo(new SearchInterval(2, 4)));
+        planner.onWindowRead(new SearchInterval(2, 4), 0, 10_000);
+        assertThat(planner.next(), equalTo(new SearchInterval(4, 8)));
+        planner.onWindowRead(new SearchInterval(4, 8), 0, 10_000);
+        // Three sparse windows double 1 ms back to 8 ms.
+        assertThat(planner.next(), equalTo(new SearchInterval(8, 16)));
+    }
+
+    public void testWindowsAtHalfTheRowLimitShouldKeepTheHalvedLength() {
+        long timeSpan = 8;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, SPAN, SPAN, false, timeSpan, 1);
+        planner.next();
+        planner.splitCurrent();
+        SearchInterval first = planner.next();
+        planner.onWindowRead(first, 5_000, 10_000);
+        SearchInterval second = planner.next();
+        planner.onWindowRead(second, 5_000, 10_000);
+        assertThat(planner.next(), equalTo(new SearchInterval(8, 12)));
     }
 
     public void testAggregatedTimeSpanBelowBucketSpanShouldRoundDownToTheMinimumWindow() {

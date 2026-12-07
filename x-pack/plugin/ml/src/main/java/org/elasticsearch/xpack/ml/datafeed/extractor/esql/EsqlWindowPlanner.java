@@ -17,7 +17,8 @@ import java.util.Deque;
  * window from the rows the previous one returned. A multi-bucket window that reaches the row limit is read again with half its
  * buckets. A window of one bucket or less is halved at a multiple of the minimum window length. A maximum span below the bucket span
  * cuts each bucket into windows of that span. After such a window is halved, later windows keep the halved length, also in the next
- * bucket, so a dense stream does not hit the row limit again on every bucket.
+ * bucket, so a dense stream does not hit the row limit again on every bucket. A window under half the row limit doubles the length
+ * again, up to the maximum span, so sparse data after a dense spike does not stay in short windows.
  */
 final class EsqlWindowPlanner {
 
@@ -70,8 +71,12 @@ final class EsqlWindowPlanner {
         return current;
     }
 
-    /** Records that {@code window} holds {@code rows} rows and sizes the next multi-bucket window to half the row limit. */
+    /** Records that {@code window} holds {@code rows} rows and sizes the next window from it. */
     void onWindowRead(SearchInterval window, long rows, long rowLimit) {
+        if (subBucketWindowMs < maxSubBucketWindowMs && rows < rowLimit / 2) {
+            // Doubling keeps the length a multiple of the minimum window length.
+            subBucketWindowMs = Math.min(maxSubBucketWindowMs, 2 * subBucketWindowMs);
+        }
         if (multiBucket == false) {
             return;
         }

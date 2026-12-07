@@ -26,9 +26,7 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.AggregationData
 import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.CompositeAggregationDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.aggregation.RollupDataExtractorFactory;
 import org.elasticsearch.xpack.ml.datafeed.extractor.chunked.ChunkedDataExtractorFactory;
-import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractorFactory;
-import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlRowLimit;
 import org.elasticsearch.xpack.ml.datafeed.extractor.scroll.ScrollDataExtractorFactory;
 
 public interface DataExtractorFactory {
@@ -52,11 +50,6 @@ public interface DataExtractorFactory {
         return 0;
     }
 
-    /** The most rows an ES|QL extractor from this factory gets back for one query. A result with this many rows is truncated. */
-    default long esqlRowLimit() {
-        return EsqlDataExtractor.INJECTED_ROW_LIMIT;
-    }
-
     /**
      * Creates a {@code DataExtractorFactory} for the given datafeed-job combination.
      * <p>
@@ -66,7 +59,7 @@ public interface DataExtractorFactory {
      * When {@link DatafeedConfig#getEsqlQuery()} is set, routing uses {@link EsqlDataExtractorFactory}
      * before rollup index-cap lookup. That path adds {@code extraFilters} to the ES|QL request filter, does not record
      * {@link DatafeedSearchTelemetry}, and does not run the DSL rollup/scroll factory probes used at start. It runs one
-     * {@code DESCRIBE}. {@code rowLimit} gives the ES|QL row limit that the cluster settings allow.
+     * {@code DESCRIBE}.
      */
     static void create(
         Client client,
@@ -77,7 +70,6 @@ public interface DataExtractorFactory {
         NamedXContentRegistry xContentRegistry,
         DatafeedTimingStatsReporter timingStatsReporter,
         DatafeedSearchTelemetry searchTelemetry,
-        EsqlRowLimit rowLimit,
         ActionListener<DataExtractorFactory> listener
     ) {
         final Client searchClient = cloudCredentialManager.wrapClient(client, datafeed.getCloudInternalCredential());
@@ -91,7 +83,7 @@ public interface DataExtractorFactory {
         );
 
         if (datafeed.getEsqlQuery() != null) {
-            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, rowLimit, factoryHandler);
+            EsqlDataExtractorFactory.create(searchClient, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
             return;
         }
 

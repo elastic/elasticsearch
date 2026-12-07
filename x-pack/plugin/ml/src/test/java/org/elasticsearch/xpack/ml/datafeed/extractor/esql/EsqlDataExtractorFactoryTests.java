@@ -30,6 +30,7 @@ import org.elasticsearch.xpack.core.ml.job.config.Detector;
 import org.elasticsearch.xpack.core.ml.job.config.Job;
 import org.elasticsearch.xpack.core.ml.job.messages.Messages;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedTimingStatsReporter;
+import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractor;
 import org.elasticsearch.xpack.ml.datafeed.extractor.DataExtractorFactory;
 import org.junit.Before;
 
@@ -85,6 +86,18 @@ public class EsqlDataExtractorFactoryTests extends ESTestCase {
         assertThat(context.requiredSummaryCountField(), nullValue());
         assertThat(context.projectRouting(), nullValue());
         assertThat(context.extraFilters(), nullValue());
+    }
+
+    public void testNewWindowedExtractorShouldCoverTheWindow() {
+        Job job = buildJob("job-1", TIME_FIELD, null);
+        DatafeedConfig datafeed = buildDatafeed("datafeed-1", "job-1", null, null);
+        TimeColumn bucketed = new TimeColumn(TIME_FIELD, TimeValue.timeValueMinutes(15).millis());
+        EsqlDataExtractorFactory factory = new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, bucketed, null);
+
+        DataExtractor extractor = factory.newWindowedExtractor(0L, 900_000L, 900_000L, false, 900_000L);
+
+        assertThat(extractor, instanceOf(EsqlWindowedDataExtractor.class));
+        assertThat(extractor.getEndTime(), equalTo(900_000L));
     }
 
     public void testNewExtractorShouldPassTheExtraFilterIntoContext() {

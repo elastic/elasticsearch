@@ -29,9 +29,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiFunction;
-import java.util.function.LongSupplier;
 
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
@@ -91,29 +89,6 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         extractor.next();
 
         assertThat(esql.reads, contains(new SearchInterval(0, 50 * SPAN)));
-    }
-
-    public void testRaisedRowLimitShouldApplyToTheNextWindow() throws IOException {
-        FakeEsql esql = new FakeEsql((start, end) -> manyRows(start, 5));
-        AtomicLong rowLimit = new AtomicLong(2);
-        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, SPAN, rowLimit::get);
-        rowLimit.set(10);
-
-        EsqlResult result = (EsqlResult) extractor.next();
-
-        assertThat(result.rowCount(), equalTo(5L));
-        assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
-    }
-
-    public void testRowsAboveTheRowLimitShouldBePosted() throws IOException {
-        // ES|QL returned more rows than the limit read before the query, so the limit was raised in between.
-        FakeEsql esql = new FakeEsql((start, end) -> manyRows(start, 5));
-        EsqlWindowedDataExtractor extractor = extractor(esql, 0, SPAN, 2);
-
-        EsqlResult result = (EsqlResult) extractor.next();
-
-        assertThat(result.rowCount(), equalTo(5L));
-        assertThat(extractor.getIncompleteSearchInterval().get(), equalTo(new SearchInterval(0, SPAN)));
     }
 
     public void testTruncatedSingleBucketIsIncomplete() throws IOException {
@@ -222,7 +197,7 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             false,
             1000 * SPAN,
             SPAN,
-            () -> 10_000L
+            10_000
         );
 
         assertThat(times(extractor.next()), contains(0L));
@@ -244,15 +219,11 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(extractor.getIncompleteSearchInterval().isPresent(), equalTo(false));
     }
 
-    private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long effectiveRowLimit) {
-        return extractor(esql, start, end, SPAN, effectiveRowLimit);
+    private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long rowLimit) {
+        return extractor(esql, start, end, SPAN, rowLimit);
     }
 
-    private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long minWindowMs, long effectiveRowLimit) {
-        return extractor(esql, start, end, minWindowMs, () -> effectiveRowLimit);
-    }
-
-    private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long minWindowMs, LongSupplier rowLimit) {
+    private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long minWindowMs, long rowLimit) {
         boolean multiBucket = end - start > SPAN;
         return new EsqlWindowedDataExtractor(esql.newQueries(start, end), SPAN, multiBucket, 1000 * SPAN, minWindowMs, rowLimit);
     }

@@ -26,7 +26,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
-import java.util.function.LongSupplier;
 
 import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.EsqlQueryParam.ParamClassification.IDENTIFIER;
 
@@ -42,7 +41,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     private final EsqlDataExtractorContext context;
     private final EsqlWindowPlanner planner;
     private final long bucketSpanMs;
-    private final LongSupplier rowLimit;
+    private final long rowLimit;
     private final boolean multiBucket;
     private boolean probed;
     private volatile boolean cancelled;
@@ -51,7 +50,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
 
     /**
      * {@code queries} runs the window and summary queries. Its own {@code next()} is not used. A split cuts windows at multiples of
-     * {@code minWindowMs}. {@code rowLimit} gives the most rows one window query returns, and is read before each query.
+     * {@code minWindowMs}. {@code rowLimit} is the most rows one window query returns.
      */
     EsqlWindowedDataExtractor(
         EsqlDataExtractor queries,
@@ -59,7 +58,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         boolean multiBucket,
         long maxSpanMs,
         long minWindowMs,
-        LongSupplier rowLimit
+        long rowLimit
     ) {
         this.queries = queries;
         this.context = queries.getContext();
@@ -89,25 +88,23 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         }
         while (cancelled == false && planner.hasNext()) {
             SearchInterval window = planner.next();
-            // The row limit is a dynamic setting, so each window is compared with the limit in force when it was read.
-            long windowRowLimit = rowLimit.getAsLong();
             List<BucketDocument> documents = readWindow(window);
             if (cancelled) {
                 break;
             }
-            if (planner.isOverWindowLimit(documents.size(), windowRowLimit)) {
+            if (planner.isOverWindowLimit(documents.size(), rowLimit)) {
                 LOGGER.debug("[{}] window [{}, {}) reached the row limit, splitting it", context.jobId(), window.startMs(), window.endMs());
                 planner.splitCurrent();
                 continue;
             }
-            planner.onWindowRead(window, documents.size(), windowRowLimit);
+            planner.onWindowRead(window, documents.size(), rowLimit);
             LOGGER.debug("[{}] read [{}] rows for window [{}, {})", context.jobId(), documents.size(), window.startMs(), window.endMs());
             // Empty windows are skipped, so a caller that reads one result, such as preview, gets rows when the range has any.
             if (documents.isEmpty() && planner.hasNext()) {
                 continue;
             }
             // A window at its minimum length that reaches the row limit is posted in part.
-            if (documents.size() >= windowRowLimit && incompleteInterval.isEmpty()) {
+            if (documents.size() >= rowLimit && incompleteInterval.isEmpty()) {
                 incompleteInterval = Optional.of(window);
             }
             return new EsqlResult(window, toStream(documents), linkedClusterStates, documents.size());
@@ -130,7 +127,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
             if (data.hasData()) {
                 long firstBucket = Math.floorDiv(data.earliestTime(), bucketSpanMs) * bucketSpanMs;
                 planner.skipTo(firstBucket);
-                planner.onWindowRead(new SearchInterval(firstBucket, data.latestTime() + 1), data.totalHits(), rowLimit.getAsLong());
+                planner.onWindowRead(new SearchInterval(firstBucket, data.latestTime() + 1), data.totalHits(), rowLimit);
             } else {
                 planner.skipTo(context.end());
             }

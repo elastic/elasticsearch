@@ -218,6 +218,8 @@ public class HttpResponseCompressionBenchmark {
         private static void addCommonHeaders(HttpResponse response) {
             response.headers().add("X-elastic-product", "Elasticsearch");
             response.headers().add("content-type", "application/json");
+            // DefaultRestChannel adds a date header of this length to each response, and the header counts for the wire size.
+            response.headers().add("date", "Mon, 07 Dec 2026 12:00:00 GMT");
         }
     }
 

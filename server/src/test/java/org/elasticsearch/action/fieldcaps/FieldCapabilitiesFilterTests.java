@@ -139,6 +139,24 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         assertThat(response.get("obj").type(), is("object"));
     }
 
+    public void testExcludeNestedFieldsDoesNotReportAnObjectInsideANestedFieldForARuntimeFieldBelowIt() throws IOException {
+        MapperService mapperService = createMapperService("""
+            { "_doc" : {
+              "runtime" : { "items.details.calc" : { "type" : "long" } },
+              "properties" : {
+                "items" : {
+                  "type" : "nested",
+                  "properties" : { "details" : { "properties" : { "qty" : { "type" : "long" } } } }
+                }
+              }
+            } }
+            """);
+
+        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-nested", "-metadata");
+
+        assertThat(response.keySet(), containsInAnyOrder("items.details.calc"));
+    }
+
     public void testNestedFieldsAreStillReportedWithoutTheFilterAlongsideARuntimeFieldNamedUnderThem() throws IOException {
         MapperService mapperService = createMapperService("""
             { "_doc" : {

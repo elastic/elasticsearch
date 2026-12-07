@@ -308,7 +308,7 @@ class FieldCapabilitiesFetcher {
                     if (context.getFieldType(parentField) == null && isUnderSubobjectsFalseMapper(parentField, objectMappers) == false) {
                         // no field type and not under a subobjects:false context, it must be an object field
                         String type = context.nestedLookup().getNestedMappers().get(parentField) != null ? "nested" : "object";
-                        if (excludeNested && "nested".equals(type)) {
+                        if (excludeNested && ("nested".equals(type) || context.nestedLookup().getNestedParent(parentField) != null)) {
                             dotIndex = parentField.lastIndexOf('.');
                             continue;
                         }

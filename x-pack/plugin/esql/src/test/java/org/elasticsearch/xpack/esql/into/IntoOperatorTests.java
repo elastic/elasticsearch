@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.into;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchStatusException;
-import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
@@ -35,6 +34,9 @@ import static org.elasticsearch.xpack.esql.into.IntoPageWriter.Factory.Indexing.
 import static org.elasticsearch.xpack.esql.into.IntoPageWriter.Factory.Indexing.INDEX;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.CREATED;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.Outcome.REFUSED;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.bulks;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.mockBigArrays;
+import static org.elasticsearch.xpack.esql.into.IntoTestUtils.noFailures;
 import static org.elasticsearch.xpack.esql.into.IntoTestUtils.stats;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -48,9 +50,22 @@ public class IntoOperatorTests extends ComputeTestCase {
     private final ThreadPool threadPool = new TestThreadPool(getTestName());
     private final IntoTestUtils.CapturingClient client = new IntoTestUtils.CapturingClient(threadPool);
     @SuppressWarnings("this-escape")
-    private final BlockFactory blockFactory = blockFactory();
-    private final DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, blockFactory, null);
-    private final IntoPageWriter.Factory sink = IntoPageWriter.Factory.createFactory(client, IntoTestUtils.DESTINATION, COLUMNS, INDEX);
+    private final BlockFactory factory = blockFactory();
+    private final DriverContext driverContext = new DriverContext(mockBigArrays(), factory, null);
+    private final IntoPageWriter.Factory sink = sinkFactory(INDEX, IntoOptions.DEFAULT);
+
+    private IntoPageWriter.Factory sinkFactory(IntoPageWriter.Factory.Indexing indexing, IntoOptions options) {
+        return IntoPageWriter.Factory.createFactory(
+            bulks(),
+            client,
+            factory.breaker(),
+            IntoTestUtils.DEST,
+            COLUMNS,
+            indexing,
+            options,
+            false
+        );
+    }
 
     @After
     public void tearDownOperator() throws Exception {
@@ -68,7 +83,7 @@ public class IntoOperatorTests extends ComputeTestCase {
         assertFalse(op.isBlocked().listener().isDone());
 
         client.answer(CREATED, CREATED);
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(2, 2)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(2, 2)));
         assertTrue(op.isFinished());
     }
 
@@ -76,7 +91,7 @@ public class IntoOperatorTests extends ComputeTestCase {
         Operator op = new IntoOperator.Factory(sink, Function.identity()).get(driverContext);
         op.finish();
         assertTrue(op.canProduceMoreDataWithoutExtraInput());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(0, 0)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(0, 0)));
         assertTrue(op.isFinished());
     }
 
@@ -87,6 +102,22 @@ public class IntoOperatorTests extends ComputeTestCase {
         client.answer(CREATED, REFUSED);
         ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, op::getOutput);
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+    }
+
+    public void testKeepGoingEmitsFailureColumns() {
+        IntoOptions opts = IntoOptions.builder().keepGoing(true).build();
+        var ipwFactory = sinkFactory(INDEX, opts);
+        Operator op = new IntoOperator.Factory(ipwFactory, Function.identity()).get(driverContext);
+        op.addInput(page("ok", "bad"));
+        op.finish();
+        client.answer(CREATED, REFUSED);
+        assertThat(
+            stats(op.getOutput()),
+            equalTo(
+                IntoStats.builder().total(2).created(1).failures(1).failureDetails(List.of("[400] mapper_parsing_exception[1]")).build()
+            )
+        );
+        assertTrue(op.isFinished());
     }
 
     public void testFailureFastAtAddInput() {
@@ -120,17 +151,17 @@ public class IntoOperatorTests extends ComputeTestCase {
     }
 
     public void testDiscardModeDiscardsPages() {
-        IntoPageWriter.Factory discardSink = IntoPageWriter.Factory.createFactory(client, IntoTestUtils.DESTINATION, COLUMNS, DISCARD);
+        IntoPageWriter.Factory discardSink = sinkFactory(DISCARD, IntoOptions.DEFAULT);
         Operator op = new IntoOperator.Factory(discardSink, Function.identity()).get(driverContext);
         op.addInput(page("discarded"));
         op.finish();
         assertThat(client.bulks, empty());
-        assertThat(stats(op.getOutput()), equalTo(new IntoStats(0, 0)));
+        assertThat(stats(op.getOutput()), equalTo(noFailures(0, 0)));
         assertTrue(op.isFinished());
     }
 
     private Page page(String... values) {
-        try (BytesRefBlock.Builder builder = blockFactory.newBytesRefBlockBuilder(values.length)) {
+        try (BytesRefBlock.Builder builder = factory.newBytesRefBlockBuilder(values.length)) {
             for (String value : values) {
                 builder.appendBytesRef(new BytesRef(value));
             }

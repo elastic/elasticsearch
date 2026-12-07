@@ -28,10 +28,12 @@ import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
+import java.math.BigInteger;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
@@ -46,6 +48,26 @@ public class FillNullTests extends ESTestCase {
 
     private static LocalRelation childWith(List<Attribute> output) {
         return new LocalRelation(Source.EMPTY, output, EmptyLocalSupplier.EMPTY);
+    }
+
+    /** A union of one branch, as the child that makes the attributes of {@code output} the ones a union produces. */
+    private static UnionAll unionWith(List<Attribute> output) {
+        return new UnionAll(Source.EMPTY, List.of(childWith(output)), output);
+    }
+
+    /** A union of the given branches, whose output is the reference attributes {@code output} that a union turns its columns into. */
+    private static UnionAll unionOf(List<Attribute> output, LogicalPlan... branches) {
+        return new UnionAll(Source.EMPTY, List.of(branches), output);
+    }
+
+    /** A branch with a column that holds nothing but nulls, as the alignment of a union makes it, or as {@code EVAL x = null} does. */
+    private static Eval withNullColumn(LogicalPlan branch, String name) {
+        return new Eval(Source.EMPTY, branch, List.of(new Alias(Source.EMPTY, name, new Literal(Source.EMPTY, null, DataType.KEYWORD))));
+    }
+
+    /** A branch with a column that the query computes from another one, so it is not known to be null. */
+    private static Eval withComputedColumn(LogicalPlan branch, String name, Attribute from) {
+        return new Eval(Source.EMPTY, branch, List.of(new Alias(Source.EMPTY, name, from)));
     }
 
     private static FillNull allFields(List<Attribute> childOutput) {
@@ -120,6 +142,231 @@ public class FillNullTests extends ESTestCase {
 
         assertEquals("only the numeric and string columns should be filled", Set.of("i", "s"), filledNames(materialized));
         assertTrue("the fill alias wraps a COALESCE", aliasFor(materialized, "i").child() instanceof Coalesce);
+    }
+
+    /**
+     * A {@code *} leaves alone every column whose name starts with an underscore, by that name alone: a metadata column that a union or
+     * a {@code FORK} turned into a reference attribute cannot be told from one that the query made, and the name is what is left.
+     * Neither form of {@code *} reports such a column as left unchanged, since it was never in scope.
+     */
+    public void testAllColumnsLeaveAColumnWithAnUnderscoreNameAlone() {
+        for (String name : List.of("_index", "_id", "_score", "_foo", "_")) {
+            Attribute underscore = new ReferenceAttribute(Source.EMPTY, name, DataType.KEYWORD);
+            Attribute k = getFieldAttribute("k", DataType.KEYWORD);
+            List<Attribute> output = List.of(underscore, k);
+
+            FillNull defaults = materialize(allFields(output), output, TEST_CFG);
+            assertEquals(Set.of("k"), filledNames(defaults));
+            assertEquals("a column left alone is not reported either", Set.of(), unfillableNames(defaults));
+
+            FillNull value = new FillNull(Source.EMPTY, childWith(output), keyword("x"), List.of()).withConfiguration(TEST_CFG);
+            assertEquals(Set.of("k"), filledNames(value));
+        }
+    }
+
+    /**
+     * Where the column comes from does not matter, also through merges: whether a branch holds it as metadata, as nulls or computes it,
+     * and however deep the unions are nested, a {@code *} leaves it alone.
+     */
+    public void testAllColumnsLeaveAColumnWithAnUnderscoreNameAloneWhateverTheBranchesHold() {
+        for (String name : List.of("_index", "_score", "_foo")) {
+            Attribute metadata = new MetadataAttribute(Source.EMPTY, name, DataType.KEYWORD, false);
+            Attribute k = getFieldAttribute("k", DataType.KEYWORD);
+            Attribute merged = new ReferenceAttribute(Source.EMPTY, name, DataType.KEYWORD);
+            List<Attribute> output = List.of(merged, k);
+            LogicalPlan live = childWith(List.of(metadata, k));
+            LogicalPlan nulls = withNullColumn(childWith(List.of(k)), name);
+            LogicalPlan computed = withComputedColumn(childWith(List.of(k)), name, k);
+
+            for (UnionAll union : List.of(
+                unionOf(output, live),
+                unionOf(output, nulls),
+                unionOf(output, computed),
+                unionOf(output, live, nulls),
+                unionOf(output, computed, nulls),
+                unionOf(output, computed, live)
+            )) {
+                FillNull fill = allFields(output).replaceChild(union).withConfiguration(TEST_CFG);
+                assertEquals(Set.of("k"), filledNames(fill));
+            }
+
+            LogicalPlan nested = computed;
+            Attribute outer = merged;
+            for (int depth = 0; depth < 40; depth++) {
+                outer = new ReferenceAttribute(Source.EMPTY, name, DataType.KEYWORD);
+                nested = unionOf(List.of(outer, k), nested, nulls);
+            }
+            FillNull deep = allFields(List.of(outer, k)).replaceChild(nested).withConfiguration(TEST_CFG);
+            assertEquals(Set.of("k"), filledNames(deep));
+        }
+    }
+
+    public void testNamedReferenceWithAMetadataNameIsFilled() {
+        Attribute metadata = new ReferenceAttribute(Source.EMPTY, "_index", DataType.KEYWORD);
+        Attribute other = getFieldAttribute("k", DataType.KEYWORD);
+        List<Attribute> output = List.of(metadata, other);
+        for (List<NamedExpression> targets : List.of(List.<NamedExpression>of(metadata), List.<NamedExpression>of(other, metadata))) {
+            FillNull fillNull = new FillNull(Source.EMPTY, unionWith(output), keyword("x"), targets).withConfiguration(TEST_CFG);
+            assertTrue("naming _index fills it", filledNames(fillNull).contains("_index"));
+        }
+    }
+
+    /** A column with an underscore name that is named is filled, alone or next to a {@code *}, as a metadata one is. */
+    public void testNamedColumnWithAnUnderscoreNameIsFilled() {
+        Attribute underscore = new ReferenceAttribute(Source.EMPTY, "_foo", DataType.KEYWORD);
+        Attribute k = getFieldAttribute("k", DataType.KEYWORD);
+        List<Attribute> output = List.of(underscore, k);
+        FillNull named = new FillNull(Source.EMPTY, childWith(output), keyword("x"), List.<NamedExpression>of(underscore))
+            .withConfiguration(TEST_CFG);
+        assertEquals(Set.of("_foo"), filledNames(named));
+    }
+
+    /**
+     * Columns that a wildcard pattern matched, which the targets are by the time {@link FillNull} sees them, are in scope, as naming
+     * them is, whatever their name starts with. That the pattern expands to them is covered by
+     * {@code fillNullPatternMatchingSeveralUnderscoreColumnsFillsThem} in {@code fillnull.csv-spec}.
+     */
+    public void testPatternMatchingColumnsWithAnUnderscoreNameFillsThem() {
+        Attribute foo = new ReferenceAttribute(Source.EMPTY, "_foo", DataType.KEYWORD);
+        Attribute fox = new ReferenceAttribute(Source.EMPTY, "_fox", DataType.KEYWORD);
+        Attribute k = getFieldAttribute("k", DataType.KEYWORD);
+        List<Attribute> output = List.of(foo, fox, k);
+        FillNull pattern = new FillNull(Source.EMPTY, childWith(output), keyword("x"), startingWith("_fo", output)).withConfiguration(
+            TEST_CFG
+        );
+        assertEquals(Set.of("_foo", "_fox"), filledNames(pattern));
+    }
+
+    /**
+     * Types that have no default and that no value converts into, not even a string that would cast: ES|QL converts a string only to
+     * datetime, date_nanos, ip, version and boolean. Both forms leave the column unchanged and report it.
+     */
+    private static final List<DataType> UNFILLABLE_TYPES = List.of(
+        DataType.GEO_POINT,
+        DataType.GEO_SHAPE,
+        DataType.CARTESIAN_POINT,
+        DataType.CARTESIAN_SHAPE,
+        DataType.GEOHASH,
+        DataType.GEOTILE,
+        DataType.GEOHEX,
+        DataType.DENSE_VECTOR,
+        DataType.AGGREGATE_METRIC_DOUBLE,
+        DataType.DATE_RANGE,
+        DataType.DOUBLE_RANGE,
+        DataType.HISTOGRAM,
+        DataType.EXPONENTIAL_HISTOGRAM,
+        DataType.TDIGEST,
+        DataType.COUNTER_LONG,
+        DataType.COUNTER_INTEGER,
+        DataType.COUNTER_DOUBLE
+    );
+
+    /** Strings that parse as a value of a type that FILLNULL still does not convert a string into. */
+    private static final Map<DataType, List<String>> VALID_STRINGS = Map.of(
+        DataType.GEOTILE,
+        List.of("4/8/5"),
+        DataType.GEOHEX,
+        List.of("841f059ffffffff")
+    );
+
+    /** The types that DEFAULT fills, because {@link FillNull#defaultForType} gives each of them a zero-like literal. */
+    private static final Set<DataType> FILLED_BY_DEFAULT = Set.of(
+        DataType.INTEGER,
+        DataType.LONG,
+        DataType.UNSIGNED_LONG,
+        DataType.DOUBLE,
+        DataType.KEYWORD,
+        DataType.TEXT,
+        DataType.BOOLEAN
+    );
+
+    public void testDefaultFillLeavesTypesWithoutADefaultUnchanged() {
+        for (DataType type : UNFILLABLE_TYPES) {
+            Attribute column = getFieldAttribute("c", type);
+            FillNull materialized = materialize(allFields(List.of(column)), List.of(column), TEST_CFG);
+            assertTrue("DEFAULT has no value for " + type, materialized.fillAliases().isEmpty());
+            assertEquals(type + " is reported", Set.of("c"), unfillableNames(materialized));
+        }
+    }
+
+    public void testStringFillLeavesTypesThatCannotTakeItUnchanged() {
+        for (DataType type : UNFILLABLE_TYPES) {
+            Attribute column = getFieldAttribute("c", type);
+            List<String> values = new ArrayList<>(List.of("POINT(1 2)", "0", "{}"));
+            // A string that is valid for the type, so that it is the type that refuses it and not a value that does not parse.
+            values.addAll(VALID_STRINGS.getOrDefault(type, List.of()));
+            for (String value : values) {
+                FillNull fillNull = new FillNull(Source.EMPTY, childWith(List.of(column)), keyword(value), List.of(column));
+                FillNull materialized = materialize(fillNull, List.of(column), TEST_CFG);
+                assertTrue("[" + value + "] is not converted into " + type, materialized.fillAliases().isEmpty());
+                assertEquals(type + " is reported", Set.of("c"), unfillableNames(materialized));
+            }
+        }
+    }
+
+    public void testNumericFillLeavesTypesThatCannotTakeItUnchanged() {
+        for (DataType type : UNFILLABLE_TYPES) {
+            Attribute column = getFieldAttribute("c", type);
+            List<Literal> fills = List.of(
+                new Literal(Source.EMPTY, 0, DataType.INTEGER),
+                new Literal(Source.EMPTY, 0L, DataType.LONG),
+                new Literal(Source.EMPTY, 0.0, DataType.DOUBLE)
+            );
+            for (Literal fill : fills) {
+                FillNull fillNull = new FillNull(Source.EMPTY, childWith(List.of(column)), fill, List.of(column));
+                FillNull materialized = materialize(fillNull, List.of(column), TEST_CFG);
+                assertTrue(fill + " is not converted into " + type, materialized.fillAliases().isEmpty());
+                assertEquals(type + " is reported", Set.of("c"), unfillableNames(materialized));
+            }
+        }
+    }
+
+    /**
+     * Every type a column can carry into a result is either one DEFAULT fills or one FILLNULL reports as un-fillable: unfilled and
+     * unreported is the one outcome FILLNULL must never produce. Driving this off {@link DataType#isRepresentableInOutput} rather than
+     * the hand-kept {@link #UNFILLABLE_TYPES} matrix means a type added to ES|QL has to be classified here before it can slip through
+     * silently, which the fixed matrix cannot catch on its own.
+     */
+    public void testEveryRepresentableColumnTypeIsEitherFilledByDefaultOrReported() {
+        for (DataType type : DataType.values()) {
+            if (DataType.isRepresentableInOutput(type) == false
+                || type == DataType.NULL             // a NULL column has its own coverage, see testNullTypedColumnIsSkipped
+                || type == DataType.UNSUPPORTED      // FILLNULL does not yet report an unsupported-type column, tracked by #167575
+                || type == DataType.SOURCE           // _source/_tsid: a bare `*` skips them by their underscore names and no mapped
+                || type == DataType.TSID_DATA_TYPE) {// field carries them; the renamed case is testRenamedSourceAndTsidColumnsAreReported
+                continue;
+            }
+            Attribute column = getFieldAttribute("c", type);
+            FillNull materialized = materialize(allFields(List.of(column)), List.of(column), TEST_CFG);
+            if (FILLED_BY_DEFAULT.contains(type)) {
+                assertEquals(type + " has a DEFAULT, so it is filled", Set.of("c"), filledNames(materialized));
+                assertTrue(type + " is filled, so it must not also be reported", unfillableNames(materialized).isEmpty());
+            } else {
+                assertTrue(type + " has no DEFAULT, so DEFAULT must leave it unchanged", materialized.fillAliases().isEmpty());
+                assertEquals(type + " must be reported, not silently dropped", Set.of("c"), unfillableNames(materialized));
+            }
+        }
+    }
+
+    /**
+     * {@code RENAME _source AS s} (or {@code _tsid}) strips the underscore, so the column is no longer left alone by name and a bare
+     * {@code *} targets it as an ordinary {@link ReferenceAttribute}. Neither type has a default, so it must be reported, not silently
+     * skipped. {@link #testEveryRepresentableColumnTypeIsEitherFilledByDefaultOrReported} excludes these two types because a bare
+     * {@code *} skips _source/_tsid by their underscore names and no mapped field carries them; this covers the one way they reach a
+     * {@code *} under an ordinary name.
+     */
+    public void testRenamedSourceAndTsidColumnsAreReported() {
+        for (DataType type : List.of(DataType.SOURCE, DataType.TSID_DATA_TYPE)) {
+            Attribute renamed = new ReferenceAttribute(Source.EMPTY, "renamed", type);
+            List<Attribute> output = List.of(renamed);
+            FillNull materialized = materialize(allFields(output), output, TEST_CFG);
+            assertTrue(type + " has no default, so it is left unchanged", materialized.fillAliases().isEmpty());
+            assertEquals(
+                type + " under an ordinary name must be reported, not silently skipped",
+                Set.of("renamed"),
+                unfillableNames(materialized)
+            );
+        }
     }
 
     public void testOutputKeepsTheChildIdsAndTurnsFilledColumnsIntoReferences() {
@@ -251,6 +498,61 @@ public class FillNullTests extends ESTestCase {
         FillNull materialized = materialize(fillNull, List.of(intCol), TEST_CFG);
         assertTrue("an out-of-range fill value must not be applied", materialized.fillAliases().isEmpty());
         assertEquals("and the column is reported", Set.of("i"), unfillableNames(materialized));
+    }
+
+    public void testWholeNumberFillIntoUnsignedLongColumnIsApplied() {
+        Attribute ul = getFieldAttribute("ul", DataType.UNSIGNED_LONG);
+        for (Literal fill : List.of(
+            new Literal(Source.EMPTY, 7, DataType.INTEGER),
+            new Literal(Source.EMPTY, 7L, DataType.LONG),
+            new Literal(Source.EMPTY, 0L, DataType.LONG),
+            new Literal(Source.EMPTY, Long.MAX_VALUE, DataType.LONG)
+        )) {
+            FillNull fillNull = new FillNull(Source.EMPTY, childWith(List.of(ul)), fill, List.of());
+            FillNull materialized = materialize(fillNull, List.of(ul), TEST_CFG);
+            assertEquals(fill + " is applied", 1, materialized.fillAliases().size());
+            assertEquals(Set.of(), unfillableNames(materialized));
+            Coalesce coalesce = (Coalesce) aliasFor(materialized, "ul").child();
+            Literal filled = (Literal) coalesce.children().get(1);
+            assertEquals(DataType.UNSIGNED_LONG, filled.dataType());
+            // The literal carries the long encoding of unsigned_long values, which is not the value itself above Long.MAX_VALUE
+            assertEquals(
+                NumericUtils.asLongUnsigned(BigInteger.valueOf(((Number) fill.value()).longValue())),
+                ((Number) filled.value()).longValue()
+            );
+        }
+    }
+
+    public void testNegativeFillIntoUnsignedLongColumnIsSkipped() {
+        Attribute ul = getFieldAttribute("ul", DataType.UNSIGNED_LONG);
+        for (Literal fill : List.of(new Literal(Source.EMPTY, -1, DataType.INTEGER), new Literal(Source.EMPTY, -1L, DataType.LONG))) {
+            FillNull fillNull = new FillNull(Source.EMPTY, childWith(List.of(ul)), fill, List.of());
+            FillNull materialized = materialize(fillNull, List.of(ul), TEST_CFG);
+            assertTrue(fill + " does not fit unsigned_long", materialized.fillAliases().isEmpty());
+            assertEquals("and the column is reported", Set.of("ul"), unfillableNames(materialized));
+        }
+    }
+
+    public void testFractionalFillIntoUnsignedLongColumnIsSkipped() {
+        Attribute ul = getFieldAttribute("ul", DataType.UNSIGNED_LONG);
+        Literal fill = new Literal(Source.EMPTY, 0.5, DataType.DOUBLE);
+        FillNull fillNull = new FillNull(Source.EMPTY, childWith(List.of(ul)), fill, List.of());
+        FillNull materialized = materialize(fillNull, List.of(ul), TEST_CFG);
+        assertTrue("a fractional value does not convert to unsigned_long exactly", materialized.fillAliases().isEmpty());
+        assertEquals("and the column is reported", Set.of("ul"), unfillableNames(materialized));
+    }
+
+    public void testUnsignedLongFillIntoLongColumnIsSkipped() {
+        Attribute l = getFieldAttribute("l", DataType.LONG);
+        Literal fill = new Literal(
+            Source.EMPTY,
+            NumericUtils.asLongUnsigned(new BigInteger("18446744073709551615")),
+            DataType.UNSIGNED_LONG
+        );
+        FillNull fillNull = new FillNull(Source.EMPTY, childWith(List.of(l)), fill, List.of());
+        FillNull materialized = materialize(fillNull, List.of(l), TEST_CFG);
+        assertTrue("a value above Long.MAX_VALUE does not fit a long column", materialized.fillAliases().isEmpty());
+        assertEquals("and the column is reported", Set.of("l"), unfillableNames(materialized));
     }
 
     public void testAllFieldsInRangeFillConvertsLiteralToColumnType() {

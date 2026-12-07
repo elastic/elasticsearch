@@ -207,9 +207,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
      */
     protected List<Attribute> refreshedOutput() {
         List<Attribute> merged = mergeColumns(children(), output());
-        List<Attribute> converted = mergesScoreAsMetadata()
-            ? toReferenceAttributesPreservingIds(children(), merged, output())
-            : Expressions.toReferenceAttributesPreservingIds(merged, output());
+        List<Attribute> converted = toReferenceAttributesPreservingIds(children(), merged, output());
         // LOAD_ALL stamps _unmapped_fields; preserve type-conflict UnsupportedAttributes that union-type resolution Eval-null'd in
         // children.
         if (unmappedFieldsAttributeFromChildren() != null) {
@@ -219,11 +217,9 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     }
 
     /**
-     * Converts the merged columns {@code mergedColumns} into output attributes, preserving the ids of the columns of {@code existingOutput}
-     * ({@link Expressions#toReferenceAttributesPreservingIds}), then re-classes {@code _score} according to {@code branches}, see
-     * {@link #withScoreAttributeFromChildren}. A merge for which {@link #mergesScoreAsMetadata()} is {@code false} must use
-     * {@link Expressions#toReferenceAttributesPreservingIds} directly instead.
-     *
+     * Similar to {@link Expressions#toReferenceAttributesPreservingIds}, except {@code _score} column is converted to
+     * a {@code MetadataAttribute} based on the {@code branches} that produced it.
+
      * @param branches the branches as they will be after this output is installed, which may differ from {@link #children()}
      *                 while the analyzer is still aligning them
      * @param mergedColumns the merged columns to convert into output attributes
@@ -235,13 +231,6 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         List<Attribute> existingOutput
     ) {
         return withScoreAttributeFromChildren(branches, Expressions.toReferenceAttributesPreservingIds(mergedColumns, existingOutput));
-    }
-
-    /**
-     * Whether the merged {@code _score} column should be converted to {@link MetadataAttribute}.
-     */
-    public boolean mergesScoreAsMetadata() {
-        return true;
     }
 
     /**
@@ -345,6 +334,8 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
      * which covers {@code RENAME} and {@code EVAL x = y}, and a nested {@link MergePlan}'s output column is null-only
      * when that column is null-only in every one of its branches. A nested union whose branches all null-fill a column
      * outputs it as a fresh attribute that no alias defines, so without the latter it would look like a computed value.
+     * A {@link FillNull} clears the mark from a column it fills, which carries a non-null value from there on even though the
+     * command keeps the column's id until the optimizer expands it.
      * <p>
      * Walks {@code branch} once, so build one predicate per branch and test every column of a wide branch against it.
      */
@@ -381,6 +372,13 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                         }
                     }
                 }
+                case FillNull fillNull -> fillNull.child().output().forEach(attr -> {
+                    // FILLNULL replaces the nulls of a column with a non-null value, so a column it fills is no longer null-only.
+                    // The command keeps the column's id until the optimizer expands it, so the id marked below is the one to clear.
+                    if (fillNull.fills(attr)) {
+                        onlyNull.remove(attr.id());
+                    }
+                });
                 default -> {
                 }
             }

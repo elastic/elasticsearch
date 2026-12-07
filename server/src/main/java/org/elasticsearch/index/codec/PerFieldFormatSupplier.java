@@ -15,8 +15,10 @@ import org.apache.lucene.codecs.PostingsFormat;
 import org.apache.lucene.codecs.lucene104.Lucene104PostingsFormat;
 import org.apache.lucene.codecs.lucene90.Lucene90DocValuesFormat;
 import org.apache.lucene.index.FieldInfo;
+import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
+import org.elasticsearch.columnar.numeric.NumericPipelineTemplate;
 import org.elasticsearch.columnar.string.StringColumnOptions;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.common.util.BigArrays;
@@ -133,8 +135,7 @@ public class PerFieldFormatSupplier {
             : ColumnarDocValuesFormatSelector.select(
                 mapperService.getIndexSettings(),
                 columnarFields::fieldType,
-                // Only string columns are routed to the codec so far, so it never asks for a numeric pipeline.
-                (field, type) -> NumericPipeline::defaultPipeline,
+                columnarFields::numericPipeline,
                 columnarFields::stringOptions
             );
         var bloomFilterSettings = mapperService == null ? null : mapperService.getIndexSettings().syntheticIdBloomFilterSettings();
@@ -227,22 +228,31 @@ public class PerFieldFormatSupplier {
     }
 
     boolean useBloomFilter(String field) {
-        if (mapperService == null) {
+        if (mapperService == null || IdFieldMapper.NAME.equals(field) == false) {
             return false;
         }
         IndexSettings indexSettings = mapperService.getIndexSettings();
-        if (mapperService.mappingLookup().isDataStreamTimestampFieldEnabled()) {
+        return isIdBloomFilterEnabled(indexSettings, mapperService.mappingLookup())
+            && IndexSettings.BLOOM_FILTER_ID_FIELD_ENABLED_SETTING.get(indexSettings.getSettings());
+    }
+
+    private static boolean isIdBloomFilterEnabled(IndexSettings indexSettings, MappingLookup mappingLookup) {
+        // An explicit bloom_filter mapping parameter of the _id field overrides the defaults below.
+        if (mappingLookup.getMapping().getMetadataMapperByName(IdFieldMapper.NAME) instanceof IdFieldMapper idFieldMapper) {
+            Boolean bloomFilter = idFieldMapper.bloomFilter();
+            if (bloomFilter != null) {
+                return bloomFilter;
+            }
+        }
+        if (mappingLookup.isDataStreamTimestampFieldEnabled()) {
             // In case for time series indices, the _id isn't randomly generated,
             // but based on dimension fields and timestamp field, so during indexing
             // version/seq_no/term needs to be looked up and having a bloom filter
             // can speed this up significantly.
-            return (indexSettings.getMode().isTsdb()
-                || IndexSettings.isBloomFilterIdFieldWithDataStreamTimestampEnabled(indexSettings.getNodeSettings()))
-                && IdFieldMapper.NAME.equals(field)
-                && IndexSettings.BLOOM_FILTER_ID_FIELD_ENABLED_SETTING.get(indexSettings.getSettings());
-        } else {
-            return IdFieldMapper.NAME.equals(field) && IndexSettings.BLOOM_FILTER_ID_FIELD_ENABLED_SETTING.get(indexSettings.getSettings());
+            return indexSettings.getMode().isTsdb()
+                || IndexSettings.isBloomFilterIdFieldWithDataStreamTimestampEnabled(indexSettings.getNodeSettings());
         }
+        return true;
     }
 
     private boolean useTSDBSyntheticId(String field) {
@@ -384,9 +394,9 @@ public class PerFieldFormatSupplier {
             this.mapperService = mapperService;
         }
 
-        /** Whether the ColumNAR codec stores the named field. */
+        /** Whether the ColumNAR codec stores the named field, as a string column or a numeric one. */
         boolean stores(final String field) {
-            return stringOptionsOf(field) != null;
+            return stringOptionsOf(field) != null || numericTypeOf(field) != null;
         }
 
         /**
@@ -411,6 +421,25 @@ public class PerFieldFormatSupplier {
         }
 
         /**
+         * The kind of numeric column the named field is written as, or {@code null} when the ColumNAR codec doesn't
+         * store it as one. A {@link NumberFieldMapper} field is stored as a numeric column when it writes
+         * {@link NumberFieldMapper.DocValuesDiskFormat#BINARY} doc values, which only {@code long} fields do so far.
+         */
+        @Nullable
+        ColumnarFieldType numericTypeOf(final String field) {
+            if (mapperService.mappingLookup().getMapper(field) instanceof NumberFieldMapper numberFieldMapper
+                && numberFieldMapper.fieldType().diskFormat() == NumberFieldMapper.DocValuesDiskFormat.BINARY) {
+                return switch (numberFieldMapper.type()) {
+                    case LONG -> ColumnarFieldType.LONG;
+                    case HALF_FLOAT, FLOAT, DOUBLE, BYTE, SHORT, INTEGER -> throw new IllegalStateException(
+                        "field [" + field + "] of type [" + numberFieldMapper.type().typeName() + "] can't write binary doc values"
+                    );
+                };
+            }
+            return null;
+        }
+
+        /**
          * The kind of column a field routed to the ColumNAR codec is written as, asked by the codec at write and merge. A
          * field the codec doesn't store is never asked, and asking about one fails rather than guessing.
          */
@@ -419,7 +448,31 @@ public class PerFieldFormatSupplier {
             if (stringOptionsOf(field) != null) {
                 return ColumnarFieldType.STRING;
             }
-            throw new IllegalStateException("field [" + field + "] is written by the ColumNAR codec but its mapper has no column type");
+            final ColumnarFieldType numericType = numericTypeOf(field);
+            if (numericType == null) {
+                throw new IllegalStateException("field [" + field + "] is written by the ColumNAR codec but its mapper has no column type");
+            }
+            return numericType;
+        }
+
+        /**
+         * The pipeline a numeric column is encoded with, following the rules {@code StaticPipelineConfigResolver} applies
+         * for ES95: {@code @timestamp} and counters, which mostly rise, take the split-delta pipeline, and everything else
+         * the baseline.
+         */
+        NumericPipelineTemplate numericPipeline(final String field, final ColumnarFieldType type) {
+            return switch (type) {
+                case LONG -> {
+                    final boolean counter = mapperService.mappingLookup().getMapper(field) instanceof NumberFieldMapper numberFieldMapper
+                        && numberFieldMapper.fieldType().getMetricType() == TimeSeriesParams.MetricType.COUNTER;
+                    yield DataStream.TIMESTAMP_FIELD_NAME.equals(field) || counter
+                        ? NumericPipeline::monotonicLongPipeline
+                        : NumericPipeline::defaultPipeline;
+                }
+                // TODO: choose ALP pipelines for double gauges and counters once doubles are stored here.
+                case DOUBLE -> NumericPipeline::defaultPipeline;
+                case STRING -> throw new IllegalStateException("field [" + field + "] is a string column, not a numeric one");
+            };
         }
 
         /**

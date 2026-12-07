@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.stateless.commits;
 
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.index.shard.ShardId;
-import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 
 import java.util.ArrayList;
@@ -102,6 +101,10 @@ public final class StatelessCompoundCommitTestUtils {
             minTimestamp,
             randomValueOtherThanMany(maxTimestamp -> maxTimestamp < minTimestamp, () -> randomLongBetween(0L, Long.MAX_VALUE))
         );
+    }
+
+    public static TimestampFieldValueRange randomTimestampFieldValueRangeOrNull() {
+        return randomBoolean() ? randomTimestampFieldValueRange() : null;
     }
 
     public static Map<String, BlobLocation> randomCommitFiles() {

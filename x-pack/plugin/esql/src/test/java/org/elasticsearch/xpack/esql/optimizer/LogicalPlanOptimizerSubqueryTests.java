@@ -92,6 +92,23 @@ public class LogicalPlanOptimizerSubqueryTests extends AbstractLogicalPlanOptimi
     }
 
     /**
+     * A full-text filter shared by all the aggregate functions becomes a {@code WHERE} that is pushed into the subqueries. One
+     * that isn't shared stays in the aggregation, which runs after the subqueries are merged, on rows that are no longer tied
+     * to a Lucene document.
+     */
+    public void testFullTextInStatsFilterAfterSubquery() {
+        TestAnalyzer testAnalyzer = analyzer().addIndex("test", "mapping-full_text_search.json");
+        for (String ftf : List.of("kql(\"title: Meditation\")", "qstr(\"title: Meditation\")")) {
+            String from = "FROM (FROM test), (FROM test | WHERE id > 0) | STATS c = COUNT(*) WHERE " + ftf;
+            optimize(testAnalyzer.query(from));
+            optimize(testAnalyzer.query(from + ", d = MAX(id) WHERE " + ftf));
+
+            String err = error(from + ", d = COUNT(*)");
+            assertThat(ftf, err, containsString(" function cannot be used after (FROM test), (FROM test | WHERE id > 0)"));
+        }
+    }
+
+    /**
      * Alignment nodes often inherit the whole {@code FROM (subquery), index} clause.
      * The first token is {@code FROM}, which is legal before KQL; name the parenthesized
      * subquery instead of reporting a bare {@code FROM}.
@@ -314,6 +331,28 @@ public class LogicalPlanOptimizerSubqueryTests extends AbstractLogicalPlanOptimi
         assertThat(e.getMessage(), containsString("query resolved to 3 branches in total, exceeding the limit of 2"));
         assertThat(e.getMessage(), containsString("query resolved to 4 branches in total, exceeding the limit of 2"));
         assertThat(e.getMessage(), containsString("query resolved to 2 nested union levels, exceeding the limit of 1"));
+    }
+
+    /**
+     * The subquery of a JOIN runs on its own, like an IN subquery, so its branches count against the limits apart from the main
+     * query's, which has two here and the subquery three.
+     */
+    public void testNestedSubqueryLimitsForJoinSubqueryAreIndependent() {
+        assumeTrue("LEFT OUTER JOIN requires snapshot builds", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY.isEnabled());
+        String query = """
+            FROM test, (FROM test | WHERE languages > 1)
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (
+                FROM languages, (FROM languages | WHERE language_code > 1), (FROM languages | WHERE language_code > 2)
+              ) ON language_code
+            """;
+        Settings atLimit = Settings.builder().put(QueryPragmas.MAX_BRANCH_COUNT.getKey(), 3).build();
+        Settings beyondLimit = Settings.builder().put(QueryPragmas.MAX_BRANCH_COUNT.getKey(), 2).build();
+
+        planSubquery(query, atLimit);
+        VerificationException e = expectThrows(VerificationException.class, () -> planSubquery(query, beyondLimit));
+        assertThat(e.getMessage(), containsString("Found 1 problem"));
+        assertThat(e.getMessage(), containsString("query resolved to 3 branches in total, exceeding the limit of 2"));
     }
 
     public void testNestedLimitsAgainstClusterSettings() {

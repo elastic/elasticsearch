@@ -11,6 +11,7 @@ import com.carrotsearch.randomizedtesting.annotations.ThreadLeakFilters;
 
 import org.apache.http.entity.ContentType;
 import org.apache.http.entity.StringEntity;
+import org.apache.http.util.EntityUtils;
 import org.elasticsearch.Build;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.Response;
@@ -23,6 +24,7 @@ import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.qa.rest.EsqlSpecTestCase;
 import org.junit.After;
 import org.junit.Before;
@@ -38,6 +40,7 @@ import java.util.regex.Pattern;
 
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.parseNdjson;
 import static org.elasticsearch.xpack.esql.EsqlStreamTestUtils.tolerateDefaultLimitWarning;
+import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -395,6 +398,177 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat(re.getResponse().getStatusLine().getStatusCode(), equalTo(400));
     }
 
+    public void testMaxRowsEndsTheResponse() throws IOException {
+        Streamed streamed = stream("""
+            {"query": "FROM stream-test | SORT value | LIMIT 100 | KEEP value", "max_rows": 2}
+            """);
+
+        assertThat(streamed.rows(), equalTo(List.of(List.of(1), List.of(2))));
+        Map<String, Object> footer = streamed.footer();
+        assertThat("rows were left unsent", footer.get("complete"), equalTo(false));
+        assertThat("next_offset is the first row that was not sent", footer.get("next_offset"), equalTo(2));
+        assertThat(footer.get("status"), equalTo(200));
+        assertThat(footer, hasKey("took"));
+        assertThat(footer, not(hasKey("error")));
+        assertThat("the query did not finish, so there are no statistics", footer, not(hasKey("documents_found")));
+    }
+
+    public void testMaxRowsAtLeastTheResultSizeIsComplete() throws IOException {
+        for (int maxRows : new int[] { 4, 5, 1000 }) {
+            Streamed streamed = stream(
+                "{\"query\": \"FROM stream-test | SORT value | LIMIT 100 | KEEP value\", \"max_rows\": " + maxRows + "}"
+            );
+
+            assertThat("max_rows " + maxRows, streamed.rows(), hasSize(4));
+            assertThat("max_rows " + maxRows, streamed.footer().get("complete"), equalTo(true));
+            assertThat("max_rows " + maxRows, streamed.footer().get("next_offset"), equalTo(4));
+        }
+    }
+
+    public void testMaxRowsZeroReturnsOnlyTheColumnsAndTheLastLine() throws IOException {
+        Streamed streamed = stream("""
+            {"query": "FROM stream-test | SORT value | LIMIT 100 | KEEP value", "max_rows": 0}
+            """);
+
+        assertThat(streamed.lines(), hasSize(2));
+        assertThat(streamed.header(), hasKey("columns"));
+        assertThat(streamed.footer().get("complete"), equalTo(false));
+        assertThat(streamed.footer().get("next_offset"), equalTo(0));
+    }
+
+    public void testMaxBytesEndsTheResponseBetweenRows() throws IOException {
+        // The columns line alone is larger than 1 byte, but the first row is always written.
+        for (String maxBytes : new String[] { "1", "\"1b\"" }) {
+            Streamed streamed = stream(
+                "{\"query\": \"FROM stream-test | SORT value | LIMIT 100 | KEEP value\", \"max_bytes\": " + maxBytes + "}"
+            );
+
+            assertThat("max_bytes " + maxBytes, streamed.rows(), equalTo(List.of(List.of(1))));
+            assertThat("max_bytes " + maxBytes, streamed.footer().get("complete"), equalTo(false));
+            assertThat("max_bytes " + maxBytes, streamed.footer().get("next_offset"), equalTo(1));
+        }
+    }
+
+    public void testMaxBytesLargerThanTheResultIsComplete() throws IOException {
+        Streamed streamed = stream("""
+            {"query": "FROM stream-test | SORT value | LIMIT 100 | KEEP value", "max_bytes": "1mb"}
+            """);
+
+        assertThat(streamed.rows(), hasSize(4));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+        assertThat(streamed.footer().get("next_offset"), equalTo(4));
+    }
+
+    public void testStoreNoneIsAccepted() throws IOException {
+        Streamed streamed = stream("""
+            {"query": "FROM stream-test | SORT value | LIMIT 100 | KEEP value", "store": "none"}
+            """);
+
+        assertThat(streamed.rows(), hasSize(4));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+    }
+
+    public void testUnknownStoreIsRejected() {
+        assertStreamRejected(
+            "{\"query\": \"FROM stream-test | LIMIT 1\", \"store\": \"bogus\"}",
+            "[store] must be one of [none, overflow, all], got [bogus]"
+        );
+    }
+
+    public void testInvalidLimitsAreRejected() {
+        assertStreamRejected(
+            "{\"query\": \"FROM stream-test | LIMIT 1\", \"max_rows\": -1}",
+            "[max_rows] must be greater than or equal to 0"
+        );
+        assertStreamRejected("{\"query\": \"FROM stream-test | LIMIT 1\", \"max_bytes\": 0}", "[max_bytes] must be greater than 0");
+        assertStreamRejected("{\"query\": \"FROM stream-test | LIMIT 1\", \"max_bytes\": \"-1b\"}", "max_bytes");
+    }
+
+    public void testLimitsAreNotAcceptedOnTheQueryEndpoints() throws IOException {
+        for (String endpoint : new String[] { "/_query", "/_query/async" }) {
+            for (String field : new String[] { "\"max_rows\": 1", "\"max_bytes\": 1", "\"store\": \"none\"" }) {
+                Request request = new Request("POST", endpoint);
+                request.setJsonEntity("{\"query\": \"FROM stream-test | LIMIT 1\", " + field + "}");
+                ResponseException re = expectThrows(ResponseException.class, () -> client().performRequest(request));
+                assertThat(endpoint + " " + field, re.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+                assertThat(endpoint + " " + field, EntityUtils.toString(re.getResponse().getEntity()), containsString("unknown field"));
+            }
+        }
+    }
+
+    /**
+     * Ending a response at a limit must stop the query, not just the response: the connection stays open, so nothing else
+     * would. With a small page size the result is many pages, so the query is still producing when the limit is reached.
+     */
+    public void testQueryStopsWhenTheResponseEndsAtALimit() throws Exception {
+        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
+        StringBuilder docs = new StringBuilder();
+        for (int i = 0; i < 5000; i++) {
+            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
+        }
+        bulk.setJsonEntity(docs.toString());
+        assertOK(client().performRequest(bulk));
+
+        // 5 rows falls inside the first page of 10 rows; 10 rows fills it exactly and the next page shows there is more.
+        for (int maxRows : new int[] { 5, 10 }) {
+            Streamed streamed = stream(
+                "{\"query\": \"FROM stream-many | KEEP v | LIMIT 5000\", \"max_rows\": "
+                    + maxRows
+                    + ", \"pragma\": {\"page_size\": 10}, \"accept_pragma_risks\": true}"
+            );
+
+            assertThat("max_rows " + maxRows, streamed.rows(), hasSize(maxRows));
+            assertThat("max_rows " + maxRows, streamed.footer().get("complete"), equalTo(false));
+            assertThat("max_rows " + maxRows, streamed.footer().get("next_offset"), equalTo(maxRows));
+            assertBusy(() -> assertThat("the streaming query must have been cancelled", runningStreamTasks(), equalTo(0)));
+        }
+    }
+
+    /**
+     * The last line of a response that ended inside a page is built while the page is written to the HTTP channel, so it must
+     * still carry the warnings the query raised when it was planned. The query has no LIMIT, which raises the default-limit warning.
+     */
+    @SuppressWarnings("unchecked")
+    public void testLimitFooterKeepsWarningsWhenTheLimitIsInsideAPage() throws Exception {
+        Request bulk = new Request("POST", "/_bulk?index=stream-many&refresh=true");
+        StringBuilder docs = new StringBuilder();
+        for (int i = 0; i < 100; i++) {
+            docs.append("{\"index\": {}}\n{\"v\": ").append(i).append("}\n");
+        }
+        bulk.setJsonEntity(docs.toString());
+        assertOK(client().performRequest(bulk));
+
+        Streamed streamed = stream(
+            "{\"query\": \"FROM stream-many | KEEP v\", \"max_rows\": 5, \"pragma\": {\"page_size\": 10}, \"accept_pragma_risks\": true}"
+        );
+
+        assertThat(streamed.rows(), hasSize(5));
+        assertThat(streamed.footer().get("complete"), equalTo(false));
+        assertThat(streamed.footer().get("next_offset"), equalTo(5));
+        assertThat((List<String>) streamed.footer().get("warnings"), hasItem(EsqlStreamTestUtils.DEFAULT_LIMIT_WARNING));
+        assertBusy(() -> assertThat("the streaming query must have been cancelled", runningStreamTasks(), equalTo(0)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private int runningStreamTasks() throws IOException {
+        Request listTasks = new Request("GET", "/_tasks?actions=indices:data/read/esql/stream");
+        Map<String, Object> response = entityAsMap(client().performRequest(listTasks));
+        int tasks = 0;
+        for (Object node : ((Map<String, Object>) response.get("nodes")).values()) {
+            tasks += ((Map<String, Object>) ((Map<String, Object>) node).get("tasks")).size();
+        }
+        return tasks;
+    }
+
+    private void assertStreamRejected(String body, String expectedMessage) {
+        ResponseException re = expectThrows(
+            ResponseException.class,
+            containsString(expectedMessage),
+            () -> EsqlStreamTestUtils.rawStream(client(), body)
+        );
+        assertThat(re.getResponse().getStatusLine().getStatusCode(), equalTo(400));
+    }
+
     @SuppressWarnings("unchecked")
     public void testProfile() throws IOException {
         Streamed streamed = stream("{\"query\": \"FROM stream-test | LIMIT 10\", \"profile\": true}");
@@ -663,6 +837,66 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
         assertColumnPopulatedInEveryRow(streamed, trimmedNames.indexOf("unmapped_message"), "unmapped_message");
         assertStreamAgreesWithQuery(query);
+    }
+
+    /**
+     * Field caps never reports the key of a {@code flattened} field, so the emptiness probe flags it. Only the lookup of the
+     * mappings that follows keeps it, so this fails if that lookup is not made or its result is not used.
+     */
+    public void testDropNullColumnsKeepsFlattenedKey() throws IOException {
+        assumeTrue(
+            "a name under a flattened field is a field",
+            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.FLATTENED_KEYS.capabilityName()))
+        );
+        Request createIndex = new Request("PUT", "/stream-test-flattened");
+        createIndex.setJsonEntity("""
+            {
+              "mappings": {
+                "properties": {
+                  "value":        { "type": "integer" },
+                  "attributes":   { "type": "flattened" },
+                  "sparse_field": { "type": "keyword" }
+                }
+              }
+            }
+            """);
+        assertOK(client().performRequest(createIndex));
+
+        Request bulk = new Request("POST", "/_bulk?index=stream-test-flattened&refresh=true");
+        bulk.setJsonEntity("""
+            {"index": {"_id": "1"}}
+            {"value": 1, "attributes": {"host": {"name": "host-1"}}}
+            {"index": {"_id": "2"}}
+            {"value": 2, "attributes": {"host": {"name": "host-2"}}}
+            {"index": {"_id": "3"}}
+            {"value": 3, "attributes": {"host": {"name": "host-3"}}}
+            {"index": {"_id": "4"}}
+            {"value": 4, "attributes": {"host": {"name": "host-4"}}}
+            """);
+        assertOK(client().performRequest(bulk));
+
+        Streamed streamed = stream(
+            streamBody("FROM stream-test-flattened | SORT value | LIMIT 100 | KEEP attributes.host.name, sparse_field"),
+            "drop_null_columns=true"
+        );
+
+        Map<String, Object> header = streamed.header();
+        assertThat(
+            "all_columns must list both requested fields",
+            columnNames(header, "all_columns"),
+            equalTo(List.of("attributes.host.name", "sparse_field"))
+        );
+        assertThat(
+            "the flattened key has values and must be kept, while the empty field is still dropped",
+            columnNames(header, "columns"),
+            equalTo(List.of("attributes.host.name"))
+        );
+        assertThat(columnList(header, "columns").get(0).get("type"), equalTo("keyword"));
+        assertThat(
+            "the key must carry its value in every row",
+            streamed.rows(),
+            equalTo(List.of(List.of("host-1"), List.of("host-2"), List.of("host-3"), List.of("host-4")))
+        );
     }
 
     public void testInlineStats() throws IOException {

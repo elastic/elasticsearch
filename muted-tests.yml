@@ -511,11 +511,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/166996
-- class: org.elasticsearch.index.codec.vectors.es816.BinaryQuantizationTests
-  tasks:
-  - :server:test
-  method: testQuantizeForQuery
-  issue: https://github.com/elastic/elasticsearch/issues/167018
 - class: org.elasticsearch.xpack.esql.qa.multi_node.EsqlSpecEqlIT
   tasks:
   - :x-pack:plugin:esql:qa:server:multi-node:csvSpecTests
@@ -723,3 +718,28 @@ tests:
   - :server:internalClusterTest
   method: testPlainIndexCreatedBeforeSliceEnabledIndexDoesNotRequireRouting
   issue: https://github.com/elastic/elasticsearch/issues/168962
+- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
+  tasks:
+  - :server:internalClusterTest
+  method: testSourceIsReleasedWhenShardFailsAfterCharging
+  issue: https://github.com/elastic/elasticsearch/issues/168997
+- class: org.elasticsearch.xpack.stateless.shutdown.SigtermTerminationHandlerTests
+  tasks:
+  - :x-pack:plugin:stateless-sigterm:test
+  method: testMissingShutdownRecordOnFirstPollIsNotReady
+  issue: https://github.com/elastic/elasticsearch/issues/168999
+- class: org.elasticsearch.xpack.esql.action.CrossClusterSerializedPlanBreakerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testTripFailsQueryWithoutPartialResults
+  issue: https://github.com/elastic/elasticsearch/issues/169008
+- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testDownsamplingTriggersOnlyUpToMaxIndices
+  issue: https://github.com/elastic/elasticsearch/issues/169027
+- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleIT
+  tasks:
+  - :x-pack:plugin:downsample:internalClusterTest
+  method: testUpdateDownsampleSamplingMode
+  issue: https://github.com/elastic/elasticsearch/issues/169031

@@ -22,7 +22,7 @@ import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
 
-public class AheadTimeTests extends ESSingleNodeTestCase {
+public class LookAheadTimeTests extends ESSingleNodeTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> getPlugins() {
@@ -81,33 +81,27 @@ public class AheadTimeTests extends ESSingleNodeTestCase {
     }
 
     public void testLookAheadTimeSettingLowerThanTimeSeriesPollIntervalSetting() {
-        {
-            var settings = Settings.builder()
-                .put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), "2m")
-                // default time_series.poll_interval is 3m
-                .build();
-            var e = expectThrows(IllegalArgumentException.class, () -> updateIndexSettings(settings));
-            assertThat(
-                e.getMessage(),
-                equalTo(
-                    "failed to parse value [2m] for setting [index.look_ahead_time], must be lower than setting "
-                        + "[time_series.poll_interval] which is [3m]"
-                )
-            );
-        }
-        {
-            var clusterSettings = Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), "3m").build();
-            updateClusterSettings(clusterSettings);
-            var indexSettings = Settings.builder().put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), "1m").build();
-            var e = expectThrows(IllegalArgumentException.class, () -> updateIndexSettings(indexSettings));
-            assertThat(
-                e.getMessage(),
-                equalTo(
-                    "failed to parse value [1m] for setting [index.look_ahead_time], must be lower than setting "
-                        + "[time_series.poll_interval] which is [3m]"
-                )
-            );
-        }
+        var clusterSettings = Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), "3m").build();
+        updateClusterSettings(clusterSettings);
+        var indexSettings = Settings.builder().put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), "1m").build();
+        var e = expectThrows(IllegalArgumentException.class, () -> updateIndexSettings(indexSettings));
+        assertThat(
+            e.getMessage(),
+            equalTo(
+                "failed to parse value [1m] for setting [index.look_ahead_time], must be lower than setting "
+                    + "[time_series.poll_interval] which is [3m]"
+            )
+        );
+    }
+
+    public void testLookAheadTimeSettingEqualToTimeSeriesPollIntervalSetting() {
+        // Equal to the default poll interval, which is also the lowest value look_ahead_time accepts
+        var defaultPollInterval = DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getDefault(Settings.EMPTY);
+        updateIndexSettings(Settings.builder().put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), defaultPollInterval).build());
+
+        // Equal to an explicitly configured poll interval
+        updateClusterSettings(Settings.builder().put(DataStreamsPlugin.TIME_SERIES_POLL_INTERVAL.getKey(), "3m").build());
+        updateIndexSettings(Settings.builder().put(DataStreamsPlugin.LOOK_AHEAD_TIME.getKey(), "3m").build());
     }
 
     public void testLookAheadTimeSettingHigherThanTimeSeriesPollIntervalSetting() {

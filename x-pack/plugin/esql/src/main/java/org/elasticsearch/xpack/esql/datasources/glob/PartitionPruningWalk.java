@@ -399,6 +399,7 @@ final class PartitionPruningWalk {
             maxDirectoryListings,
             cancelled,
             pathTemplate,
+            Map.of(),
             Integer.MAX_VALUE,
             null
         );
@@ -418,6 +419,7 @@ final class PartitionPruningWalk {
         int maxDirectoryListings,
         BooleanSupplier cancelled,
         @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
         int maxFiles,
         @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut
     ) throws IOException {
@@ -435,6 +437,7 @@ final class PartitionPruningWalk {
             maxDirectoryListings,
             cancelled,
             pathTemplate,
+            declaredTypes,
             maxFiles,
             diagnosticsOut
         );
@@ -524,6 +527,7 @@ final class PartitionPruningWalk {
             executor,
             listener,
             pathTemplate,
+            Map.of(),
             Integer.MAX_VALUE,
             null
         );
@@ -546,6 +550,7 @@ final class PartitionPruningWalk {
         Executor executor,
         ActionListener<WalkResult> listener,
         @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
         int maxFiles,
         @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut
     ) {
@@ -565,6 +570,7 @@ final class PartitionPruningWalk {
                 maxDirectoryListings,
                 cancelled,
                 pathTemplate,
+                declaredTypes,
                 maxFiles,
                 diagnosticsOut
             );
@@ -608,6 +614,7 @@ final class PartitionPruningWalk {
         int maxDirectoryListings,
         BooleanSupplier cancelled,
         @Nullable String pathTemplate,
+        Map<String, DataType> declaredTypes,
         int maxFiles,
         @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut
     ) throws IOException {
@@ -625,6 +632,7 @@ final class PartitionPruningWalk {
             maxDirectoryListings,
             cancelled,
             pathTemplate,
+            declaredTypes,
             maxFiles,
             diagnosticsOut
         ).runSequential();
@@ -680,8 +688,9 @@ final class PartitionPruningWalk {
      * Lists the direct children of each pruned dir in {@code peeks}, adding any {@code key=value} directory
      * entries to {@code seenValues} as shadow values for type-divergence detection. Each LIST is consumed as
      * it returns so the walk retains folder values, not the full {@link StorageChildren} payload. Returns
-     * a stop reason when a peek could not complete (budget exhausted or directory too wide to buffer) — the
-     * caller should return {@code null} (fall back to flat listing) in that case. Issues at most the remaining
+     * a stop reason when a peek could not complete (budget exhausted or directory too wide to buffer).
+     * Mid-walk callers fall back to a flat listing. The terminal one-directory peek does not: that folder
+     * is already outside the listing. Issues at most the remaining
      * listing budget, matching the sequential walk's greedy ceiling. Callers may skip leftover peeks when
      * survivors already typed the new key.
      */
@@ -764,15 +773,16 @@ final class PartitionPruningWalk {
     /**
      * Infers the {@link DataType} for each partition key from all values collected during the walk.
      * Insertion order of values in each list does not matter: {@link HivePartitionDetector#inferType}
-     * scans the whole list.
+     * scans the whole list. A key in {@code declaredTypes} has that type whatever its values, as in detection.
      */
-    private static Map<String, DataType> inferColumnTypes(Map<String, List<String>> seenValues) {
+    private static Map<String, DataType> inferColumnTypes(Map<String, List<String>> seenValues, Map<String, DataType> declaredTypes) {
         if (seenValues.isEmpty()) {
             return Map.of();
         }
         Map<String, DataType> types = new LinkedHashMap<>();
         for (Map.Entry<String, List<String>> e : seenValues.entrySet()) {
-            types.put(e.getKey(), HivePartitionDetector.inferType(e.getValue()));
+            DataType declared = declaredTypes.get(e.getKey());
+            types.put(e.getKey(), declared != null ? declared : HivePartitionDetector.inferType(e.getValue()));
         }
         return types;
     }
@@ -1766,6 +1776,7 @@ final class PartitionPruningWalk {
     private static final class WalkSession {
         private final StorageProvider provider;
         private final List<PartitionFilterHint> hints;
+        private final Map<String, DataType> declaredTypes;
         private final Set<String> keyedGlobKeys;
         private final FolderRangePredicate folderRange;
         private final int maxDirectoryListings;
@@ -1837,11 +1848,13 @@ final class PartitionPruningWalk {
             int maxDirectoryListings,
             BooleanSupplier cancelled,
             @Nullable String pathTemplate,
+            Map<String, DataType> declaredTypes,
             int maxFiles,
             @Nullable AtomicReference<WalkDiagnostics> diagnosticsOut
         ) {
             this.provider = provider;
             this.hints = hints;
+            this.declaredTypes = declaredTypes;
             this.folderRange = folderRange;
             this.maxDirectoryListings = maxDirectoryListings;
             this.cancelled = cancelled;
@@ -1949,7 +1962,7 @@ final class PartitionPruningWalk {
 
         private WalkResult finished() {
             publish(WalkDiagnostics.StopReason.FINISHED);
-            return collector.result(prunedColumns, inferColumnTypes(seenValues), prunedDirs);
+            return collector.result(prunedColumns, inferColumnTypes(seenValues, declaredTypes), prunedDirs);
         }
 
         private void publish(@Nullable WalkDiagnostics.StopReason reason) {
@@ -2272,7 +2285,7 @@ final class PartitionPruningWalk {
                     provider,
                     dirs,
                     prunedColumns,
-                    inferColumnTypes(seenValues),
+                    inferColumnTypes(seenValues, declaredTypes),
                     estimatedPrefixWidth,
                     prunedDirs,
                     finishMode,
@@ -2294,7 +2307,7 @@ final class PartitionPruningWalk {
                 provider,
                 dirs,
                 prunedColumns,
-                inferColumnTypes(seenValues),
+                inferColumnTypes(seenValues, declaredTypes),
                 estimatedPrefixWidth,
                 prunedDirs,
                 finishMode,
@@ -2428,7 +2441,7 @@ final class PartitionPruningWalk {
                 return null;
             }
             publishSnapshot();
-            return collector.result(prunedColumns, inferColumnTypes(seenValues), prunedDirs);
+            return collector.result(prunedColumns, inferColumnTypes(seenValues, declaredTypes), prunedDirs);
         }
 
         @Nullable
@@ -2547,7 +2560,7 @@ final class PartitionPruningWalk {
                     continue;
                 }
                 hintedLevel = true;
-                boolean[] matches = PartitionValueMatcher.matchesFolders(values, keyHints);
+                boolean[] matches = PartitionValueMatcher.matchesFolders(values, keyHints, declaredTypes.get(key));
                 boolean anyMiss = false;
                 for (int j = 0; j < matches.length; j++) {
                     if (matches[j] == false) {

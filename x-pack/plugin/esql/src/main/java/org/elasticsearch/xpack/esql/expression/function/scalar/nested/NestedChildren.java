@@ -641,9 +641,9 @@ public final class NestedChildren implements Releasable {
 
         /**
          * Takes the rows of the next {@code maxRows} children and parents without children, and hands the children to the reader.
-         * A parent with more children than the batch has room for is never mixed with other parents: it starts a batch of its own, and
-         * the batch holding its last children ends with it. A runtime field under the nested path is read from the parent, and the
-         * reader keeps that value only while consecutive children share their parent.
+         * A parent is split across batches only when it has more than {@code maxRows} children. It then starts a batch of its own, and
+         * the batch holding its last children ends with it, so it never shares a batch with another parent. A runtime field under the
+         * nested path is read from the parent, and the reader keeps that value only while consecutive children share their parent.
          */
         private void fill() {
             boolean resumed = entered;

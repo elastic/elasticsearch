@@ -48,7 +48,6 @@ public class Values extends UnaryAggregateFunction implements ToAggregator, AnyN
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "Values", Values::new);
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(Values.class)
         .unary(Values::new)
-        // tsid: VALUES over _tsid failed to plan with "illegal data type [_tsid]"
         .capabilities("flattened", "tsid")
         .name("values");
 

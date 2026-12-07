@@ -161,7 +161,8 @@ public class HttpResponseCompressionBenchmark {
             channel.pipeline()
                 .addLast(
                     new HttpResponseEncoder(),
-                    // Same arguments as the compressor that Netty4HttpServerTransport adds to its pipeline.
+                    // The compressor that Netty4HttpServerTransport adds to its pipeline, but with a content size threshold of 0, so
+                    // that the GZIP runs compress a body of any size.
                     new HttpContentCompressor(
                         0,
                         HttpTransportSettings.SETTING_PIPELINING_MAX_EVENTS.get(Settings.EMPTY),

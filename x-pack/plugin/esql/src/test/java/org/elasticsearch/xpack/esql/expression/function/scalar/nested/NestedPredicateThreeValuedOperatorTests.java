@@ -14,7 +14,12 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThan;
 
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+
+import static org.hamcrest.Matchers.equalTo;
 
 /**
  * A {@link NestedPredicate} over {@code items.score > THRESHOLD}, where some children have no score, so their result is {@code null}.
@@ -35,6 +40,14 @@ public class NestedPredicateThreeValuedOperatorTests extends NestedPredicateOper
             null,
             EsqlTestUtils.TEST_CFG
         );
+    }
+
+    public void testTheParentsCoverEveryOutcome() {
+        Set<Boolean> outcomes = new HashSet<>();
+        for (int parent = 0; parent < PARENTS; parent++) {
+            outcomes.add(expected(parent));
+        }
+        assertThat(outcomes, equalTo(new HashSet<>(Arrays.asList(true, false, null))));
     }
 
     @Override

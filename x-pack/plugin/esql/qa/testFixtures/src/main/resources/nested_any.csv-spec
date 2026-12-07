@@ -460,3 +460,66 @@ id:keyword | any:boolean | none:boolean
 6          | false       | true
 7          | false       | true
 ;
+
+positiveFilterKeepsOnlyTrueParents
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NESTED_ANY(items.qty > 2)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+4
+;
+
+positiveFilterKeepsOnlyTrueParentsWhenTheChildPredicateIsNotPushed
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NESTED_ANY(items.qty > LENGTH(items.sku) + 1)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+4
+;
+
+disjunctionInAFilterKeepsTrueParentsAndTheOtherSide
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NESTED_ANY(items.qty > 2) OR id == "5"
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+4
+5
+;
+
+negatedFilterOfAPredicateThatIsNeverNull
+required_capability: fn_nested_any
+required_capability: fn_nested_any_three_valued
+
+FROM nested_any_nulls
+| WHERE NOT NESTED_ANY(items.qty IS NULL)
+| KEEP id
+| SORT id
+;
+
+id:keyword
+1
+5
+6
+7
+;

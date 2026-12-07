@@ -40,13 +40,14 @@ import java.util.Set;
 import static org.elasticsearch.rest.RestRequest.Method.POST;
 import static org.elasticsearch.rest.RestRequest.Method.PUT;
 import static org.elasticsearch.rest.action.document.RestBulkAction.FAILURE_STORE_STATUS_CAPABILITY;
+import static org.elasticsearch.rest.action.document.RestBulkAction.PATTERN_TEXT_PRE_PARSED_CAPABILITY;
 
 @ServerlessScope(Scope.PUBLIC)
 public class RestIndexAction extends BaseRestHandler {
     static final String TYPES_DEPRECATION_MESSAGE = "[types removal] Specifying types in document "
         + "index requests is deprecated, use the typeless endpoints instead (/{index}/_doc/{id}, /{index}/_doc, "
         + "or /{index}/_create/{id}).";
-    private final Set<String> capabilities = Set.of(FAILURE_STORE_STATUS_CAPABILITY);
+    private final Set<String> capabilities = Set.of(FAILURE_STORE_STATUS_CAPABILITY, PATTERN_TEXT_PRE_PARSED_CAPABILITY);
     private final ClusterService clusterService;
     private final ProjectIdResolver projectIdResolver;
 

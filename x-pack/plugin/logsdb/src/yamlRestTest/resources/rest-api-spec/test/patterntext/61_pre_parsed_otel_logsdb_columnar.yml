@@ -1,0 +1,219 @@
+---
+setup:
+  - requires:
+      cluster_features: [ "mapper.pattern_text.pre_parsed" ]
+      reason: "pattern_text accepts pre-parsed objects"
+  - requires:
+      test_runner_features: [ capabilities, allowed_warnings ]
+      capabilities:
+        - method: PUT
+          path: /{index}
+          capabilities: [ columnar_index_modes ]
+      reason: "Support for columnar index modes required"
+
+  - do:
+      cluster.health:
+        wait_for_events: languid
+
+  - do:
+      cluster.put_component_template:
+        name: logs-otel@custom
+        body:
+          template:
+            settings:
+              index:
+                mode: logsdb_columnar
+            mappings:
+              properties:
+                body:
+                  properties:
+                    text:
+                      type: pattern_text
+
+---
+teardown:
+  - do:
+      indices.delete_data_stream:
+        name: logs-preparsed.otel-*
+        ignore: 404
+  - do:
+      indices.delete_data_stream:
+        name: logs-pp-nobatch
+        ignore: 404
+  - do:
+      indices.delete_index_template:
+        name: logs-pp-nobatch
+        ignore: 404
+  - do:
+      cluster.delete_component_template:
+        name: logs-otel@custom
+        ignore: 404
+
+---
+"otel data stream takes pre-parsed bodies":
+  - do:
+      bulk:
+        index: logs-preparsed.otel-default
+        refresh: true
+        body:
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:00Z", "data_stream": { "dataset": "preparsed.otel", "namespace": "default" }, "severity_text": "ERROR", "body": { "text": { "message": "Found 5 errors for service [cheddar1]", "id": "mOVsnxlxdac", "spans": "BgFJFQhB" } } }
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:01Z", "data_stream": { "dataset": "preparsed.otel", "namespace": "default" }, "severity_text": "INFO", "body": { "text": { "message": "at Mon Jan 5 10:00:00 2026 job done", "id": "AAAAAAAAAAA", "spans": "AxdU" } } }
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:02Z", "data_stream": { "dataset": "preparsed.otel", "namespace": "default" }, "severity_text": "INFO", "body": { "text": { "message": "Found 5 errors for service [cheddar1]" } } }
+  - is_false: errors
+
+  - do:
+      indices.get_data_stream:
+        name: logs-preparsed.otel-default
+  - set: { data_streams.0.indices.0.index_name: backing_index }
+  - do:
+      indices.get_field_mapping:
+        index: $backing_index
+        fields: body.text
+  - match: { .$backing_index.mappings.body\.text.mapping.body\.text.type: pattern_text }
+
+  - do:
+      search:
+        index: logs-preparsed.otel-default
+        body:
+          fields: [ "body.text" ]
+          sort: [ { "@timestamp": asc } ]
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0.fields.body\.text: [ "Found 5 errors for service [cheddar1]" ] }
+  - match: { hits.hits.1.fields.body\.text: [ "at Mon Jan 5 10:00:00 2026 job done" ] }
+  - match: { hits.hits.2.fields.body\.text: [ "Found 5 errors for service [cheddar1]" ] }
+
+  - do:
+      search:
+        index: logs-preparsed.otel-default
+        body:
+          query:
+            match:
+              message: job
+  - match: { hits.total.value: 1 }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM logs-preparsed.otel-default | SORT @timestamp | KEEP body.text, body.text.template_id | LIMIT 10'
+  - length: { values: 3 }
+  - match: { values.0.1: "mOVsnxlxdac" }
+  - match: { values.1.1: "AAAAAAAAAAA" }
+  - match: { values.2.1: "mOVsnxlxdac" }
+
+---
+"batch indexing off gives the same result":
+  - do:
+      indices.put_index_template:
+        name: logs-pp-nobatch
+        body:
+          index_patterns: [ "logs-pp-nobatch" ]
+          priority: 1000
+          data_stream: { }
+          template:
+            settings:
+              index:
+                mode: logsdb_columnar
+                batch_indexing: false
+            mappings:
+              properties:
+                "@timestamp":
+                  type: date
+                body:
+                  properties:
+                    text:
+                      type: pattern_text
+                message:
+                  type: alias
+                  path: body.text
+
+  - do:
+      bulk:
+        index: logs-pp-nobatch
+        refresh: true
+        body:
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:00Z", "body": { "text": { "message": "Found 5 errors for service [cheddar1]", "id": "mOVsnxlxdac", "spans": "BgFJFQhB" } } }
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:01Z", "body": { "text": { "message": "at Mon Jan 5 10:00:00 2026 job done", "id": "AAAAAAAAAAA", "spans": "AxdU" } } }
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:02Z", "body": { "text": { "message": "Found 5 errors for service [cheddar1]" } } }
+  - is_false: errors
+
+  - do:
+      indices.get_data_stream:
+        name: logs-pp-nobatch
+  - set: { data_streams.0.indices.0.index_name: backing_index }
+  - do:
+      indices.get_field_mapping:
+        index: $backing_index
+        fields: body.text
+  - match: { .$backing_index.mappings.body\.text.mapping.body\.text.type: pattern_text }
+
+  - do:
+      search:
+        index: logs-pp-nobatch
+        body:
+          fields: [ "body.text" ]
+          sort: [ { "@timestamp": asc } ]
+  - length: { hits.hits: 3 }
+  - match: { hits.hits.0.fields.body\.text: [ "Found 5 errors for service [cheddar1]" ] }
+  - match: { hits.hits.1.fields.body\.text: [ "at Mon Jan 5 10:00:00 2026 job done" ] }
+  - match: { hits.hits.2.fields.body\.text: [ "Found 5 errors for service [cheddar1]" ] }
+
+  - do:
+      search:
+        index: logs-pp-nobatch
+        body:
+          query:
+            match:
+              message: job
+  - match: { hits.total.value: 1 }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM logs-pp-nobatch | SORT @timestamp | KEEP body.text, body.text.template_id | LIMIT 10'
+  - length: { values: 3 }
+  - match: { values.0.1: "mOVsnxlxdac" }
+  - match: { values.1.1: "AAAAAAAAAAA" }
+  - match: { values.2.1: "mOVsnxlxdac" }
+
+---
+"mixed and invalid bulks fall back per document":
+  - do:
+      bulk:
+        index: logs-preparsed.otel-default
+        refresh: true
+        body:
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:00Z", "data_stream": { "dataset": "preparsed.otel", "namespace": "default" }, "body": { "text": "Found 5 errors for service [cheddar1]" } }
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:01Z", "data_stream": { "dataset": "preparsed.otel", "namespace": "default" }, "body": { "text": { "message": "at Mon Jan 5 10:00:00 2026 job done", "id": "AAAAAAAAAAA", "spans": "AxdU" } } }
+          - create: { }
+          - { "@timestamp": "2026-01-05T10:00:02Z", "data_stream": { "dataset": "preparsed.otel", "namespace": "default" }, "body": { "text": { "message": "Found 5 errors for service [cheddar1]", "id": "AAAAAAAAAAA", "spans": "HghB" } } }
+  - match: { items.0.create.status: 201 }
+  - match: { items.1.create.status: 201 }
+  - match: { items.2.create.status: 201 }
+  - match: { items.2.create.failure_store: used }
+
+  - do:
+      search:
+        index: logs-preparsed.otel-default::failures
+        body:
+          query:
+            match_all: { }
+  - length: { hits.hits: 1 }
+  - match: { hits.hits.0._source.error.type: document_parsing_exception }
+
+  - do:
+      search:
+        index: logs-preparsed.otel-default::data
+        body:
+          fields: [ "body.text" ]
+          sort: [ { "@timestamp": asc } ]
+  - length: { hits.hits: 2 }
+  - match: { hits.hits.0.fields.body\.text: [ "Found 5 errors for service [cheddar1]" ] }
+  - match: { hits.hits.1.fields.body\.text: [ "at Mon Jan 5 10:00:00 2026 job done" ] }

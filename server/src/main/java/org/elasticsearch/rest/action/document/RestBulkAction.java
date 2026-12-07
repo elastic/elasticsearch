@@ -65,6 +65,11 @@ public class RestBulkAction extends BaseRestHandler {
 
     public static final String TYPES_DEPRECATION_MESSAGE = "[types removal] Specifying types in bulk requests is deprecated.";
     public static final String FAILURE_STORE_STATUS_CAPABILITY = "failure_store_status";
+    /**
+     * Signals that {@code pattern_text} fields accept pre-parsed {@code {"message", "id", "spans"}} objects in indices created on
+     * this version or later. Clients should only send such objects when every node reports this capability.
+     */
+    public static final String PATTERN_TEXT_PRE_PARSED_CAPABILITY = "pattern_text_pre_parsed";
     private final boolean allowExplicitIndex;
     private final IncrementalBulkService bulkHandler;
     private final IncrementalBulkService.Enabled incrementalEnabled;
@@ -73,7 +78,7 @@ public class RestBulkAction extends BaseRestHandler {
     public RestBulkAction(Settings settings, ClusterSettings clusterSettings, IncrementalBulkService bulkHandler) {
         this.allowExplicitIndex = MULTI_ALLOW_EXPLICIT_INDEX.get(settings);
         this.bulkHandler = bulkHandler;
-        this.capabilities = Set.of(FAILURE_STORE_STATUS_CAPABILITY);
+        this.capabilities = Set.of(FAILURE_STORE_STATUS_CAPABILITY, PATTERN_TEXT_PRE_PARSED_CAPABILITY);
         this.incrementalEnabled = new IncrementalBulkService.Enabled(clusterSettings);
     }
 

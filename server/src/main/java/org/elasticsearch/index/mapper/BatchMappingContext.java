@@ -179,6 +179,20 @@ public final class BatchMappingContext implements Releasable {
         columns.removeIf(column -> nameFilter.test(column.toLuceneColumn().name()));
     }
 
+    /**
+     * Whether a column for the Lucene field {@code luceneFieldName} is attached. Lets a group mapper refuse to emit a second column
+     * for a Lucene field that an earlier mapper of the same batch already emitted, since a field takes one column per batch.
+     */
+    public boolean hasColumn(String luceneFieldName) {
+        assert frozen == false;
+        for (LuceneColumn column : columns) {
+            if (column.toLuceneColumn().name().equals(luceneFieldName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @Override
     public void close() {
         Releasables.close(resources);

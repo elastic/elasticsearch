@@ -1,0 +1,201 @@
+---
+setup:
+  - requires:
+      cluster_features: [ "mapper.pattern_text.pre_parsed" ]
+      reason: "pattern_text accepts pre-parsed objects"
+
+  - do:
+      indices.create:
+        index: test
+        body:
+          settings:
+            index:
+              mapping.source.mode: synthetic
+          mappings:
+            properties:
+              id:
+                type: integer
+              message:
+                type: pattern_text
+
+  - do:
+      indices.create:
+        index: test-stored
+        body:
+          mappings:
+            properties:
+              id:
+                type: integer
+              message:
+                type: pattern_text
+
+---
+"pre-parsed object indexes like the parsed string":
+  - do:
+      bulk:
+        index: test
+        refresh: true
+        body:
+          - { "index": { "_id": "1" } }
+          - { "id": 1, "message": "Found 5 errors for service [cheddar1]" }
+          - { "index": { "_id": "2" } }
+          - { "id": 2, "message": { "message": "Found 5 errors for service [cheddar1]", "id": "mOVsnxlxdac", "spans": "BgFJFQhB" } }
+  - is_false: errors
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test | SORT id | KEEP message, message.template_id | LIMIT 10'
+  - length: { values: 2 }
+  - match: { values.0.0: "Found 5 errors for service [cheddar1]" }
+  - match: { values.0.1: "mOVsnxlxdac" }
+  - match: { values.1.0: "Found 5 errors for service [cheddar1]" }
+  - match: { values.1.1: "mOVsnxlxdac" }
+
+  - do:
+      search:
+        index: test
+        body:
+          sort: [ { id: asc } ]
+  - match: { hits.hits.0._source.message: "Found 5 errors for service [cheddar1]" }
+  - match: { hits.hits.1._source.message: "Found 5 errors for service [cheddar1]" }
+
+---
+"edge template id is stored":
+  - do:
+      index:
+        index: test
+        id: "1"
+        refresh: true
+        body: { "id": 1, "message": { "message": "at Mon Jan 5 10:00:00 2026 job done", "id": "AAAAAAAAAAA", "spans": "AxdU" } }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test | KEEP message, message.template_id | LIMIT 10'
+  - match: { values.0.0: "at Mon Jan 5 10:00:00 2026 job done" }
+  - match: { values.0.1: "AAAAAAAAAAA" }
+
+  - do:
+      get:
+        index: test
+        id: "1"
+  - match: { _source.message: "at Mon Jan 5 10:00:00 2026 job done" }
+
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            match:
+              message: job
+  - match: { hits.total.value: 1 }
+
+  - do:
+      search:
+        index: test
+        body:
+          query:
+            match_phrase:
+              message: "job done"
+  - match: { hits.total.value: 1 }
+
+---
+"message-only object":
+  - do:
+      index:
+        index: test
+        id: "1"
+        refresh: true
+        body: { "id": 1, "message": { "message": "Found 5 errors for service [cheddar1]" } }
+
+  - do:
+      esql.query:
+        body:
+          query: 'FROM test | KEEP message.template_id | LIMIT 10'
+  - match: { values.0.0: "mOVsnxlxdac" }
+
+---
+"non-ASCII offsets":
+  - do:
+      index:
+        index: test
+        id: "1"
+        refresh: true
+        body: { "id": 1, "message": { "message": "naïve user 42 logged in from 10.0.0.1", "id": "AAAAAAAAAAA", "spans": "DAJJEAg0" } }
+
+  - do:
+      get:
+        index: test
+        id: "1"
+  - match: { _source.message: "naïve user 42 logged in from 10.0.0.1" }
+
+---
+"stored source keeps the object":
+  - do:
+      index:
+        index: test-stored
+        id: "1"
+        refresh: true
+        body: { "id": 1, "message": { "message": "at Mon Jan 5 10:00:00 2026 job done", "id": "AAAAAAAAAAA", "spans": "AxdU" } }
+
+  - do:
+      search:
+        index: test-stored
+        body:
+          fields: [ message ]
+  - match: { hits.hits.0._source.message.id: "AAAAAAAAAAA" }
+  - match: { hits.hits.0.fields.message: [ "at Mon Jan 5 10:00:00 2026 job done" ] }
+
+---
+"invalid objects are rejected":
+  - do:
+      bulk:
+        index: test
+        refresh: true
+        body:
+          - { "index": { "_id": "1" } }
+          - { "id": 1, "message": { "message": "Found 5 errors for service [cheddar1]", "id": "mOVsnxlxdac", "spans": "BgFJFQhB" } }
+          - { "index": { "_id": "2" } }
+          - { "id": 2, "message": { "message": "Found 5 errors for service [cheddar1]", "id": "AAAAAAAAAAA", "spans": "HghB" } }
+          - { "index": { "_id": "3" } }
+          - { "id": 3, "message": { "message": "naïve user 42 logged in from 10.0.0.1", "id": "AAAAAAAAAAA", "spans": "AwFB" } }
+          - { "index": { "_id": "4" } }
+          - { "id": 4, "message": { "message": "Found 5 errors for service [cheddar1]", "template_id": "AAAAAAAAAAA" } }
+          - { "index": { "_id": "5" } }
+          - { "id": 5, "message": { "message": "Found 5 errors for service [cheddar1]", "id": "AAAAAAAAAAA" } }
+  - is_true: errors
+  - match: { items.0.index.status: 201 }
+  - match: { items.1.index.error.type: document_parsing_exception }
+  - match: { items.1.index.error.caused_by.reason: "/span\\s\\[0\\]\\sends\\sat\\sbyte\\s\\[38\\],\\sbeyond\\sthe\\smessage\\slength\\s\\[37\\]/" }
+  - match: { items.2.index.error.type: document_parsing_exception }
+  - match: { items.2.index.error.caused_by.reason: "/span\\s\\[0\\]\\sstarts\\sinside\\sa\\sUTF-8\\ssequence\\sat\\sbyte\\s\\[3\\]/" }
+  - match: { items.3.index.error.type: document_parsing_exception }
+  - match: { items.3.index.error.caused_by.reason: "/unknown\\skey\\s\\[template_id\\]/" }
+  - match: { items.4.index.error.type: document_parsing_exception }
+  - match: { items.4.index.error.caused_by.reason: "/takes\\s\\[id\\]\\sand\\s\\[spans\\]\\stogether/" }
+
+---
+"capability is advertised":
+  - requires:
+      test_runner_features: [ capabilities ]
+      capabilities:
+        - method: POST
+          path: /_bulk
+          capabilities: [ pattern_text_pre_parsed ]
+        - method: PUT
+          path: /_bulk
+          capabilities: [ pattern_text_pre_parsed ]
+        - method: POST
+          path: /{index}/_doc
+          capabilities: [ pattern_text_pre_parsed ]
+      reason: "pattern_text_pre_parsed capability"
+
+  - do:
+      bulk:
+        index: test
+        refresh: true
+        body:
+          - { "index": { "_id": "1" } }
+          - { "id": 1, "message": { "message": "Found 5 errors for service [cheddar1]", "id": "mOVsnxlxdac", "spans": "BgFJFQhB" } }
+  - is_false: errors

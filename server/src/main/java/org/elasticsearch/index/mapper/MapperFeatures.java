@@ -218,6 +218,8 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE = new NodeFeature(
         "mapper.exclude_source_vectors_from_ignored_source"
     );
+    /** {@code pattern_text} accepts a pre-parsed {@code {"message", "id", "spans"}} object, in indices created on or after its gate. */
+    public static final NodeFeature PATTERN_TEXT_PRE_PARSED = new NodeFeature("mapper.pattern_text.pre_parsed");
 
     @Override
     public Set<NodeFeature> getFeatures() {
@@ -346,7 +348,8 @@ public class MapperFeatures implements FeatureSpecification {
             RANGE_DOCVALUE_FIELDS_FIX,
             TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG,
             OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
-            EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE
+            EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE,
+            PATTERN_TEXT_PRE_PARSED
         );
     }
 }

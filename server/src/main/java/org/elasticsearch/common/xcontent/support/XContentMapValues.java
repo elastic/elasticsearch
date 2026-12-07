@@ -653,6 +653,47 @@ public class XContentMapValues {
         suffixMap.map().put(suffixMap.suffix(), newValue);
     }
 
+    /**
+     * Replaces the path's value with {@code newValue} wherever that value is a {@link String}, modifying the map in-place. Unlike
+     * {@link #insertValue}, it never adds the path, and it skips scalars where the path would continue instead of failing, so a
+     * source such as {@code {"a": "x", "a.b": "y"}} is traversable. Every split of the path into dotted keys is tried, descending
+     * into maps and into each map of a list.
+     *
+     * @param path the value's path in the map.
+     * @param map the map to search and modify in-place.
+     * @param newValue the value that replaces each string value found at the path.
+     */
+    public static void replaceIfString(String path, Map<?, ?> map, Object newValue) {
+        replaceIfString(path.split("\\."), 0, map, newValue);
+    }
+
+    private static void replaceIfString(String[] pathElements, int index, Object currentValue, Object newValue) {
+        if (currentValue instanceof List<?> valueList) {
+            for (Object o : valueList) {
+                if (o instanceof Map<?, ?>) {
+                    replaceIfString(pathElements, index, o, newValue);
+                }
+            }
+        } else if (currentValue instanceof Map<?, ?>) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> map = (Map<String, Object>) currentValue;
+            String key = pathElements[index];
+            for (int i = index; i < pathElements.length; i++) {
+                if (i > index) {
+                    key += "." + pathElements[i];
+                }
+                Object value = map.get(key);
+                if (i + 1 == pathElements.length) {
+                    if (value instanceof String) {
+                        map.put(key, newValue);
+                    }
+                } else if (value != null) {
+                    replaceIfString(pathElements, i + 1, value, newValue);
+                }
+            }
+        }
+    }
+
     record SuffixMap(String suffix, Map<String, Object> map) {}
 
     private static List<SuffixMap> extractSuffixMaps(String[] pathElements, int index, Object currentValue) {

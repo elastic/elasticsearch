@@ -153,6 +153,36 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
         assertThat(streamed, equalTo(withLoads));
     }
 
+    /**
+     * {@code Map.copyOf} rejects a null map. Each map the constructor copies is passed null on its own.
+     */
+    public void testConstructorRejectsNullMaps() {
+        assertNullMapRejected(randomClusterInfoBuilder().leastAvailableSpaceUsage(null));
+        assertNullMapRejected(randomClusterInfoBuilder().mostAvailableSpaceUsage(null));
+        assertNullMapRejected(randomClusterInfoBuilder().shardSizes(null));
+        assertNullMapRejected(randomClusterInfoBuilder().shardDataSetSizes(null));
+        assertNullMapRejected(randomClusterInfoBuilder().dataPath(null));
+        assertNullMapRejected(randomClusterInfoBuilder().reservedSpace(null));
+        assertNullMapRejected(randomClusterInfoBuilder().nodeHeapMetrics(null));
+        assertNullMapRejected(randomClusterInfoBuilder().estimatedShardHeapUsages(null));
+        assertNullMapRejected(randomClusterInfoBuilder().nodeUsageStatsForThreadPools(null));
+        assertNullMapRejected(randomClusterInfoBuilder().shardWriteLoads(null));
+        assertNullMapRejected(randomClusterInfoBuilder().maxHeapSizePerNode(null));
+        assertNullMapRejected(randomClusterInfoBuilder().nodeCacheSizeAndCommitments(null));
+        assertNullMapRejected(randomClusterInfoBuilder().shardCacheRequirements(null));
+        assertNullMapRejected(randomClusterInfoBuilder().hostedShardsPartitionSizeByNodeId(null));
+        assertNullMapRejected(randomClusterInfoBuilder().shardSearchLaneRequirements(null));
+        assertNullMapRejected(randomClusterInfoBuilder().shardSearchLoads(null));
+        assertNullMapRejected(randomClusterInfoBuilder().searchCopyDemands(null));
+        assertNullMapRejected(randomClusterInfoBuilder().nodeSearchCapacities(null));
+        assertNullMapRejected(randomClusterInfoBuilder().shardDemands(null));
+        assertNullMapRejected(randomClusterInfoBuilder().perReplicaDemands(null));
+    }
+
+    private void assertNullMapRejected(ClusterInfo.Builder builder) {
+        expectThrows(NullPointerException.class, builder::build);
+    }
+
     private static ClusterInfo withNodeSearchLoads(ClusterInfo clusterInfo, NodeSearchLoads nodeSearchLoads) {
         return clusterInfo.updateWith(
             clusterInfo.getNodeLeastAvailableDiskUsages(),
@@ -280,6 +310,32 @@ public class ClusterInfoTests extends AbstractWireSerializingTestCase<ClusterInf
             shardDemands,
             perReplicaDemands
         );
+    }
+
+    private static ClusterInfo.Builder randomClusterInfoBuilder() {
+        return ClusterInfo.builder()
+            .leastAvailableSpaceUsage(randomDiskUsage())
+            .mostAvailableSpaceUsage(randomDiskUsage())
+            .shardSizes(randomShardSizes())
+            .shardDataSetSizes(randomDataSetSizes())
+            .dataPath(randomRoutingToDataPath())
+            .reservedSpace(randomReservedSpace())
+            .nodeHeapMetrics(randomNodeHeapUsage())
+            .estimatedShardHeapUsages(randomShardHeapUsages())
+            .defaultShardHeapUsageForShardsWithoutMetrics(randomShardAndIndexHeapUsage())
+            .nodeUsageStatsForThreadPools(randomNodeUsageStatsForThreadPools())
+            .shardWriteLoads(randomPerShardDoubles())
+            .maxHeapSizePerNode(randomMaxHeapSizes())
+            .nodeIdsWriteLoadHotspotting(randomNodeIdsWriteLoadHotspottingSet())
+            .nodeCacheSizeAndCommitments(randomNodeCacheSizeAndCommitmentsMap())
+            .shardCacheRequirements(randomShardCacheRequirements())
+            .hostedShardsPartitionSizeByNodeId(randomHostedShardsPartitionSizes())
+            .shardSearchLaneRequirements(randomPerShardDoubles())
+            .shardSearchLoads(randomPerShardDoubles())
+            .searchCopyDemands(randomSearchCopyDemands())
+            .nodeSearchCapacities(randomNodeSearchCapacities())
+            .shardDemands(randomShardDemands())
+            .perReplicaDemands(randomShardDemands());
     }
 
     public static ClusterInfo randomClusterInfo() {

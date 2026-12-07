@@ -496,13 +496,22 @@ public final class BatchMappingContext implements Releasable {
         assert frozen == false;
         if (root != null) {
             // Like the row path: the _ignored field of a nested element is recorded on the root document that owns it.
-            root.addIgnoredFieldColumnar(childToRow[doc], field);
+            // Several elements of a root document can ignore the same field, which the row path keeps once.
+            root.addIgnoredFieldIfAbsent(childToRow[doc], field);
             return;
         }
         if (ignoredFields == null) {
             ignoredFields = new DeduplicatingStringColumnAccumulator(docCount);
         }
         ignoredFields.record(doc, field);
+    }
+
+    private void addIgnoredFieldIfAbsent(int doc, BytesRef field) {
+        assert frozen == false && root == null;
+        if (ignoredFields == null) {
+            ignoredFields = new DeduplicatingStringColumnAccumulator(docCount);
+        }
+        ignoredFields.recordIfAbsent(doc, field);
     }
 
     /**

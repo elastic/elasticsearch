@@ -324,6 +324,25 @@ public class NestedColumnarMapperCompatibilityTests extends AbstractColumnarMapp
         );
     }
 
+    /** Several elements of one document that miss the same required field record it in {@code _ignored} of the root document once. */
+    public void testRequiredChildFieldMissingIsIgnoredOnceForSeveralChildren() throws IOException {
+        assertNestedParity(b -> {
+            b.startObject("n").field("type", "nested").startObject("properties");
+            b.startObject("flag").field("type", "boolean").field("nullability", false).endObject();
+            b.startObject("v").field("type", "long").endObject();
+            b.endObject().endObject();
+        },
+            Map.of(FieldMapper.DOC_VALUES_ON_FAILURE_SETTING.getKey(), "ignore"),
+            mode -> List.of(
+                scenario(
+                    "required child field missing under on_failure ignore",
+                    nd("m1", 1L, src(mode, "\"n\":[{\"v\":1},{\"v\":2},{\"v\":3}]"), "n", 3),
+                    nd("m2", 2L, src(mode, "\"n\":[{\"v\":4}]"), "n", 1)
+                )
+            )
+        );
+    }
+
     /** A child field with {@code nullability: false} on elements that all have a value. */
     public void testNullabilityFalseOnChild() throws IOException {
         assertNestedParity(b -> {

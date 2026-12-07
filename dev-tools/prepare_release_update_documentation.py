@@ -24,18 +24,19 @@ import re
 import os
 import shutil
 
-def run(command):
-  if os.system('%s' % (command)):
-    raise RuntimeError('    FAILED: %s' % (command))
+def run(args):
+  result = subprocess.run(args)
+  if result.returncode != 0:
+    raise RuntimeError('    FAILED: %s' % (' '.join(args)))
 
 def ensure_checkout_is_clean():
   # Make sure no local mods:
-  s = subprocess.check_output('git diff --shortstat', shell=True)
+  s = subprocess.check_output(['git', 'diff', '--shortstat'])
   if len(s) > 0:
     raise RuntimeError('git diff --shortstat is non-empty: got:\n%s' % s)
 
   # Make sure no untracked files:
-  s = subprocess.check_output('git status', shell=True).decode('utf-8', errors='replace')
+  s = subprocess.check_output(['git', 'status']).decode('utf-8', errors='replace')
   if 'Untracked files:' in s:
     raise RuntimeError('git status shows untracked files: got:\n%s' % s)
 
@@ -89,11 +90,11 @@ def add_pending_files(*files):
   for file in files:
     if file:
       # print("Adding file: %s" % (file))
-      run('git add %s' % (file))
+      run(['git', 'add', '--', file])
 
 # Updates documentation feature flags
 def commit_feature_flags(release):
-    run('git commit -m "Update Documentation Feature Flags [%s]"' % release)
+    run(['git', 'commit', '-m', 'Update Documentation Feature Flags [%s]' % release])
 
 # Walks the given directory path (defaults to 'docs')
 # and replaces all 'coming[$version]' tags with

@@ -983,8 +983,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         if (storageRef == null) {
             storageRef = toRelease;
         }
-        while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
-            try (toRelease) {
+        try (toRelease) {
+            while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
                 // create a new batch from failed and new items, failed first
                 final var batch = storageRef.storage().batch();
                 for (var failure : batchFailures) {

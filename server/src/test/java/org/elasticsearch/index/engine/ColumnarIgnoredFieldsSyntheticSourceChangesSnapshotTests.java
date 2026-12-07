@@ -9,18 +9,26 @@
 
 package org.elasticsearch.index.engine;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.DocumentParsingException;
+import org.elasticsearch.index.mapper.IgnoredFieldMapper;
 import org.elasticsearch.index.mapper.ParsedDocument;
 import org.elasticsearch.index.mapper.SourceToParse;
 import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.translog.Translog;
 import org.elasticsearch.xcontent.XContentType;
 
-import static org.hamcrest.Matchers.arrayContaining;
-import static org.hamcrest.Matchers.nullValue;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 
 public class ColumnarIgnoredFieldsSyntheticSourceChangesSnapshotTests extends ColumnarLuceneSyntheticSourceChangesSnapshotTests {
 
@@ -34,7 +42,7 @@ public class ColumnarIgnoredFieldsSyntheticSourceChangesSnapshotTests extends Co
             .build();
     }
 
-    public void testIgnoredFieldsBeyondTheLimitTravelWithTheOperation() throws Exception {
+    public void testIgnoredFieldsBeyondTheLimitAreAddedToTheRecoveredSource() throws Exception {
         var mapperService = engine.engineConfig.getMapperService();
         ParsedDocument withIgnored = mapperService.documentMapper()
             .parse(new SourceToParse("1", new BytesArray("{\"value\":\"a\",\"beyond_limit\":42}"), XContentType.JSON));
@@ -63,10 +71,27 @@ public class ColumnarIgnoredFieldsSyntheticSourceChangesSnapshotTests extends Co
             Translog.Operation op;
             while ((op = snapshot.next()) != null) {
                 var index = (Translog.Index) op;
+                Map<String, Object> source = XContentHelper.convertToMap(index.source(), false, XContentType.JSON).v2();
                 if (Uid.decodeId(index.uid().bytes, index.uid().offset, index.uid().length).equals("1")) {
-                    assertThat(index.ignoredFields(), arrayContaining("beyond_limit"));
+                    assertThat(source.get(IgnoredFieldMapper.NAME), equalTo(List.of("beyond_limit")));
+                    // the replayed source restores _ignored, and only a replayed source may carry it
+                    var replayed = new SourceToParse("1", index.source(), XContentType.JSON).asReplayed();
+                    ParsedDocument parsed = mapperService.documentMapper().parse(replayed);
+                    assertThat(
+                        parsed.rootDoc()
+                            .getFields(IgnoredFieldMapper.NAME)
+                            .stream()
+                            .map(f -> f.binaryValue())
+                            .filter(Objects::nonNull)
+                            .toList(),
+                        hasItem(new BytesRef("beyond_limit"))
+                    );
+                    expectThrows(
+                        DocumentParsingException.class,
+                        () -> mapperService.documentMapper().parse(new SourceToParse("1", index.source(), XContentType.JSON))
+                    );
                 } else {
-                    assertThat(index.ignoredFields(), nullValue());
+                    assertThat(source.containsKey(IgnoredFieldMapper.NAME), equalTo(false));
                 }
                 seen++;
             }

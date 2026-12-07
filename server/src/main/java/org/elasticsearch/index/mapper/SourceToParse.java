@@ -40,7 +40,7 @@ public class SourceToParse {
 
     private final XContentMeteringParserDecorator meteringParserDecorator;
 
-    private final @Nullable String[] ignoredFields;
+    private final boolean replayed;
 
     public SourceToParse(
         @Nullable String id,
@@ -51,7 +51,7 @@ public class SourceToParse {
         XContentMeteringParserDecorator meteringParserDecorator,
         @Nullable BytesRef tsid
     ) {
-        this(id, source, routing, dynamicTemplates, dynamicTemplateParams, meteringParserDecorator, tsid, null);
+        this(id, source, routing, dynamicTemplates, dynamicTemplateParams, meteringParserDecorator, tsid, false);
     }
 
     private SourceToParse(
@@ -62,9 +62,8 @@ public class SourceToParse {
         Map<String, Map<String, String>> dynamicTemplateParams,
         XContentMeteringParserDecorator meteringParserDecorator,
         @Nullable BytesRef tsid,
-        @Nullable String[] ignoredFields
+        boolean replayed
     ) {
-        this.ignoredFields = ignoredFields;
         this.id = id;
         this.source = Objects.requireNonNull(source);
         this.routing = routing;
@@ -72,6 +71,7 @@ public class SourceToParse {
         this.dynamicTemplateParams = dynamicTemplateParams;
         this.meteringParserDecorator = meteringParserDecorator;
         this.tsid = tsid;
+        this.replayed = replayed;
     }
 
     public SourceToParse(String id, BytesReference source, XContentType xContentType) {
@@ -90,6 +90,18 @@ public class SourceToParse {
         XContentMeteringParserDecorator meteringParserDecorator
     ) {
         this(id, new BytesSource(source, xContentType, true), routing, Map.of(), Map.of(), meteringParserDecorator, null);
+    }
+
+    /**
+     * Marks this source as an operation replayed from a translog or recovery, whose source may carry metadata fields that were written
+     * by a node and not by a user (currently {@code _ignored}).
+     */
+    public SourceToParse asReplayed() {
+        return new SourceToParse(id, source, routing, dynamicTemplates, dynamicTemplateParams, meteringParserDecorator, tsid, true);
+    }
+
+    public boolean replayed() {
+        return replayed;
     }
 
     public DocumentSource source() {
@@ -132,20 +144,5 @@ public class SourceToParse {
 
     public BytesRef tsid() {
         return tsid;
-    }
-
-    /**
-     * Returns a copy that adds {@code ignoredFields} to the {@code _ignored} field of the parsed document, on top of the ones found while
-     * parsing. For an operation replayed from a source that cannot reproduce them, see {@link org.elasticsearch.index.translog.Translog.Index}.
-     */
-    public SourceToParse withIgnoredFields(@Nullable String[] ignoredFields) {
-        return ignoredFields == null
-            ? this
-            : new SourceToParse(id, source, routing, dynamicTemplates, dynamicTemplateParams, meteringParserDecorator, tsid, ignoredFields);
-    }
-
-    /** The {@code _ignored} values to add besides the ones found while parsing, or {@code null}. */
-    public @Nullable String[] ignoredFields() {
-        return ignoredFields;
     }
 }

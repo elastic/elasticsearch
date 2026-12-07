@@ -3518,53 +3518,6 @@ public class TranslogTests extends ESTestCase {
         assertEquals(delete, serializedDelete);
     }
 
-    public void testTranslogIndexIgnoredFieldsSerialization() throws Exception {
-        String[] ignoredFields = new String[] { "beyond_limit", "beyond_object.nested" };
-        Translog.Index index = new Translog.Index(
-            Uid.encodeId("1"),
-            randomNonNegativeLong(),
-            randomLongBetween(1, Long.MAX_VALUE),
-            randomLongBetween(1, Long.MAX_VALUE),
-            new BytesArray("{\"known\":\"a\"}"),
-            randomBoolean() ? randomAlphaOfLength(5) : null,
-            -1,
-            ignoredFields
-        );
-
-        Translog.Index supported = copyIndex(index, TransportVersionUtils.randomVersionSupporting(Translog.TRANSLOG_INDEX_IGNORED_FIELDS));
-        assertArrayEquals(ignoredFields, supported.ignoredFields());
-        assertEquals(index, supported);
-
-        // a node that does not know the field gets the operation as before
-        Translog.Index unsupported = copyIndex(
-            index,
-            TransportVersionUtils.randomVersionNotSupporting(Translog.TRANSLOG_INDEX_IGNORED_FIELDS)
-        );
-        assertNull(unsupported.ignoredFields());
-        assertEquals(index, unsupported);
-
-        // the field is optional on the wire
-        Translog.Index without = new Translog.Index(
-            Uid.encodeId("1"),
-            index.seqNo(),
-            index.primaryTerm(),
-            index.version(),
-            index.source(),
-            index.routing(),
-            -1
-        );
-        assertNull(copyIndex(without, TransportVersion.current()).ignoredFields());
-    }
-
-    private static Translog.Index copyIndex(Translog.Index index, TransportVersion version) throws IOException {
-        BytesStreamOutput out = new BytesStreamOutput();
-        out.setTransportVersion(version);
-        index.writeTo(out);
-        StreamInput in = out.bytes().streamInput();
-        in.setTransportVersion(version);
-        return (Translog.Index) Translog.Operation.readOperation(in);
-    }
-
     /**
      * For slice-enabled indices the {@code _id} identity term is the compound {@code encodeCompoundId(id, slice)}. The
      * engine builds a delete against that term, so {@link Translog.Delete} carries the compound uid; it is self-describing

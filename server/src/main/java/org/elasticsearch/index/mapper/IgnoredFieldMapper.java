@@ -29,7 +29,9 @@ import org.elasticsearch.index.mapper.blockloader.docvalues.BytesRefsFromOrdsBlo
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.script.field.KeywordDocValuesField;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
+import org.elasticsearch.xcontent.XContentParser;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.Set;
 
@@ -126,6 +128,26 @@ public final class IgnoredFieldMapper extends MetadataFieldMapper {
 
     private IgnoredFieldMapper(StringFieldType fieldType) {
         super(fieldType);
+    }
+
+    @Override
+    protected void parseCreateField(DocumentParserContext context) throws IOException {
+        // Recovery rebuilds the source of strict columnar indices from doc values, which lose the names of dropped fields.
+        if (context.sourceToParse().replayed()
+            && carriesIgnoredFieldsInReplayedSource(context.indexSettings())
+            && context.parser().currentToken() == XContentParser.Token.VALUE_STRING) {
+            context.addIgnoredField(context.parser().text());
+            return;
+        }
+        super.parseCreateField(context);
+    }
+
+    /**
+     * Whether the recovered source of operations of an index with these settings carries {@code _ignored}.
+     */
+    public static boolean carriesIgnoredFieldsInReplayedSource(IndexSettings indexSettings) {
+        return indexSettings.getMode().isStrictColumnar()
+            && indexSettings.getIndexVersionCreated().onOrAfter(IndexVersions.COLUMNAR_IGNORED_FIELD_IN_REPLAYED_SOURCE);
     }
 
     @Override

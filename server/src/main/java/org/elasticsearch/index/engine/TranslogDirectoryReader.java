@@ -203,7 +203,7 @@ final class TranslogDirectoryReader extends DirectoryReader {
         final boolean sliceEnabled = engineConfig.getIndexSettings().isSliceEnabled();
         final String id = sliceEnabled ? SliceIdFieldMapper.decodeCompoundId(operation.uid()) : Uid.decodeId(operation.uid());
         final ParsedDocument parsedDocs = documentParser.parseDocument(
-            new SourceToParse(id, operation.source(), XContentHelper.xContentType(operation.source()), operation.routing()),
+            new SourceToParse(id, operation.source(), XContentHelper.xContentType(operation.source()), operation.routing()).asReplayed(),
             mappingLookup
         );
 

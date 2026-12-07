@@ -2443,7 +2443,7 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                         XContentHelper.xContentType(index.source()),
                         routing,
                         engine.newMeteringParserDecorator()
-                    ).withIgnoredFields(index.ignoredFields())
+                    ).asReplayed()
                 );
             }
             case DELETE -> {

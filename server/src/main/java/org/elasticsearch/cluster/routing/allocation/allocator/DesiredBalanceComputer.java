@@ -98,7 +98,7 @@ public class DesiredBalanceComputer {
      * defaults to {@code false} so that it can be rolled out gradually, and the default is to become {@code true} before it is removed.
      */
     public static final Setting<Boolean> START_SHARDS_INLINE_SETTING = Setting.boolSetting(
-        "cluster.routing.allocation.desired_balance.start_shards_inline",
+        "cluster.routing.allocation.desired_balance.simulation.start_shards_inline",
         false,
         Setting.Property.OperatorDynamic,
         Setting.Property.NodeScope

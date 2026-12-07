@@ -275,17 +275,19 @@ public final class ShardBatchMapper {
                         fullPath.length(),
                         owned.ownerPath()
                     );
+                    final int ownerObject = groupLeaf.ownerObject();
+                    // A source name spanning the owner's path, like {"flat.a.b":1}, is one field name below its parent, so with
+                    // subobjects disabled the row path never hands it to the group mapper.
+                    if (ownerObject < 0) {
+                        logger.debug(
+                            "batch indexing disabled: leaf [{}] is not in an object at the [{}] group mapper's path [{}]",
+                            fullPath,
+                            owned.mapper().typeName(),
+                            owned.ownerPath()
+                        );
+                        return null;
+                    }
                     if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT) {
-                        final int ownerObject = groupLeaf.ownerObject();
-                        if (ownerObject < 0) {
-                            logger.debug(
-                                "batch indexing disabled: leaf [{}] is not in an object at the [{}] group mapper's path [{}]",
-                                fullPath,
-                                owned.mapper().typeName(),
-                                owned.ownerPath()
-                            );
-                            return null;
-                        }
                         if (groupObjects == null) {
                             groupObjects = new HashMap<>();
                         }
@@ -362,10 +364,13 @@ public final class ShardBatchMapper {
                     columnMappers[leaf] = null;
                     continue;
                 }
-                // An empty-object column ({} in every present row) produces nothing in the sequential
-                // path regardless of dynamic setting — DocumentParser finds no children and emits no
-                // mapper, no value, and nothing to ignored source. Skip it rather than aborting.
-                if (indexSettings.getMode().isStrictColumnar() && isEmptyObjectColumn.test(leaf)) {
+                // An empty-object column ({} or null in every present row) produces nothing in the sequential
+                // path — DocumentParser finds no children and emits no mapper, no value, and nothing to ignored
+                // source. Skip it rather than aborting. Under dynamic: strict the sequential path rejects the
+                // unmapped field before looking at its value, so fall back and let it raise the error.
+                if (indexSettings.getMode().isStrictColumnar()
+                    && isEmptyObjectColumn.test(leaf)
+                    && parentDynamic != ObjectMapper.Dynamic.STRICT) {
                     columnMappers[leaf] = null;
                     continue;
                 }

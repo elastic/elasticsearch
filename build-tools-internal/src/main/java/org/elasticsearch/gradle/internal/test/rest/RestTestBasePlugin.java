@@ -27,8 +27,6 @@ import org.elasticsearch.gradle.plugin.BasePluginBuildPlugin;
 import org.elasticsearch.gradle.plugin.PluginBuildPlugin;
 import org.elasticsearch.gradle.plugin.PluginPropertiesExtension;
 import org.elasticsearch.gradle.test.SystemPropertyCommandLineArgumentProvider;
-import org.elasticsearch.gradle.testclusters.TestClustersPlugin;
-import org.elasticsearch.gradle.testclusters.TestClustersThrottle;
 import org.elasticsearch.gradle.transform.UnzipTransform;
 import org.elasticsearch.gradle.util.GradleUtils;
 import org.gradle.api.Action;
@@ -50,6 +48,8 @@ import org.gradle.api.internal.artifacts.dependencies.ProjectDependencyInternal;
 import org.gradle.api.plugins.JvmToolchainsPlugin;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.provider.ProviderFactory;
+import org.gradle.api.services.BuildService;
+import org.gradle.api.services.BuildServiceParameters;
 import org.gradle.api.tasks.ClasspathNormalizer;
 import org.gradle.api.tasks.Input;
 import org.gradle.api.tasks.Internal;
@@ -80,6 +80,7 @@ import static org.elasticsearch.gradle.util.OsUtils.jdkIsIncompatibleWithOS;
 public class RestTestBasePlugin implements Plugin<Project> {
 
     private static final String TESTS_MAX_PARALLEL_FORKS_SYSPROP = "tests.max.parallel.forks";
+    private static final String TESTS_REST_MAX_PARALLEL_TASKS_SYSPROP = "tests.rest.maxParallelTasks";
     private static final String DEFAULT_DISTRIBUTION_SYSPROP = "tests.default.distribution";
     private static final String INTEG_TEST_DISTRIBUTION_SYSPROP = "tests.integ-test.distribution";
     private static final String BWC_SNAPSHOT_DISTRIBUTION_SYSPROP_PREFIX = "tests.snapshot.distribution.";
@@ -188,7 +189,17 @@ public class RestTestBasePlugin implements Plugin<Project> {
 
         // Register the restTests project extension
         RestIntegTestsExtension restTests = project.getExtensions().create("restTests", RestIntegTestsExtension.class, project);
-        Provider<TestClustersThrottle> testClustersThrottle = TestClustersPlugin.registerThrottle(project);
+        Provider<RestIntegTestThrottle> restIntegTestThrottle = project.getGradle()
+            .getSharedServices()
+            .registerIfAbsent("restIntegTestThrottle", RestIntegTestThrottle.class, spec -> {
+                int maxWorkers = project.getGradle().getStartParameter().getMaxWorkerCount();
+                spec.getMaxParallelUsages()
+                    .set(
+                        providerFactory.systemProperty(TESTS_REST_MAX_PARALLEL_TASKS_SYSPROP)
+                            .map(Integer::parseInt)
+                            .orElse(Math.max(1, maxWorkers / 4))
+                    );
+            });
         // Apply standard REST integ-test configuration to all REST integ test tasks (plain Test tasks registered
         // via restTests.register). restTests.configureEach uses a plain
         // withType(Test).configureEach internally, registered here at apply time so it runs before the task's own
@@ -201,7 +212,7 @@ public class RestTestBasePlugin implements Plugin<Project> {
             registerDistributionInputs(task, integTestDistro);
 
             // Each task starts its own clusters; the configuration cache runs tasks of the same project in parallel
-            task.usesService(testClustersThrottle);
+            task.usesService(restIntegTestThrottle);
 
             // Pass feature metadata on to tests
             task.getInputs().files(featureMetadataConfig).withPathSensitivity(PathSensitivity.NONE);
@@ -537,4 +548,6 @@ public class RestTestBasePlugin implements Plugin<Project> {
             transformSpec.getParameters().setAsFiletreeOutput(false);
         });
     }
+    
+    public abstract static class RestIntegTestThrottle implements BuildService<BuildServiceParameters.None> {}
 }

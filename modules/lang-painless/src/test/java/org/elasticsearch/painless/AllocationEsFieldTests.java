@@ -479,6 +479,8 @@ public class AllocationEsFieldTests extends AllocationTestCase {
         WriteField empty = new WriteField("x.y", () -> root);
         assertEquals(0, AllocationEstimators.missingPathBytes(empty));
         assertEquals(wrapper + slot, AllocationEstimators.writeFieldDocBytes(empty));
+        // A higher index fills the list it has. A missing field would pay for a new list here.
+        assertEquals(wrapper + 2 * slot, AllocationEstimators.writeFieldDocBytes(empty, 1));
 
         // Parents that exist are still charged while the field itself is missing.
         assertEquals(path, AllocationEstimators.missingPathBytes(new WriteField("a.b.d", () -> root)));

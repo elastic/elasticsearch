@@ -266,7 +266,8 @@ public class Re2Like extends RegexMatch<Re2Pattern> implements AnyNullIsNull, Tr
         breaker.addEstimateBytesAndMaybeBreak(a.ramBytesUsed(), NAME);
         try {
             // the Lucene side is built as the old label matcher built it, every step charged to the budget
-            Automaton nfa = new CircuitBreakingRegExp(lucene, RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT, 0).toAutomaton(breaker, NAME);
+            // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/162974): was RegExp.ALL | RegExp.DEPRECATED_COMPLEMENT
+            Automaton nfa = new CircuitBreakingRegExp(lucene, RegExp.ALL, 0).toAutomaton(breaker, NAME);
             breaker.addEstimateBytesAndMaybeBreak(nfa.ramBytesUsed(), NAME);
             Automaton b = CircuitBreakingOperations.determinize(nfa, Operations.DEFAULT_DETERMINIZE_WORK_LIMIT, breaker, NAME);
             breaker.addEstimateBytesAndMaybeBreak(b.ramBytesUsed(), NAME);

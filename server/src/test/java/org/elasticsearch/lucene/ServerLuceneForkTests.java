@@ -16,23 +16,11 @@ import java.util.List;
 import static org.elasticsearch.lucene.LuceneForks.checkForksAreValid;
 import static org.elasticsearch.lucene.LuceneForks.checkForksForExpiry;
 import static org.elasticsearch.lucene.LuceneForks.permanent;
+import static org.elasticsearch.lucene.LuceneForks.workaround;
 
 public class ServerLuceneForkTests extends ESTestCase {
 
     public static final List<LuceneForks.Fork> SERVER_FORKS = List.of(
-<<<<<<< HEAD
-=======
-        expiring("org.elasticsearch.lucene.queries.XSortedSetDocValuesRangeQuery", "apache/lucene#16546", 10, 6, 0, RANGE_FIX_REMOVAL),
-        expiring("org.elasticsearch.lucene.document.XSortedSkipperScorerSupplier", "apache/lucene#16546", 10, 6, 0, RANGE_FIX_REMOVAL),
-        expiring("org.elasticsearch.lucene.document.XRangeBulkScorer", "apache/lucene#16546", 10, 6, 0, RANGE_FIX_REMOVAL),
-        workaround(
-            "org.elasticsearch.search.vectors.DenseVectorQuery",
-            "apache/lucene#16377",
-            11,
-            0,
-            0,
-            "Remove the lazy initialisation of bulkScorer in DenseVectorScorer."
-        ),
         workaround(
             "org.elasticsearch.index.store.FsDirectoryFactory",
             "apache/lucene#16970",
@@ -51,14 +39,6 @@ public class ServerLuceneForkTests extends ESTestCase {
                 + "and drop the stale-bytes paragraph from the class Javadoc."
         ),
         workaround(
-            "org.elasticsearch.indices.RunEndCachingBitDocIdSet",
-            "apache/lucene#16849",
-            10,
-            6,
-            0,
-            "Delete RunEndCachingBitDocIdSet and its tests, and the cacheImpl override in IndicesQueryCache."
-        ),
-        workaround(
             "org.elasticsearch.index.query.IntervalsSourceProvider",
             "apache/lucene#17084",
             11,
@@ -70,7 +50,6 @@ public class ServerLuceneForkTests extends ESTestCase {
                 + "variable-width or repeated sub-source), otherwise keep getUngroupedSource and the rules in "
                 + "Combine#getSizedSource."
         ),
->>>>>>> 2c6bb7daa0ec546a260e9a48de00f819d0ed67e3
         permanent("org.elasticsearch.lucene.comparators.XNumericComparator", "Elasticsearch-specific sort skipping behaviour"),
         permanent("org.elasticsearch.lucene.comparators.XLongComparator", "Elasticsearch-specific sort skipping behaviour"),
         permanent("org.elasticsearch.lucene.comparators.XUpdateableDocIdSetIterator", "Elasticsearch-specific sort skipping behaviour"),

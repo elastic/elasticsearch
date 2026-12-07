@@ -66,7 +66,7 @@ public class Re2AutomatonBenchmark {
         Map.entry("metric", new Shape("[a-z_]+_total", "[a-z_]+_total", 0)),
         Map.entry("count", new Shape("node-[0-9]{1,3}", "node-[0-9]{1,3}", 0)),
         Map.entry("digits", new Shape("\\d+", "[0-9]+", 0)),
-        Map.entry("case_insensitive", new Shape("(?i)error|warn(ing)?", "error|warn(ing)?", RegExp.ASCII_CASE_INSENSITIVE)),
+        Map.entry("case_insensitive", new Shape("(?i)error|warn(ing)?", "error|warn(ing)?", RegExp.CASE_INSENSITIVE)),
         Map.entry("path", new Shape("api-(v1|v2)/(users|orders)/[0-9]+", "api-(v1|v2)/(users|orders)/[0-9]+", 0))
     );
 

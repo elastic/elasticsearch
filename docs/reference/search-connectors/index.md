@@ -33,7 +33,7 @@ You can set up content crawlers in two ways. The availability of each setup mode
 | | **[Self-managed](self-managed-connectors.md)** | **Elastic managed** |
 |---|---|---|
 | **Infrastructure** | You deploy the content crawler service | Elastic hosts it for you |
-| **Availability** | Any Elastic environment, including {{es-serverless}} | {{ecloud}} only, where the option is enabled on the **{{content-crawlers-app}}** page (for example, for {{product.observability}} and [{{product.security}}](docs-content://solutions/security/get-started/content-connectors.md)) |
+| **Availability** | Any Elastic environment, including {{es-serverless}} | {{ecloud}} only, where the option is enabled on the **{{content-crawlers-app}}** page (for example, for {{product.observability}} and [{{product.security}}](docs-content://solutions/security/get-started/content-crawlers.md)) |
 | **Can send data to** | Any {{es}} instance | Deployment or project the content crawler is deployed within only |
 | **Customization** | Supported | Not supported |
 

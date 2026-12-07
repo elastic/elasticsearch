@@ -149,9 +149,9 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
     }
 
     /**
-     * The fields directly under {@code elasticsearch.querylog} that every query language shares, see
-     * {@link QueryLogging#ES_QUERY_FIELDS_PREFIX}. A field only one language produces goes under that language's namespace, named
-     * with {@link QueryLanguage#field}, and is not added here.
+     * The fields directly under {@code elasticsearch.querylog} that are not specific to a query language, see
+     * {@link QueryLogging#ES_QUERY_FIELDS_PREFIX}. A field for something only one language has goes under that language's namespace,
+     * named with {@link QueryLanguage#field}, and is not added here.
      */
     private static final Set<String> SHARED_ROOT_FIELDS = Set.of(
         "query",
@@ -171,8 +171,8 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
     );
 
     /**
-     * Fields only one language produces that were mapped at the root before the language namespaces existed. They stay until they are
-     * moved, which changes the schema. Nothing new is added here.
+     * Fields for something only one language has that were mapped at the root before the language namespaces existed. They stay until
+     * they are moved, which changes the schema, and are removed from here when they are. Nothing new is added here.
      */
     private static final Set<String> SINGLE_LANGUAGE_ROOT_FIELDS = Set.of(
         "has_aggregations",
@@ -186,14 +186,22 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
             castMap(castMap(castMap(loadMappings().get("properties")).get("elasticsearch")).get("properties")).get("querylog")
         );
         Set<String> namespaces = Arrays.stream(QueryLanguage.values()).map(QueryLanguage::namespace).collect(Collectors.toSet());
-        for (String field : castMap(querylog.get("properties")).keySet()) {
+        Set<String> rootFields = castMap(querylog.get("properties")).keySet();
+        for (String field : SINGLE_LANGUAGE_ROOT_FIELDS) {
+            assertTrue(
+                "[" + field + "] is no longer mapped at the root; remove it from SINGLE_LANGUAGE_ROOT_FIELDS",
+                rootFields.contains(field)
+            );
+        }
+        for (String field : rootFields) {
             assertTrue(
                 "["
                     + QueryLogging.ES_QUERY_FIELDS_PREFIX
                     + field
-                    + "] is mapped at the root of the query log, which holds only fields every query language shares. A field only one"
-                    + " language produces goes under that language's namespace: name it with QueryLogging.QueryLanguage.field and map it"
-                    + " there. A field every language shares is added to SHARED_ROOT_FIELDS, with the query log schema owners' review.",
+                    + "] is mapped at the root of the query log, which holds only fields that are not specific to a query language. A"
+                    + " field for something only one language has goes under that language's namespace: name it with"
+                    + " QueryLogging.QueryLanguage.field and map it there. A field that means the same thing for every language is added"
+                    + " to SHARED_ROOT_FIELDS, with the query log schema owners' review.",
                 SHARED_ROOT_FIELDS.contains(field) || namespaces.contains(field) || SINGLE_LANGUAGE_ROOT_FIELDS.contains(field)
             );
         }

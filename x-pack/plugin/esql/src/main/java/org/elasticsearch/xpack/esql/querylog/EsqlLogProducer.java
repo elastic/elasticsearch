@@ -28,14 +28,15 @@ import java.util.Optional;
 
 public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> {
 
-    /*
-     * SETTINGS_PREFIX, VIEW_SETTINGS_FIELD and the TIME_RANGE_FILTER fields are only produced by ES|QL, so they belong under
-     * QueryLanguage.ESQL. They predate that rule and stay at the root until they are moved, which changes the query log schema.
+    /**
+     * The settings the query ran with. Only ES|QL has them, so they belong under {@link QueryLanguage#ESQL}; they predate that rule and
+     * stay at the root until they are moved, which changes the query log schema.
      */
     public static final String SETTINGS_PREFIX = QueryLogging.ES_QUERY_FIELDS_PREFIX + "settings.";
     /**
      * The settings each resolved view's body runs with, as {@code {view: {setting: value}}}: what its definition
-     * {@code SET}s, and the default for the rest.
+     * {@code SET}s, and the default for the rest. Only ES|QL has views, so this belongs under {@link QueryLanguage#ESQL}; it predates
+     * that rule and stays at the root until it is moved, which changes the query log schema.
      */
     public static final String VIEW_SETTINGS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "view_settings";
     public static final String DATASETS_FIELD = QueryLanguage.ESQL.field("datasets");
@@ -45,7 +46,8 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
     /**
      * The bounds of the {@code @timestamp} range the query asks for, through its request filter and the filters in the query itself,
      * with relative bounds resolved against the query's now. Each is absent if the query does not bound that end. Logged as dates rather
-     * than as a length so that the length, the age of the data, or whether the range is in the past can all be derived.
+     * than as a length so that the length, the age of the data, or whether the range is in the past can all be derived. Only ES|QL writes them, so they belong under {@link QueryLanguage#ESQL};
+     * they predate that rule and stay at the root until they are moved, which changes the query log schema.
      */
     public static final String TIME_RANGE_FILTER_FROM_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "time_range_filter.from";
     public static final String TIME_RANGE_FILTER_TO_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "time_range_filter.to";

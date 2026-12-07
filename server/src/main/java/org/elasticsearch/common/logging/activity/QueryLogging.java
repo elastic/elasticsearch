@@ -22,11 +22,11 @@ public interface QueryLogging {
     String QUERY_LOGGER_NAME = "elasticsearch.querylog";
 
     /**
-     * The root of every query logging field. A field directly under it is shared by every query language: it means the same thing
-     * whichever language ran the query, like the query text, the indices, the result count, how long the query took, its shards,
-     * clusters and resources. A field that only one language produces, settings of one language included, goes under that
-     * language's namespace instead, named with {@link QueryLanguage#field}. Adding a field at this root changes the schema every
-     * language shares, so it needs the query log schema owners' review.
+     * The root of every query logging field. A field directly under it is one that is not specific to a query language: it means the
+     * same thing whichever language writes it, even where not every language writes it yet, like the query text, the indices, the
+     * filter, the result count, how long the query took, its shards, clusters and resources. A field for something only one language
+     * has, settings of one language included, goes under that language's namespace instead, named with {@link QueryLanguage#field}.
+     * Adding a field at this root changes the schema every language shares, so it needs the query log schema owners' review.
      */
     String ES_QUERY_FIELDS_PREFIX = "elasticsearch.querylog.";
 
@@ -73,7 +73,7 @@ public interface QueryLogging {
      */
     String QUERY_FIELD_RESULT_COUNT = ES_QUERY_FIELDS_PREFIX + "result_count";
     /**
-     * Which indices were queried. May not apply to some modules like ESQL or SQL.
+     * Which indices were queried. SQL does not write it.
      */
     String QUERY_FIELD_INDICES = ES_QUERY_FIELDS_PREFIX + "indices";
     /**

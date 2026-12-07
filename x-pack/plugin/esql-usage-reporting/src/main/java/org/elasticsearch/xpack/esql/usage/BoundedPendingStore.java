@@ -15,15 +15,18 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 
 /**
  * A {@link PendingStore} that holds at most {@code maxSize} records, oldest first. When the Usage API stays unreachable the
  * oldest records are dropped to make room, because memory must stay bounded; dropping can only under-count, never over-count.
- * Every record that leaves the store without being accepted leaves an ERROR log line with its id, usage type and quantity, and
- * is counted in {@link #droppedCount()}, so that no loss is silent.
+ * Every record that leaves the store without being accepted is logged at ERROR (one line for the records lost by one call, with
+ * the deployment, usage type, quantity and ids, see {@link UsageReportingLogs}) and counted in {@link #droppedCount()}, so that no
+ * loss is silent.
  * <p>
  * Records are kept in memory only. A crash loses what is pending (also an under-count); a disk spool was left out on purpose
  * to keep the audited path simple.
@@ -42,43 +45,49 @@ public final class BoundedPendingStore implements PendingStore {
     /** Insertion ordered by id; guarded by {@code this}. */
     private final LinkedHashMap<String, UsageRecord> records = new LinkedHashMap<>();
     private final AtomicLong dropped = new AtomicLong();
+    private final UsageReportingMetrics metrics;
 
     public BoundedPendingStore(int maxSize) {
+        this(maxSize, UsageReportingMetrics.noop());
+    }
+
+    public BoundedPendingStore(int maxSize, UsageReportingMetrics metrics) {
         if (maxSize < 1) {
             throw new IllegalArgumentException("maxSize must be at least 1 but was [" + maxSize + "]");
         }
         this.maxSize = maxSize;
         this.fullReason = "the pending store is full, maximum [" + maxSize + "]";
+        this.metrics = metrics;
+        metrics.observePending(this);
     }
 
     @Override
     public synchronized void add(List<UsageRecord> toAdd) {
+        List<UsageRecord> evicted = new ArrayList<>();
+        List<UsageRecord> conflicting = new ArrayList<>();
         for (UsageRecord record : toAdd) {
             UsageRecord existing = records.putIfAbsent(record.id(), record);
             if (existing == null) {
-                evictOldestBeyondTheBound();
+                evictOldestBeyondTheBound(evicted);
             } else if (existing.equals(record) == false) {
-                dropped.incrementAndGet();
-                logger.error(
-                    "dropping usage record [{}] of type [{}] with quantity [{}] ms: a different record with the same id is pending "
-                        + "(type [{}], quantity [{}] ms); ids must identify one record",
-                    record.id(),
-                    record.usageType(),
-                    record.quantityMillis(),
-                    existing.usageType(),
-                    existing.quantityMillis()
-                );
+                conflicting.add(record);
             }
         }
+        // One line for all the records that are lost by this call, so that an outage does not write a line per record.
+        logLoss(UsageReportingMetrics.DropReason.BOUND, evicted, fullReason);
+        logLoss(
+            UsageReportingMetrics.DropReason.CONFLICT,
+            conflicting,
+            "a different record with the same id is pending; ids must identify one record"
+        );
     }
 
     /** Evicts while inserting, so that even a batch larger than the bound never holds more than {@code maxSize + 1} records. */
-    private void evictOldestBeyondTheBound() {
+    private void evictOldestBeyondTheBound(List<UsageRecord> evicted) {
         while (records.size() > maxSize) {
             Iterator<UsageRecord> oldest = records.values().iterator();
-            UsageRecord record = oldest.next();
+            evicted.add(oldest.next());
             oldest.remove();
-            logLoss(record, fullReason);
         }
     }
 
@@ -101,12 +110,14 @@ public final class BoundedPendingStore implements PendingStore {
 
     @Override
     public synchronized void drop(Set<String> ids, String reason) {
+        List<UsageRecord> removed = new ArrayList<>();
         for (String id : ids) {
             UsageRecord record = records.remove(id);
             if (record != null) {
-                logLoss(record, reason);
+                removed.add(record);
             }
         }
+        logLoss(UsageReportingMetrics.DropReason.INVALID, removed, reason);
     }
 
     @Override
@@ -124,14 +135,31 @@ public final class BoundedPendingStore implements PendingStore {
         return dropped.get();
     }
 
-    private void logLoss(UsageRecord record, String reason) {
-        dropped.incrementAndGet();
+    /** One ERROR line for the records lost together, with the deployment, the type, the quantity and their ids; none for no records. */
+    private void logLoss(UsageReportingMetrics.DropReason dropReason, List<UsageRecord> lost, String detail) {
+        if (lost.isEmpty()) {
+            return;
+        }
+        dropped.addAndGet(lost.size());
+        metrics.recordDropped(dropReason, lost.size());
         logger.error(
-            "dropping usage record [{}] of type [{}] with quantity [{}] ms: {}",
-            record.id(),
-            record.usageType(),
-            record.quantityMillis(),
-            reason
+            "{}",
+            UsageReportingLogs.loss(
+                UsageReportingLogs.RECORDS_DROPPED,
+                lost.stream().map(BoundedPendingStore::deploymentOf).distinct().collect(Collectors.joining(",")),
+                lost.stream().map(UsageRecord::usageType).distinct().collect(Collectors.joining(",")),
+                dropReason.name().toLowerCase(Locale.ROOT),
+                lost.size(),
+                lost.stream().mapToLong(UsageRecord::quantityMillis).sum(),
+                UsageReportingLogs.windowOf(lost),
+                lost.stream().map(UsageRecord::id).toList(),
+                detail
+            )
         );
+    }
+
+    /** The deployment of a record; a loss line without it cannot be assessed per customer. */
+    private static String deploymentOf(UsageRecord record) {
+        return record.source() == null ? "unknown" : record.source().deploymentId();
     }
 }

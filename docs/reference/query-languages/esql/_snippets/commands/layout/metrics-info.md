@@ -66,6 +66,11 @@ The output contains the following columns, all of type `keyword`:
 :   The dimension field names associated with this metric (multi-valued). The union of dimension
     keys across all time series for that metric.
 
+### Time range [esql-metrics-info-time-range]
+
+:::{include} ../../common/info-commands-time-range.md
+:::
+
 ### Restrictions
 
 - `METRICS_INFO` can only be used after a [`TS`](/reference/query-languages/esql/commands/ts.md) source command.
@@ -79,10 +84,12 @@ The output contains the following columns, all of type `keyword`:
 
 ## Examples
 
-### List all metrics
+### List all metrics in the selected time range
 
-Return every metric available in the targeted time series data stream, sorted alphabetically by
-name:
+Return every metric that has data in the selected time range of the targeted time series data stream,
+sorted alphabetically by name. The time picker in {{kib}} can supply the time range. With no time range
+selected, the command looks back one day by default, refer to
+[Time range](/reference/query-languages/esql/commands/metrics-info.md#esql-metrics-info-time-range):
 
 :::{include} ../examples/metrics-info.csv-spec/metricsInfoBasic.md
 :::

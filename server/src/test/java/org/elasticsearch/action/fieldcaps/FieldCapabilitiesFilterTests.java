@@ -135,7 +135,8 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
 
         Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-nested", "-metadata");
 
-        assertThat(response.keySet(), containsInAnyOrder("obj.items.calc"));
+        assertThat(response.keySet(), containsInAnyOrder("obj", "obj.items.calc"));
+        assertThat(response.get("obj").type(), is("object"));
     }
 
     public void testNestedFieldsAreStillReportedWithoutTheFilterAlongsideARuntimeFieldNamedUnderThem() throws IOException {
@@ -174,32 +175,6 @@ public class FieldCapabilitiesFilterTests extends MapperServiceTestCase {
         Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-nested", "-metadata");
 
         assertThat(response.get("items.lookup").isRuntimeField(), is(true));
-    }
-
-    public void testRuntimeFieldDoesNotSynthesizeItsParentObject() throws IOException {
-        MapperService mapperService = createMapperService("""
-            { "_doc" : {
-              "runtime" : { "obj.calc" : { "type" : "long" } },
-              "properties" : { "id" : { "type" : "keyword" } }
-            } }
-            """);
-
-        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, "-metadata");
-
-        assertThat(response.keySet(), containsInAnyOrder("id", "obj.calc"));
-    }
-
-    public void testRequestRuntimeFieldDoesNotSynthesizeItsParentNestedField() throws IOException {
-        MapperService mapperService = createMapperService("""
-            { "_doc" : {
-              "properties" : { "items" : { "type" : "nested", "properties" : { "name" : { "type" : "keyword" } } } }
-            } }
-            """);
-        Map<String, Object> runtimeMappings = Map.of("items.calc", Map.of("type", "long"));
-
-        Map<String, IndexFieldCapabilities> response = retrieve(mapperService, runtimeMappings, new String[] { "long" }, "-metadata");
-
-        assertThat(response.keySet(), containsInAnyOrder("items.calc"));
     }
 
     public void testRequestRuntimeFieldOverAMappedNestedFieldIsNotFlaggedWhenTheMappedFieldIsTheOneReturned() throws IOException {

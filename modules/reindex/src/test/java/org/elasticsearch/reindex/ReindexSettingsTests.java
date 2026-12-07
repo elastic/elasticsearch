@@ -9,12 +9,16 @@
 
 package org.elasticsearch.reindex;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 
 import java.util.Set;
 
@@ -198,10 +202,97 @@ public class ReindexSettingsTests extends ESTestCase {
         assertThat(e.getMessage(), containsString(key));
     }
 
+    /**
+     * Assert the bulk budget is 32mb when no node setting overrides it.
+     */
+    public void testBulkBudgetDefaultsTo32Mb() {
+        ReindexSettings reindexSettings = new ReindexSettings(clusterSettings(Settings.EMPTY), indexingPressure(ByteSizeValue.ofGb(1)));
+        assertThat(reindexSettings.bulkBudgetInBytes(), equalTo(ByteSizeValue.of(32, ByteSizeUnit.MB).getBytes()));
+    }
+
+    /**
+     * Assert a dynamic update of the bulk size changes the budget when it is under the ceiling.
+     */
+    public void testBulkBudgetUpdatesWhenClusterSettingApplied() {
+        ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
+        ReindexSettings reindexSettings = new ReindexSettings(clusterSettings, indexingPressure(ByteSizeValue.ofGb(1)));
+
+        ByteSizeValue updated = ByteSizeValue.of(between(1, 100), ByteSizeUnit.KB);
+        clusterSettings.applySettings(bulkMaxSize(updated));
+
+        assertThat(reindexSettings.bulkBudgetInBytes(), equalTo(updated.getBytes()));
+    }
+
+    /**
+     * Assert a bulk size above half of the coordinating limit is capped at that half and logged once at debug.
+     */
+    @TestLogging(value = "org.elasticsearch.reindex.ReindexSettings:DEBUG", reason = "the cap is logged at debug")
+    public void testBulkBudgetIsCappedAtHalfTheCoordinatingLimitAndLogged() {
+        ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
+        ReindexSettings reindexSettings = new ReindexSettings(clusterSettings, indexingPressure(ByteSizeValue.of(8, ByteSizeUnit.MB)));
+
+        try (var mockLog = MockLog.capture(ReindexSettings.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "bulk size capped",
+                    ReindexSettings.class.getCanonicalName(),
+                    Level.DEBUG,
+                    "[cluster.reindex.bulk_max_size] of [16777216] bytes is capped at [4194304] bytes"
+                )
+            );
+            clusterSettings.applySettings(bulkMaxSize(ByteSizeValue.of(16, ByteSizeUnit.MB)));
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        assertThat(reindexSettings.bulkBudgetInBytes(), equalTo(ByteSizeValue.of(4, ByteSizeUnit.MB).getBytes()));
+    }
+
+    /**
+     * Assert a bulk size under the ceiling is applied as it is and nothing is logged.
+     */
+    @TestLogging(value = "org.elasticsearch.reindex.ReindexSettings:DEBUG", reason = "the cap is logged at debug")
+    public void testBulkBudgetUnderTheCeilingIsNotCappedOrLogged() {
+        ClusterSettings clusterSettings = clusterSettings(Settings.EMPTY);
+        ReindexSettings reindexSettings = new ReindexSettings(clusterSettings, indexingPressure(ByteSizeValue.of(8, ByteSizeUnit.MB)));
+        ByteSizeValue underCeiling = ByteSizeValue.of(between(1, 4096), ByteSizeUnit.KB);
+
+        try (var mockLog = MockLog.capture(ReindexSettings.class)) {
+            mockLog.addExpectation(
+                new MockLog.UnseenEventExpectation("no cap log", ReindexSettings.class.getCanonicalName(), Level.DEBUG, "*capped*")
+            );
+            clusterSettings.applySettings(bulkMaxSize(underCeiling));
+            mockLog.assertAllExpectationsMatched();
+        }
+
+        assertThat(reindexSettings.bulkBudgetInBytes(), equalTo(underCeiling.getBytes()));
+    }
+
+    /**
+     * Assert the constructors without an indexing pressure give the 32mb default with no ceiling, even when the node sets the size.
+     */
+    public void testConstructorsWithoutIndexingPressureGiveDefaultBudgetWithNoCeiling() {
+        long defaultBytes = ByteSizeValue.of(32, ByteSizeUnit.MB).getBytes();
+        assertThat(new ReindexSettings().bulkBudgetInBytes(), equalTo(defaultBytes));
+        Settings nodeSettings = bulkMaxSize(ByteSizeValue.of(between(1, 100), ByteSizeUnit.KB));
+        assertThat(new ReindexSettings(clusterSettings(nodeSettings)).bulkBudgetInBytes(), equalTo(defaultBytes));
+    }
+
+    private static Settings bulkMaxSize(ByteSizeValue size) {
+        return Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), size.getStringRep()).build();
+    }
+
+    private static IndexingPressure indexingPressure(ByteSizeValue coordinatingLimit) {
+        return new IndexingPressure(Settings.builder().put(IndexingPressure.MAX_COORDINATING_BYTES.getKey(), coordinatingLimit).build());
+    }
+
     private static ClusterSettings clusterSettings(Settings nodeSettings) {
         return new ClusterSettings(
             nodeSettings,
-            Set.of(ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING, ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING)
+            Set.of(
+                ReindexSettings.REINDEX_PIT_KEEP_ALIVE_SETTING,
+                ReindexSettings.REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING,
+                ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING
+            )
         );
     }
 }

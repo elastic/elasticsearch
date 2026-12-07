@@ -34,8 +34,6 @@ import org.elasticsearch.common.network.CIDRUtils;
 import org.elasticsearch.common.network.InetAddresses;
 import org.elasticsearch.common.network.NetworkAddress;
 import org.elasticsearch.core.Nullable;
-import org.elasticsearch.core.Releasable;
-import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.Tuple;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnBuilder;
@@ -72,7 +70,6 @@ import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.aggregations.support.CoreValuesSourceType;
 import org.elasticsearch.search.lookup.FieldValues;
 import org.elasticsearch.search.lookup.SearchLookup;
-import org.elasticsearch.sourcebatch.SourceValueType;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentString;
@@ -84,8 +81,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -870,7 +865,7 @@ public class IpFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<String> relativeKeys) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         final IndexMode mode = indexSettings.getMode();
         return (mode.isStrictColumnar() || mode.isTsdb())
             && supportsColumnarDocValues(mode)
@@ -881,17 +876,6 @@ public class IpFieldMapper extends FieldMapper {
             && getOffsetFieldName() == null
             && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting)
             && indexSettings.getIndexVersionCreated().isLegacyIndexVersion() == false;
-    }
-
-    /** Whether the index layout lets the batch path store a malformed value; if not, a batch containing one falls back to the row path. */
-    private boolean batchCanStoreMalformed(IndexSettings indexSettings) {
-        if (ignoreMalformed == false || storeIgnored == false) {
-            return true;
-        }
-        final IndexVersion version = indexSettings.getIndexVersionCreated();
-        return MultiValuedBinaryDocValuesField.useSeparateCount(version)
-            && (FallbackPostMapper.malformedUsesOnFailureColumn(indexSettings)
-                || version.onOrAfter(IndexVersions.STORE_IGNORED_MALFORMED_IN_BINARY_DOC_VALUES));
     }
 
     /**
@@ -966,7 +950,7 @@ public class IpFieldMapper extends FieldMapper {
         try (
             EscfColumnBuilder binaryDvs = mergeStringColumn(ctx);
             EscfColumnBuilder dvCounts = mergeLongColumn(ctx);
-            MalformedCapture malformed = new MalformedCapture(ctx)
+            BatchMalformedValues malformed = ctx.malformedValues(this, storeIgnored)
         ) {
             // The 16-byte null-value substitute, or null when no null_value is configured.
             final BytesRef nullValueEncoded = nullValue != null ? new BytesRef(CIDRUtils.encode(nullValue.getAddress())) : null;
@@ -979,6 +963,7 @@ public class IpFieldMapper extends FieldMapper {
             int docSlotCount = 0;
             // True when the current doc has at least one non-null slot; gates binary dv blob emission.
             boolean hasNonNull = false;
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1007,13 +992,13 @@ public class IpFieldMapper extends FieldMapper {
 
                 // Explicit JSON null: apply null_value substitution if configured; otherwise record a null doc-values slot (no ignore
                 // check) for a null inside the field's own array, mirroring the row path's ArrayOrderInlineNull.recordNull. A bare
-                // null is the field being absent and records nothing, as on the row path (see keepsNullSlot).
+                // null is the field being absent and records nothing, as on the row path (see ColumnarNullPolicy).
                 if (utf8Value == null) {
                     if (nullValueEncoded != null) {
                         pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, nullValueEncoded);
                         docSlotCount++;
                         hasNonNull = true;
-                    } else if (source.isNull(currentDoc) == false) {
+                    } else if (dropsNulls == false && source.isNull(currentDoc) == false) {
                         pos = MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.appendSlot(docBlob, pos, null);
                         docSlotCount++;
                         // hasNonNull stays false: null slots do not produce a binary dv blob.
@@ -1043,7 +1028,7 @@ public class IpFieldMapper extends FieldMapper {
                 EscfColumnData dvCountData = dvCounts.finish(docCount);
                 ctx.addColumn(LuceneLongColumn.counts(dvCountData, fieldType().name()), dvCountData);
             }
-            malformed.emit(docCount);
+            malformed.emit();
         }
     }
 
@@ -1064,7 +1049,7 @@ public class IpFieldMapper extends FieldMapper {
             ? BinaryDocValuesField.TYPE
             : (fieldType().indexType.hasDocValuesSkipper() ? SORTED_SET_DV_SKIPPER_FIELD_TYPE : SORTED_SET_DV_FIELD_TYPE);
         // IP always re-encodes (no zero-copy shortcut), so the values builder is unconditional.
-        try (EscfColumnBuilder values = mergeStringColumn(ctx); MalformedCapture malformed = new MalformedCapture(ctx)) {
+        try (EscfColumnBuilder values = mergeStringColumn(ctx); BatchMalformedValues malformed = ctx.malformedValues(this, storeIgnored)) {
             // The 16-byte null-value substitute, or null when no null_value is configured.
             final BytesRef nullValueEncoded = nullValue != null ? new BytesRef(CIDRUtils.encode(nullValue.getAddress())) : null;
 
@@ -1105,139 +1090,7 @@ public class IpFieldMapper extends FieldMapper {
                 EscfColumnData valuesData = values.finish(docCount);
                 ctx.addColumn(LuceneBinaryColumn.of(valuesData, fieldType().name(), dvFieldType), valuesData);
             }
-            malformed.emit(docCount);
-        }
-    }
-
-    /**
-     * Applies {@code ignore_malformed} to a batch as {@link #parseCreateField} does per document: reports the field in {@code _ignored}
-     * and, for synthetic source, stores each malformed value so it can be restored. Throws {@link UnsupportedOperationException}
-     * (falling back to the row path) when the batch cannot be handled.
-     */
-    private final class MalformedCapture implements Releasable {
-        private final BatchMappingContext ctx;
-        /** Whether a malformed value can be handled in the batch; checked per value so the batch only falls back if one appears. */
-        private final boolean handled;
-        /** Whether malformed values are written to a column, or only reported in {@code _ignored}. */
-        private final boolean store;
-        private final boolean onFailureColumn;
-        private EscfColumnBuilder values;
-        private EscfColumnBuilder counts;
-        /** The current document's malformed values. */
-        private List<BytesRef> pending;
-        private final BytesRefBuilder scratch = new BytesRefBuilder();
-        private int pendingDoc = -1;
-
-        MalformedCapture(BatchMappingContext ctx) {
-            this.ctx = ctx;
-            final IndexSettings indexSettings = ctx.indexSettings();
-            this.handled = ignoreMalformed && batchCanStoreMalformed(indexSettings);
-            this.onFailureColumn = FallbackPostMapper.malformedUsesOnFailureColumn(indexSettings);
-            // Same gate as the row path.
-            this.store = storeIgnored && (onFailureColumn == false || FallbackPostMapper.storesOnFailureValues(ctx.mappingLookup()));
-            // Fields with offsets are not eligible for the batch path (see doSupportsColumnarParse).
-            assert offsetsFieldName == null;
-        }
-
-        /** Records the malformed value under the cursor, found in document {@code doc}. */
-        void record(int doc, EscfColumnTransforms.TypedUtf8Cursor cursor) {
-            if (handled == false) {
-                throw new UnsupportedOperationException(
-                    "mapColumnBatch: malformed IP address [" + cursor.value().utf8ToString() + "] in field [" + fullPath() + "]"
-                );
-            }
-            if (doc != pendingDoc) {
-                flush();
-                pendingDoc = doc;
-                // Report the field in _ignored once per document.
-                ctx.addIgnoredFieldColumnar(doc, fieldType().name());
-            }
-            if (store) {
-                if (pending == null) {
-                    pending = new ArrayList<>();
-                }
-                pending.add(encodeMalformed(cursor));
-            }
-        }
-
-        /** Encodes the value as the row path stores it: numbers and booleans keep the type they were written as. */
-        private BytesRef encodeMalformed(EscfColumnTransforms.TypedUtf8Cursor cursor) {
-            final byte type = cursor.valueType();
-            return switch (type) {
-                case SourceValueType.STRING -> XContentDataHelper.encodeString(cursor.value());
-                case SourceValueType.INT, SourceValueType.LONG -> XContentDataHelper.encodeIntegral(cursor.longValue());
-                // A FLOAT is a lossless compaction of a double, so store it as the double.
-                case SourceValueType.FLOAT, SourceValueType.DOUBLE -> XContentDataHelper.encodeDouble(cursor.doubleValue());
-                case SourceValueType.TRUE -> XContentDataHelper.encodeBoolean(true);
-                case SourceValueType.FALSE -> XContentDataHelper.encodeBoolean(false);
-                // NULL is handled by the callers; the other types cannot be converted to a string.
-                case SourceValueType.NULL, SourceValueType.BINARY, SourceValueType.KEY_VALUE, SourceValueType.FIXED_ARRAY,
-                    SourceValueType.UNION_ARRAY -> throw new UnsupportedOperationException(
-                        "mapColumnBatch: malformed IP value of unsupported type ["
-                            + SourceValueType.name(type)
-                            + "] in field ["
-                            + fullPath()
-                            + "]"
-                    );
-                default -> throw new UnsupportedOperationException(
-                    "mapColumnBatch: malformed IP value of unknown type [" + type + "] in field [" + fullPath() + "]"
-                );
-            };
-        }
-
-        private void flush() {
-            if (pending == null || pending.isEmpty()) {
-                return;
-            }
-            if (values == null) {
-                values = mergeStringColumn(ctx);
-                counts = mergeLongColumn(ctx);
-            }
-            // ._ignore_malformed sorts a document's values; ._on_failure keeps their order.
-            if (onFailureColumn == false) {
-                pending.sort(Comparator.naturalOrder());
-            }
-            if (pending.size() == 1) {
-                values.setString(pendingDoc, pending.get(0));
-            } else {
-                // SeparateCount layout: [vint length][value]... for several values, the raw value for one.
-                scratch.clear();
-                for (BytesRef value : pending) {
-                    appendVInt(scratch, value.length);
-                    scratch.append(value.bytes, value.offset, value.length);
-                }
-                values.setString(pendingDoc, scratch.get());
-            }
-            counts.setLong(pendingDoc, pending.size());
-            pending.clear();
-        }
-
-        private static void appendVInt(BytesRefBuilder out, int value) {
-            int v = value;
-            while ((v & ~0x7F) != 0) {
-                out.append((byte) ((v & 0x7F) | 0x80));
-                v >>>= 7;
-            }
-            out.append((byte) v);
-        }
-
-        /** Attaches the columns holding the stored malformed values, if any. */
-        void emit(int docCount) {
-            flush();
-            if (values != null) {
-                final String columnName = onFailureColumn
-                    ? OnFailureStoredValues.name(fullPath())
-                    : IgnoreMalformedStoredValues.name(fullPath());
-                final EscfColumnData valuesData = values.finish(docCount);
-                ctx.addColumn(LuceneBinaryColumn.of(valuesData, columnName, CustomDocValuesField.TYPE), valuesData);
-                final EscfColumnData countData = counts.finish(docCount);
-                ctx.addColumn(LuceneLongColumn.counts(countData, columnName), countData);
-            }
-        }
-
-        @Override
-        public void close() {
-            Releasables.close(values, counts);
+            malformed.emit();
         }
     }
 
@@ -1268,7 +1121,7 @@ public class IpFieldMapper extends FieldMapper {
             // In-order path: non-null values are recorded in indexValue (in document order); here we record null slots so their position
             // is preserved. Non-null values record no slot here as they are already recorded above. A null that is not an element of
             // the field's own array has no position to preserve and is the field being absent; see keepsNullSlot.
-            if (address == null && MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexSettings.getMode())) {
+            if (address == null && ColumnarNullPolicy.keepsNullSlot(context)) {
                 MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordNull(context.doc(), fieldType().name());
             }
         } else if (FieldArrayContext.shouldRecordOffsets(context, offsetsFieldName, docValuesParameters.multiValue())) {

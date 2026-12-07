@@ -1,0 +1,6 @@
+area: PromQL
+issues:
+ - 168132
+pr: 160396
+summary: Reject a negative matcher on `__name__` in a PromQL selector
+type: bug

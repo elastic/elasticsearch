@@ -7,8 +7,17 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
 import java.util.ArrayList;
@@ -19,7 +28,10 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class ExternalSliceQueueTests extends ESTestCase {
 
@@ -143,6 +155,203 @@ public class ExternalSliceQueueTests extends ESTestCase {
         done.await();
         int totalClaimed = perThread.stream().mapToInt(List::size).sum();
         assertEquals(splitCount, totalClaimed);
+    }
+
+    public void testContinuationCtorKeepsFirstPageAndNeedsRefill() {
+        FileSplit first = fileSplit("s3://bucket/a.csv");
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), continuation("tok-1"));
+        assertTrue(queue.hasContinuation());
+        assertEquals(1, queue.totalSlices());
+        ExternalSliceQueue.ListingState before = queue.listingState();
+        assertEquals(1, before.remaining());
+        assertFalse(before.needsRefill());
+        assertSame(first, queue.nextSplit());
+        ExternalSliceQueue.ListingState after = queue.listingState();
+        assertEquals(0, after.remaining());
+        assertTrue(after.needsRefill());
+        assertTrue(queue.needsRefill());
+        assertNull(queue.nextSplit());
+    }
+
+    public void testListingStateAgreesAfterRefill() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        assertEquals(0, queue.listingState().remaining());
+        assertTrue(queue.listingState().needsRefill());
+        queue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", null)));
+        assertTrue(queue.refill(() -> false).isDone());
+        ExternalSliceQueue.ListingState listed = queue.listingState();
+        assertEquals(1, listed.remaining());
+        assertFalse(listed.needsRefill());
+        assertEquals(listed.remaining(), queue.remaining());
+        assertEquals(listed.needsRefill(), queue.needsRefill());
+    }
+
+    public void testRefillIsSingleFlight() throws Exception {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger loads = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            loads.incrementAndGet();
+            started.countDown();
+            new Thread(() -> {
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                    listener.onResponse(pageOf("s3://bucket/b.csv", null));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    listener.onFailure(e);
+                }
+            }).start();
+        });
+        SubscribableListener<Void> first = queue.refill(() -> false);
+        assertTrue(started.await(10, TimeUnit.SECONDS));
+        SubscribableListener<Void> second = queue.refill(() -> false);
+        assertSame(first, second);
+        assertEquals(1, loads.get());
+        release.countDown();
+        PlainActionFuture<Void> done = new PlainActionFuture<>();
+        first.addListener(done);
+        done.actionGet(10, TimeUnit.SECONDS);
+        assertEquals("s3://bucket/b.csv", ((FileSplit) queue.nextSplit()).path().toString());
+        assertFalse(queue.needsRefill());
+        assertEquals(1, queue.totalSlices());
+    }
+
+    public void testRefillFailureSurfaces() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        queue.setRefill((cont, cancelled, listener) -> listener.onFailure(new RuntimeException("invalid listing token")));
+        SubscribableListener<Void> refill = queue.refill(() -> false);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        refill.addListener(ActionListener.wrap(v -> {}, failure::set));
+        assertNotNull(failure.get());
+        assertEquals("invalid listing token", failure.get().getMessage());
+        assertFalse(queue.hasContinuation());
+    }
+
+    public void testRefillLoadThrowCompletesListener() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        queue.setRefill((cont, cancelled, listener) -> { throw new IllegalStateException("pool rejected"); });
+        SubscribableListener<Void> refill = queue.refill(() -> false);
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        refill.addListener(ActionListener.wrap(v -> {}, failure::set));
+        assertNotNull(failure.get());
+        assertEquals("pool rejected", failure.get().getMessage());
+        assertFalse(queue.hasContinuation());
+        SubscribableListener<Void> again = queue.refill(() -> false);
+        AtomicReference<Exception> second = new AtomicReference<>();
+        again.addListener(ActionListener.wrap(v -> {}, second::set));
+        assertTrue("cleared inFlight so a later refill is not stuck", again.isDone());
+    }
+
+    public void testRefillCancelWhileParked() throws Exception {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        queue.setRefill((cont, cancelled, listener) -> {
+            started.countDown();
+            new Thread(() -> {
+                try {
+                    assertTrue(release.await(10, TimeUnit.SECONDS));
+                    if (cancelled.getAsBoolean()) {
+                        listener.onFailure(new TaskCancelledException("cancelled"));
+                    } else {
+                        listener.onResponse(pageOf("s3://bucket/b.csv", null));
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    listener.onFailure(e);
+                }
+            }).start();
+        });
+        AtomicBoolean cancelled = new AtomicBoolean();
+        SubscribableListener<Void> refill = queue.refill(cancelled::get);
+        assertTrue(started.await(10, TimeUnit.SECONDS));
+        cancelled.set(true);
+        release.countDown();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch failed = new CountDownLatch(1);
+        refill.addListener(ActionListener.wrap(v -> {}, e -> {
+            failure.set(e);
+            failed.countDown();
+        }));
+        assertTrue(failed.await(10, TimeUnit.SECONDS));
+        assertTrue(failure.get() instanceof TaskCancelledException);
+    }
+
+    public void testPageWarningsAccumulate() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        AtomicInteger pages = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            int n = pages.incrementAndGet();
+            listener.onResponse(pageOf("s3://bucket/" + n + ".csv", n == 1 ? "tok-2" : null, "warn-" + n));
+        });
+        assertTrue(queue.refill(() -> false).isDone());
+        assertNotNull(queue.nextSplit());
+        assertTrue(queue.needsRefill());
+        assertTrue(queue.refill(() -> false).isDone());
+        assertEquals(List.of("warn-1", "warn-2"), queue.takePageWarnings());
+        assertEquals(List.of(), queue.takePageWarnings());
+    }
+
+    public void testArrayCtorIgnoresRefill() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/a.parquet")));
+        queue.setRefill((cont, cancelled, listener) -> fail("array queue must not refill"));
+        assertFalse(queue.needsRefill());
+        assertFalse(queue.hasContinuation());
+        assertNotNull(queue.nextSplit());
+        assertNull(queue.nextSplit());
+    }
+
+    public void testClaimedTracksNextSplitUntilRelease() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/a.csv")), continuation("tok-1"));
+        assertEquals(0, queue.claimed());
+        assertNotNull(queue.nextSplit());
+        assertEquals(1, queue.claimed());
+        assertTrue(queue.needsRefill());
+        SubscribableListener<Void> wait = queue.waitForNoClaimed();
+        assertFalse(wait.isDone());
+        queue.releaseClaim();
+        assertEquals(0, queue.claimed());
+        assertTrue(wait.isDone());
+        assertTrue(queue.waitForNoClaimed().isDone());
+    }
+
+    public void testReleaseClaimsWakesWaiter() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv"), fileSplit("s3://bucket/b.csv")),
+            continuation("tok-1")
+        );
+        assertEquals(2, queue.nextSplits(2).size());
+        assertEquals(2, queue.claimed());
+        SubscribableListener<Void> wait = queue.waitForNoClaimed();
+        assertFalse(wait.isDone());
+        queue.releaseClaims(1);
+        assertFalse(wait.isDone());
+        queue.releaseClaims(1);
+        assertTrue(wait.isDone());
+        assertEquals(0, queue.claimed());
+    }
+
+    private static ListingContinuation continuation(String token) {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        return new ListingContinuation(seed, new ListingResume(token, 0, 0));
+    }
+
+    private static SplitDiscoveryResult pageOf(String path, String nextToken) {
+        return pageOf(path, nextToken, new String[0]);
+    }
+
+    private static SplitDiscoveryResult pageOf(String path, String nextToken, String... warnings) {
+        FileSplit split = fileSplit(path);
+        SplitDiscoveryResult result = new SplitDiscoveryResult(List.of(split), 1, false, 0L, null, null, List.of(warnings));
+        return nextToken == null ? result : result.withResume(new ListingResume(nextToken, 1, 1));
     }
 
     private static FileSplit fileSplit(String path) {

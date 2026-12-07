@@ -373,6 +373,72 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertReadBack("KEEP k, l | SORT k", List.of(List.of("false", 2L), List.of("true", 4L)));
     }
 
+    public void testForkWritesTheRowsOfEveryBranch() {
+        createSource();
+        assertInto("FROM " + SOURCE + " | FORK (WHERE l < 2) (WHERE l > 2) | KEEP k, l", 2);
+        assertReadBack("KEEP k, l | SORT k", List.of(List.of("a", 1L), List.of("c", 3L)));
+    }
+
+    public void testForkWithAnAggregatingBranch() {
+        createSource();
+        assertInto("FROM " + SOURCE + " | FORK (STATS l = SUM(l)) (WHERE l > 2) | KEEP k, l", 2);
+        assertReadBack("KEEP k, l | SORT l", List.of(Arrays.asList("c", 3L), Arrays.asList(null, 6L)));
+    }
+
+    public void testForkBranchColumnIsWrittenToADynamicDestination() {
+        String dynamic = "dest-into-dynamic";
+        assertAcked(indicesAdmin().prepareCreate(dynamic));
+        createSource();
+        assertIntoTarget("FROM " + SOURCE + " | FORK (WHERE l < 2) (WHERE l > 2) | KEEP k, _fork", dynamic, 2);
+        refresh(dynamic);
+        try (EsqlQueryResponse response = run("FROM " + dynamic + " | KEEP k, _fork | SORT k")) {
+            assertThat(getValuesList(response), equalTo(List.of(List.of("a", "fork1"), List.of("c", "fork2"))));
+        }
+    }
+
+    public void testSubqueryWritesTheRowsOfEveryBranch() {
+        createSource();
+        assertInto("FROM " + SOURCE + ", (FROM " + SOURCE + " | WHERE l > 1) | KEEP k, l", 5);
+        assertReadBack(
+            "KEEP k, l | SORT k, l",
+            List.of(List.of("a", 1L), List.of("b", 2L), List.of("b", 2L), List.of("c", 3L), List.of("c", 3L))
+        );
+    }
+
+    /** The implicit LIMIT of 1000 rows applies to neither the query nor, as FORK would otherwise do, each of its branches. */
+    public void testBranchesAreNotCappedByTheImplicitLimit() {
+        assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(between(2, 5), 0)).setMapping(MAPPING));
+        indexRandom(
+            true,
+            IntStream.range(0, 1500).mapToObj(i -> client().prepareIndex(SOURCE).setSource("k", "r" + i)).collect(Collectors.toList())
+        );
+        assertInto("FROM " + SOURCE + " | FORK (WHERE true) (WHERE true) | KEEP k", 3000);
+        assertReadBack("STATS c = COUNT(*)", List.of(List.of(3000L)));
+        assertInto("FROM " + SOURCE + ", (FROM " + SOURCE + ") | KEEP k", 3000);
+        assertReadBack("STATS c = COUNT(*)", List.of(List.of(6000L)));
+    }
+
+    public void testCollisionsAcrossBranchesAreCounted() {
+        createSource();
+        String producer = "FROM " + SOURCE + " | EVAL _id = k | FORK (WHERE l < 3) (WHERE l < 3) | KEEP _id, k";
+        try (EsqlQueryResponse response = run(producer + " | INTO " + DESTINATION + " WITH {\"collisions\": \"keep\"}")) {
+            assertStats(response, IntoStats.builder().total(4).created(2).versionConflicts(2).build());
+        }
+        assertReadBackWithIds("KEEP _id, k | SORT _id", List.of(List.of("a", "a"), List.of("b", "b")));
+    }
+
+    public void testDestinationCannotAlsoBeReadInABranch() {
+        createSource();
+        indexExistingDocument();
+        for (String producer : List.of(
+            "FROM " + SOURCE + ", (FROM " + DESTINATION + ") | KEEP k",
+            "FROM " + DESTINATION + " | FORK (WHERE true) (WHERE true) | KEEP k"
+        )) {
+            VerificationException e = expectThrows(VerificationException.class, () -> run(producer + " | INTO " + DESTINATION).close());
+            assertThat(e.getMessage(), containsString("INTO destination [" + DESTINATION + "] is also read by the query"));
+        }
+    }
+
     public void testManyRowsFromManyShardsAreAllWritten() {
         String wide = "x".repeat(4096);
         assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(5, 0)).setMapping(MAPPING));

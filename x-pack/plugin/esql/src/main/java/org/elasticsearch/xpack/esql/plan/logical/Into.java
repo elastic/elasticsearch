@@ -48,7 +48,7 @@ public class Into extends UnaryPlan
         PipelineBreaker,
         PostAnalysisPlanVerificationAware,
         PostAnalysisVerificationAware {
-    public static final String UNSUPPORTED_SOURCE = "INTO currently only supports ROW or local FROM as a source, without FORK";
+    public static final String UNSUPPORTED_SOURCE = "INTO currently only supports ROW or local FROM as a source";
     public static final String UNBOUNDED_SORT = "INTO cannot be preceded by an unbounded SORT [{}], since indices are not sorted: "
         + "add a LIMIT after the SORT, or remove the SORT";
 
@@ -153,7 +153,7 @@ public class Into extends UnaryPlan
     }
 
     private static boolean unsupportedSource(LogicalPlan child) {
-        return child.anyMatch(p -> p instanceof MergePlan || (p instanceof LeafPlan && isSupportedSource(p) == false));
+        return child.anyMatch(p -> p instanceof LeafPlan && isSupportedSource(p) == false);
     }
 
     @Override

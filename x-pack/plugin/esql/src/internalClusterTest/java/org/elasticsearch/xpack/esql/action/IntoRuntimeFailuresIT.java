@@ -177,6 +177,40 @@ public class IntoRuntimeFailuresIT extends AbstractEsqlIntegTestCase {
     }
 
     // The first row maps f as a date by date detection, so a later row that is not a date is refused
+    /** A branch of a FORK can produce a row that the destination refuses, like any other producer. */
+    public void testRuntimeRefusalInOneForkBranch() {
+        String abort = RUNTIME_DESTINATION + "-fork-abort";
+        String keepGoing = RUNTIME_DESTINATION + "-fork-keep-going";
+        createRuntimeDestination(abort, "{ \"type\": \"integer\" }");
+        createRuntimeDestination(keepGoing, "{ \"type\": \"integer\" }");
+        String query = "ROW x = 1 | FORK (EVAL k = \"good\", f = 1::long) (EVAL k = \"bad\", f = 3000000000) | KEEP k, f";
+
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            containsString("[f]"),
+            () -> run(query + " | INTO " + abort).close()
+        );
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        // Whether the good row was written before the query failed depends on which branch's page arrived first.
+        assertThat(countRowsWhere(abort, "k == \"bad\""), equalTo(0L));
+
+        try (EsqlQueryResponse response = run(query + " | INTO " + keepGoing + " WITH {\"keep_going\": true}")) {
+            List<Object> summary = getValuesList(response).getFirst();
+            assertThat(summary, hasSize(6));
+            assertThat(summary.subList(0, 5), equalTo(List.of(2L, 1L, 0L, 0L, 1L)));
+            assertThat((String) summary.get(5), matchesPattern("(?s)\\[400] .*" + Pattern.quote("[f]") + ".*"));
+        }
+        assertThat(writtenKey(keepGoing), equalTo("good"));
+        assertThat(countRowsWhere(keepGoing, "k == \"bad\""), equalTo(0L));
+    }
+
+    private long countRowsWhere(String index, String condition) {
+        refresh(index);
+        try (EsqlQueryResponse response = run("FROM " + index + " | WHERE " + condition + " | STATS c = COUNT(*)")) {
+            return (long) singleValue(getValuesList(response)).getFirst();
+        }
+    }
+
     public void testRuntimeDynamicDateDetectionRefusesALaterRow() {
         String mapping = """
             { "properties": { "k": { "type": "keyword" } } }""";

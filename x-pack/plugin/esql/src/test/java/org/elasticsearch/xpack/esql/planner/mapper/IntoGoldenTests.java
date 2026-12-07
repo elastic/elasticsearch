@@ -53,4 +53,18 @@ public class IntoGoldenTests extends GoldenTestCase {
             EnumSet.of(Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION)
         ).run();
     }
+
+    public void testForkInto() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        builder("FROM employees | FORK (WHERE emp_no < 10010 | KEEP emp_no) (WHERE emp_no > 10090 | KEEP emp_no) | KEEP emp_no | INTO dst")
+            .stages(EnumSet.of(Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION))
+            .run();
+    }
+
+    public void testSubqueryInto() {
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        builder("FROM employees, (FROM employees | WHERE emp_no < 10010) | KEEP emp_no | INTO dst").stages(
+            EnumSet.of(Stage.PHYSICAL_OPTIMIZATION, Stage.LOCAL_PHYSICAL_OPTIMIZATION)
+        ).run();
+    }
 }

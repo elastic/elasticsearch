@@ -111,11 +111,10 @@ final class TransportVersionChangeBase {
         }
 
         logger.info(
-            "Target and main merge-bases have diverged; using main merge-base as second transport version base ["
-                + secondBaseSha
-                + "] alongside target merge-base ["
-                + firstBaseSha
-                + "]"
+            "Target and main merge-bases have diverged; using main merge-base as second transport version base [{}] alongside target "
+                + "merge-base [{}]",
+            secondBaseSha,
+            firstBaseSha
         );
         return secondBaseSha;
     }

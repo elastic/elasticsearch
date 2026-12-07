@@ -9,6 +9,8 @@
 
 package org.elasticsearch.escf;
 
+import com.carrotsearch.hppc.IntArrayList;
+
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.column.LongColumn;
 import org.apache.lucene.document.column.LongTupleCursor;
@@ -1437,5 +1439,198 @@ public class NumberColumnTransformTests extends ESTestCase {
             );
         }
         MockPageCacheRecycler.ensureAllPagesAreReleased();
+    }
+
+    private static int[] malformed(String field, NumberType type, boolean coerce, String... docs) throws IOException {
+        try (EscfBatch batch = encode(docs)) {
+            IntArrayList found = NumberColumnTransform.findMalformedDocs(column(batch, field), type, coerce);
+            assertNotNull("undecided", found);
+            return found.toArray();
+        }
+    }
+
+    private static String[] docs(String... values) {
+        return java.util.Arrays.stream(values).map(v -> v == null ? "{}" : "{\"f\":" + v + "}").toArray(String[]::new);
+    }
+
+    public void testFindMalformedDocs_long() throws IOException {
+        assertArrayEquals(new int[] { 1, 2 }, malformed("f", NumberType.BYTE, true, docs("1", "300", "-129", "5", null)));
+        assertArrayEquals(new int[] {}, malformed("f", NumberType.LONG, true, docs("1", "300")));
+        assertArrayEquals(new int[] { 1 }, malformed("f", NumberType.HALF_FLOAT, true, docs("1", "70000")));
+    }
+
+    public void testFindMalformedDocs_double() throws IOException {
+        assertArrayEquals(new int[] { 1, 2 }, malformed("f", NumberType.INTEGER, false, docs("1.0", "1.5", "1e30")));
+        assertArrayEquals(new int[] { 2 }, malformed("f", NumberType.INTEGER, true, docs("1.0", "1.5", "1e30")));
+        assertArrayEquals(new int[] { 1 }, malformed("f", NumberType.FLOAT, true, docs("1.5", "1e50")));
+        assertArrayEquals(new int[] { 1 }, malformed("f", NumberType.HALF_FLOAT, true, docs("1.5", "70000.5")));
+        assertArrayEquals(new int[] {}, malformed("f", NumberType.DOUBLE, true, docs("1.5", "1e300")));
+    }
+
+    /** A float midpoint is judged from the spelling the client wrote, as the conversion judges it. */
+    public void testFindMalformedDocs_floatMidpointIsNotMalformed() throws IOException {
+        assertArrayEquals(
+            new int[] {},
+            malformed("f", NumberType.FLOAT, true, docs("1.0000001788139343261718749", "1.0000001788139343261718751"))
+        );
+    }
+
+    public void testFindMalformedDocs_string() throws IOException {
+        assertArrayEquals(new int[] { 1 }, malformed("f", NumberType.LONG, true, docs("\"1\"", "\"abc\"", "\"\"", "\"3\"")));
+        assertArrayEquals(new int[] { 1, 2 }, malformed("f", NumberType.BYTE, true, docs("\"1\"", "\"NaN\"", "\"300\"")));
+        assertArrayEquals(new int[] { 1 }, malformed("f", NumberType.FLOAT, true, docs("\"1.5\"", "\"NaN\"")));
+        // checkCoerceString rejects each string, the empty one included
+        assertArrayEquals(new int[] { 0, 1, 2 }, malformed("f", NumberType.LONG, false, docs("\"1\"", "\"x\"", "\"\"")));
+    }
+
+    /** A number token too large for its type is a string in the column; whether it is malformed is for the row path to say. */
+    public void testFindMalformedDocs_bigNumberTokenIsUndecided() throws IOException {
+        for (NumberType type : new NumberType[] { NumberType.BYTE, NumberType.LONG }) {
+            try (EscfBatch batch = encode(docs("9223372036854775808", "\"1\""))) {
+                assertNull(type.toString(), NumberColumnTransform.findMalformedDocs(column(batch, "f"), type, true));
+            }
+        }
+        try (EscfBatch batch = encode(docs("9223372036854775808", "\"1\""))) {
+            assertNull(NumberColumnTransform.findMalformedDocs(column(batch, "f"), NumberType.DOUBLE, false));
+        }
+        // a string that fits a long is not a number token
+        assertArrayEquals(new int[] { 1 }, malformed("f", NumberType.BYTE, true, docs("\"1\"", "\"300\"")));
+    }
+
+    public void testWithoutDocs_long() throws IOException {
+        try (EscfBatch batch = encode(docs("1", null, "3", "4"))) {
+            IntArrayList skip = IntArrayList.from(0, 2);
+            try (
+                EscfColumnData copy = NumberColumnTransform.withoutDocs(column(batch, "f"), skip, BytesRefRecycler.NON_RECYCLING_INSTANCE)
+            ) {
+                EscfColumn column = EscfColumn.from(copy);
+                assertEquals(4, column.docCount());
+                assertEquals(EscfColumnKind.LONG, column.kind());
+                assertFalse(column.isPresent(0));
+                assertFalse(column.isPresent(1));
+                assertFalse(column.isPresent(2));
+                assertEquals(4L, column.getLongValue(3));
+            }
+        }
+    }
+
+    /** The copy stores a spelling only where the source does, as the format keeps none for a canonical one. */
+    public void testWithoutDocs_double() throws IOException {
+        try (EscfBatch batch = encode(docs("1.5", "2.5", "3.5"))) {
+            try (
+                EscfColumnData copy = NumberColumnTransform.withoutDocs(
+                    column(batch, "f"),
+                    IntArrayList.from(0),
+                    BytesRefRecycler.NON_RECYCLING_INSTANCE
+                )
+            ) {
+                EscfColumn column = EscfColumn.from(copy);
+                assertEquals(3, column.docCount());
+                assertFalse(column.isPresent(0));
+                assertEquals(2.5, column.getDoubleValue(1), 0d);
+                assertEquals(3.5, column.getDoubleValue(2), 0d);
+                assertNull(copy.lexicalForms());
+            }
+        }
+    }
+
+    public void testWithoutDocs_doubleKeepsSpelling() throws IOException {
+        // a float midpoint is narrowed from the spelling, so the copy must keep it
+        final String midpoint = "1.0000001788139343261718751";
+        try (EscfBatch batch = encode(docs("1.5", midpoint))) {
+            EscfColumn source = column(batch, "f");
+            try (
+                EscfColumnData copy = NumberColumnTransform.withoutDocs(
+                    source,
+                    IntArrayList.from(0),
+                    BytesRefRecycler.NON_RECYCLING_INSTANCE
+                )
+            ) {
+                EscfColumn column = EscfColumn.from(copy);
+                assertEquals(source.getStringValue(1).string(), column.getStringValue(1).string());
+                assertEquals(
+                    NumberColumnTransform.doubleAsFloat(source, 1, source.getDoubleValue(1)),
+                    NumberColumnTransform.doubleAsFloat(column, 1, column.getDoubleValue(1)),
+                    0f
+                );
+            }
+        }
+    }
+
+    public void testWithoutDocs_string() throws IOException {
+        try (EscfBatch batch = encode(docs("\"a\"", "\"b\"", "\"c\""))) {
+            try (
+                EscfColumnData copy = NumberColumnTransform.withoutDocs(
+                    column(batch, "f"),
+                    IntArrayList.from(0, 2),
+                    BytesRefRecycler.NON_RECYCLING_INSTANCE
+                )
+            ) {
+                EscfColumn column = EscfColumn.from(copy);
+                assertEquals(3, column.docCount());
+                assertFalse(column.isPresent(0));
+                assertEquals("b", column.getStringValue(1).string());
+                assertFalse(column.isPresent(2));
+            }
+        }
+    }
+
+    /** A column left without values converts, even under {@code coerce=false}, which rejects every string it holds. */
+    public void testToSortableLongColumn_emptyStringColumnCoerceFalse() throws IOException {
+        try (EscfBatch batch = encode(docs("\"a\"", "\"b\""))) {
+            try (
+                EscfColumnData empty = NumberColumnTransform.withoutDocs(
+                    column(batch, "f"),
+                    IntArrayList.from(0, 1),
+                    BytesRefRecycler.NON_RECYCLING_INSTANCE
+                );
+                EscfColumnData converted = NumberColumnTransform.toSortableLongColumn(
+                    EscfColumn.from(empty),
+                    NumberType.LONG,
+                    false,
+                    BytesRefRecycler.NON_RECYCLING_INSTANCE
+                )
+            ) {
+                assertEquals(2, converted.docCount());
+            }
+        }
+        try (EscfBatch batch = encode(docs("\"1\""))) {
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> NumberColumnTransform.toSortableLongColumn(
+                    column(batch, "f"),
+                    NumberType.LONG,
+                    false,
+                    BytesRefRecycler.NON_RECYCLING_INSTANCE
+                )
+            );
+        }
+    }
+
+    /** JSON has no NaN or infinity, but other formats do; the bulk conversions reject them as the per-value ones do. */
+    public void testBulkConversionsRejectNonFinite() {
+        for (double bad : new double[] { Double.NaN, Double.POSITIVE_INFINITY }) {
+            for (NumberType type : new NumberType[] { NumberType.DOUBLE, NumberType.INTEGER, NumberType.LONG }) {
+                try (
+                    EscfColumnBuilder builder = new EscfColumnBuilder(
+                        EscfColumnBuilder.CollisionPolicy.MERGE,
+                        BytesRefRecycler.NON_RECYCLING_INSTANCE
+                    )
+                ) {
+                    builder.lockScalar(EscfColumnKind.DOUBLE);
+                    builder.setDouble(0, bad);
+                    try (EscfColumnData data = builder.finish(1)) {
+                        EscfColumn column = EscfColumn.from(data);
+                        expectThrows(
+                            IllegalArgumentException.class,
+                            bad + " " + type,
+                            () -> NumberColumnTransform.toSortableLongColumn(column, type, true, BytesRefRecycler.NON_RECYCLING_INSTANCE)
+                        );
+                        IntArrayList found = NumberColumnTransform.findMalformedDocs(column, type, true);
+                        assertEquals(bad + " " + type, 1, found.size());
+                    }
+                }
+            }
+        }
     }
 }

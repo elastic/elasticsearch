@@ -31,7 +31,6 @@ import org.apache.lucene.index.IndexableFieldType;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.sandbox.document.HalfFloatPoint;
-import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.IndexOrDocValuesQuery;
 import org.apache.lucene.search.IndexSortSortedNumericDocValuesRangeQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
@@ -54,7 +53,6 @@ import org.elasticsearch.escf.ColumnarOffsetsBuilder;
 import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfColumnData;
 import org.elasticsearch.escf.EscfColumnKind;
-import org.elasticsearch.escf.EscfColumnTransforms;
 import org.elasticsearch.escf.LuceneBinaryColumn;
 import org.elasticsearch.escf.LuceneLongColumn;
 import org.elasticsearch.escf.NumberColumnTransform;
@@ -3067,7 +3065,8 @@ public class NumberFieldMapper extends FieldMapper {
                     throw e;
                 }
                 IntArrayList malformedDocs = NumberColumnTransform.findMalformedDocs(source, type, coerce());
-                if (malformedDocs.isEmpty()) {
+                // Null: a malformed string may be an unquoted number too big for its type, which the row path accepts.
+                if (malformedDocs == null || malformedDocs.isEmpty()) {
                     throw e;
                 }
                 EscfColumnData withoutMalformed = NumberColumnTransform.withoutDocs(source, malformedDocs, ctx.recycler());
@@ -3082,7 +3081,7 @@ public class NumberFieldMapper extends FieldMapper {
                     recordsOffsets,
                     ctx::addResource
                 );
-                recordMalformed(malformed, source, malformedDocs);
+                recordMalformed(malformed, source, malformedDocs, type);
             }
         }
         assert source.kind() != EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.ARRAY || outData.kind() == EscfColumnKind.LONG
@@ -3141,16 +3140,29 @@ public class NumberFieldMapper extends FieldMapper {
         }
     }
 
-    /** Reports each malformed document in {@code _ignored} and stores its value for synthetic source, as the row path does. */
-    private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs) {
-        // retainValues=false: each value is consumed before the cursor advances.
-        EscfColumnTransforms.TypedUtf8Cursor cursor = EscfColumnTransforms.typedUtf8Cursor(source, false);
-        int next = 0;
-        for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS && next < malformedDocs.size(); doc = cursor.nextDoc()) {
-            if (doc == malformedDocs.get(next)) {
-                malformed.record(doc, cursor);
-                next++;
-            }
+    /**
+     * Reports each malformed document in {@code _ignored} and stores its value for synthetic source, encoded as the row path
+     * encodes the parser's token. The row path reads a {@code float} or {@code half_float} value with {@code floatValue()}, after
+     * which the parser reports a float.
+     */
+    private static void recordMalformed(BatchMalformedValues malformed, EscfColumn source, IntArrayList malformedDocs, NumberType type) {
+        final boolean readAsFloat = type == NumberType.FLOAT || type == NumberType.HALF_FLOAT;
+        for (int i = 0; i < malformedDocs.size(); i++) {
+            final int doc = malformedDocs.get(i);
+            final BytesRef encoded = switch (source.kind()) {
+                case EscfColumnKind.LONG -> XContentDataHelper.encodeIntegral(source.getLongValue(doc));
+                case EscfColumnKind.STRING -> XContentDataHelper.encodeString(source.getBinaryValue(doc));
+                case EscfColumnKind.DOUBLE -> {
+                    final double d = source.getDoubleValue(doc);
+                    yield readAsFloat
+                        ? XContentDataHelper.encodeFloat(NumberColumnTransform.doubleAsFloat(source, doc, d))
+                        : XContentDataHelper.encodeDouble(d);
+                }
+                default -> throw new UnsupportedOperationException(
+                    "mapColumnBatch: malformed value in a column of unsupported kind [" + EscfColumnKind.name(source.kind()) + "]"
+                );
+            };
+            malformed.record(doc, encoded);
         }
         malformed.emit();
     }

@@ -18,9 +18,11 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.common.recycler.Recycler;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
 import org.elasticsearch.sourcebatch.FloatNarrowing;
 import org.elasticsearch.sourcebatch.SourceValueType;
+import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.support.AbstractXContentParser;
 
 import java.util.function.Consumer;
@@ -230,7 +232,7 @@ public final class NumberColumnTransform {
     }
 
     private static long narrowedDouble(double d, double min, double max, String typeName, boolean coerce) {
-        if (d < min || d > max || Double.isNaN(d)) {
+        if (fitsRange(d, min, max) == false) {
             throw new IllegalArgumentException("Value [" + d + "] is out of range for " + typeName);
         }
         if (coerce == false && d % 1 != 0) {
@@ -529,6 +531,7 @@ public final class NumberColumnTransform {
         try (EscfColumnBuilder builder = newLongBuilder(recycler)) {
             LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
+                finite(Double.longBitsToDouble(cursor.longValue()));
                 builder.setLong(doc, NumericUtils.sortableDoubleBits(cursor.longValue()));
             }
             return builder.finish(source.docCount());
@@ -552,11 +555,19 @@ public final class NumberColumnTransform {
             LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
                 double d = Double.longBitsToDouble(cursor.longValue());
-                float f = FloatNarrowing.isFloatMidpoint(d) ? Float.parseFloat(source.getStringValue(doc).string()) : (float) d;
-                builder.setLong(doc, convert.applyAsLong(f));
+                builder.setLong(doc, convert.applyAsLong(doubleAsFloat(source, doc, d)));
             }
             return builder.finish(source.docCount());
         }
+    }
+
+    /**
+     * The float the row path reads from the double {@code d} of {@code doc}, a scalar of a DOUBLE column: {@code (float) d}, or the
+     * float parsed from the client's spelling when {@code d} is a float midpoint (see {@link FloatNarrowing}). Used both to convert
+     * a value and to store a malformed one for synthetic source, so that the two agree.
+     */
+    public static float doubleAsFloat(EscfColumn source, int doc, double d) {
+        return FloatNarrowing.isFloatMidpoint(d) ? Float.parseFloat(source.getStringValue(doc).string()) : (float) d;
     }
 
     private static long floatToSortable(float f) {
@@ -581,14 +592,7 @@ public final class NumberColumnTransform {
         try (EscfColumnBuilder builder = newLongBuilder(recycler)) {
             LongTupleCursor cursor = source.longCursor();
             for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                double d = Double.longBitsToDouble(cursor.longValue());
-                if (d < min || d > max) {
-                    throw new IllegalArgumentException("Value [" + d + "] is out of range for " + typeName);
-                }
-                if (coerce == false && d % 1 != 0) {
-                    throw new IllegalArgumentException("Value [" + d + "] has a decimal part");
-                }
-                builder.setLong(doc, (long) d);
+                builder.setLong(doc, narrowedDouble(Double.longBitsToDouble(cursor.longValue()), min, max, typeName, coerce));
             }
             return builder.finish(source.docCount());
         }
@@ -604,21 +608,26 @@ public final class NumberColumnTransform {
 
     /**
      * Finds the documents of a LONG, DOUBLE or STRING column whose value the row path would reject, so that a field with
-     * {@code ignore_malformed} can skip them. Each value is converted as {@link #toSortableLongColumn} converts it, and a
-     * value that throws {@link IllegalArgumentException} is malformed. With {@code coerce=false} every string is malformed,
-     * as the row path rejects each one. An empty string under {@code coerce=true} is a null, not a malformed value.
+     * {@code ignore_malformed} can skip them. Each value is judged as {@link #toSortableLongColumn} converts it, and a
+     * value it would reject is malformed. With {@code coerce=false} every quoted string is malformed, as the row path rejects
+     * each one. An empty string under {@code coerce=true} is a null, not a malformed value.
+     * <p>
+     * The encoder stores a number token too large for a long or a double ({@code BIG_INTEGER}, {@code BIG_DECIMAL}) as a
+     * STRING, so the column cannot tell it from the quoted string of the same digits. The row path accepts the token where it
+     * rejects the string, and keeps its numeric type for synthetic source. A malformed string that reads as such a number is
+     * therefore not decided here.
      *
-     * @return the malformed documents in ascending order; empty if there are none
+     * @return the malformed documents in ascending order, empty if there are none; or {@code null} when a malformed value
+     *         may be an unquoted number, which only the row path can tell from a quoted string
      */
+    @Nullable
     public static IntArrayList findMalformedDocs(EscfColumn source, NumberFieldMapper.NumberType type, boolean coerce) {
         final IntArrayList malformed = new IntArrayList();
         switch (source.kind()) {
             case EscfColumnKind.LONG -> {
                 LongTupleCursor cursor = source.longCursor();
                 for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                    try {
-                        longToSortable(cursor.longValue(), type);
-                    } catch (IllegalArgumentException e) {
+                    if (isValidLong(cursor.longValue(), type) == false) {
                         malformed.add(doc);
                     }
                 }
@@ -626,29 +635,7 @@ public final class NumberColumnTransform {
             case EscfColumnKind.DOUBLE -> {
                 LongTupleCursor cursor = source.longCursor();
                 for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
-                    try {
-                        double d = Double.longBitsToDouble(cursor.longValue());
-                        switch (type) {
-                            case FLOAT, HALF_FLOAT -> {
-                                // As in copyDoubleAsFloat: a float midpoint is narrowed from the client's spelling.
-                                float f = FloatNarrowing.isFloatMidpoint(d)
-                                    ? Float.parseFloat(source.getStringValue(doc).string())
-                                    : (float) d;
-                                if (type == NumberFieldMapper.NumberType.FLOAT) {
-                                    floatToSortable(f);
-                                } else {
-                                    toValidatedHalfFloat(f);
-                                }
-                            }
-                            case DOUBLE, BYTE, SHORT, INTEGER, LONG -> {
-                                if (type == NumberFieldMapper.NumberType.DOUBLE) {
-                                    finite(d);
-                                } else {
-                                    doubleToSortable(d, type, coerce);
-                                }
-                            }
-                        }
-                    } catch (IllegalArgumentException e) {
+                    if (isValidDouble(source, doc, Double.longBitsToDouble(cursor.longValue()), type, coerce) == false) {
                         malformed.add(doc);
                     }
                 }
@@ -660,16 +647,13 @@ public final class NumberColumnTransform {
                 final long[] scratch = new long[1];
                 for (int doc = cursor.nextDoc(); doc != DocIdSetIterator.NO_MORE_DOCS; doc = cursor.nextDoc()) {
                     BytesRef value = cursor.value();
-                    if (coerce == false) {
-                        // AbstractXContentParser.checkCoerceString rejects every string when coerce is off.
-                        malformed.add(doc);
-                    } else if (value.length != 0) {
-                        try {
-                            stringToSortableLong(value, type, min, max, scratch);
-                        } catch (IllegalArgumentException e) {
-                            malformed.add(doc);
-                        }
+                    if (isValidString(value, type, coerce, min, max, scratch)) {
+                        continue;
                     }
+                    if (mayBeUnquotedBigNumber(value)) {
+                        return null;
+                    }
+                    malformed.add(doc);
                 }
             }
             default -> throw new UnsupportedOperationException(
@@ -677,6 +661,148 @@ public final class NumberColumnTransform {
             );
         }
         return malformed;
+    }
+
+    /** Whether {@link #longToSortable} accepts {@code l}, without the cost of an exception. */
+    private static boolean isValidLong(long l, NumberFieldMapper.NumberType type) {
+        return switch (type) {
+            case LONG, FLOAT, DOUBLE -> true;
+            case BYTE -> l >= Byte.MIN_VALUE && l <= Byte.MAX_VALUE;
+            case SHORT -> l >= Short.MIN_VALUE && l <= Short.MAX_VALUE;
+            case INTEGER -> l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE;
+            case HALF_FLOAT -> isValidHalfFloat((float) l);
+        };
+    }
+
+    /**
+     * Whether the bulk conversion for {@code type} ({@link #copyDoubleBits}, {@link #copyDoubleAsFloat} or
+     * {@link #narrowDoubleToInteger}) accepts the double {@code d} of {@code doc}.
+     */
+    private static boolean isValidDouble(EscfColumn source, int doc, double d, NumberFieldMapper.NumberType type, boolean coerce) {
+        return switch (type) {
+            case DOUBLE -> Double.isFinite(d);
+            case FLOAT -> Float.isFinite(doubleAsFloat(source, doc, d));
+            case HALF_FLOAT -> isValidHalfFloat(doubleAsFloat(source, doc, d));
+            case BYTE -> isNarrowable(d, Byte.MIN_VALUE, Byte.MAX_VALUE, coerce);
+            case SHORT -> isNarrowable(d, Short.MIN_VALUE, Short.MAX_VALUE, coerce);
+            case INTEGER -> isNarrowable(d, Integer.MIN_VALUE, Integer.MAX_VALUE, coerce);
+            case LONG -> isNarrowable(d, Long.MIN_VALUE, Long.MAX_VALUE, coerce);
+        };
+    }
+
+    private static boolean isNarrowable(double d, double min, double max, boolean coerce) {
+        return fitsRange(d, min, max) && (coerce || d % 1 == 0);
+    }
+
+    /** False for NaN. */
+    private static boolean fitsRange(double d, double min, double max) {
+        return d >= min && d <= max;
+    }
+
+    private static boolean isValidHalfFloat(float f) {
+        return Float.isFinite(HalfFloatPoint.sortableShortToHalfFloat(HalfFloatPoint.halfFloatToSortableShort(f)));
+    }
+
+    /**
+     * Whether {@link #fromString} accepts {@code ref} for {@code type}. Only a string that may be valid is parsed, and a
+     * parse that throws is the slow, rare case.
+     */
+    private static boolean isValidString(
+        BytesRef ref,
+        NumberFieldMapper.NumberType type,
+        boolean coerce,
+        long min,
+        long max,
+        long[] scratch
+    ) {
+        if (ref.length == 0) {
+            // An empty string is a null under coerce=true, and rejected otherwise.
+            return coerce;
+        }
+        if (coerce == false) {
+            // AbstractXContentParser.checkCoerceString rejects every string when coerce is off.
+            return false;
+        }
+        if (hasAsciiDigit(ref) == false) {
+            // "NaN" and "Infinity" parse, but no type accepts a non-finite value.
+            return false;
+        }
+        // Integer types take the ASCII fast path first, as fromString does; the rest parse below.
+        final boolean integral = switch (type) {
+            case BYTE, SHORT, INTEGER, LONG -> true;
+            case FLOAT, HALF_FLOAT, DOUBLE -> false;
+        };
+        if (integral && tryParseAsciiLong(ref, min, max, scratch)) {
+            return true;
+        }
+        try {
+            stringToSortableLong(ref, type, min, max, scratch);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static boolean hasAsciiDigit(BytesRef ref) {
+        for (int i = ref.offset, end = ref.offset + ref.length; i < end; i++) {
+            if (ref.bytes[i] >= '0' && ref.bytes[i] <= '9') {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether {@code ref} reads as a JSON number other than an integer that fits a long: the spelling a number token too large
+     * for its type has. An integer that fits a long never reaches a STRING column as a number token.
+     */
+    private static boolean mayBeUnquotedBigNumber(BytesRef ref) {
+        final byte[] b = ref.bytes;
+        int i = ref.offset;
+        final int end = ref.offset + ref.length;
+        if (i < end && b[i] == '-') {
+            i++;
+        }
+        int digits = 0;
+        while (i < end && b[i] >= '0' && b[i] <= '9') {
+            i++;
+            digits++;
+        }
+        if (digits == 0) {
+            return false;
+        }
+        boolean integral = true;
+        if (i < end && b[i] == '.') {
+            integral = false;
+            i++;
+            int fraction = 0;
+            while (i < end && b[i] >= '0' && b[i] <= '9') {
+                i++;
+                fraction++;
+            }
+            if (fraction == 0) {
+                return false;
+            }
+        }
+        if (i < end && (b[i] == 'e' || b[i] == 'E')) {
+            integral = false;
+            i++;
+            if (i < end && (b[i] == '+' || b[i] == '-')) {
+                i++;
+            }
+            int exponent = 0;
+            while (i < end && b[i] >= '0' && b[i] <= '9') {
+                i++;
+                exponent++;
+            }
+            if (exponent == 0) {
+                return false;
+            }
+        }
+        if (i != end) {
+            return false;
+        }
+        return integral == false || tryParseAsciiLong(ref, Long.MIN_VALUE, Long.MAX_VALUE, new long[1]) == false;
     }
 
     /**
@@ -704,8 +830,14 @@ public final class NumberColumnTransform {
                         if (kind == EscfColumnKind.LONG) {
                             builder.setLong(doc, cursor.longValue());
                         } else {
-                            // Keep the spelling: a float field narrows a float midpoint from it.
-                            builder.setDouble(doc, Double.longBitsToDouble(cursor.longValue()), source.getStringValue(doc).bytes());
+                            // Keep a stored spelling: a float field narrows a float midpoint from it. Without one, the
+                            // canonical rendering is the spelling, which the format does not store.
+                            BytesRef spelling = ((EscfDoubleColumn) source).lexicalForm(doc);
+                            builder.setDouble(
+                                doc,
+                                Double.longBitsToDouble(cursor.longValue()),
+                                spelling == null ? null : new XContentString.UTF8Bytes(spelling.bytes, spelling.offset, spelling.length)
+                            );
                         }
                     }
                 }

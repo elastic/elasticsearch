@@ -97,6 +97,17 @@ public final class XContentDataHelper {
         return new BytesRef(bytes);
     }
 
+    /**
+     * The encoding {@link #encodeToken(XContentParser)} produces for a floating point number that a {@code float} or
+     * {@code half_float} field read with {@code parser.floatValue()}: Jackson then reports the number as a float.
+     */
+    static BytesRef encodeFloat(float value) {
+        byte[] bytes = new byte[5];
+        bytes[0] = (byte) FLOAT_ENCODING;
+        ByteUtils.writeFloatLE(value, bytes, 1);
+        return new BytesRef(bytes);
+    }
+
     /** The encoding {@link #encodeToken(XContentParser)} produces for a boolean. */
     static BytesRef encodeBoolean(boolean value) {
         return new BytesRef(new byte[] { value ? (byte) TRUE_ENCODING : (byte) FALSE_ENCODING });

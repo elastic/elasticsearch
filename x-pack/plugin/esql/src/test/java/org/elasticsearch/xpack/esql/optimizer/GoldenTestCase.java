@@ -1192,7 +1192,7 @@ public abstract class GoldenTestCase extends ESTestCase {
      */
     private static String normalizeRandomSeeds(String line) {
         return line.replaceAll("(\"seed\"\\s*:\\s*)(-?\\d+)", "$142")
-            .replaceAll("(TSIDSAMPLE\\([^)]*,)-?\\d+(\\[LONG\\]\\))", "$142$2")
+            .replaceAll("(TSIDHASH\\([^,)]*,)-?\\d+(\\[LONG\\]\\))", "$142$2")
             .replaceAll("(?m)(SampledTimeSeriesAggregate\\[.*,)-?\\d+(\\[LONG]])$", "$142$2");
     }
 

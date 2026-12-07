@@ -18,7 +18,7 @@ ProjectExec[[s{r}#0, a{r}#1, group{r}#2, TBUCKET(1 hour){r}#3, _approximation_co
                                 \_FieldExtractExec[[requests{f}#511, <temporality>{t}#528, value{f}#513]<[],[],[]>,_doc{f}#529]
                                   \_EvalExec[[BUCKET(@timestamp{f}#512,PT1H[TIME_DURATION]) AS BUCKET#3]]
                                     \_FieldExtractExec[[@timestamp{f}#512]<[],[],[]>,_doc{f}#529]
-                                      \_FilterExec[TSIDSAMPLE(_tsid{m}#510,0.0123456789[DOUBLE],42[LONG])]
+                                      \_FilterExec[TSIDHASH(_tsid{m}#510,42[LONG]) < 0.0123456789[DOUBLE]]
                                         \_FieldExtractExec[[_tsid{m}#510]<[],[],[]>,_doc{f}#529]
                                           \_EsQueryExec[many_series], indexMode[time_series], [_doc{f}#529, _ts_slice_index{f}#532, _ts_future_max_timestamp{f}#533], limit[], sort[] estimatedRowSize[102] queryBuilderAndTags [[QueryBuilderAndTags[query={
   "bool" : {

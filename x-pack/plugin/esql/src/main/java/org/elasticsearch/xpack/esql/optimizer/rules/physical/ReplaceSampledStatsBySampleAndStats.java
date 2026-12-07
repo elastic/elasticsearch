@@ -23,8 +23,9 @@ import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
-import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidSample;
+import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Div;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.optimizer.PhysicalOptimizerRules;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
@@ -80,7 +81,7 @@ import java.util.stream.Collectors;
  * </pre>
  * is transformed into:
  * <pre>
- * {@code TS data | WHERE TSIDSAMPLE(_tsid, prob, seed) | commands | TS_STATS ts_aggs | commands | STATS aggs
+ * {@code TS data | WHERE TSID_HASH(_tsid, seed) < prob | commands | TS_STATS ts_aggs | commands | STATS aggs
  *     | EVAL sample_correction}
  * </pre>
  * In general, the probability of the aggregate is the probability with which its input rows are sampled, however
@@ -151,9 +152,10 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
     }
 
     /**
-     * Adds sampling in the appropriate place(s): {@code SAMPLE} to sample rows, or {@code WHERE TSIDSAMPLE} to sample
-     * whole time series (see {@link #tsidSample}). A sampled time-series aggregate is replaced by a regular one, and
-     * below it, whole time series are sampled with its sample probability and seed.
+     * Adds sampling in the appropriate place(s): {@code SAMPLE} to sample rows, or
+     * {@code WHERE TSID_HASH(_tsid, seed) < prob} to sample whole time series (see {@link #tsidSample}). A sampled
+     * time-series aggregate is replaced by a regular one, and below it, whole time series are sampled with its sample
+     * probability and seed.
      *
      * @param sampleProbability the probability to sample with; a sampled time-series aggregate has the same one
      * @param tsid the {@code _tsid} to sample time series by, or {@code null} to sample rows
@@ -221,7 +223,7 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
      * Returns the filter condition to sample (full) time series with the given probability.
      */
     private static Expression tsidSample(Attribute tsid, Expression sampleProbability, Expression seed) {
-        return new TsidSample(Source.EMPTY, tsid, sampleProbability, seed);
+        return new LessThan(Source.EMPTY, new TsidHash(Source.EMPTY, tsid, seed), sampleProbability);
     }
 
     private List<Attribute> correctIntermediateAttributes(SampledAggregateExec plan, List<Alias> sampleCorrections) {

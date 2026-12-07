@@ -12,24 +12,22 @@ import org.elasticsearch.xpack.esql.expression.AbstractExpressionSerializationTe
 
 import java.io.IOException;
 
-public class TsidSampleSerializationTests extends AbstractExpressionSerializationTests<TsidSample> {
+public class TsidHashSerializationTests extends AbstractExpressionSerializationTests<TsidHash> {
 
     @Override
-    protected TsidSample createTestInstance() {
-        return new TsidSample(randomSource(), randomChild(), randomChild(), randomChild());
+    protected TsidHash createTestInstance() {
+        return new TsidHash(randomSource(), randomChild(), randomChild());
     }
 
     @Override
-    protected TsidSample mutateInstance(TsidSample instance) throws IOException {
+    protected TsidHash mutateInstance(TsidHash instance) throws IOException {
         Expression tsid = instance.tsid();
-        Expression probability = instance.probability();
         Expression seed = instance.seed();
-        switch (between(0, 2)) {
+        switch (between(0, 1)) {
             case 0 -> tsid = randomValueOtherThan(tsid, AbstractExpressionSerializationTests::randomChild);
-            case 1 -> probability = randomValueOtherThan(probability, AbstractExpressionSerializationTests::randomChild);
-            case 2 -> seed = randomValueOtherThan(seed, AbstractExpressionSerializationTests::randomChild);
+            case 1 -> seed = randomValueOtherThan(seed, AbstractExpressionSerializationTests::randomChild);
             default -> throw new AssertionError("unexpected mutation");
         }
-        return new TsidSample(instance.source(), tsid, probability, seed);
+        return new TsidHash(instance.source(), tsid, seed);
     }
 }

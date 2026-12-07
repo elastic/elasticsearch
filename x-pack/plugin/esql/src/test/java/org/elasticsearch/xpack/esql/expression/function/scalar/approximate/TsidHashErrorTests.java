@@ -19,23 +19,22 @@ import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
 
-public class TsidSampleErrorTests extends ErrorsForCasesWithoutExamplesTestCase {
+public class TsidHashErrorTests extends ErrorsForCasesWithoutExamplesTestCase {
     @Override
     protected List<TestCaseSupplier> cases() {
-        return paramsToSuppliers(TsidSampleTests.parameters());
+        return paramsToSuppliers(TsidHashTests.parameters());
     }
 
     @Override
     protected Expression build(Source source, List<Expression> args) {
-        return new TsidSample(source, args.get(0), args.get(1), args.get(2));
+        return new TsidHash(source, args.get(0), args.get(1));
     }
 
     @Override
     protected Matcher<String> expectedTypeErrorMatcher(List<Set<DataType>> validPerPosition, List<DataType> signature) {
         return equalTo(typeErrorMessage(true, validPerPosition, signature, (v, p) -> switch (p) {
             case 0 -> "tsid";
-            case 1 -> "double";
-            case 2 -> "long";
+            case 1 -> "long";
             default -> throw new IllegalArgumentException("unexpected position [" + p + "]");
         }));
     }

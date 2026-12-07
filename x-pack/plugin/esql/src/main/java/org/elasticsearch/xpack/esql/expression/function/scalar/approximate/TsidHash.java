@@ -36,75 +36,57 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.SECOND;
-import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.THIRD;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
 
 /**
- * Whether a time series is in a sample of whole time series, that is drawn with the given probability.
- * It is used by {@link ApproximationPlan} to sample time series. A time series is in the sample when a
- * hash of its {@code _tsid} and a seed (see {@link #hash}) is less than the probability, so a time series
- * is either in the sample with all its documents, or not at all, and with the same seed, a larger sample
- * contains every smaller one. Each query picks a random seed, so that queries draw independent samples.
+ * Hashes a time series ID and a seed to a number that is uniformly distributed between 0 (inclusive) and 1 (exclusive).
+ * {@link ApproximationPlan} uses it to sample whole time series: a time series is in a sample drawn with probability
+ * {@code p} when {@code TSID_HASH(_tsid, seed) < p}. So it is either in the sample with all its documents, or not at all,
+ * and with the same seed, a larger sample contains every smaller one. Different seeds give independent samples, so each
+ * query picks a random seed.
  * <p>
  * This function is used internally by approximation, and is not exposed to users via the
  * {@link EsqlFunctionRegistry}.
  */
-public class TsidSample extends EsqlScalarFunction implements AnyNullIsNull {
-    public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
-        Expression.class,
-        "TsidSample",
-        TsidSample::new
-    );
+public class TsidHash extends EsqlScalarFunction implements AnyNullIsNull {
+    public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(Expression.class, "TsidHash", TsidHash::new);
 
     private final Expression tsid;
-    private final Expression probability;
     private final Expression seed;
 
     @FunctionInfo(
         appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.GA) },
-        returnType = { "boolean" },
-        signatures = { @Signature(params = { "tsid", "double", "long" }, returnType = "boolean") },
-        briefSummary = "Whether a time series is in a sample of time series with the given probability.",
-        description = "Whether a time series is in a sample of whole time series, that is drawn with the given probability.",
+        returnType = { "double" },
+        signatures = { @Signature(params = { "tsid", "long" }, returnType = "double") },
+        briefSummary = "Hashes a time series ID to a number between 0 (inclusive) and 1 (exclusive).",
+        description = "Hashes a time series ID and a seed to a number that is uniformly distributed between 0 (inclusive) "
+            + "and 1 (exclusive).",
         type = FunctionType.SCALAR
     )
-    public TsidSample(
+    public TsidHash(
         Source source,
         @Param(name = "tsid", type = { "tsid" }, description = "The time series ID.") Expression tsid,
-        @Param(name = "probability", type = { "double" }, description = "The probability to sample a time series.") Expression probability,
-        @Param(name = "seed", type = { "long" }, description = "Different seeds give independent samples.") Expression seed
+        @Param(name = "seed", type = { "long" }, description = "Different seeds give independent hashes.") Expression seed
     ) {
-        super(source, Arrays.asList(tsid, probability, seed));
+        super(source, Arrays.asList(tsid, seed));
         this.tsid = tsid;
-        this.probability = probability;
         this.seed = seed;
     }
 
-    private TsidSample(StreamInput in) throws IOException {
-        this(
-            Source.readFrom((PlanStreamInput) in),
-            in.readNamedWriteable(Expression.class),
-            in.readNamedWriteable(Expression.class),
-            in.readNamedWriteable(Expression.class)
-        );
+    private TsidHash(StreamInput in) throws IOException {
+        this(Source.readFrom((PlanStreamInput) in), in.readNamedWriteable(Expression.class), in.readNamedWriteable(Expression.class));
     }
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         source().writeTo(out);
         out.writeNamedWriteable(tsid);
-        out.writeNamedWriteable(probability);
         out.writeNamedWriteable(seed);
     }
 
     @Override
     public String getWriteableName() {
         return ENTRY.name;
-    }
-
-    @Evaluator
-    public static boolean process(BytesRef tsid, double probability, long seed) {
-        return hash(tsid, seed) < probability;
     }
 
     /**
@@ -115,10 +97,11 @@ public class TsidSample extends EsqlScalarFunction implements AnyNullIsNull {
      * time-series aggregate groups by the {@code _tsid} bytes. So a time series gets the same number in every
      * shard and index where it has the same {@code _tsid}. When indices use different {@code _tsid} layouts, the
      * same dimensions give different {@code _tsid}s, which the query treats as different time series, and which
-     * are sampled independently. Only parts of the {@code _tsid} aren't enough, because in some layouts (e.g.
+     * get independent numbers. Only parts of the {@code _tsid} aren't enough, because in some layouts (e.g.
      * the raw layout of old indices), different time series can share them.
      */
-    static double hash(BytesRef tsid, long seed) {
+    @Evaluator
+    static double process(BytesRef tsid, long seed) {
         MurmurHash3.Hash128 hash = MurmurHash3.hash128(tsid.bytes, tsid.offset, tsid.length, seed, new MurmurHash3.Hash128());
         // Take the top 53 bits as a double between 0 (inclusive) and 1 (exclusive).
         return (hash.h1 >>> 11) * 0x1.0p-53;
@@ -126,12 +109,12 @@ public class TsidSample extends EsqlScalarFunction implements AnyNullIsNull {
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
-        return new TsidSampleEvaluator.Factory(source(), toEvaluator.apply(tsid), toEvaluator.apply(probability), toEvaluator.apply(seed));
+        return new TsidHashEvaluator.Factory(source(), toEvaluator.apply(tsid), toEvaluator.apply(seed));
     }
 
     @Override
     public DataType dataType() {
-        return DataType.BOOLEAN;
+        return DataType.DOUBLE;
     }
 
     @Override
@@ -143,34 +126,26 @@ public class TsidSample extends EsqlScalarFunction implements AnyNullIsNull {
         if (resolution.unresolved()) {
             return resolution;
         }
-        resolution = isType(probability, t -> t == DataType.DOUBLE, sourceText(), SECOND, "double");
-        if (resolution.unresolved()) {
-            return resolution;
-        }
-        return isType(seed, t -> t == DataType.LONG, sourceText(), THIRD, "long");
+        return isType(seed, t -> t == DataType.LONG, sourceText(), SECOND, "long");
     }
 
     @Override
     public boolean foldable() {
-        return tsid.foldable() && probability.foldable() && seed.foldable();
+        return tsid.foldable() && seed.foldable();
     }
 
     @Override
     public Expression replaceChildren(List<Expression> newChildren) {
-        return new TsidSample(source(), newChildren.get(0), newChildren.get(1), newChildren.get(2));
+        return new TsidHash(source(), newChildren.get(0), newChildren.get(1));
     }
 
     @Override
     protected NodeInfo<? extends Expression> info() {
-        return NodeInfo.create(this, TsidSample::new, tsid, probability, seed);
+        return NodeInfo.create(this, TsidHash::new, tsid, seed);
     }
 
     public Expression tsid() {
         return tsid;
-    }
-
-    public Expression probability() {
-        return probability;
     }
 
     public Expression seed() {

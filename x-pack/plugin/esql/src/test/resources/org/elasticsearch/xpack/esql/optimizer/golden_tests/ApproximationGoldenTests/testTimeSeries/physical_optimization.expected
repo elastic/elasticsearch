@@ -14,5 +14,5 @@ ProjectExec[[s{r}#0, a{r}#1, group{r}#2, TBUCKET(1 hour){r}#3, _approximation_co
                         \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
 TimeSeriesAggregate[[_tsid{m}#510, BUCKET{r}#3],[RATE(requests{f}#511,@timestamp{f}#512,true[BOOLEAN],PT0S[TIME_DURATION]) AS RATE_$1#241, LASTOVERTIME(value{f}#513,@timestamp{f}#512,true[BOOLEAN],PT0S[TIME_DURATION]) AS LASTOVERTIME_$1#242, PACKDIMSAGG(group{f}#2,true[BOOLEAN],PT0S[TIME_DURATION]) AS _$packed_dims#240, BUCKET{r}#3],BUCKET(@timestamp{f}#512,PT1H[TIME_DURATION]),@timestamp{f}#512,TS_COMMAND]
 \_Eval[[BUCKET(@timestamp{f}#512,PT1H[TIME_DURATION]) AS BUCKET#3]]
-  \_Filter[TSIDSAMPLE(_tsid{m}#510,0.0123456789[DOUBLE],42[LONG])]
+  \_Filter[TSIDHASH(_tsid{m}#510,42[LONG]) < 0.0123456789[DOUBLE]]
     \_EsRelation[many_series][TIME_SERIES][@timestamp{f}#512, group{f}#2, requests{f}#511, value{f}#513, _tsid{m}#510]<>]]

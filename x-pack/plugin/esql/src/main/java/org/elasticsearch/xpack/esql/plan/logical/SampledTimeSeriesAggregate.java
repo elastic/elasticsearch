@@ -21,7 +21,7 @@ import java.util.Objects;
 
 /**
  * {@link TimeSeriesAggregate}, whose input is sampled by sampling whole time series with the
- * {@code sampleProbability} (see {@link org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidSample}).
+ * {@code sampleProbability} (see {@link org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash}).
  * The value of each sampled time series stays exact.
  * <p>
  * It's used to approximate a time-series query ({@code TS ... | STATS ...}). The {@link SampledAggregate} after it, which

@@ -24,8 +24,9 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunct
 import org.elasticsearch.xpack.esql.expression.function.aggregate.CountApproximate;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.StdDev;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
-import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidSample;
+import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
+import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.LessThan;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
@@ -326,13 +327,16 @@ public class ReplaceSampledStatsBySampleAndStatsTests extends ESTestCase {
     }
 
     private static void assertTimeSeriesSample(Expression condition, MetadataAttribute tsid, Expression probability, Expression seed) {
-        assertThat(condition, instanceOf(TsidSample.class));
-        TsidSample sample = (TsidSample) condition;
-        assertThat(sample.tsid(), equalTo(tsid));
-        assertThat(sample.probability(), is(probability));
+        // TSID_HASH(_tsid, seed) < probability
+        assertThat(condition, instanceOf(LessThan.class));
+        LessThan lessThan = (LessThan) condition;
+        assertThat(lessThan.right(), is(probability));
+        assertThat(lessThan.left(), instanceOf(TsidHash.class));
+        TsidHash hash = (TsidHash) lessThan.left();
+        assertThat(hash.tsid(), equalTo(tsid));
         // The seed of the sampled time-series aggregate, which is picked once on the coordinator, so that all nodes keep
         // the same time series.
-        assertThat(sample.seed(), is(seed));
+        assertThat(hash.seed(), is(seed));
     }
 
     /**

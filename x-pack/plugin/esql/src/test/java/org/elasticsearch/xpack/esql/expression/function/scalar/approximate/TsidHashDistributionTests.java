@@ -16,10 +16,10 @@ import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.lessThan;
 
 /**
- * Tests the statistical properties of the hash that {@link TsidSample} samples time series with.
- * The function itself is tested in {@link TsidSampleTests}.
+ * Tests the statistical properties of {@link TsidHash}, with which approximation samples time series.
+ * The function itself is tested in {@link TsidHashTests}.
  */
-public class TsidSampleHashTests extends ESTestCase {
+public class TsidHashDistributionTests extends ESTestCase {
 
     private static final int SAMPLE_SIZE = 20000;
 
@@ -33,7 +33,7 @@ public class TsidSampleHashTests extends ESTestCase {
             // Slight modify `bytes` by setting i on indices position and position+1.
             bytes[position] = (byte) (i >> 8);
             bytes[position + 1] = (byte) i;
-            double hash = TsidSample.hash(new BytesRef(bytes), seed);
+            double hash = TsidHash.process(new BytesRef(bytes), seed);
             assertThat(hash, greaterThanOrEqualTo(0.0));
             assertThat(hash, lessThan(1.0));
             sum += hash;
@@ -46,7 +46,7 @@ public class TsidSampleHashTests extends ESTestCase {
         assertThat((double) belowTenPercent / SAMPLE_SIZE, closeTo(0.1, 0.02));
     }
 
-    public void testSameSeedGivesSameSample() {
+    public void testSameSeedGivesSameHash() {
         long seed = randomLong();
         for (int i = 0; i < SAMPLE_SIZE; i++) {
             BytesRef tsid = randomTsid();
@@ -54,8 +54,7 @@ public class TsidSampleHashTests extends ESTestCase {
             byte[] larger = randomByteArrayOfLength(tsid.length + 8);
             System.arraycopy(tsid.bytes, tsid.offset, larger, 4, tsid.length);
             BytesRef slice = new BytesRef(larger, 4, tsid.length);
-            double probability = randomDouble();
-            assertThat(TsidSample.process(slice, probability, seed), equalTo(TsidSample.process(tsid, probability, seed)));
+            assertThat(TsidHash.process(slice, seed), equalTo(TsidHash.process(tsid, seed)));
         }
     }
 
@@ -65,7 +64,7 @@ public class TsidSampleHashTests extends ESTestCase {
         long otherSeed = randomValueOtherThan(seed, ESTestCase::randomLong);
         for (int i = 0; i < SAMPLE_SIZE; i++) {
             BytesRef tsid = randomTsid();
-            if (TsidSample.process(tsid, 0.5, seed) && TsidSample.process(tsid, 0.5, otherSeed)) {
+            if (TsidHash.process(tsid, seed) < 0.5 && TsidHash.process(tsid, otherSeed) < 0.5) {
                 inBoth++;
             }
         }

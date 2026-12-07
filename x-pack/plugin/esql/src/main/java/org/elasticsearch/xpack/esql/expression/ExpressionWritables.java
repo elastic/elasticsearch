@@ -16,7 +16,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateWrita
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextWritables;
 import org.elasticsearch.xpack.esql.expression.function.scalar.ScalarFunctionWritables;
 import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.Random;
-import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidSample;
+import org.elasticsearch.xpack.esql.expression.function.scalar.approximate.TsidHash;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.FromBase64;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToAggregateMetricDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToBase64;
@@ -288,7 +288,7 @@ public class ExpressionWritables {
         entries.add(ToUnsignedLong.ENTRY);
         entries.add(ToVersion.ENTRY);
         entries.add(Trim.ENTRY);
-        entries.add(TsidSample.ENTRY);
+        entries.add(TsidHash.ENTRY);
         entries.add(WildcardLike.ENTRY);
         entries.add(WildcardLikeList.ENTRY);
         entries.add(Delay.ENTRY);

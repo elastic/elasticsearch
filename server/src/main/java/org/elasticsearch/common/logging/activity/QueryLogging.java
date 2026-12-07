@@ -22,9 +22,48 @@ public interface QueryLogging {
     String QUERY_LOGGER_NAME = "elasticsearch.querylog";
 
     /**
-     * This is the prefix for all query logging specific fields.
+     * The root of every query logging field. A field directly under it is shared by every query language: it means the same thing
+     * whichever language ran the query, like the query text, the indices, the result count, how long the query took, its shards,
+     * clusters and resources. A field that only one language produces, settings of one language included, goes under that
+     * language's namespace instead, named with {@link QueryLanguage#field}. Adding a field at this root changes the schema every
+     * language shares, so it needs the query log schema owners' review.
      */
     String ES_QUERY_FIELDS_PREFIX = "elasticsearch.querylog.";
+
+    /**
+     * The query languages that write the query log, each with its own namespace under {@link #ES_QUERY_FIELDS_PREFIX}. A field that
+     * only one language produces is named with {@link #field}, for example {@code QueryLanguage.ESQL.field("datasets")}, which is
+     * {@code elasticsearch.querylog.esql.datasets}. A new query language adds a value here before it logs its first field.
+     */
+    enum QueryLanguage {
+        DSL("dsl"),
+        ESQL("esql"),
+        EQL("eql"),
+        SQL("sql");
+
+        private final String namespace;
+        private final String prefix;
+
+        QueryLanguage(String namespace) {
+            this.namespace = namespace;
+            this.prefix = ES_QUERY_FIELDS_PREFIX + namespace + ".";
+        }
+
+        /**
+         * The name of this language's namespace under {@link #ES_QUERY_FIELDS_PREFIX}, such as {@code esql}.
+         */
+        public String namespace() {
+            return namespace;
+        }
+
+        /**
+         * The full name of a field only this language produces. A name ending with a dot is a prefix for a group of fields.
+         */
+        public String field(String name) {
+            return prefix + name;
+        }
+    }
+
     /**
      * Query text.
      */

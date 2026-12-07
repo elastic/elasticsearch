@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.stack;
 import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.compress.CompressedXContent;
+import org.elasticsearch.common.logging.activity.QueryLogging;
+import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.test.ClusterServiceUtils;
@@ -24,9 +26,11 @@ import org.elasticsearch.xcontent.XContentType;
 import org.junit.After;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.not;
@@ -142,6 +146,57 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
         assertKeywordWithoutTextSubfield(castMap(properties), "log", "file", "path");
         assertKeywordWithoutTextSubfield(castMap(properties), "process", "thread", "name");
         assertKeywordWithoutTextSubfield(castMap(properties), "service", "name");
+    }
+
+    /**
+     * The fields directly under {@code elasticsearch.querylog} that every query language shares, see
+     * {@link QueryLogging#ES_QUERY_FIELDS_PREFIX}. A field only one language produces goes under that language's namespace, named
+     * with {@link QueryLanguage#field}, and is not added here.
+     */
+    private static final Set<String> SHARED_ROOT_FIELDS = Set.of(
+        "query",
+        "type",
+        "took",
+        "took_millis",
+        "timed_out",
+        "result_count",
+        "indices",
+        "filter",
+        "params",
+        "shards",
+        "clusters",
+        "resources",
+        "is_system",
+        "is_remote"
+    );
+
+    /**
+     * Fields only one language produces that were mapped at the root before the language namespaces existed. They stay until they are
+     * moved, which changes the schema. Nothing new is added here.
+     */
+    private static final Set<String> SINGLE_LANGUAGE_ROOT_FIELDS = Set.of(
+        "has_aggregations",
+        "settings",
+        "view_settings",
+        "time_range_filter"
+    );
+
+    public void testQueryLogRootHoldsOnlySharedFieldsAndLanguageNamespaces() throws IOException {
+        Map<String, Object> querylog = castMap(
+            castMap(castMap(castMap(loadMappings().get("properties")).get("elasticsearch")).get("properties")).get("querylog")
+        );
+        Set<String> namespaces = Arrays.stream(QueryLanguage.values()).map(QueryLanguage::namespace).collect(Collectors.toSet());
+        for (String field : castMap(querylog.get("properties")).keySet()) {
+            assertTrue(
+                "["
+                    + QueryLogging.ES_QUERY_FIELDS_PREFIX
+                    + field
+                    + "] is mapped at the root of the query log, which holds only fields every query language shares. A field only one"
+                    + " language produces goes under that language's namespace: name it with QueryLogging.QueryLanguage.field and map it"
+                    + " there. A field every language shares is added to SHARED_ROOT_FIELDS, with the query log schema owners' review.",
+                SHARED_ROOT_FIELDS.contains(field) || namespaces.contains(field) || SINGLE_LANGUAGE_ROOT_FIELDS.contains(field)
+            );
+        }
     }
 
     private Map<String, Object> loadMappings() throws IOException {

@@ -13,6 +13,7 @@ import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogging;
+import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.xcontent.ToXContent;
 
@@ -24,9 +25,13 @@ import static org.elasticsearch.common.logging.activity.QueryLogging.ES_QUERY_FI
 public class SearchLogProducer implements ActivityLogProducer<SearchCaptureContext> {
 
     public static final String[] NEVER_MATCH = new String[] { "*", "-*" };
+    /**
+     * Only DSL produces this field, so it belongs under {@link QueryLanguage#DSL}. It predates that rule and shipped at the root, where
+     * it stays so the released schema keeps its meaning.
+     */
     public static final String QUERY_FIELD_HAS_AGGREGATIONS = ES_QUERY_FIELDS_PREFIX + "has_aggregations";
-    public static final String QUERY_FIELD_SEARCH_HITS = ES_QUERY_FIELDS_PREFIX + "dsl.total_count";
-    public static final String QUERY_FIELD_SEARCH_HITS_GTE = ES_QUERY_FIELDS_PREFIX + "dsl.total_count_partial";
+    public static final String QUERY_FIELD_SEARCH_HITS = QueryLanguage.DSL.field("total_count");
+    public static final String QUERY_FIELD_SEARCH_HITS_GTE = QueryLanguage.DSL.field("total_count_partial");
 
     @Override
     public Optional<ESLogMessage> produce(

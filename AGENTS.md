@@ -124,6 +124,10 @@ Plugins can set `deploymentTarget` in `build.gradle`. That value tells the node 
 - Only log client-caused exceptions when the cluster admin can act on them; otherwise rely on API responses.
 - Tests can assert logging via `MockLog` for complex flows.
 
+## Query Log Fields
+- Every query log field is under `elasticsearch.querylog`, a schema DSL, ES|QL, EQL and SQL share. Only a field every language shares goes at its root. A field only one language produces, that language's settings included, goes under its namespace, named with `QueryLogging.QueryLanguage` (e.g. `QueryLanguage.ESQL.field("datasets")`), never built from `ES_QUERY_FIELDS_PREFIX`.
+- Read `server/src/main/java/org/elasticsearch/common/logging/activity/AGENTS.md` before adding, moving or mapping a query log field.
+
 ## Javadoc & Comments
 - New packages/classes/public or abstract methods require Javadoc explaining the "why" rather than the implementation details.
 - Avoid documenting trivial getters/setters; focus on behavior, preconditions, or surprises.

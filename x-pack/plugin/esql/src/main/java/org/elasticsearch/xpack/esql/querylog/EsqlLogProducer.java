@@ -11,6 +11,7 @@ import org.elasticsearch.Build;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogging;
+import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.index.mapper.DateFieldMapper;
@@ -27,16 +28,20 @@ import java.util.Optional;
 
 public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> {
 
+    /*
+     * SETTINGS_PREFIX, VIEW_SETTINGS_FIELD and the TIME_RANGE_FILTER fields are only produced by ES|QL, so they belong under
+     * QueryLanguage.ESQL. They predate that rule and stay at the root until they are moved, which changes the query log schema.
+     */
     public static final String SETTINGS_PREFIX = QueryLogging.ES_QUERY_FIELDS_PREFIX + "settings.";
     /**
      * The settings each resolved view's body runs with, as {@code {view: {setting: value}}}: what its definition
      * {@code SET}s, and the default for the rest.
      */
     public static final String VIEW_SETTINGS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "view_settings";
-    public static final String DATASETS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.datasets";
-    public static final String DATA_SOURCES_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.data_sources";
-    public static final String VIEWS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.views";
-    public static final String PROFILE_PREFIX = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.profile.";
+    public static final String DATASETS_FIELD = QueryLanguage.ESQL.field("datasets");
+    public static final String DATA_SOURCES_FIELD = QueryLanguage.ESQL.field("data_sources");
+    public static final String VIEWS_FIELD = QueryLanguage.ESQL.field("views");
+    public static final String PROFILE_PREFIX = QueryLanguage.ESQL.field("profile.");
     /**
      * The bounds of the {@code @timestamp} range the query asks for, through its request filter and the filters in the query itself,
      * with relative bounds resolved against the query's now. Each is absent if the query does not bound that end. Logged as dates rather

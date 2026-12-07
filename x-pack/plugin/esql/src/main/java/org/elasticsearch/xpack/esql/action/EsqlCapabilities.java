@@ -5065,7 +5065,7 @@ public class EsqlCapabilities {
         TIME_SERIES_SINGLE_PASS,
 
         /**
-         * Source functions in a {@code FROM} source list — {@code FROM foo, bar*, SOMEFUNC(a_name, {...})}. This
+         * Source functions in a {@code FROM} source list — {@code FROM foo, bar*, SOMEFUNC("a_name", {...})}. This
          * is the facility, and nothing here says which functions exist. Snapshot-only, and it is the lexer that
          * decides: {@code DEV_SOURCE_FUNCTION_NAME} in {@code lexer/From.g4} carries {@code isDevVersion()}, so a
          * release build never emits the token and no source list can reach the {@code sourceFunction} parser rule

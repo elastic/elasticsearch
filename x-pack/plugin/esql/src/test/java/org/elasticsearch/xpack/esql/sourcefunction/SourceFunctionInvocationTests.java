@@ -32,7 +32,7 @@ public class SourceFunctionInvocationTests extends ESTestCase {
             "somefunc",
             List.of(
                 new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, "a_name"),
-                new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("access_key", SECRET))
+                new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("token", SECRET))
             )
         );
     }

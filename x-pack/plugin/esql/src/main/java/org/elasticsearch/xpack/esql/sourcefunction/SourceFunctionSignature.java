@@ -8,9 +8,11 @@ package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * The arguments a {@link SourceFunction} accepts: how many, what each is called, what kind each is, and which may be
@@ -27,8 +29,20 @@ import java.util.Set;
  */
 public record SourceFunctionSignature(List<Argument> arguments) {
 
-    /** What one argument is called, what kind it is, and whether it may be omitted. */
-    public record Argument(String name, Kind kind, boolean required) {}
+    /**
+     * What one argument is called, which shapes it accepts, and whether it may be omitted. A set rather than one
+     * kind because a position may legitimately take more than one -- a {@code {...}} whose only interesting value
+     * may also be written on its own as a string -- and because which shapes a position takes is independent of
+     * where that position is.
+     */
+    public record Argument(String name, Set<Kind> kinds, boolean required) {
+        public Argument {
+            kinds = Set.copyOf(kinds);
+            if (kinds.isEmpty()) {
+                throw new IllegalStateException("argument [" + name + "] accepts no shape at all");
+            }
+        }
+    }
 
     /**
      * What one argument has to be. The grammar admits a constant or a {@code {...}}, which is two shapes; a kind is
@@ -67,12 +81,17 @@ public record SourceFunctionSignature(List<Argument> arguments) {
 
     /** A required argument written as a string constant, such as a name or a path. */
     public static Argument string(String name) {
-        return new Argument(name, Kind.STRING, true);
+        return new Argument(name, Set.of(Kind.STRING), true);
     }
 
     /** A required {@code {...}} payload, in any position. */
     public static Argument namedValues(String name) {
-        return new Argument(name, Kind.NAMED_VALUES, true);
+        return new Argument(name, Set.of(Kind.NAMED_VALUES), true);
+    }
+
+    /** A required argument the caller may write in any of the given shapes. */
+    public static Argument either(String name, Kind... kinds) {
+        return new Argument(name, Set.copyOf(Arrays.asList(kinds)), true);
     }
 
     /**
@@ -82,7 +101,7 @@ public record SourceFunctionSignature(List<Argument> arguments) {
      * {@code c} is refused against {@code b}: there is no way to skip a middle argument and no plan to add one.
      */
     public static Argument optional(Argument argument) {
-        return new Argument(argument.name(), argument.kind(), false);
+        return new Argument(argument.name(), argument.kinds(), false);
     }
 
     public SourceFunctionSignature {
@@ -135,16 +154,28 @@ public record SourceFunctionSignature(List<Argument> arguments) {
         for (int i = 0; i < found; i++) {
             Argument expected = arguments.get(i);
             SourceFunctionArgument actual = call.arguments().get(i);
-            boolean matches = switch (expected.kind()) {
-                // The value rather than the type, because the value is what a function reads: an array literal of
-                // strings folds to a KEYWORD constant holding a List, so a type test would admit it, and a written
-                // NULL is a constant too. One single string is the whole of what a name can be.
-                case STRING -> actual instanceof SourceFunctionArgument.Value value && value.value() instanceof String;
-                case NAMED_VALUES -> actual instanceof SourceFunctionArgument.NamedValues;
-            };
-            if (matches == false) {
-                throw new ParsingException(actual.source(), "[{}] expects {} for [{}]", call.name(), expected.kind(), expected.name());
+            if (expected.kinds().stream().anyMatch(kind -> matches(kind, actual)) == false) {
+                throw new ParsingException(actual.source(), "[{}] expects {} for [{}]", call.name(), describe(expected), expected.name());
             }
         }
+    }
+
+    /**
+     * Whether one argument is of one kind. Per kind rather than a kind read off the argument, because a kind is
+     * narrower than a shape: every constant arrives as the same shape, so there is no kind to read off one.
+     */
+    private static boolean matches(Kind kind, SourceFunctionArgument argument) {
+        return switch (kind) {
+            // The value rather than the type, because the value is what a function reads: an array literal of
+            // strings folds to a KEYWORD constant holding a List, so a type test would admit it, and a written
+            // NULL is a constant too. One single string is the whole of what a name can be.
+            case STRING -> argument instanceof SourceFunctionArgument.Value value && value.value() instanceof String;
+            case NAMED_VALUES -> argument instanceof SourceFunctionArgument.NamedValues;
+        };
+    }
+
+    /** The shapes one argument takes, as a diagnostic spells them. */
+    private static String describe(Argument argument) {
+        return argument.kinds().stream().map(Kind::toString).sorted().collect(Collectors.joining(" or "));
     }
 }

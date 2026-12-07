@@ -26,7 +26,6 @@ import static org.hamcrest.Matchers.not;
 /**
  * What this leaf is allowed to say about itself. A map argument can carry a credential, and both
  * {@code nodeProperties()} and {@code toString()} reach {@code EXPLAIN} output, so neither may render one.
- * The sibling leaf {@code UnresolvedExternalRelation} pins the same property for the same reason.
  */
 public class UnresolvedSourceFunctionRelationTests extends ESTestCase {
 
@@ -44,7 +43,7 @@ public class UnresolvedSourceFunctionRelationTests extends ESTestCase {
                 "somefunc",
                 List.of(
                     new SourceFunctionArgument.Value(Source.EMPTY, DataType.KEYWORD, "a_name"),
-                    new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("access_key", SECRET))
+                    new SourceFunctionArgument.NamedValues(Source.EMPTY, Map.of("token", SECRET))
                 )
             ),
             metadataFields

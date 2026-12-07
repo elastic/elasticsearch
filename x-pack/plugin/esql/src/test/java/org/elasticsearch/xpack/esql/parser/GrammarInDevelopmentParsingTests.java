@@ -55,7 +55,7 @@ public class GrammarInDevelopmentParsingTests extends ESTestCase {
      * {@code UNQUOTED_SOURCE_PART} excludes {@code (} and the rule is never entered in a release build.
      */
     public void testDevelopmentSourceFunction() throws Exception {
-        parse("from dataset(a, {\"resource\": \"x\"})", "(", "line 1:13");
+        parse("from example(a, {\"key\": \"x\"})", "(", "line 1:13");
         parse("from te()st", "(", "line 1:8");
     }
 

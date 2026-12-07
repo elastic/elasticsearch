@@ -29,22 +29,22 @@ public class SourceFunctionArgumentTests extends ESTestCase {
     public void testNamedValuesRendersItsKeysSortedAndNoValues() {
         SourceFunctionArgument.NamedValues values = new SourceFunctionArgument.NamedValues(
             Source.EMPTY,
-            Map.of("secret_key", SECRET, "access_key", SECRET, "format", "parquet")
+            Map.of("secret_key", SECRET, "token", SECRET, "mode", "fast")
         );
 
-        assertThat(values.toString(), equalTo("NamedValues[access_key, format, secret_key]"));
+        assertThat(values.toString(), equalTo("NamedValues[mode, secret_key, token]"));
         assertThat(values.toString(), not(containsString(SECRET)));
     }
 
     /** The written order is what a diagnostic listing keys reports, so the copy has to keep it. */
     public void testNamedValuesKeepsTheWrittenOrderOfItsKeys() {
         Map<String, Object> written = new LinkedHashMap<>();
-        written.put("resource", "s3://bucket/data");
-        written.put("format", "parquet");
-        written.put("access_key", SECRET);
+        written.put("key", "some/value");
+        written.put("mode", "fast");
+        written.put("token", SECRET);
 
         SourceFunctionArgument.NamedValues values = new SourceFunctionArgument.NamedValues(Source.EMPTY, written);
 
-        assertThat(values.values().keySet(), contains("resource", "format", "access_key"));
+        assertThat(values.values().keySet(), contains("key", "mode", "token"));
     }
 }

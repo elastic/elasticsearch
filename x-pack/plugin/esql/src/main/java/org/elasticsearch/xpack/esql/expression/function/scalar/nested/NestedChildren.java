@@ -446,8 +446,9 @@ public final class NestedChildren implements Releasable {
         }
 
         void grow(int rows) {
-            long bytes = (long) ARRAYS * (rows - capacity()) * Integer.BYTES;
-            context.breaker().addEstimateBytesAndMaybeBreak(bytes, BREAKER_LABEL);
+            long replacement = (long) ARRAYS * rows * Integer.BYTES;
+            long replaced = (long) ARRAYS * capacity() * Integer.BYTES;
+            context.breaker().addEstimateBytesAndMaybeBreak(replacement, BREAKER_LABEL);
             boolean grown = false;
             try {
                 int[] grownParents = Arrays.copyOf(rowParents, rows);
@@ -463,9 +464,10 @@ public final class NestedChildren implements Releasable {
                 grown = true;
             } finally {
                 if (grown) {
-                    reserved += bytes;
+                    context.breaker().addWithoutBreaking(-replaced);
+                    reserved += replacement - replaced;
                 } else {
-                    context.breaker().addWithoutBreaking(-bytes);
+                    context.breaker().addWithoutBreaking(-replacement);
                 }
             }
         }
@@ -637,8 +639,16 @@ public final class NestedChildren implements Releasable {
             }
         }
 
-        /** Takes the rows of the next {@code maxRows} children and parents without children, and hands the children to the reader. */
+        /**
+         * Takes the rows of the next {@code maxRows} children and parents without children, and hands the children to the reader.
+         * A parent with more children than the batch has room for is never mixed with other parents: it starts a batch of its own, and
+         * the batch holding its last children ends with it. A runtime field under the nested path is read from the parent, and the
+         * reader keeps that value only while consecutive children share their parent.
+         */
         private void fill() {
+            boolean resumed = entered;
+            int parentStartRows = 0;
+            int parentStartChildren = 0;
             rows = 0;
             children = 0;
             nextRow = 0;
@@ -648,7 +658,12 @@ public final class NestedChildren implements Releasable {
                         context.checkForEarlyTermination();
                     }
                     if (entered == false) {
+                        if (resumed) {
+                            break;
+                        }
                         enter();
+                        parentStartRows = rows;
+                        parentStartChildren = children;
                     }
                     if (rows == rowParents.length) {
                         buffers.grow(Math.min(maxRows, Math.max(MIN_BUFFER_ROWS, rows * 2)));
@@ -673,6 +688,11 @@ public final class NestedChildren implements Releasable {
                 }
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
+            }
+            if (entered && parentStartRows > 0) {
+                rows = parentStartRows;
+                children = parentStartChildren;
+                entered = false;
             }
             pendingChildren = children;
             if (reader != null && children > 0) {

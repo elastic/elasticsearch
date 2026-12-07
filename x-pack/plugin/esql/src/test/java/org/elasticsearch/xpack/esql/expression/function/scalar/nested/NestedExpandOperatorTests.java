@@ -36,6 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
@@ -172,6 +173,27 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
             .run(factory(2).get(context));
         assertThat(results.stream().map(Page::getPositionCount).toList(), equalTo(List.of(2, 1)));
         assertThat(rows(results), equalTo(expectedRows(List.of(3))));
+        releaseAll(results);
+        assertThat(context.breaker().getUsed(), equalTo(0L));
+    }
+
+    public void testParentIsNotSplitAcrossPagesWhenItFitsInAnEmptyPage() {
+        assertPageSizes(2, new int[] { 5, 2 }, List.of(1, 2));
+        assertPageSizes(2, new int[] { 1, 3 }, List.of(1, 2, 1));
+    }
+
+    public void testSplitParentSharesItsPagesWithNoOtherParent() {
+        assertPageSizes(2, new int[] { 3, 1 }, List.of(2, 1, 1));
+        assertPageSizes(2, new int[] { 3, 5, 7 }, List.of(2, 1, 1, 2, 1));
+    }
+
+    private void assertPageSizes(int pageSize, int[] parents, List<Integer> expectedSizes) {
+        var context = driverContext();
+        List<Page> results = new TestDriverRunner().builder(context)
+            .input(List.of(parentsAt(context.blockFactory(), parents)))
+            .run(factory(pageSize).get(context));
+        assertThat(results.stream().map(Page::getPositionCount).toList(), equalTo(expectedSizes));
+        assertThat(rows(results), equalTo(expectedRows(Arrays.stream(parents).boxed().toList())));
         releaseAll(results);
         assertThat(context.breaker().getUsed(), equalTo(0L));
     }
@@ -406,7 +428,7 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
                 assertThat(operator.isFinished(), is(false));
                 results.add(operator.getOutput());
             }
-            assertThat(results.stream().map(Page::getPositionCount).toList(), equalTo(List.of(2, 2, 2, 2, 1)));
+            assertThat(results.stream().map(Page::getPositionCount).toList(), equalTo(List.of(2, 2, 2, 1, 2)));
             assertThat(rows(results), equalTo(expectedRows(range(0, 6))));
             assertThat(operator.needsInput(), is(true));
             AbstractPageMappingToIteratorOperator.Status status = (AbstractPageMappingToIteratorOperator.Status) operator.status();
@@ -469,6 +491,30 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
             });
         }
         assertThat(context.breaker().getUsed(), equalTo(before));
+        page.releaseBlocks();
+    }
+
+    public void testBufferGrowthChargesTheOldAndNewArraysTogether() {
+        var input = driverContext();
+        Page page = parents(input.blockFactory(), 0, 13);
+        DocVector docs = page.<DocBlock>getBlock(0).asVector();
+        DriverContext measuring = limitedContext(ByteSizeValue.ofMb(1));
+        long baseline;
+        try (NestedChildren children = factory(32).children().get(measuring)) {
+            baseline = measuring.breaker().getUsed();
+        }
+        long grownBytes = 5L * 32 * Integer.BYTES;
+        long peakBytes = grownBytes + 5L * 16 * Integer.BYTES;
+        DriverContext context = limitedContext(ByteSizeValue.ofBytes(baseline + (grownBytes + peakBytes) / 2));
+        try (NestedChildren children = factory(32).children().get(context)) {
+            CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> {
+                try (NestedChildren.Expansion expansion = children.expand(docs, 32)) {
+                    expansion.next();
+                }
+            });
+            assertThat(Arrays.stream(e.getStackTrace()).map(StackTraceElement::getMethodName).toList(), hasItem("grow"));
+        }
+        assertThat(context.breaker().getUsed(), equalTo(0L));
         page.releaseBlocks();
     }
 
@@ -566,7 +612,11 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     private DriverContext limitedContext() {
-        BlockFactory limited = blockFactory(ByteSizeValue.ofKb(8));
+        return limitedContext(ByteSizeValue.ofKb(8));
+    }
+
+    private DriverContext limitedContext(ByteSizeValue limit) {
+        BlockFactory limited = blockFactory(limit);
         return new DriverContext(limited.bigArrays(), limited, null);
     }
 

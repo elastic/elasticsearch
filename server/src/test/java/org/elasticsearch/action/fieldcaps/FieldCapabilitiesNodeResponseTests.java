@@ -218,31 +218,6 @@ public class FieldCapabilitiesNodeResponseTests extends AbstractWireSerializingT
         }
     }
 
-    public void testRuntimeFieldSerialization() throws Exception {
-        var runtime = new IndexFieldCapabilitiesBuilder("items.calc", "long").isRuntimeField(true).build();
-        var mapped = new IndexFieldCapabilitiesBuilder("items.qty", "long").build();
-        var fields = Map.of("items.calc", runtime, "items.qty", mapped);
-        var node = new FieldCapabilitiesNodeResponse(
-            List.of(
-                new FieldCapabilitiesIndexResponse("ungrouped", null, fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null),
-                new FieldCapabilitiesIndexResponse("grouped-1", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null),
-                new FieldCapabilitiesIndexResponse("grouped-2", "mapping", fields, true, IndexMode.STANDARD, 0, 0, 0, 0, null)
-            ),
-            Collections.emptyMap(),
-            Collections.emptySet()
-        );
-        var withoutFlag = Map.of("items.calc", new IndexFieldCapabilitiesBuilder("items.calc", "long").build(), "items.qty", mapped);
-
-        var current = copyInstance(node, FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD);
-        assertThat(fieldsPerIndex(current), equalTo(Collections.nCopies(3, fields)));
-        var previous = copyInstance(node, TransportVersionUtils.getPreviousVersion(FieldCapabilities.FIELD_CAPS_RUNTIME_FIELD));
-        assertThat(fieldsPerIndex(previous), equalTo(Collections.nCopies(3, withoutFlag)));
-    }
-
-    private static List<Map<String, IndexFieldCapabilities>> fieldsPerIndex(FieldCapabilitiesNodeResponse node) {
-        return node.getIndexResponses().stream().map(FieldCapabilitiesIndexResponse::get).toList();
-    }
-
     private static FieldCapabilitiesNodeResponse randomNodeResponse(List<FieldCapabilitiesIndexResponse> indexResponses) {
         int numUnmatched = randomIntBetween(0, 3);
         final Set<ShardId> unmatchedShardIds = new HashSet<>();

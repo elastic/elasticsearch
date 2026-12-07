@@ -189,8 +189,7 @@ public class FieldCapabilitiesIndexResponseTests extends ESTestCase {
                 randomIntBetween(0, 1000),
                 // index-local only when the name is absent
                 indexAnalyzer == null && randomBoolean(),
-                randomBoolean(),
-                false
+                randomBoolean()
             );
             fieldCaps.put(field, fieldCap);
         }

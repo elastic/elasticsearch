@@ -283,8 +283,7 @@ class FieldCapabilitiesFetcher {
                     reported == null ? null : reported.name(),
                     reported == null ? TextFieldMapper.Defaults.POSITION_INCREMENT_GAP : reported.getPositionIncrementGap(ft.name()),
                     indexLocalAnalyzer,
-                    ft.isStaticallySingleValued(),
-                    context.isRuntimeField(field, ft)
+                    ft.isStaticallySingleValued()
                 );
                 responseMap.put(field, fieldCap);
             } else {
@@ -327,7 +326,6 @@ class FieldCapabilitiesFetcher {
                             Map.of(),
                             null,
                             TextFieldMapper.Defaults.POSITION_INCREMENT_GAP,
-                            false,
                             false,
                             false
                         );

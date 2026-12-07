@@ -37,7 +37,9 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.capabilities.TranslationAware.translatable;
 import static org.elasticsearch.xpack.esql.planner.TranslatorHandler.TRANSLATOR_HANDLER;
@@ -114,10 +116,11 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
             .filter(conjunct -> Literal.TRUE.equals(conjunct) == false)
             .toList();
         List<Expression> pushable = new ArrayList<>();
+        Map<FieldAttribute.FieldName, Boolean> queryableFields = new HashMap<>();
         Translatable translatable = Translatable.YES;
         for (Expression conjunct : conjuncts) {
             Translatable conjunctTranslatable = translatable(conjunct, children);
-            if (conjunctTranslatable.finish() != FinishedTranslatable.NO && queryable(conjunct, stats)) {
+            if (conjunctTranslatable.finish() != FinishedTranslatable.NO && queryable(conjunct, stats, queryableFields)) {
                 pushable.add(conjunct);
                 translatable = translatable.merge(conjunctTranslatable);
             }
@@ -149,12 +152,15 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
         return plan instanceof EsQueryExec query && query.limit() == null ? query : null;
     }
 
-    private static boolean queryable(Expression conjunct, SearchStats stats) {
+    private static boolean queryable(Expression conjunct, SearchStats stats, Map<FieldAttribute.FieldName, Boolean> queryableFields) {
         return conjunct.references()
             .stream()
             .allMatch(
                 attribute -> attribute instanceof FieldAttribute field
-                    && stats.nestedFieldIsQueryable(new FieldAttribute.FieldName(field.name()), field.dataType())
+                    && queryableFields.computeIfAbsent(
+                        new FieldAttribute.FieldName(field.name()),
+                        name -> stats.nestedFieldIsQueryable(name, field.dataType())
+                    )
             );
     }
 

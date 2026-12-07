@@ -42,6 +42,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateSerializationTests.analyzedPredicate;
 import static org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicateTests.withParentFieldConjunct;
@@ -51,6 +52,7 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
@@ -129,6 +131,27 @@ public class NestedPredicateLuceneTests extends ESTestCase {
         assertThat(PushNestedPredicateToSource.translate(onAChild, CHILDREN, refusing), is(nullValue()));
         assertThat(PushNestedPredicateToSource.translate(onTheCollection, CHILDREN, refusing), is(nullValue()));
         assertThat(PushNestedPredicateToSource.push(onAChild, false, CHILDREN, refusing), is(nullValue()));
+    }
+
+    public void testEachChildFieldIsCheckedOnTheShardsOnceHoweverManyConjunctsReadIt() {
+        NestedPredicate predicate = predicate("items.qty > 1 AND items.qty < 5 AND items.qty != 3");
+        Map<String, DataType> queryable = queryableAsRead(predicate);
+        AtomicInteger checks = new AtomicInteger();
+        SearchStats counting = new SearchStats.UnsupportedSearchStats() {
+            @Override
+            public boolean nestedQueriesAllowed() {
+                return true;
+            }
+
+            @Override
+            public boolean nestedFieldIsQueryable(FieldAttribute.FieldName field, DataType type) {
+                checks.incrementAndGet();
+                return queryable.get(field.string()) == type;
+            }
+        };
+
+        assertThat(PushNestedPredicateToSource.translate(predicate, CHILDREN, counting), is(notNullValue()));
+        assertThat(checks.get(), is(1));
     }
 
     public void testEvalKeepsReadingChildrenWhenTheShardsRefuseExpensiveQueries() {

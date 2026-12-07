@@ -1231,6 +1231,9 @@
         "rows_emitted" : {
           "type" : "integer"
         },
+        "values_loaded" : {
+          "type" : "integer"
+        },
         "bytes_read" : {
           "type" : "integer"
         },
@@ -1288,6 +1291,7 @@
         "slice_max",
         "current",
         "rows_emitted",
+        "values_loaded",
         "bytes_read",
         "partitioning_strategies"
       ],

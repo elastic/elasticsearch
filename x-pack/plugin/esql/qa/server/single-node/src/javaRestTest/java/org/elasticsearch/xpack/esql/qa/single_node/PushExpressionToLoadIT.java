@@ -999,8 +999,6 @@ public class PushExpressionToLoadIT extends ESRestTestCase {
             matchesList().item(textValue),
             matchesList().item(matchesMap().entry("name", "test").entry("type", any(String.class))),
             Map.of(
-                "data",
-                List.of(matchesMap().entry("ordering:column_at_a_time:IntsFromDocValues.Singleton", 1)),
                 "node_reduce",
                 List.of(
                     // Pushed down function
@@ -1009,13 +1007,8 @@ public class PushExpressionToLoadIT extends ESRestTestCase {
                     matchesMap().entry("test:column_at_a_time:BytesRefsFromOrds.Singleton", 1)
                 )
             ),
-            sig -> assertMap(
-                sig,
-                matchesList().item("LuceneTopNSourceOperator")
-                    .item("ValuesSourceReaderOperator")
-                    .item("ProjectOperator")
-                    .item("ExchangeSinkOperator")
-            )
+            // The top N source emits the values of the sort key, so the data driver doesn't load them
+            sig -> assertMap(sig, matchesList().item("LuceneTopNSourceOperator").item("ProjectOperator").item("ExchangeSinkOperator"))
         );
     }
 

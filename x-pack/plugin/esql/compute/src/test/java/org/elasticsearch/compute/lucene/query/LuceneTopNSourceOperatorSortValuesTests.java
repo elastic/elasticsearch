@@ -20,6 +20,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.util.TestUtil;
 import org.elasticsearch.common.lucene.search.Queries;
+import org.elasticsearch.common.time.DateUtils;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.DocBlock;
 import org.elasticsearch.compute.data.DocVector;
@@ -31,6 +32,7 @@ import org.elasticsearch.compute.lucene.IndexedByShardIdFromSingleton;
 import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.operator.Driver;
 import org.elasticsearch.compute.operator.DriverContext;
+import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.compute.test.ComputeTestCase;
 import org.elasticsearch.compute.test.TestDriverFactory;
@@ -41,6 +43,7 @@ import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.IndexNumericFieldData;
 import org.elasticsearch.index.fielddata.plain.SortedNumericIndexFieldData;
+import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.NumberFieldMapper;
@@ -58,6 +61,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -85,6 +89,19 @@ public class LuceneTopNSourceOperatorSortValuesTests extends ComputeTestCase {
     }
 
     /**
+     * A {@code date_nanos} document without a value sorts as {@code 0} at the start of the order, not as the smallest long.
+     * {@code 0} is a valid value of the field too. Every order and position of the missing values runs, since each picks
+     * the start or the end. The field is the first key, so an ascending sort with the missing values first emits them.
+     */
+    public void testDateNanosValues() throws IOException {
+        for (boolean descending : new boolean[] { false, true }) {
+            for (String missing : List.of("_first", "_last")) {
+                assertSortValues(IndexNumericFieldData.NumericType.DATE_NANOSECONDS, IndexVersion.current(), descending, missing, false);
+            }
+        }
+    }
+
+    /**
      * Integer fields of the indices created in 9.0 sort as longs, so the collector holds longs for an int block.
      */
     public void testIntValuesSortedAsLongs() throws IOException {
@@ -104,16 +121,17 @@ public class LuceneTopNSourceOperatorSortValuesTests extends ComputeTestCase {
                 sort(IndexNumericFieldData.NumericType.LONG, IndexVersion.current(), descending, missing, otherKeyFirst),
                 false
             );
-            List<Page> pages = run(
+            Run run = run(
                 context,
                 values.length,
                 sorts(descending, missing, otherKeyFirst),
                 false,
                 new LuceneTopNSourceOperator.SortValueColumn(otherKeyFirst ? 1 : 0, ElementType.LONG)
             );
-            Rows rows = readRows(pages, shard, 1);
+            Rows rows = readRows(run.pages(), shard, 1);
             assertThat(rows.emitted().size(), equalTo(values.length));
             assertThat(rows.emitted(), equalTo(rows.expected()));
+            assertThat(run.valuesLoaded(), equalTo(0L));
         }
     }
 
@@ -143,30 +161,55 @@ public class LuceneTopNSourceOperatorSortValuesTests extends ComputeTestCase {
     }
 
     /**
-     * Sorts random documents, some without a value and some with the sentinels as real values, and checks that each
-     * emitted row carries the value of its document.
+     * {@link #assertSortValues(IndexNumericFieldData.NumericType, IndexVersion, boolean, String, boolean)} with a random
+     * order, position of the missing values and order of the sort keys.
      */
     private void assertSortValues(IndexNumericFieldData.NumericType numericType, IndexVersion indexVersion) throws IOException {
+        assertSortValues(numericType, indexVersion, randomBoolean(), randomFrom("_first", "_last"), randomBoolean());
+    }
+
+    /**
+     * Sorts random documents, some without a value and some with the smallest and the largest value of the field, which
+     * are the missing values of the sorts, and checks that each emitted row carries the value of its document.
+     *
+     * @param otherKeyFirst whether {@code OTHER_FIELD} is the first sort key and {@code FIELD} the second
+     */
+    private void assertSortValues(
+        IndexNumericFieldData.NumericType numericType,
+        IndexVersion indexVersion,
+        boolean descending,
+        String missing,
+        boolean otherKeyFirst
+    ) throws IOException {
         Long[] values = new Long[between(1, 300)];
-        long min = numericType == IndexNumericFieldData.NumericType.INT ? Integer.MIN_VALUE : Long.MIN_VALUE;
-        long max = numericType == IndexNumericFieldData.NumericType.INT ? Integer.MAX_VALUE : Long.MAX_VALUE;
+        long min = switch (numericType) {
+            case INT -> Integer.MIN_VALUE;
+            case LONG -> Long.MIN_VALUE;
+            case DATE_NANOSECONDS -> 0L;
+            default -> throw new IllegalArgumentException("unexpected type [" + numericType + "]");
+        };
+        long max = switch (numericType) {
+            case INT -> Integer.MAX_VALUE;
+            case LONG -> Long.MAX_VALUE;
+            case DATE_NANOSECONDS -> DateUtils.MAX_NANOSECOND;
+            default -> throw new IllegalArgumentException("unexpected type [" + numericType + "]");
+        };
         for (int d = 0; d < values.length; d++) {
             values[d] = switch (between(0, 9)) {
                 case 0, 1 -> null;
                 case 2 -> min;
                 case 3 -> max;
-                default -> numericType == IndexNumericFieldData.NumericType.INT ? (long) randomInt() : randomLong();
+                default -> randomLongBetween(min, max);
             };
         }
-        boolean descending = randomBoolean();
-        String missing = randomFrom("_first", "_last");
-        boolean otherKeyFirst = randomBoolean();
+        // At least one document without a value, which the top N holds when it sorts by FIELD first with the missing values first
+        values[between(0, values.length - 1)] = null;
         boolean needsScore = randomBoolean();
         int limit = between(1, values.length + 10);
         try (Shard shard = new Shard(values, numericType)) {
             ShardContext context = shard.context(sort(numericType, indexVersion, descending, missing, otherKeyFirst), true);
             ElementType elementType = numericType == IndexNumericFieldData.NumericType.INT ? ElementType.INT : ElementType.LONG;
-            List<Page> pages = run(
+            Run run = run(
                 context,
                 limit,
                 sorts(descending, missing, otherKeyFirst),
@@ -174,13 +217,20 @@ public class LuceneTopNSourceOperatorSortValuesTests extends ComputeTestCase {
                 new LuceneTopNSourceOperator.SortValueColumn(otherKeyFirst ? 1 : 0, elementType)
             );
             // The page is (doc, score, sort values) or (doc, sort values)
-            Rows rows = readRows(pages, shard, needsScore ? 2 : 1);
+            Rows rows = readRows(run.pages(), shard, needsScore ? 2 : 1);
             assertThat(rows.emitted().size(), equalTo(Math.min(limit, values.length)));
             assertThat(rows.emitted(), equalTo(rows.expected()));
+            // The source reports the values it emitted, as a ValuesSourceReaderOperator would for the same field
+            assertThat(run.valuesLoaded(), equalTo(rows.emitted().stream().filter(Objects::nonNull).count()));
         }
     }
 
-    private List<Page> run(
+    /**
+     * The pages a driver emitted, and the number of values its source reported loading.
+     */
+    private record Run(List<Page> pages, long valuesLoaded) {}
+
+    private Run run(
         ShardContext context,
         int limit,
         List<SortBuilder<?>> sorts,
@@ -191,14 +241,10 @@ public class LuceneTopNSourceOperatorSortValuesTests extends ComputeTestCase {
         List<Page> results = new CopyOnWriteArrayList<>();
         var blockFactory = blockFactory();
         DriverContext driverContext = new DriverContext(blockFactory.bigArrays(), blockFactory, null);
-        Driver driver = TestDriverFactory.create(
-            driverContext,
-            factory.get(driverContext),
-            List.of(),
-            new TestResultPageSinkOperator(results::add)
-        );
+        SourceOperator source = factory.get(driverContext);
+        Driver driver = TestDriverFactory.create(driverContext, source, List.of(), new TestResultPageSinkOperator(results::add));
         new TestDriverRunner().run(driver);
-        return results;
+        return new Run(results, source.status().valuesLoaded());
     }
 
     private LuceneTopNSourceOperator.Factory factory(
@@ -333,10 +379,12 @@ public class LuceneTopNSourceOperatorSortValuesTests extends ComputeTestCase {
          * The context of the shard, which sorts by {@code sort}, and maps {@code FIELD} if {@code mapped}.
          */
         ShardContext context(Sort sort, boolean mapped) {
-            NumberFieldMapper.NumberType numberType = numericType == IndexNumericFieldData.NumericType.INT
-                ? NumberFieldMapper.NumberType.INTEGER
-                : NumberFieldMapper.NumberType.LONG;
-            MappedFieldType fieldType = new NumberFieldMapper.NumberFieldType(FIELD, numberType);
+            MappedFieldType fieldType = switch (numericType) {
+                case INT -> new NumberFieldMapper.NumberFieldType(FIELD, NumberFieldMapper.NumberType.INTEGER);
+                case LONG -> new NumberFieldMapper.NumberFieldType(FIELD, NumberFieldMapper.NumberType.LONG);
+                case DATE_NANOSECONDS -> new DateFieldMapper.DateFieldType(FIELD, DateFieldMapper.Resolution.NANOSECONDS);
+                default -> throw new IllegalArgumentException("unexpected type [" + numericType + "]");
+            };
             return new LuceneSourceOperatorTests.MockShardContext(reader, 0) {
                 @Override
                 public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts) {

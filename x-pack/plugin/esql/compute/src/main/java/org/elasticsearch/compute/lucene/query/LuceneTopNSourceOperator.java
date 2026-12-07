@@ -52,6 +52,7 @@ import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.index.fielddata.IndexFieldData;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.search.sort.FieldSortBuilder;
@@ -84,8 +85,9 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
      * <p>
      *     The collector keeps one value per document: the smallest for an ascending sort and the largest for a descending
      *     one. That is the value of the field only when the field holds at most one value per document, so the planner
-     *     asks for a column only then. A document without a value sorts with the smallest or the largest value of the
-     *     type. A field can hold those values too, so the operator reads the doc values of the documents that have them.
+     *     asks for a column only then. A document without a value sorts with the missing value Elasticsearch picks for
+     *     the field and the order, like {@link Long#MIN_VALUE}, or {@code 0} for {@code date_nanos}. A field can hold that
+     *     value too, so the operator reads the doc values of the documents that have it.
      * </p>
      *
      * @param sortIndex   the position of the key in the sorts
@@ -304,8 +306,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     }
 
     /**
-     * Whether a document without a value of the field sorts with the smallest or the largest value of the type, rather
-     * than with a value the request picked. Only then the operator can tell the documents without a value.
+     * Whether a document without a value of the field sorts first or last, with a missing value Elasticsearch picks, rather
+     * than with a value the request picked. Only then the operator can tell the documents without a value cheaply.
      */
     private static boolean missingSortsAtTheEnds(FieldSortBuilder field) {
         return field.missing() == null || "_last".equals(field.missing()) || "_first".equals(field.missing());
@@ -576,6 +578,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             List<LeafReaderContext> leafContexts = shardContext.searcher().getLeafContexts();
             for (int c = 0; c < sortValues.length; c++) {
                 sortValues[c] = sortValueBlock(sortValueColumns.get(c), start, offset, shardContext, leafContexts);
+                valuesLoaded += sortValues[c].getTotalValueCount();
             }
             for (int i = start; i < offset; i++) {
                 int doc = topDocs[i].doc;
@@ -624,12 +627,13 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
      */
     private Block sortValueBlock(SortValueColumn column, int start, int end, ShardContext shardContext, List<LeafReaderContext> leaves)
         throws IOException {
-        String field = ((FieldSortBuilder) sorts.get(column.sortIndex())).getFieldName();
+        FieldSortBuilder sort = (FieldSortBuilder) sorts.get(column.sortIndex());
+        Object missing = missingSortValue(perShardCollector.sort.getSort()[column.sortIndex()], sort);
         try (Block.Builder builder = column.elementType().newBlockBuilder(end - start, blockFactory)) {
             for (int i = start; i < end; i++) {
                 FieldDoc doc = (FieldDoc) topDocs[i];
                 Object value = doc.fields[column.sortIndex()];
-                if (value == null || (isMissingSentinel(value) && hasValue(shardContext, field, doc.doc, leaves) == false)) {
+                if (value == null || (value.equals(missing) && hasValue(shardContext, sort.getFieldName(), doc.doc, leaves) == false)) {
                     builder.appendNull();
                     continue;
                 }
@@ -645,19 +649,23 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
     }
 
     /**
-     * Whether a sort value is the one of a document without a value, the smallest or the largest value of its type.
+     * The sort value the collector gives the documents without a value. Elasticsearch picks it by the type of the field,
+     * the order and the {@code missing} of the request: the smallest or the largest {@code long} or {@code int}, but
+     * {@code 0} rather than the smallest {@code long} for {@code date_nanos}. So this asks the comparator of the shard.
+     *
+     * @param sortField the sort field the shard built for {@code sort}, before any wrapping
      */
-    private static boolean isMissingSentinel(Object value) {
-        return switch (value) {
-            case Long l -> l == Long.MIN_VALUE || l == Long.MAX_VALUE;
-            case Integer i -> i == Integer.MIN_VALUE || i == Integer.MAX_VALUE;
-            default -> throw new IllegalStateException("unexpected sort value [" + value + "] of type [" + value.getClass() + "]");
-        };
+    private static Object missingSortValue(SortField sortField, FieldSortBuilder sort) {
+        if (sortField.getComparatorSource() instanceof IndexFieldData.XFieldComparatorSource source) {
+            return source.missingObject(sort.missing(), sortField.getReverse());
+        }
+        // A native sort field, like the long sort of the integer fields of older indices, holds its missing value
+        return sortField.getMissingValue();
     }
 
     /**
      * Whether a document has a value of a field. The doc values only need checking for the rare documents whose sort value
-     * is a sentinel, so this reads them without reusing anything.
+     * is the missing value, so this reads them without reusing anything.
      */
     private static boolean hasValue(ShardContext shardContext, String field, int doc, List<LeafReaderContext> leaves) throws IOException {
         MappedFieldType fieldType = shardContext.fieldType(field);
@@ -816,6 +824,11 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
         private static final int SHARED_SCORE_INTERVAL_MASK = 0x3ff;
 
         private final ShardContext shardContext;
+        /**
+         * The sort the shard built for the request, before a {@link BottomTracker} wraps its first key. Its comparators
+         * pick the sort values of the documents without a value.
+         */
+        final Sort sort;
         final TopDocsCollector<?> collector;
         /**
          * The bound shared with the other collectors, or {@code null} if this collector doesn't skip by score.
@@ -835,11 +848,13 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
 
         PerShardCollector(
             ShardContext shardContext,
+            Sort sort,
             TopDocsCollector<?> collector,
             @Nullable SharedScoreBound sharedScoreBound,
             @Nullable BottomTracker bottomTracker
         ) {
             this.shardContext = shardContext;
+            this.sort = sort;
             this.collector = collector;
             this.sharedScoreBound = sharedScoreBound;
             this.bottomTracker = bottomTracker;
@@ -1030,7 +1045,8 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
                 throw new IllegalStateException("sorts must not be disabled in TopN");
             }
 
-            Sort sort = sortAndFormats.get().sort;
+            Sort shardSort = sortAndFormats.get().sort;
+            Sort sort = shardSort;
             BottomTracker bottomTracker = null;
             if (shareBottom && BottomTracker.canTrack(sort, indexSort(context))) {
                 bottomTracker = new BottomTracker(sort.getSort()[0]);
@@ -1039,7 +1055,7 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             TopDocsCollector<?> collector = newTopDocsCollector(sort);
             // TOP_SCORES is the score mode of the collectors that set a minimum competitive score on their scorer
             boolean skipsByScore = collector.scoreMode() == ScoreMode.TOP_SCORES;
-            return new PerShardCollector(context, collector, skipsByScore ? sharedScoreBound : null, bottomTracker);
+            return new PerShardCollector(context, shardSort, collector, skipsByScore ? sharedScoreBound : null, bottomTracker);
         }
 
         @Nullable

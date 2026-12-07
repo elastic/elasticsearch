@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 167879
+summary: Reduce heap usage when finding reusable files during snapshotting
+type: enhancement

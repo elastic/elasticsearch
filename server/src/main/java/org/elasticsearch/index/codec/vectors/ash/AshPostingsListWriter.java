@@ -57,6 +57,12 @@ public class AshPostingsListWriter {
     static final double REUSE_ENERGY_TOLERANCE = 0.02;
 
     /**
+     * The fraction of the energy a W retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}) that
+     * it may fall short by on a segment's vectors and still be used for the segment, by a flush or a merge.
+     */
+    static final double RETAINED_ENERGY_TOLERANCE = 0.05;
+
+    /**
      * Most multiplications by the second-moment matrix to run when warm-starting W from an inherited
      * projection matrix at merge time. Far fewer than learning W from a random starting basis may need,
      * since the inherited matrix is already a good starting subspace.
@@ -80,13 +86,25 @@ public class AshPostingsListWriter {
     }
 
     /**
-     * Where the projection matrix of the segment being written comes from: trained from its vectors, or, at merge, the
-     * matrix of an input segment, reused as-is or warm-started from. An input segment's matrix must project the field's
-     * dimensions to the configured projected dimensions.
+     * Where the projection matrix of the segment being written comes from:
+     * <ul>
+     *     <li>trained from the segment's vectors;</li>
+     *     <li>the matrix the shard's segments share;</li>
+     *     <li>at merge, the matrix of an input segment, reused as-is;</li>
+     *     <li>at merge, the matrix of an input segment, warm-started from.</li>
+     * </ul>
+     * A matrix passed in must project the field's dimensions to the configured projected dimensions.
      */
     public sealed interface ProjectionSource {
         /** Train W from the segment's vectors. */
         record Train() implements ProjectionSource {}
+
+        /** Use the shard's shared matrix if it fits, see {@link AsymmetricHashingQuantizer#useSharedIfFits}. */
+        record Shared(AshProjectionMatrix matrix) implements ProjectionSource {
+            public Shared {
+                Objects.requireNonNull(matrix);
+            }
+        }
 
         /** Keep an input segment's matrix if it fits, see {@link AsymmetricHashingQuantizer#reuseIfFits}. */
         record ReuseIfFits(AshProjectionMatrix matrix) implements ProjectionSource {
@@ -161,6 +179,7 @@ public class AshPostingsListWriter {
         int nDims = ashQuantizer.nDims(originalDim);
 
         // Projection matrix selection:
+        // - the shard's shared W: keep it unchanged, with its id, if it fits and the segment is large enough to learn W from.
         // - merge with a W to reuse: keep it unchanged, with its id, if it fits the merged vectors.
         // - merge with a W to warm-start from: run a couple of steps of subspace iteration against the merged set's
         // second-moment matrix, then apply a new rotation.
@@ -170,7 +189,15 @@ public class AshPostingsListWriter {
         CheckedIntFunction<float[], IOException> centroidGetter = i -> centroidSupplier.centroid(assignments[i]);
         final AsymmetricHashingQuantizer.TrainedProjection trained = switch (projectionSource) {
             case ProjectionSource.Train() -> ashQuantizer.train(vectors, nVectors, originalDim, centroidGetter);
-            // reuseIfFits and trainWarmStart check the matrix's shape themselves
+            // useSharedIfFits, reuseIfFits and trainWarmStart check the matrix's shape themselves
+            case ProjectionSource.Shared(AshProjectionMatrix matrix) -> ashQuantizer.useSharedIfFits(
+                vectors,
+                nVectors,
+                originalDim,
+                centroidGetter,
+                matrix,
+                RETAINED_ENERGY_TOLERANCE
+            );
             case ProjectionSource.ReuseIfFits(AshProjectionMatrix matrix) -> ashQuantizer.reuseIfFits(
                 vectors,
                 nVectors,
@@ -178,7 +205,8 @@ public class AshPostingsListWriter {
                 centroidGetter,
                 matrix,
                 WARM_START_REFINE_ITERATIONS,
-                REUSE_ENERGY_TOLERANCE
+                REUSE_ENERGY_TOLERANCE,
+                RETAINED_ENERGY_TOLERANCE
             );
             case ProjectionSource.WarmStart(AshProjectionMatrix matrix) -> ashQuantizer.trainWarmStart(
                 vectors,

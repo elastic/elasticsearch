@@ -3,6 +3,9 @@
 
 config:
   auto-retry: false
+  skip-labels:
+    - ">test-mute"
+    - "skip-micro-benchmarks"
   any-included-regions:
     - ^benchmarks/src/main/java/org/elasticsearch/benchmark/_nightly/.*
 steps:

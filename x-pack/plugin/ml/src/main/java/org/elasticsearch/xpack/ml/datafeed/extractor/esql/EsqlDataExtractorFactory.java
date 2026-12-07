@@ -28,8 +28,7 @@ public record EsqlDataExtractorFactory(
     Job job,
     DatafeedTimingStatsReporter timingStatsReporter,
     TimeColumn timeColumn,
-    @Nullable QueryBuilder extraFilters,
-    EsqlRowLimit rowLimit
+    @Nullable QueryBuilder extraFilters
 ) implements DataExtractorFactory {
 
     /**
@@ -42,10 +41,9 @@ public record EsqlDataExtractorFactory(
         Job job,
         DatafeedTimingStatsReporter timingStatsReporter,
         @Nullable QueryBuilder extraFilters,
-        EsqlRowLimit rowLimit,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
-        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, rowLimit, factoryHandler);
+        create(EsqlQueryRunner.DEFAULT, client, datafeed, job, timingStatsReporter, extraFilters, factoryHandler);
     }
 
     static void create(
@@ -55,7 +53,6 @@ public record EsqlDataExtractorFactory(
         Job job,
         DatafeedTimingStatsReporter timingStatsReporter,
         @Nullable QueryBuilder extraFilters,
-        EsqlRowLimit rowLimit,
         ActionListener<DataExtractorFactory> factoryHandler
     ) {
         String timeField = job.getDataDescription().getTimeField();
@@ -77,9 +74,7 @@ public record EsqlDataExtractorFactory(
                     datafeed.getFrequency(),
                     datafeed.getId()
                 );
-                handler.onResponse(
-                    new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters, rowLimit)
-                );
+                handler.onResponse(new EsqlDataExtractorFactory(client, datafeed, job, timingStatsReporter, timeColumn, extraFilters));
             })
         );
     }
@@ -87,11 +82,6 @@ public record EsqlDataExtractorFactory(
     @Override
     public long timeBucketMillis() {
         return timeColumn.bucketMillis();
-    }
-
-    @Override
-    public long esqlRowLimit() {
-        return rowLimit.effective(EsqlDataExtractor.INJECTED_ROW_LIMIT);
     }
 
     @Override
@@ -104,7 +94,7 @@ public record EsqlDataExtractorFactory(
             multiBucket,
             maxSpanMs,
             minWindowMs,
-            this::esqlRowLimit
+            EsqlDataExtractor.INJECTED_ROW_LIMIT
         );
     }
 

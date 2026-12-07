@@ -57,7 +57,6 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         scrollSize = 1000;
         chunkSpan = null;
         dataExtractorFactory = mock(DataExtractorFactory.class);
-        when(dataExtractorFactory.esqlRowLimit()).thenReturn(EsqlDataExtractor.INJECTED_ROW_LIMIT);
     }
 
     public void testExtractionGivenNoData() throws IOException {
@@ -573,7 +572,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNoMoreData(extractor);
 
         verify(dataExtractorFactory, times(2)).newExtractor(100_000L, 450_000L);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testExtractionGivenEsqlQueryAndAutoChunkAtTargetRowCountShouldCoverDataSpread() throws IOException {
@@ -590,7 +589,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNoMoreData(extractor);
 
         verify(dataExtractorFactory, times(2)).newExtractor(100_000L, 400_000L);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testExtractionGivenEsqlQueryAndAutoChunkIsLessThanMinChunk() throws IOException {
@@ -611,7 +610,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         verify(dataExtractorFactory).newExtractor(100_000L, 450_000L);
         verify(dataExtractorFactory).newExtractor(100_000L, 160_000L);
         verify(dataExtractorFactory).newExtractor(160_000L, 220_000L);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testExtractionGivenEsqlQueryAndAutoChunkAndDataTimeSpreadIsZero() throws IOException {
@@ -627,7 +626,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNoMoreData(extractor);
 
         verify(dataExtractorFactory, times(2)).newExtractor(start, end);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testExtractionGivenEsqlQueryAndSpecifiedChunk() throws IOException {
@@ -643,7 +642,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNoMoreData(extractor);
 
         verify(dataExtractorFactory, times(2)).newExtractor(start, end);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testExtractionGivenEsqlQueryAndNoData() throws IOException {
@@ -659,7 +658,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertThat(extractor.hasNext(), is(false));
 
         verify(dataExtractorFactory).newExtractor(start, end);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testExtractionGivenEsqlQueryAndSummaryEarliestTimeBeforeStart() throws IOException {
@@ -675,7 +674,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNoMoreData(extractor);
 
         verify(dataExtractorFactory, times(2)).newExtractor(start, end);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testEsqlRawQueryWithUnalignedStartShouldChunkContiguouslyFromStart() throws IOException {
@@ -700,7 +699,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         inOrder.verify(dataExtractorFactory).newExtractor(start, end);
         inOrder.verify(dataExtractorFactory).newExtractor(1_300L, 3_300L);
         inOrder.verify(dataExtractorFactory).newExtractor(3_300L, end);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testEsqlRawTruncatedChunkShouldShrinkBelowOneTimeBucket() throws IOException {
@@ -831,7 +830,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNoMoreData(extractor);
 
         verify(dataExtractorFactory, times(2)).newExtractor(start, end);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testExtractionGivenEsqlQueryAndIntermediateEmptySearchShouldReconfigure() throws IOException {
@@ -856,7 +855,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         verify(dataExtractorFactory).newExtractor(100_000L, 350_000L);
         verify(dataExtractorFactory).newExtractor(350_000L, 400_000L);
         verify(dataExtractorFactory, times(1)).newExtractor(350_000L, 400_000L);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     private ChunkedDataExtractorContext createContext(long start, long end) {
@@ -1174,7 +1173,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNoMoreData(extractor);
 
         verify(dataExtractorFactory, times(1)).newExtractor(start, end);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testEsqlWindowWithinSingleChunkSpanShouldHonorManualChunkSpanWithoutSummary() throws IOException {
@@ -1200,7 +1199,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         verify(dataExtractorFactory, times(1)).newExtractor(0L, 100_000L);
         verify(dataExtractorFactory, times(1)).newExtractor(100_000L, 200_000L);
         verify(dataExtractorFactory, times(1)).newExtractor(200_000L, 300_000L);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testEsqlWindowEmptyWithinSingleChunkSpanShouldFinishWithoutFurtherQueries() throws IOException {
@@ -1214,7 +1213,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNoMoreData(extractor);
 
         verify(dataExtractorFactory, times(1)).newExtractor(0L, 60_000L);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testEsqlConsecutiveWindowsOnlyFirstLongerThanSingleChunkSpanShouldUseSummary() throws IOException {
@@ -1241,7 +1240,7 @@ public class ChunkedDataExtractorTests extends ESTestCase {
         assertNextStream(second, secondStream);
         assertNoMoreData(second);
         verify(dataExtractorFactory, times(1)).newExtractor(120_000L, 180_000L);
-        Mockito.verifyNoMoreInteractions(Mockito.ignoreStubs(dataExtractorFactory));
+        Mockito.verifyNoMoreInteractions(dataExtractorFactory);
     }
 
     public void testEsqlTruncatedWindowWithinSingleChunkSpanShouldStillShrink() throws IOException {

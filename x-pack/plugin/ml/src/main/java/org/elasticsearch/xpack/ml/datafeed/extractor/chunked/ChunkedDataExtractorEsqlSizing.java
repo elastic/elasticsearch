@@ -12,7 +12,6 @@ import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.function.LongSupplier;
 
 /** ES|QL chunk shrink, regrow, and incomplete-interval state; touched only from the consuming thread. */
 final class ChunkedDataExtractorEsqlSizing {
@@ -36,16 +35,13 @@ final class ChunkedDataExtractorEsqlSizing {
     static final int MAX_ESQL_SHRINK_ATTEMPTS = 6;
 
     private final ChunkedDataExtractorContext.TimeAligner timeAligner;
-    private final LongSupplier rowLimit;
     private long initialChunkSpan;
     private int shrinkAttempts;
     @Nullable
     private SearchInterval incompleteSearchInterval;
 
-    /** {@code rowLimit} is the effective ES|QL row limit, which a dynamic setting can change, so it is read at each use. */
-    ChunkedDataExtractorEsqlSizing(ChunkedDataExtractorContext context, LongSupplier rowLimit) {
+    ChunkedDataExtractorEsqlSizing(ChunkedDataExtractorContext context) {
         this.timeAligner = context.timeAligner();
-        this.rowLimit = rowLimit;
     }
 
     void captureInitialChunkSpan(long chunkSpan) {
@@ -53,7 +49,7 @@ final class ChunkedDataExtractorEsqlSizing {
     }
 
     boolean isTruncated(long rowCount) {
-        return rowCount >= rowLimit.getAsLong();
+        return rowCount >= EsqlDataExtractor.INJECTED_ROW_LIMIT;
     }
 
     /** Returns the shrunk end to retry the chunk with, or empty after recording {@code interval} as incomplete. */

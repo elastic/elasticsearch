@@ -59,7 +59,7 @@ public class ChunkedDataExtractor implements DataExtractor {
     ChunkedDataExtractor(DataExtractorFactory dataExtractorFactory, ChunkedDataExtractorContext context) {
         this.dataExtractorFactory = Objects.requireNonNull(dataExtractorFactory);
         this.context = Objects.requireNonNull(context);
-        this.esqlSizing = new ChunkedDataExtractorEsqlSizing(context, dataExtractorFactory::esqlRowLimit);
+        this.esqlSizing = new ChunkedDataExtractorEsqlSizing(context);
         this.currentStart = context.start();
         this.currentEnd = context.start();
         this.isCancelled = false;

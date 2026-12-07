@@ -149,7 +149,6 @@ public class DatafeedJobTests extends ESTestCase {
     public void setup() throws Exception {
         auditor = mock(AnomalyDetectionAuditor.class);
         dataExtractorFactory = mock(DataExtractorFactory.class);
-        when(dataExtractorFactory.esqlRowLimit()).thenReturn(EsqlDataExtractor.INJECTED_ROW_LIMIT);
         dataExtractor = mock(DataExtractor.class);
         when(dataExtractorFactory.newExtractor(anyLong(), anyLong())).thenReturn(dataExtractor);
         timingStatsReporter = mock(DatafeedTimingStatsReporter.class);
@@ -898,16 +897,6 @@ public class DatafeedJobTests extends ESTestCase {
             + "Group by fewer fields or add a filter to the query.";
         verify(auditor).warning(jobId, expectedMessage);
         assertThat(datafeedJob.lastEndTimeMs(), equalTo(999L));
-    }
-
-    public void testEsqlTruncatedChunkShouldAuditTheEffectiveRowLimit() throws Exception {
-        when(dataExtractorFactory.esqlRowLimit()).thenReturn(5_000L);
-        when(dataExtractor.getEndTime()).thenReturn(1000L);
-        when(dataExtractor.getIncompleteSearchInterval()).thenReturn(Optional.of(new SearchInterval(100L, 200L)));
-
-        createDatafeedJob(1000, 500, -1, -1, false).runLookBack(0L, 1000L);
-
-        verify(auditor).warning(eq(jobId), argThat((String m) -> m.contains("returned 5000 rows, which is its row limit")));
     }
 
     public void testEsqlTruncatedChunkWithFlushFailureShouldNotAudit() {

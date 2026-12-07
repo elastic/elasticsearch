@@ -962,8 +962,8 @@ public class ReactiveStorageDeciderService implements AutoscalingDeciderService 
                     Map.of(),
                     Map.of(),
                     Map.of(),
-                    info.getShardDemands(),
-                    info.getPerReplicaDemands()
+                    Map.of(),
+                    Map.of()
                 );
                 this.delegate = info;
             }

@@ -905,18 +905,33 @@ public final class ShardBatchMapper {
         assert resolution.columnGroups().length == 0 && resolution.nestedGroups().length == 0;
         final FieldMapper[] mappers = resolution.columnMappers();
         for (int leaf = 0; leaf < mappers.length; leaf++) {
-            if (mappers[leaf] != null
-                && children.floatingKeys().contains(elements.schema().getLeafName(leaf))
-                && mappers[leaf] instanceof NumberFieldMapper == false) {
-                logger.debug(
-                    "columnar batch mapping disabled: a floating point number of nested field [{}] is not for numeric field [{}]",
-                    nestedPath,
-                    mappers[leaf].fullPath()
-                );
-                return null;
+            if (mappers[leaf] != null && children.floatingKeys().contains(elements.schema().getLeafName(leaf))) {
+                final FieldMapper nonNumeric = firstNonNumeric(mappers[leaf]);
+                if (nonNumeric != null) {
+                    logger.debug(
+                        "columnar batch mapping disabled: a floating point number of nested field [{}] is not for numeric field [{}]",
+                        nestedPath,
+                        nonNumeric.fullPath()
+                    );
+                    return null;
+                }
             }
         }
         return resolution;
+    }
+
+    /** The mapper or the first of its multi-fields that is not numeric, which receive the same column; or {@code null}. */
+    private static FieldMapper firstNonNumeric(FieldMapper mapper) {
+        if (mapper instanceof NumberFieldMapper == false) {
+            return mapper;
+        }
+        for (FieldMapper multiField : mapper.multiFields()) {
+            final FieldMapper nonNumeric = firstNonNumeric(multiField);
+            if (nonNumeric != null) {
+                return nonNumeric;
+            }
+        }
+        return null;
     }
 
     /** Whether any row of {@code chunk} has a value, also {@code null}, for a leaf that a nested mapper owns. */

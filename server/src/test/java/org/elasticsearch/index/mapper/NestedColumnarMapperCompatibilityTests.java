@@ -770,6 +770,17 @@ public class NestedColumnarMapperCompatibilityTests extends AbstractColumnarMapp
         );
     }
 
+    /** The keyword multi-field of a numeric child takes the same column, so it needs the lexical form of the number too. */
+    public void testFloatingPointValueOnKeywordMultiFieldOfNumericChildFallsBack() throws IOException {
+        assertRefusedInAllModes(b -> {
+            b.startObject("n").field("type", "nested").startObject("properties");
+            b.startObject("v").field("type", "double");
+            b.startObject("fields").startObject("raw").field("type", "keyword").endObject().endObject();
+            b.endObject();
+            b.endObject().endObject();
+        }, Map.of(), RowPath.ACCEPTS, mode -> new String[] { src(mode, "\"n\":[{\"v\":1.50}]") });
+    }
+
     /**
      * A numeric field in which the elements of one batch have both arrays and scalars is a column that its mapper does not take, as at
      * the root.

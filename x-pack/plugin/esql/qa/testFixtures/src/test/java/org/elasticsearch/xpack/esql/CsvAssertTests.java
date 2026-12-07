@@ -16,8 +16,8 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Tests for how {@link CsvAssert#assertData} orders the rows of a spec with {@code ignoreOrder:true} when an expected value is a
- * {@link Range}, as {@code 0.166579..0.166583} is in a csv-spec.
+ * Tests for how {@link CsvAssert#assertData} pairs the rows of a spec with the actual rows for an {@code ignoreOrder:true} comparison,
+ * in particular when an expected value is a {@link Range}, as {@code 0.166579..0.166583} is in a csv-spec, or {@link CsvTestUtils#ANY}.
  */
 public class CsvAssertTests extends ESTestCase {
 
@@ -101,12 +101,40 @@ public class CsvAssertTests extends ESTestCase {
         expectThrows(AssertionError.class, () -> CsvAssert.assertData(expected, actual, true, false, null));
     }
 
+    /**
+     * A range next to a plain value in one column, where the range's lower bound sorts it ahead of a plain value that is actually smaller:
+     * expected {@code [1..10, 3]} against actual {@code [3, 9]} is a match, {@code 1..10} with {@code 9} and {@code 3} with {@code 3}, that
+     * sorting the rows by the lower bound would miss by pairing {@code 1..10} with {@code 3} and {@code 3} with {@code 9}.
+     */
+    public void testIgnoreOrderPairsARangeWithAValueAPlainValueSortsBefore() {
+        TestResults expected = results(new Range(1.0, 10.0), 3.0);
+        List<List<Object>> actual = rows(3.0, 9.0);
+
+        CsvAssert.assertData(expected, actual, true, false, null);
+    }
+
+    /**
+     * A wildcard next to a concrete value in one column, where the concrete expected value sorts after the actual value the wildcard goes
+     * with (a Libra review example): expected {@code [(ANY, a), (b, b)]} against actual {@code [(a, a), (b, b)]} is a match that sorting
+     * the rows would miss, sorting the expected rows as {@code b, ANY} but the actual rows as {@code a, b}.
+     */
+    public void testIgnoreOrderPairsAWildcardWithAValueAConcreteExpectationSortsBefore() {
+        TestResults expected = new TestResults(
+            List.of("k", "g"),
+            List.of(Type.KEYWORD, Type.KEYWORD),
+            new ArrayList<>(List.of(List.of(CsvTestUtils.ANY, "a"), List.of("b", "b")))
+        );
+        List<List<Object>> actual = new ArrayList<>(List.of(List.of("a", "a"), List.of("b", "b")));
+
+        CsvAssert.assertData(expected, actual, true, false, null);
+    }
+
     /** The rows of the single {@code double} column, one per value. */
     private static TestResults results(Object... values) {
         return new TestResults(List.of("avg"), List.of(Type.DOUBLE), rows(values));
     }
 
-    /** The rows are in a mutable list because {@code ignoreOrder} sorts them in place. */
+    /** One row per value, each the single cell of its row. */
     private static List<List<Object>> rows(Object... values) {
         List<List<Object>> rows = new ArrayList<>();
         for (Object value : values) {

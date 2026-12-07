@@ -44,10 +44,11 @@ import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.MathContext;
 import java.math.RoundingMode;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -348,13 +349,7 @@ public final class CsvAssert {
         BiFunction<Type, Object, Object> valueTransformer
     ) {
         if (ignoreOrder) {
-            Comparator<List<Object>> comparator = resultRowComparator(
-                expected.columnTypes(),
-                rangeColumns(expected.values(), expected.columnTypes().size()),
-                wildcardColumns(expected.values(), expected.columnTypes().size())
-            );
-            expected.values().sort(comparator);
-            actualValues.sort(comparator);
+            actualValues = pairRowsWithExpected(expected, actualValues, ignoreValueOrder, valueTransformer);
         }
         var expectedValues = expected.values();
         List<DataFailure> dataFailures = new ArrayList<>();
@@ -556,128 +551,141 @@ public final class CsvAssert {
     }
 
     /**
-     * Orders rows for an {@code ignoreOrder:true} comparison. Columns that hold no {@link CsvTestUtils.Range} - the group keys of a
-     * spec, as the {@code data} column in a {@code _timeseries} spec - are compared before those that do, so that rows pair up by their
-     * concrete columns and a range only breaks ties between rows those columns leave equal. Were a range column compared first, its
-     * {@link #sortKey(Object) lower-bound sort key} could order the expected rows differently from the actual values that fall in the
-     * range and pair the wrong rows, e.g. {@code [(1..5, a), (1..5, b)]} against {@code [(4, a), (2, b)]}: the first sorts by the group
-     * key to {@code [a, b]} while the second sorts by the number to {@code [2, 4]}, i.e. {@code [b, a]}.
+     * Pairs the actual rows with the expected rows for an {@code ignoreOrder:true} comparison and returns the actual rows in that order,
+     * so that the row-by-row comparison in {@link #assertData} lines each expected row up with an actual row it accepts.
      * <p>
-     * A column that expects {@link CsvTestUtils#ANY} in every row is no group key: any actual value is right, so the actual rows must
-     * not be ordered by it, and it is left out of the comparison. In a column that expects {@code ANY} in only some rows, the concrete
-     * values still pair the rows up and the {@code ANY} cells sort after them.
+     * An expected row accepts an actual row when every cell does: an expected {@link CsvTestUtils.Range} accepts a value between its
+     * bounds, an expected {@link CsvTestUtils#ANY} accepts anything, and any other expected cell accepts an equal one. Because a range
+     * or a wildcard accepts more than one actual value, which actual row an expected row pairs with is an assignment problem, not a sort:
+     * sorting both sides and zipping them can pair the wrong rows when a cell's actual value sorts away from where its expected range or
+     * wildcard would, e.g. expected {@code [(1..10), (3)]} against actual {@code [(3), (9)]}, or expected {@code [(ANY, a), (b, b)]}
+     * against actual {@code [(a, a), (b, b)]}. So this finds a maximum matching between the two sides instead.
+     * <p>
+     * Matched actual rows are returned at the index of the expected row they pair with. Expected rows left unmatched take an unmatched
+     * actual row, if one is left, so the comparison reports a real difference; any actual rows still over are appended, so the comparison
+     * reports them as extra data. The matching does not depend on {@code ignoreOrder} being sensible for the spec: a spec whose rows no
+     * assignment can pair up fails, just as it did when the rows were sorted.
      */
-    private static Comparator<List<Object>> resultRowComparator(List<Type> types, boolean[] rangeColumns, boolean[] wildcardColumns) {
-        List<Integer> fieldOrder = new ArrayList<>(types.size());
-        for (int field = 0; field < types.size(); field++) {
-            if (rangeColumns[field] == false && wildcardColumns[field] == false) {
-                fieldOrder.add(field);
+    private static List<List<Object>> pairRowsWithExpected(
+        TestResults expected,
+        List<List<Object>> actualValues,
+        boolean ignoreValueOrder,
+        BiFunction<Type, Object, Object> valueTransformer
+    ) {
+        List<List<Object>> expectedRows = expected.values();
+        // matchedActual[j] is the expected row that actual row j is matched to, or -1 if actual row j is unmatched.
+        int[] matchedActual = new int[actualValues.size()];
+        Arrays.fill(matchedActual, -1);
+        for (int i = 0; i < expectedRows.size(); i++) {
+            augmentMatching(
+                i,
+                expected,
+                expectedRows,
+                actualValues,
+                new boolean[actualValues.size()],
+                matchedActual,
+                ignoreValueOrder,
+                valueTransformer
+            );
+        }
+
+        int[] matchedExpected = new int[expectedRows.size()];
+        Arrays.fill(matchedExpected, -1);
+        for (int j = 0; j < matchedActual.length; j++) {
+            if (matchedActual[j] != -1) {
+                matchedExpected[matchedActual[j]] = j;
             }
         }
-        for (int field = 0; field < types.size(); field++) {
-            if (rangeColumns[field] && wildcardColumns[field] == false) {
-                fieldOrder.add(field);
+        Deque<List<Object>> unmatchedActual = new ArrayDeque<>();
+        for (int j = 0; j < actualValues.size(); j++) {
+            if (matchedActual[j] == -1) {
+                unmatchedActual.add(actualValues.get(j));
             }
         }
-        return (x, y) -> {
-            for (int field : fieldOrder) {
-                if (field >= x.size() || field >= y.size()) {
-                    continue;
-                }
-                Object left = x.get(field);
-                Object right = y.get(field);
-                if (left == null && right == null) {
-                    continue;
-                }
-                if (left == null) {
-                    return 1;
-                }
-                if (right == null) {
-                    return -1;
-                }
-                List<?> leftList = left instanceof List<?> l ? l : List.of(left);
-                List<?> rightList = right instanceof List<?> r ? r : List.of(right);
-                int len = Math.max(leftList.size(), rightList.size());
-                for (int i = 0; i < len; i++) {
-                    if (i >= leftList.size()) {
-                        return 1;
-                    }
-                    if (i >= rightList.size()) {
-                        return -1;
-                    }
-                    boolean leftAny = CsvTestUtils.ANY.equals(leftList.get(i));
-                    boolean rightAny = CsvTestUtils.ANY.equals(rightList.get(i));
-                    if (leftAny || rightAny) {
-                        if (leftAny != rightAny) {
-                            return leftAny ? 1 : -1;
-                        }
-                        continue;
-                    }
-                    int result = types.get(field).comparator().compare(sortKey(leftList.get(i)), sortKey(rightList.get(i)));
-                    if (result != 0) {
-                        return result;
-                    }
-                }
+
+        List<List<Object>> ordered = new ArrayList<>(actualValues.size());
+        for (int i = 0; i < expectedRows.size(); i++) {
+            if (matchedExpected[i] != -1) {
+                ordered.add(actualValues.get(matchedExpected[i]));
+            } else if (unmatchedActual.isEmpty() == false) {
+                // An unmatched expected row has no actual row it accepts; show it the next spare one so the diff names a real difference.
+                ordered.add(unmatchedActual.poll());
             }
-            return 0;
-        };
+            // else: leave the row out so the comparison reports missing data for it.
+        }
+        ordered.addAll(unmatchedActual);
+        return ordered;
     }
 
     /**
-     * An expected {@link CsvTestUtils.Range} stands for a value somewhere between its bounds and is not comparable with the values of
-     * its column, so it sorts by its lower bound. Without this a column that holds a range next to a plain value, as when a differential
-     * test fills the nulls of the spec, fails to sort.
+     * Augments the matching along a path from expected row {@code i}: finds an actual row {@code i} accepts that is either free or whose
+     * current expected row can be re-matched elsewhere, the standard augmenting-path step of a maximum-bipartite-matching search. The row
+     * counts of a spec are small, so this plain {@code O(V*E)} search is cheap enough and needs no faster algorithm.
+     *
+     * @return whether expected row {@code i} could be matched
      */
-    private static Object sortKey(Object value) {
-        return value instanceof CsvTestUtils.Range range ? range.lowerBound() : value;
-    }
-
-    /** Flags every column that holds a {@link CsvTestUtils.Range} in any expected row; these columns sort after the concrete ones. */
-    private static boolean[] rangeColumns(List<List<Object>> expectedRows, int columns) {
-        boolean[] rangeColumns = new boolean[columns];
-        for (List<Object> row : expectedRows) {
-            for (int column = 0; column < row.size() && column < columns; column++) {
-                if (holdsRange(row.get(column))) {
-                    rangeColumns[column] = true;
-                }
+    private static boolean augmentMatching(
+        int i,
+        TestResults expected,
+        List<List<Object>> expectedRows,
+        List<List<Object>> actualValues,
+        boolean[] seen,
+        int[] matchedActual,
+        boolean ignoreValueOrder,
+        BiFunction<Type, Object, Object> valueTransformer
+    ) {
+        for (int j = 0; j < actualValues.size(); j++) {
+            if (seen[j] || rowAccepts(expected, expectedRows.get(i), actualValues.get(j), ignoreValueOrder, valueTransformer) == false) {
+                continue;
             }
-        }
-        return rangeColumns;
-    }
-
-    /**
-     * Flags every column that expects {@link CsvTestUtils#ANY} in every expected row: it says nothing about which actual row goes with
-     * which, so the actual rows must not be ordered by it. A column with {@code ANY} in only some rows is not flagged.
-     */
-    private static boolean[] wildcardColumns(List<List<Object>> expectedRows, int columns) {
-        boolean[] wildcardColumns = new boolean[columns];
-        if (expectedRows.isEmpty()) {
-            return wildcardColumns;
-        }
-        Arrays.fill(wildcardColumns, true);
-        for (List<Object> row : expectedRows) {
-            for (int column = 0; column < columns; column++) {
-                if (column >= row.size() || CsvTestUtils.ANY.equals(row.get(column)) == false) {
-                    wildcardColumns[column] = false;
-                }
-            }
-        }
-        return wildcardColumns;
-    }
-
-    /** A cell holds a range if it is one, or is a multivalue that contains one. */
-    private static boolean holdsRange(Object value) {
-        if (value instanceof CsvTestUtils.Range) {
-            return true;
-        }
-        if (value instanceof List<?> list) {
-            for (Object element : list) {
-                if (element instanceof CsvTestUtils.Range) {
-                    return true;
-                }
+            seen[j] = true;
+            if (matchedActual[j] == -1
+                || augmentMatching(
+                    matchedActual[j],
+                    expected,
+                    expectedRows,
+                    actualValues,
+                    seen,
+                    matchedActual,
+                    ignoreValueOrder,
+                    valueTransformer
+                )) {
+                matchedActual[j] = i;
+                return true;
             }
         }
         return false;
+    }
+
+    /**
+     * Whether the expected row accepts the actual row, cell by cell, by the same rules {@link #assertData} compares a paired row with:
+     * an {@link CsvTestUtils#ANY} cell accepts anything, a {@link CsvTestUtils.Range} accepts a value between its bounds, and any other
+     * cell accepts an equal one. Rows of different widths never pair, so a column-count difference is reported against a paired row.
+     */
+    private static boolean rowAccepts(
+        TestResults expected,
+        List<Object> expectedRow,
+        List<Object> actualRow,
+        boolean ignoreValueOrder,
+        BiFunction<Type, Object, Object> valueTransformer
+    ) {
+        if (expectedRow.size() != actualRow.size()) {
+            return false;
+        }
+        for (int column = 0; column < expectedRow.size(); column++) {
+            Type expectedType = expected.columnTypes().get(column);
+            Object expectedValue = convertExpectedValue(expectedType, expectedRow.get(column));
+            if (expectedValue == CsvTestUtils.ANY) {
+                continue;
+            }
+            Object actualValue = convertActualValue(expectedType, actualRow.get(column));
+            Object transformedExpected = valueTransformer.apply(expectedType, expectedValue);
+            Object transformedActual = valueTransformer.apply(expectedType, actualValue);
+            if (equals(transformedExpected, transformedActual, ignoreValueOrder) == false) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static Object convertExpectedValue(Type expectedType, Object expectedValue) {

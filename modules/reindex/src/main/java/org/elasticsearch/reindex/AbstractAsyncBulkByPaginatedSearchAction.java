@@ -1352,6 +1352,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                     delete.setVersionType(VersionType.INTERNAL);
                     delete.setRouting(request.getRouting());
                     delete.setRoutingFromSlice(request.isRoutingFromSlice());
+                    delete.self().setIfSeqNo(request.self().ifSeqNo());
+                    delete.self().setIfPrimaryTerm(request.self().ifPrimaryTerm());
                     return delete;
                 }
                 case INDEX -> {

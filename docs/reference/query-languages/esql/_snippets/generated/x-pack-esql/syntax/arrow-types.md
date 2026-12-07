@@ -4,39 +4,39 @@
 
 | ES\|QL type | Arrow type for a single value | May be <br> multivalued |
 | --- | --- | --- |
-| `_source`  | `VarChar` | yes |
+| `_source` | `VarChar` | yes |
 | `_tsid` {applies_to}`stack: ga 9.7+` | `VarBinary` | yes |
 | `aggregate_metric_double` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`value_count: Int32?` <br>  `}` | no |
-| `boolean`  | `Boolean` | yes |
-| `cartesian_point`  | `VarBinary` | yes |
-| `cartesian_shape`  | `VarBinary` | yes |
-| `counter_double`  | `Float64` | yes |
-| `counter_integer`  | `Int32` | yes |
-| `counter_long`  | `Int64` | yes |
-| `date`  | `TimeStampMilli` | yes |
+| `boolean` | `Boolean` | yes |
+| `cartesian_point` | `VarBinary` | yes |
+| `cartesian_shape` | `VarBinary` | yes |
+| `counter_double` | `Float64` | yes |
+| `counter_integer` | `Int32` | yes |
+| `counter_long` | `Int64` | yes |
+| `date` | `TimeStampMilli` | yes |
 | `date_nanos` {applies_to}`stack: experimental 9.5-9.6, ga 9.7+` | `TimeStampNano` | yes |
 | `date_range` {applies_to}`stack: experimental 9.5-9.6, ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`from: TimeStampMilli?` <br>&nbsp;&nbsp;`to: TimeStampMilli?` <br>  `}` | yes |
 | `dense_vector` {applies_to}`stack: ga 9.7+` | `List(Float32)` | no |
-| `double`  | `Float64` | yes |
+| `double` | `Float64` | yes |
 | `double_range` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`from: Float64?` <br>&nbsp;&nbsp;`to: Float64?` <br>  `}` | yes |
 | `exponential_histogram` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`scale: Int32` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`zero: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`count: Int64` <br>&nbsp;&nbsp;&nbsp;&nbsp;`threshold: Float64` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`positive: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>&nbsp;&nbsp;`negative: Struct{ ` <br>&nbsp;&nbsp;&nbsp;&nbsp;`indices: List(Int64)` <br>&nbsp;&nbsp;&nbsp;&nbsp;`counts: List(Int64)` <br> &nbsp;&nbsp; `}` <br>  `}` | yes |
 | `flattened` {applies_to}`stack: experimental 9.5-9.6, ga 9.7+` | `VarChar` | yes |
-| `geo_point`  | `VarBinary` | yes |
-| `geo_shape`  | `VarBinary` | yes |
+| `geo_point` | `VarBinary` | yes |
+| `geo_shape` | `VarBinary` | yes |
 | `geohash` {applies_to}`stack: ga 9.7+` | `UInt64` | yes |
 | `geohex` {applies_to}`stack: ga 9.7+` | `Int64` | yes |
 | `geotile` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`zoom: UInt8` <br>&nbsp;&nbsp;`x: UInt32` <br>&nbsp;&nbsp;`y: UInt32` <br>  `}` | yes |
 | `histogram` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`values: List(Float64)` <br>&nbsp;&nbsp;`counts: List(Int64)` <br>  `}` | yes |
-| `integer`  | `Int32` | yes |
-| `ip`  | `VarBinary` | yes |
-| `keyword`  | `VarChar` | yes |
-| `long`  | `Int64` | yes |
-| `null`  | `Null` | no |
+| `integer` | `Int32` | yes |
+| `ip` | `VarBinary` | yes |
+| `keyword` | `VarChar` | yes |
+| `long` | `Int64` | yes |
+| `null` | `Null` | no |
 | `tdigest` {applies_to}`stack: ga 9.7+` | `Struct{ ` <br>&nbsp;&nbsp;`min: Float64?` <br>&nbsp;&nbsp;`max: Float64?` <br>&nbsp;&nbsp;`sum: Float64?` <br>&nbsp;&nbsp;`centroids: List(Float64)` <br>&nbsp;&nbsp;`counts: List(Int64)` <br>  `}` | no |
-| `text`  | `VarChar` | yes |
+| `text` | `VarChar` | yes |
 | `unsigned_long` {applies_to}`stack: ga 9.7+` | `UInt64` | yes |
-| `unsupported`  | `Null` | no |
-| `version`  | `VarChar` | yes |
+| `unsupported` | `Null` | no |
+| `version` | `VarChar` | yes |
 
 ### Detailed type mappings
 
@@ -77,8 +77,7 @@
 ::::::
 
 ::::::{dropdown} _tsid
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -107,8 +106,7 @@
 ::::::
 
 ::::::{dropdown} aggregate_metric_double
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 * Type: `Struct` nullable
 
@@ -329,8 +327,7 @@
 ::::::
 
 ::::::{dropdown} date_nanos
-
-{applies_to}`stack: experimental 9.5-9.6, ga 9.7+`
+:applies_to: stack: experimental 9.5-9.6, ga 9.7+
 
 :::::{tab-set}
 
@@ -359,8 +356,7 @@
 ::::::
 
 ::::::{dropdown} date_range
-
-{applies_to}`stack: experimental 9.5-9.6, ga 9.7+`
+:applies_to: stack: experimental 9.5-9.6, ga 9.7+
 
 :::::{tab-set}
 
@@ -397,8 +393,7 @@
 ::::::
 
 ::::::{dropdown} dense_vector
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 * Type: `List` nullable
 
@@ -439,8 +434,7 @@
 ::::::
 
 ::::::{dropdown} double_range
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -477,8 +471,7 @@
 ::::::
 
 ::::::{dropdown} exponential_histogram
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -575,8 +568,7 @@
 ::::::
 
 ::::::{dropdown} flattened
-
-{applies_to}`stack: experimental 9.5-9.6, ga 9.7+`
+:applies_to: stack: experimental 9.5-9.6, ga 9.7+
 
 :::::{tab-set}
 
@@ -685,8 +677,7 @@
 ::::::
 
 ::::::{dropdown} geohash
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -715,8 +706,7 @@
 ::::::
 
 ::::::{dropdown} geohex
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -745,8 +735,7 @@
 ::::::
 
 ::::::{dropdown} geotile
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -787,8 +776,7 @@
 ::::::
 
 ::::::{dropdown} histogram
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 
@@ -953,8 +941,7 @@
 ::::::
 
 ::::::{dropdown} tdigest
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 * Type: `Struct` nullable
 
@@ -1005,8 +992,7 @@
 ::::::
 
 ::::::{dropdown} unsigned_long
-
-{applies_to}`stack: ga 9.7+`
+:applies_to: stack: ga 9.7+
 
 :::::{tab-set}
 

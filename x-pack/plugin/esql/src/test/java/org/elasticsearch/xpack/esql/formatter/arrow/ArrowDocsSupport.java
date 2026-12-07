@@ -36,7 +36,12 @@ final class ArrowDocsSupport {
         for (var type : types) {
             var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
             var multivalued = mayBeMultivalued(type, formatter) ? "yes" : "no";
-            reference.append("| `").append(type.outputType()).append("` ").append(appliesTo(type)).append(" | `");
+            var appliesTo = appliesTo(type);
+            reference.append("| `").append(type.outputType()).append("`");
+            if (appliesTo.isEmpty() == false) {
+                reference.append(" {applies_to}`").append(appliesTo).append("`");
+            }
+            reference.append(" | `");
             renderField(reference, ArrowResponse.arrowField(formatter, "value", formatter.alwaysList()), 0, true);
             reference.append("` | ").append(multivalued).append(" |\n");
         }
@@ -44,12 +49,12 @@ final class ArrowDocsSupport {
         reference.append("### Detailed type mappings\n\n");
         for (var type : types) {
             var formatter = ArrowResponse.ESQL_FORMATTERS.get(type);
-            reference.append("::::::{dropdown} ").append(type.outputType()).append("\n\n");
+            reference.append("::::::{dropdown} ").append(type.outputType()).append("\n");
             var appliesTo = appliesTo(type);
             if (appliesTo.isEmpty() == false) {
-                reference.append(appliesTo);
-                reference.append("\n\n");
+                reference.append(":applies_to: ").append(appliesTo).append("\n");
             }
+            reference.append("\n");
             if (mayBeMultivalued(type, formatter)) {
                 reference.append(":::::{tab-set}\n\n");
                 reference.append("::::{tab-item} Single value\n\n");
@@ -76,8 +81,8 @@ final class ArrowDocsSupport {
     }
 
     /**
-     * The inline {@code {applies_to}} annotation for a type, or an empty string if none. It follows the lifecycle of the Arrow
-     * format itself (experimental until 9.6, GA from 9.7), so a type's first supported version is never reported as GA.
+     * The {@code applies_to} value for a type (e.g. {@code stack: ga 9.7+}), or an empty string if none. It follows the lifecycle
+     * of the Arrow format itself (experimental until 9.6, GA from 9.7), so a type's first supported version is never reported as GA.
      */
     private static String appliesTo(DataType type) {
         var since = sinceVersion(type);
@@ -85,8 +90,8 @@ final class ArrowDocsSupport {
             return "";
         }
         return switch (since) {
-            case "9.5" -> "{applies_to}`stack: experimental 9.5-9.6, ga 9.7+`";
-            case "9.7" -> "{applies_to}`stack: ga 9.7+`";
+            case "9.5" -> "stack: experimental 9.5-9.6, ga 9.7+";
+            case "9.7" -> "stack: ga 9.7+";
             default -> throw new IllegalArgumentException("Unexpected version [" + since + "]");
         };
     }

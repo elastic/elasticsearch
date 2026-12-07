@@ -96,3 +96,47 @@ warningRegex:.*NumberFormatException: bucket label \[le\] has a malformed value 
 result:double | step:datetime            | job:keyword
 0.333         | 2024-05-10T00:00:00.000Z | malformed
 ;
+
+// A vector without labels has no buckets, even though this index maps an `le` field: like Prometheus, histogram_fraction
+// gives no element and warns that the bucket label is missing.
+histogram_fraction_over_vector_without_le
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: fix_promql_histogram_over_vector_without_le
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(histogram_fraction(0.5, 1.5, vector(1)));
+warningRegex:.*histogram_fraction: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;
+
+// The same below a function and an arithmetic operator, which keep the vector without labels.
+histogram_fraction_over_function_of_vector_without_le
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: fix_promql_histogram_over_vector_without_le
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(histogram_fraction(0.5, 1.5, abs(vector(1)) * 2));
+warningRegex:.*histogram_fraction: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;
+
+histogram_fraction_over_vector_of_time_without_le
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: fix_promql_histogram_over_vector_without_le
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(histogram_fraction(0.5, 1.5, vector(time())));
+warningRegex:.*histogram_fraction: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;
+
+// At every step of a range.
+histogram_fraction_over_vector_without_le_range
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: fix_promql_histogram_over_vector_without_le
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:00:00.000Z" end="2024-05-10T00:10:00.000Z" result=(histogram_fraction(0.5, 1.5, vector(1)));
+warningRegex:.*histogram_fraction: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime
+;

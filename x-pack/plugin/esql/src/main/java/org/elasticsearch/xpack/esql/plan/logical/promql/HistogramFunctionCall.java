@@ -104,6 +104,12 @@ public abstract sealed class HistogramFunctionCall extends PromqlFunctionCall pe
 
         // Classic counter-backed histograms need the special treatment below.
         Attribute leColumn = result.label(HistogramFunctionCall.LE_LABEL);
+        if (leColumn != null && result.kind().afterInitialAggregation == false) {
+            // The relation holds every mapped field, so it can hold an `le` the vector does not carry, as vector(1) has no
+            // labels. The initial aggregate keeps the labels of the vector only.
+            result = context.collapse(result, result.schema(), result.value());
+            leColumn = result.label(HistogramFunctionCall.LE_LABEL);
+        }
         if (leColumn == null) {
             // like prometheus, return warning and drop series w/o `le`
             HeaderWarning.addWarning(functionName() + ": input vector has no le label; no buckets to evaluate");
@@ -113,12 +119,6 @@ public abstract sealed class HistogramFunctionCall extends PromqlFunctionCall pe
             return skipped.kind().afterInitialAggregation
                 ? context.regroup(skipped, result.schema(), false, nullGrouping)
                 : context.collapse(skipped, result.schema(), nullGrouping);
-        }
-
-        if (result.kind().afterInitialAggregation == false) {
-            result = context.collapse(result, result.schema(), result.value());
-            leColumn = result.label(HistogramFunctionCall.LE_LABEL);
-            assert leColumn != null : "invariant: [ " + HistogramFunctionCall.LE_LABEL + " ] required";
         }
 
         // Bucket counts are consumed as doubles; counter buckets are frequently integer/long typed, so cast explicitly.

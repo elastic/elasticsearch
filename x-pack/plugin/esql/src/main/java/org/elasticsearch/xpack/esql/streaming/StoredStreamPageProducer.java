@@ -16,6 +16,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.IsBlockedResult;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.TaskCancelledException;
@@ -45,13 +46,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * stream that was running and has ended since, so that the last line has its final status. The transport action completes once, when
  * everything is handed to the publisher, or earlier if the subscriber cancels.
  * <p>
- * TODO (follow-up): {@code wait_timeout} is not honored yet. A read that finds no more pages of a running stream ends the response,
- * and the client comes back with {@code next_offset}.
- * <p>
- * TODO (follow-up): the metadata is read with a realtime get and the pages with a search, which sees them only after a refresh, and the
- * writer refreshes the index only when it writes the final status. A read in between finds the stream complete but no pages: no rows
- * and {@code complete: false}, and the client has to retry. Refresh and read again, as {@code StoredPagesService} does in #167844,
- * when a stream that has ended returns no pages before its stored row count. The same fix makes a running stream readable.
+ * A response without rows waits up to {@code wait_timeout} for the stream to store pages. Once it has rows, it does not wait for more:
+ * a read that finds no more pages of a running stream ends the response, and the client comes back with {@code next_offset}.
  */
 public class StoredStreamPageProducer {
 
@@ -187,12 +183,14 @@ public class StoredStreamPageProducer {
 
     /**
      * Reads the next batch: from the page that holds {@code nextRow} the first time, and from the page after the last one read after
-     * that. A read does not wait for pages that are not stored yet, see the TODO of the class.
+     * that. Only a response without rows waits for pages that are not stored yet.
      */
     private void readPages() {
         String id = request.streamId();
+        // the transport action rejects the negative value that carries an unset wait
+        TimeValue waitTimeout = request.waitTimeout().millis() > 0 ? request.waitTimeout() : TimeValue.ZERO;
         TransportReadStreamPagesAction.Request read = nextSeq < 0
-            ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow)
+            ? TransportReadStreamPagesAction.Request.fromRow(id, nextRow, waitTimeout)
             : TransportReadStreamPagesAction.Request.fromSeq(id, nextSeq);
         reader.getStreamPages(read, ActionListener.wrap(this::onPages, this::failRequest));
     }

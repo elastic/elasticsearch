@@ -110,8 +110,8 @@ import static org.hamcrest.Matchers.nullValue;
  * <p>
  * The cluster has several nodes, because a stream is stored in the index: any node can read a stream that another node ran.
  * <p>
- * {@code wait_timeout} is not honored yet, so a read never waits for rows.
- * TODO (follow-up): test it when a read can really wait: rows arriving and the stream completing during a wait.
+ * None of the reads here sets a {@code wait_timeout}, so none waits for rows.
+ * TODO (follow-up): test a read that waits: rows arriving and the stream completing during a wait.
  */
 @ESIntegTestCase.ClusterScope(scope = TEST, numDataNodes = 3, numClientNodes = 0)
 public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {

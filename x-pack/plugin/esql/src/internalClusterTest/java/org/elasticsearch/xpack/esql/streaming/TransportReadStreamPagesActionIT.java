@@ -202,7 +202,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writeMetadata(running(streamId));
         ActionFuture<Response> read = client().execute(
             TransportReadStreamPagesAction.TYPE,
-            Request.fromSeq(streamId, 0).waitTimeout(TimeValue.timeValueMinutes(1))
+            Request.fromRow(streamId, 0, TimeValue.timeValueMinutes(1))
         );
         assertBusy(() -> assertThat(waitingReaders(), equalTo(1)));
 
@@ -226,7 +226,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writePages(streamId, 0, randomBlobs(2));
         ActionFuture<Response> read = client().execute(
             TransportReadStreamPagesAction.TYPE,
-            Request.fromSeq(streamId, 2).waitTimeout(TimeValue.timeValueMinutes(1))
+            Request.fromRow(streamId, 20, TimeValue.timeValueMinutes(1))
         );
         assertBusy(() -> assertThat(waitingReaders(), equalTo(1)));
 
@@ -246,7 +246,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     public void testReadAnswersNothingWhenWaitTimeIsOver() {
         String streamId = randomIdentifier();
         writeMetadata(running(streamId));
-        Request request = Request.fromSeq(streamId, 0).waitTimeout(TimeValue.timeValueMillis(between(1, 200)));
+        Request request = Request.fromRow(streamId, 0, TimeValue.timeValueMillis(between(1, 200)));
         assertThat(seqsOf(request), empty());
         assertFalse(resultEnded(request));
         assertThat(waitingReaders(), equalTo(0));
@@ -313,7 +313,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
             }
         }
         {
-            Response response = client().execute(TransportReadStreamPagesAction.TYPE, Request.fromRow(streamId, 0))
+            Response response = client().execute(TransportReadStreamPagesAction.TYPE, Request.fromRow(streamId, 0, TimeValue.ZERO))
                 .actionGet(TEST_REQUEST_TIMEOUT);
             try {
                 assertThat(response.pages().stream().map(PageDocument::seq).toList(), equalTo(seqs(firstStored, pages)));
@@ -584,7 +584,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     }
 
     private int firstSeqFromRow(String streamId, long row) {
-        PageDocument page = read(Request.fromRow(streamId, row));
+        PageDocument page = read(Request.fromRow(streamId, row, TimeValue.ZERO));
         return page == null ? -1 : page.seq();
     }
 

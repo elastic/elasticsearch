@@ -588,23 +588,24 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         private final long fromRow;
         private final int maxRows;
         private final long maxBytes;
-        private TimeValue waitTimeout = TimeValue.ZERO;
+        private final TimeValue waitTimeout;
 
         public static Request fromSeq(String streamId, int fromSeq) {
-            return new Request(streamId, fromSeq, -1, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
+            return new Request(streamId, fromSeq, -1, MAX_BATCH_ROWS, MAX_BATCH_BYTES, TimeValue.ZERO);
         }
 
-        public static Request fromRow(String streamId, long fromRow) {
-            return new Request(streamId, METADATA_SEQ, fromRow, MAX_BATCH_ROWS, MAX_BATCH_BYTES);
+        public static Request fromRow(String streamId, long fromRow, TimeValue waitTimeout) {
+            return new Request(streamId, METADATA_SEQ, fromRow, MAX_BATCH_ROWS, MAX_BATCH_BYTES, waitTimeout);
         }
 
-        private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes) {
+        private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes, TimeValue waitTimeout) {
             super(EsqlStreamResultsIndexDescriptor.INDEX);
             this.streamId = streamId;
             this.fromSeq = fromSeq;
             this.fromRow = fromRow;
             this.maxRows = maxRows;
             this.maxBytes = maxBytes;
+            this.waitTimeout = waitTimeout;
         }
 
         Request(StreamInput in) throws IOException {
@@ -626,15 +627,6 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             out.writeVInt(maxRows);
             out.writeVLong(maxBytes);
             out.writeTimeValue(waitTimeout);
-        }
-
-        /**
-         * How long a read that finds no page of a running result waits for a write of the result. Zero, the default, does not wait.
-         * After the wait, or at once without it, the shard is refreshed and read one last time, which may find nothing.
-         */
-        public Request waitTimeout(TimeValue waitTimeout) {
-            this.waitTimeout = waitTimeout;
-            return this;
         }
 
         TimeValue waitTimeout() {

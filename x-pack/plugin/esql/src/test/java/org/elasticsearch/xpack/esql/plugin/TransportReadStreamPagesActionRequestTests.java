@@ -35,32 +35,28 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
 
     public void testValid() {
         assertThat(Request.fromSeq("r", 0).validate(), nullValue());
-        assertThat(Request.fromRow("r", 0).validate(), nullValue());
+        assertThat(Request.fromRow("r", 0, TimeValue.ZERO).validate(), nullValue());
     }
 
     public void testInvalid() {
         // seq -1 is the metadata document, not a page
         assertInvalid(Request.fromSeq("r", -1), "[fromSeq] or [fromRow] must be at least 0");
-        assertInvalid(Request.fromRow("r", -5), "got [-1] and [-5]");
+        assertInvalid(Request.fromRow("r", -5, TimeValue.ZERO), "got [-1] and [-5]");
         assertInvalid(Request.fromSeq("r", randomIntBetween(Integer.MIN_VALUE, -2)), "[fromSeq]");
     }
 
     public void testWaitTimeoutBounds() {
-        assertThat(Request.fromSeq("r", 0).waitTimeout(), equalTo(TimeValue.ZERO));
-        assertThat(Request.fromSeq("r", 0).waitTimeout(Request.MAX_WAIT_TIMEOUT).validate(), nullValue());
-        assertInvalid(
-            Request.fromSeq("r", 0).waitTimeout(TimeValue.timeValueMillis(Request.MAX_WAIT_TIMEOUT.millis() + 1)),
-            "[waitTimeout]"
-        );
-        assertInvalid(Request.fromSeq("r", 0).waitTimeout(TimeValue.MINUS_ONE), "[waitTimeout]");
+        assertThat(Request.fromRow("r", 0, Request.MAX_WAIT_TIMEOUT).validate(), nullValue());
+        assertInvalid(Request.fromRow("r", 0, TimeValue.timeValueMillis(Request.MAX_WAIT_TIMEOUT.millis() + 1)), "[waitTimeout]");
+        assertInvalid(Request.fromRow("r", 0, TimeValue.MINUS_ONE), "[waitTimeout]");
     }
 
     public void testRequestRoundTrip() throws IOException {
         String streamId = randomAlphaOfLength(8);
+        TimeValue waitTimeout = TimeValue.timeValueMillis(randomLongBetween(0, Request.MAX_WAIT_TIMEOUT.millis()));
         Request request = randomBoolean()
             ? Request.fromSeq(streamId, randomIntBetween(-1, Integer.MAX_VALUE))
-            : Request.fromRow(streamId, randomLongBetween(-1, Long.MAX_VALUE));
-        request.waitTimeout(TimeValue.timeValueMillis(randomLongBetween(0, Request.MAX_WAIT_TIMEOUT.millis())));
+            : Request.fromRow(streamId, randomLongBetween(-1, Long.MAX_VALUE), waitTimeout);
         Request copy = copyWriteable(request, new NamedWriteableRegistry(List.of()), Request::new);
         assertThat(copy.waitTimeout(), equalTo(request.waitTimeout()));
         assertThat(copy.streamId(), equalTo(request.streamId()));

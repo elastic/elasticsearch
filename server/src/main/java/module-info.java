@@ -255,6 +255,7 @@ module org.elasticsearch.server {
     exports org.elasticsearch.index.codec.bloomfilter;
     exports org.elasticsearch.index.codec.storedfields;
     exports org.elasticsearch.index.codec.zstd;
+    exports org.elasticsearch.index.codec.postings to org.elasticsearch.xpack.stateless;
     exports org.elasticsearch.index.engine;
     exports org.elasticsearch.index.fielddata;
     exports org.elasticsearch.index.fielddata.fieldcomparator;

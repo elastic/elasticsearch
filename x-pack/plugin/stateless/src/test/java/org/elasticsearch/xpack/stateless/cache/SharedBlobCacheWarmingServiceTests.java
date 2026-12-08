@@ -8,8 +8,16 @@
 package org.elasticsearch.xpack.stateless.cache;
 
 import org.apache.lucene.codecs.CodecUtil;
+import org.apache.lucene.codecs.PostingsFormat;
+import org.apache.lucene.codecs.lucene104.Lucene104Codec;
+import org.apache.lucene.document.Document;
+import org.apache.lucene.document.Field;
+import org.apache.lucene.document.StringField;
+import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfo;
+import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.SetOnce;
 import org.apache.lucene.util.StringHelper;
@@ -45,6 +53,10 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
+import org.elasticsearch.index.codec.postings.IdES812PostingsFormat;
+import org.elasticsearch.index.codec.postings.IdLucene104PostingsFormat;
+import org.elasticsearch.index.mapper.IdFieldMapper;
+import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardState;
 import org.elasticsearch.index.shard.ShardId;
@@ -148,6 +160,7 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThan;
@@ -2585,16 +2598,27 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         final boolean preWarmEnabled = usually();
         final boolean preWarmRequested = usually();
         final boolean shouldPreWarmForIdLookup = preWarmEnabled && preWarmRequested;
+        final boolean alsoPrewarmIdDictionary = randomBoolean();
         final long regionSize = SharedBytes.PAGE_SIZE;
 
-        try (var node = createFakeNodeForPreWarming(ByteSizeValue.ofMb(4), regionSize, SharedBytes.PAGE_SIZE, preWarmEnabled)) {
+        try (
+            var node = createFakeNodeForPreWarming(
+                ByteSizeValue.ofMb(4),
+                regionSize,
+                SharedBytes.PAGE_SIZE,
+                preWarmEnabled,
+                alsoPrewarmIdDictionary
+            )
+        ) {
             final IndexShard indexShard = mockIndexShard(node);
             final var termAndGen = new PrimaryTermAndGeneration(randomNonNegativeLong(), randomLongBetween(3, 42));
             final var blobFile = new BccBlob(BccBlob.blobNameFromGeneration(termAndGen.generation()), termAndGen);
 
             final Map<String, BlobLocation> commitFiles = new HashMap<>();
             long currentOffset = regionSize;
-            for (var fileName : List.of("_0_0.tim", "_0_0.tip", "_0_ES87BloomFilter_0.bfi", "_1_Lucene90_0.dvd")) {
+            // `_0_Id*_0.tim` holds the `_id` fields (see `IdPostingsFormat`), `_0_0.tim` those of the other fields
+            final var idTermsDictionary = "_0_" + randomFrom(IdLucene104PostingsFormat.NAME, IdES812PostingsFormat.NAME) + "_0.tim";
+            for (var fileName : List.of(idTermsDictionary, "_0_0.tim", "_0_0.tip", "_0_ES87BloomFilter_0.bfi", "_1_Lucene90_0.dvd")) {
                 final var length = randomLongBetween(10_000, 200_000);
                 commitFiles.put(fileName, new BlobLocation(blobFile, currentOffset, length));
                 currentOffset += length;
@@ -2615,9 +2639,10 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
 
             // Warm the cache with INDEXING_EARLY or INDEXING type and preWarmForIdLookup=true
+            final var type = randomFrom(INDEXING_EARLY, INDEXING);
             final PlainActionFuture<Void> future = new PlainActionFuture<>();
             node.warmingService.warmCacheForShardOpen(
-                randomFrom(INDEXING_EARLY, INDEXING),
+                type,
                 indexShard,
                 commit,
                 node.indexingDirectory.getBlobStoreCacheDirectory(),
@@ -2636,7 +2661,8 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             // For each file, verify the expected caching behavior based on shouldPreWarmForIdLookup.
             // When shouldPreWarmForIdLookup:
             // .tip/.bfi: fully cached
-            // .tim/.dvd: header = 1024
+            // `_id`'s .tim: fully cached if `alsoPrewarmIdDictionary` and `INDEXING_EARLY` (i.e., before the handoff), else header = 1024
+            // other .tim/.dvd: header = 1024
             // When disabled:
             // all files: header = 1024 only
             for (var entry : commitFiles.entrySet()) {
@@ -2644,7 +2670,9 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 var loc = entry.getValue();
                 var ext = LuceneFilesExtensions.fromFile(fileName);
                 boolean shouldBeFullyWarmed = shouldPreWarmForIdLookup
-                    && (ext == LuceneFilesExtensions.TIP || ext == LuceneFilesExtensions.BFI);
+                    && (ext == LuceneFilesExtensions.TIP
+                        || ext == LuceneFilesExtensions.BFI
+                        || (alsoPrewarmIdDictionary && type == INDEXING_EARLY && fileName.equals(idTermsDictionary)));
 
                 if (shouldBeFullyWarmed) {
                     // All regions of the file should be cached
@@ -2691,15 +2719,108 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
+    public void testIdLookupPreWarmingOfIdTermsDictionary() throws Exception {
+        final boolean alsoPrewarmIdDictionary = randomBoolean();
+        final long regionSize = SharedBytes.PAGE_SIZE;
+        final var codec = new Lucene104Codec() {
+            @Override
+            public PostingsFormat getPostingsFormatForField(String field) {
+                return IdFieldMapper.NAME.equals(field) ? new IdLucene104PostingsFormat() : super.getPostingsFormatForField(field);
+            }
+        };
+
+        try (
+            var node = createFakeNodeForPreWarming(ByteSizeValue.ofMb(16), regionSize, regionSize, true, alsoPrewarmIdDictionary);
+            var dir = newDirectory()
+        ) {
+            try (var writer = new IndexWriter(dir, new IndexWriterConfig().setCodec(codec).setUseCompoundFile(false))) {
+
+                // docs have 2 fields: `_id` and `other`
+                for (int i = 0; i < 10_000; i++) {
+                    final var doc = new Document();
+                    doc.add(new StringField(IdFieldMapper.NAME, Uid.encodeId(randomAlphaOfLength(20)), Field.Store.NO));
+                    doc.add(new StringField("other", randomAlphaOfLength(20), Field.Store.NO));
+                    writer.addDocument(doc);
+                }
+                writer.commit();
+            }
+
+            // lay the files of the commit out one after the other in a single blob, with their real names and lengths
+            final var termAndGen = new PrimaryTermAndGeneration(randomNonNegativeLong(), randomLongBetween(3, 42));
+            final var blobFile = new BccBlob(BccBlob.blobNameFromGeneration(termAndGen.generation()), termAndGen);
+            final Map<String, BlobLocation> commitFiles = new HashMap<>();
+
+            // start past region 0 because `INDEXING_EARLY` and `INDEXING` skip it
+            long currentOffset = regionSize;
+            for (var fileName : SegmentInfos.readLatestCommit(dir).files(true)) {
+                final var length = dir.fileLength(fileName);
+                commitFiles.put(fileName, new BlobLocation(blobFile, currentOffset, length));
+                currentOffset += length;
+            }
+
+            // the terms of the `_id` field are in `_0_IdLucene104_0.tim` and the terms of the `other` field are in `_0_Lucene104_0.tim`
+            final var idTermsDictionary = "_0_" + IdLucene104PostingsFormat.NAME + "_0.tim";
+            final var otherTermsDictionary = "_0_Lucene104_0.tim";
+            assertThat(commitFiles, hasKey(idTermsDictionary));
+            assertThat(commitFiles, hasKey(otherTermsDictionary));
+
+            final var commit = new StatelessCompoundCommit(
+                node.shardId,
+                termAndGen,
+                1L,
+                node.node.getEphemeralId(),
+                commitFiles,
+                0,
+                Set.of(),
+                0L,
+                InternalFilesReplicatedRanges.EMPTY,
+                Map.of(),
+                null
+            );
+
+            final var type = randomFrom(INDEXING_EARLY, INDEXING);
+            final PlainActionFuture<Void> future = new PlainActionFuture<>();
+            node.warmingService.warmCacheForShardOpen(
+                type,
+                mockIndexShard(node),
+                commit,
+                node.indexingDirectory.getBlobStoreCacheDirectory(),
+                true,
+                future
+            );
+            safeGet(future);
+
+            final var cacheFile = node.sharedCacheService.getCacheFile(
+                new FileCacheKey(node.shardId, blobFile.primaryTerm(), blobFile.blobName()),
+                currentOffset,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                randomRegionTimestampMillis()
+            );
+            for (var fileName : List.of(idTermsDictionary, otherTermsDictionary)) {
+                final var blobLocation = commitFiles.get(fileName);
+                // file is larger than 4 regions, so the region 2 regions into the file holds neither header nor footer and is only cached
+                // if warmed
+                assertThat(fileName, blobLocation.fileLength(), greaterThan(4 * regionSize));
+                final long interiorPosition = blobLocation.offset() + 2 * regionSize;
+                assertThat(
+                    fileName,
+                    cacheFile.tryRead(ByteBuffer.allocate(1), interiorPosition), // returns true if it is cached
+                    equalTo(alsoPrewarmIdDictionary && type == INDEXING_EARLY && fileName.equals(idTermsDictionary))
+                );
+            }
+        }
+    }
+
     private FakeStatelessNode createFakeNodeForMinimisingRange(long rangeSize, long stepSize) throws IOException {
-        return createFakeNodeForPreWarming(ByteSizeValue.ofBytes(2L * rangeSize), rangeSize, stepSize, false);
+        return createFakeNodeForPreWarming(ByteSizeValue.ofBytes(2L * rangeSize), rangeSize, stepSize, false, false);
     }
 
     private FakeStatelessNode createFakeNodeForPreWarming(
         ByteSizeValue cacheSize,
         long rangeSize,
         long stepSize,
-        boolean preWarmForIdLookupEnabled
+        boolean preWarmForIdLookupEnabled,
+        boolean alsoPrewarmIdDictionary
     ) throws IOException {
         return new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry()) {
             @Override
@@ -2716,6 +2837,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.getKey(), "false")
                     .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), "false")
                     .put(SharedBlobCacheWarmingService.PREWARM_INDEX_SHARD_FOR_ID_LOOKUPS_SETTING.getKey(), preWarmForIdLookupEnabled)
+                    .put(SharedBlobCacheWarmingService.ALSO_PREWARM_ID_DICTIONARY_FOR_ID_LOOKUPS_SETTING.getKey(), alsoPrewarmIdDictionary)
                     .build();
             }
 

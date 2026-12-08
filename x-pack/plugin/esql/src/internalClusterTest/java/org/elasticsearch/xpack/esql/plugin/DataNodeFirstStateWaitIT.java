@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.plugin;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.ResourceNotFoundException;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.ClusterState;
@@ -51,7 +52,6 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -135,8 +135,9 @@ public class DataNodeFirstStateWaitIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * Once the first state is applied the request goes on. No exchange sink is open for it, so having gone past the wait
-     * it answers with an empty response, without reading anything; a request that never resumed would not answer at all.
+     * Once the first state is applied the request goes on. No exchange sink is open for its session, so the first step past
+     * the wait, looking that sink up, fails with {@link ResourceNotFoundException}: an answer only a resumed request can
+     * give, without reading anything. A request that never resumed would not answer at all.
      */
     @TestLogging(value = DISPATCH_LOGGER + ":DEBUG", reason = "waits for the request to park on the state before releasing it")
     public void testRequestResumesOnceTheStateIsApplied() throws Exception {
@@ -151,7 +152,8 @@ public class DataNodeFirstStateWaitIT extends AbstractExternalDataSourceIT {
             }
             assertFalse("parked, the request cannot have answered", sent.response().isDone());
             ParkFirstApplyPlugin.releaseApplier();
-            assertThat(sent.response().actionGet(TIMEOUT), instanceOf(DataNodeComputeResponse.class));
+            Exception failure = expectThrows(Exception.class, () -> sent.response().actionGet(TIMEOUT));
+            assertThat(failure.toString(), ExceptionsHelper.unwrap(failure, ResourceNotFoundException.class), notNullValue());
             assertTrue(parkedState(parked).clusterRecovered());
         } finally {
             ParkFirstApplyPlugin.releaseApplier();

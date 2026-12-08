@@ -362,7 +362,202 @@ public class HollowIndexEngineTests extends EngineTestCase {
         }
     }
 
-    public void testRefreshAndMaybeRefreshLocking() throws Exception {
+    public void testRefreshWhileReadLockHeld() throws Exception {
+        final var completedRefreshes = new AtomicInteger();
+        final var listener = new ReferenceManager.RefreshListener() {
+            @Override
+            public void beforeRefresh() {}
+
+            @Override
+            public void afterRefresh(boolean didRefresh) {
+                completedRefreshes.incrementAndGet();
+            }
+        };
+
+        withHollowIndexEngine(listener, (hollowIndexEngine, engineResetLock) -> {
+            final var readLockHeld = new CountDownLatch(1);
+            final var releaseReadLock = new CountDownLatch(1);
+            final var readLockHolder = new Thread(() -> {
+                engineResetLock.readLock().lock();
+                try {
+                    readLockHeld.countDown();
+                    safeAwait(releaseReadLock);
+                } finally {
+                    engineResetLock.readLock().unlock();
+                }
+            });
+            readLockHolder.start();
+            try {
+                safeAwait(readLockHeld);
+                hollowIndexEngine.refresh("post_recovery");
+                assertThat(completedRefreshes.get(), equalTo(1));
+            } finally {
+                releaseReadLock.countDown();
+                readLockHolder.join();
+            }
+        });
+    }
+
+    public void testRefreshWhileWriteLockHeldByCurrentThread() throws Exception {
+        final var completedRefreshes = new AtomicInteger();
+        final var listener = new ReferenceManager.RefreshListener() {
+            @Override
+            public void beforeRefresh() {}
+
+            @Override
+            public void afterRefresh(boolean didRefresh) {
+                completedRefreshes.incrementAndGet();
+            }
+        };
+
+        withHollowIndexEngine(listener, (hollowIndexEngine, engineResetLock) -> {
+            engineResetLock.writeLock().lock();
+            try {
+                hollowIndexEngine.refresh("hollowing");
+                assertThat(completedRefreshes.get(), equalTo(1));
+            } finally {
+                engineResetLock.writeLock().unlock();
+            }
+        });
+    }
+
+    public void testConcurrentRefreshSerializesAndMaybeRefreshSkips() throws Exception {
+        final var inFlight = new AtomicInteger();
+        final var maxInFlight = new AtomicInteger();
+        final var completedRefreshes = new AtomicInteger();
+        final var pauseFirstRefresh = new AtomicBoolean(true);
+        final var enteredBeforeRefresh = new CountDownLatch(1);
+        final var releaseBeforeRefresh = new CountDownLatch(1);
+        final var reentrantReadLockSucceeded = new AtomicBoolean(false);
+        final var resetLockRef = new AtomicReference<EngineResetLock>();
+
+        final var listener = new ReferenceManager.RefreshListener() {
+            @Override
+            public void beforeRefresh() {
+                int concurrent = inFlight.incrementAndGet();
+                maxInFlight.accumulateAndGet(concurrent, Math::max);
+                if (pauseFirstRefresh.compareAndSet(true, false)) {
+                    enteredBeforeRefresh.countDown();
+                    safeAwait(releaseBeforeRefresh);
+                    // Re-acquire readLock while a writer (resetEngine) is queued; must be reentrant and not deadlock.
+                    final var readLock = resetLockRef.get().readLock();
+                    readLock.lock();
+                    try {
+                        reentrantReadLockSucceeded.set(true);
+                    } finally {
+                        readLock.unlock();
+                    }
+                }
+            }
+
+            @Override
+            public void afterRefresh(boolean didRefresh) {
+                inFlight.decrementAndGet();
+                completedRefreshes.incrementAndGet();
+            }
+        };
+
+        withHollowIndexEngine(listener, (hollowIndexEngine, engineResetLock) -> {
+            resetLockRef.set(engineResetLock);
+
+            final var firstRefreshThread = new Thread(() -> hollowIndexEngine.refresh("first"));
+            final var secondRefreshStarted = new CountDownLatch(1);
+            final var secondRefreshDone = new CountDownLatch(1);
+            final var secondRefreshThread = new Thread(() -> {
+                secondRefreshStarted.countDown();
+                hollowIndexEngine.refresh("second");
+                secondRefreshDone.countDown();
+            });
+            final var resetWriterStarted = new CountDownLatch(1);
+            final var resetWriterAcquired = new CountDownLatch(1);
+            final var resetWriterThread = new Thread(() -> {
+                resetWriterStarted.countDown();
+                engineResetLock.writeLock().lock();
+                try {
+                    resetWriterAcquired.countDown();
+                } finally {
+                    engineResetLock.writeLock().unlock();
+                }
+            });
+
+            firstRefreshThread.start();
+            try {
+                safeAwait(enteredBeforeRefresh);
+
+                // maybeRefresh must not block and must skip listeners while refresh is in progress.
+                final var maybeResult = new PlainActionFuture<Engine.RefreshResult>();
+                hollowIndexEngine.maybeRefresh("maybe_during_refresh", maybeResult);
+                safeGet(maybeResult);
+                assertThat(completedRefreshes.get(), equalTo(0));
+
+                // A second blocking refresh must wait behind refreshListenersLock.
+                secondRefreshThread.start();
+                safeAwait(secondRefreshStarted);
+                assertBusy(() -> assertThat(secondRefreshThread.getState(), equalTo(Thread.State.WAITING)));
+                assertThat(secondRefreshDone.getCount(), equalTo(1L));
+
+                // A resetEngine writer queues on writeLock while firstRefreshThread still holds readLock.
+                resetWriterThread.start();
+                safeAwait(resetWriterStarted);
+                assertBusy(() -> assertThat(resetWriterThread.getState(), equalTo(Thread.State.WAITING)));
+            } finally {
+                releaseBeforeRefresh.countDown();
+            }
+            firstRefreshThread.join();
+            secondRefreshThread.join();
+            resetWriterThread.join();
+
+            assertTrue(reentrantReadLockSucceeded.get());
+            assertThat(resetWriterAcquired.getCount(), equalTo(0L));
+            assertThat(completedRefreshes.get(), equalTo(2));
+            assertThat(maxInFlight.get(), equalTo(1));
+        });
+    }
+
+    public void testMaybeRefreshSkipsWhileWriteLockHeld() throws Exception {
+        final var completedRefreshes = new AtomicInteger();
+        final var listener = new ReferenceManager.RefreshListener() {
+            @Override
+            public void beforeRefresh() {}
+
+            @Override
+            public void afterRefresh(boolean didRefresh) {
+                completedRefreshes.incrementAndGet();
+            }
+        };
+
+        withHollowIndexEngine(listener, (hollowIndexEngine, engineResetLock) -> {
+            final var writeLockHeld = new CountDownLatch(1);
+            final var releaseWriteLock = new CountDownLatch(1);
+            final var writeLockHolder = new Thread(() -> {
+                engineResetLock.writeLock().lock();
+                try {
+                    writeLockHeld.countDown();
+                    safeAwait(releaseWriteLock);
+                } finally {
+                    engineResetLock.writeLock().unlock();
+                }
+            });
+            writeLockHolder.start();
+            try {
+                safeAwait(writeLockHeld);
+                final var maybeDuringReset = new PlainActionFuture<Engine.RefreshResult>();
+                hollowIndexEngine.maybeRefresh("maybe_during_reset", maybeDuringReset);
+                safeGet(maybeDuringReset);
+                assertThat(completedRefreshes.get(), equalTo(0));
+            } finally {
+                releaseWriteLock.countDown();
+                writeLockHolder.join();
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface HollowEngineConsumer {
+        void accept(HollowIndexEngine hollowIndexEngine, EngineResetLock engineResetLock) throws Exception;
+    }
+
+    private void withHollowIndexEngine(ReferenceManager.RefreshListener refreshListener, HollowEngineConsumer consumer) throws Exception {
         IOUtils.close(engine, store);
         try (Store store = createStore()) {
             var globalCheckpoint = new AtomicLong(SequenceNumbers.NO_OPS_PERFORMED);
@@ -376,159 +571,12 @@ public class HollowIndexEngineTests extends EngineTestCase {
                 indexEngine.flushHollow(ActionListener.noop());
             }
 
-            final var inFlight = new AtomicInteger();
-            final var maxInFlight = new AtomicInteger();
-            final var completedRefreshes = new AtomicInteger();
-            final var pauseNextRefresh = new AtomicBoolean(false);
-            final var enteredBeforeRefresh = new CountDownLatch(1);
-            final var releaseBeforeRefresh = new CountDownLatch(1);
-            final var reentrantReadLockSucceeded = new AtomicBoolean(false);
-            final var resetLockRef = new AtomicReference<EngineResetLock>();
-
-            final var listener = new ReferenceManager.RefreshListener() {
-                @Override
-                public void beforeRefresh() {
-                    int concurrent = inFlight.incrementAndGet();
-                    maxInFlight.accumulateAndGet(concurrent, Math::max);
-                    if (pauseNextRefresh.compareAndSet(true, false)) {
-                        enteredBeforeRefresh.countDown();
-                        safeAwait(releaseBeforeRefresh);
-                        // Re-acquire readLock while a writer (resetEngine) is queued; must be reentrant and not deadlock.
-                        final var readLock = resetLockRef.get().readLock();
-                        readLock.lock();
-                        try {
-                            reentrantReadLockSucceeded.set(true);
-                        } finally {
-                            readLock.unlock();
-                        }
-                    }
-                }
-
-                @Override
-                public void afterRefresh(boolean didRefresh) {
-                    inFlight.decrementAndGet();
-                    completedRefreshes.incrementAndGet();
-                }
-            };
-
             final var baseHollowConfig = hollowEngineConfig(store, globalCheckpoint::get);
-            final var hollowConfig = EngineConfig.builder(baseHollowConfig).externalRefreshListener(List.of(listener)).build();
-            final var engineResetLock = hollowConfig.getEngineResetLock();
-            resetLockRef.set(engineResetLock);
+            final var hollowConfig = EngineConfig.builder(baseHollowConfig).externalRefreshListener(List.of(refreshListener)).build();
             final var segmentInfos = hollowConfig.getStore().readLastCommittedSegmentsInfo();
 
             try (var hollowIndexEngine = newHollowIndexEngine(hollowConfig, segmentInfos)) {
-                // 1. Blocking refresh runs even while another thread holds engineResetLock.readLock() (e.g. post_recovery).
-                final var readLockHeld = new CountDownLatch(1);
-                final var releaseReadLock = new CountDownLatch(1);
-                final var readLockHolder = new Thread(() -> {
-                    engineResetLock.readLock().lock();
-                    try {
-                        readLockHeld.countDown();
-                        safeAwait(releaseReadLock);
-                    } finally {
-                        engineResetLock.readLock().unlock();
-                    }
-                });
-                readLockHolder.start();
-                try {
-                    safeAwait(readLockHeld);
-                    hollowIndexEngine.refresh("post_recovery");
-                    assertThat(completedRefreshes.get(), equalTo(1));
-                } finally {
-                    releaseReadLock.countDown();
-                    readLockHolder.join();
-                }
-
-                // 2. Blocking refresh runs when current thread already holds engineResetLock.writeLock() (hollowing inside resetEngine).
-                completedRefreshes.set(0);
-                engineResetLock.writeLock().lock();
-                try {
-                    hollowIndexEngine.refresh("hollowing");
-                    assertThat(completedRefreshes.get(), equalTo(1));
-                } finally {
-                    engineResetLock.writeLock().unlock();
-                }
-
-                // 3. Concurrent refresh serializes, maybeRefresh skips non-blockingly, and queued resetEngine writer does not deadlock.
-                completedRefreshes.set(0);
-                pauseNextRefresh.set(true);
-                final var firstRefreshThread = new Thread(() -> hollowIndexEngine.refresh("first"));
-                final var secondRefreshStarted = new CountDownLatch(1);
-                final var secondRefreshDone = new CountDownLatch(1);
-                final var secondRefreshThread = new Thread(() -> {
-                    secondRefreshStarted.countDown();
-                    hollowIndexEngine.refresh("second");
-                    secondRefreshDone.countDown();
-                });
-                final var resetWriterStarted = new CountDownLatch(1);
-                final var resetWriterAcquired = new CountDownLatch(1);
-                final var resetWriterThread = new Thread(() -> {
-                    resetWriterStarted.countDown();
-                    engineResetLock.writeLock().lock();
-                    try {
-                        resetWriterAcquired.countDown();
-                    } finally {
-                        engineResetLock.writeLock().unlock();
-                    }
-                });
-
-                firstRefreshThread.start();
-                try {
-                    safeAwait(enteredBeforeRefresh);
-
-                    // maybeRefresh must not block and must skip listeners while refresh is in progress.
-                    final var maybeResult = new PlainActionFuture<Engine.RefreshResult>();
-                    hollowIndexEngine.maybeRefresh("maybe_during_refresh", maybeResult);
-                    safeGet(maybeResult);
-                    assertThat(completedRefreshes.get(), equalTo(0));
-
-                    // A second blocking refresh must wait behind refreshListenersLock.
-                    secondRefreshThread.start();
-                    safeAwait(secondRefreshStarted);
-                    assertBusy(() -> assertThat(secondRefreshThread.getState(), equalTo(Thread.State.WAITING)));
-                    assertThat(secondRefreshDone.getCount(), equalTo(1L));
-
-                    // A resetEngine writer queues on writeLock while firstRefreshThread still holds readLock.
-                    resetWriterThread.start();
-                    safeAwait(resetWriterStarted);
-                    assertBusy(() -> assertThat(resetWriterThread.getState(), equalTo(Thread.State.WAITING)));
-                } finally {
-                    releaseBeforeRefresh.countDown();
-                }
-                firstRefreshThread.join();
-                secondRefreshThread.join();
-                resetWriterThread.join();
-
-                assertTrue(reentrantReadLockSucceeded.get());
-                assertThat(resetWriterAcquired.getCount(), equalTo(0L));
-                assertThat(completedRefreshes.get(), equalTo(2));
-                assertThat(maxInFlight.get(), equalTo(1));
-
-                // 4. maybeRefresh returns immediately without running listeners when another thread holds engineResetLock.writeLock().
-                completedRefreshes.set(0);
-                final var writeLockHeld = new CountDownLatch(1);
-                final var releaseWriteLock = new CountDownLatch(1);
-                final var writeLockHolder = new Thread(() -> {
-                    engineResetLock.writeLock().lock();
-                    try {
-                        writeLockHeld.countDown();
-                        safeAwait(releaseWriteLock);
-                    } finally {
-                        engineResetLock.writeLock().unlock();
-                    }
-                });
-                writeLockHolder.start();
-                try {
-                    safeAwait(writeLockHeld);
-                    final var maybeDuringReset = new PlainActionFuture<Engine.RefreshResult>();
-                    hollowIndexEngine.maybeRefresh("maybe_during_reset", maybeDuringReset);
-                    safeGet(maybeDuringReset);
-                    assertThat(completedRefreshes.get(), equalTo(0));
-                } finally {
-                    releaseWriteLock.countDown();
-                    writeLockHolder.join();
-                }
+                consumer.accept(hollowIndexEngine, hollowConfig.getEngineResetLock());
             }
         }
     }

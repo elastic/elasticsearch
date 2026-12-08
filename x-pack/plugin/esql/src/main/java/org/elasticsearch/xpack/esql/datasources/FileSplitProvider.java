@@ -2555,6 +2555,7 @@ public class FileSplitProvider implements SplitProvider {
             splits,
             file.foldedSourceMetadata(),
             implicitNullsFor(file),
+            unconvertibleColumnReadsNull(file.config(), resolveConfiguredReader(file.filePath(), file.config())),
             file.unknownNativeTypes()
         );
         return new PlanResult.Splits(splits);
@@ -4029,6 +4030,7 @@ public class FileSplitProvider implements SplitProvider {
                     inferredFileTypes,
                     foldedSourceMetadata,
                     implicitNullsFor(reader),
+                    unconvertibleColumnReadsNull(config, reader),
                     unknownNativeTypes
                 );
                 splits.add(
@@ -4071,6 +4073,7 @@ public class FileSplitProvider implements SplitProvider {
                     splits,
                     foldedSourceMetadata,
                     implicitNullsFor(reader),
+                    unconvertibleColumnReadsNull(config, reader),
                     unknownNativeTypes
                 );
                 return true;
@@ -4146,6 +4149,7 @@ public class FileSplitProvider implements SplitProvider {
                             splits,
                             task.foldedSourceMetadata(),
                             implicitNullsFor(reader),
+                            unconvertibleColumnReadsNull(task.config(), reader),
                             task.unknownNativeTypes()
                         );
                         closing.onResponse(splits);
@@ -4182,6 +4186,7 @@ public class FileSplitProvider implements SplitProvider {
         List<ExternalSplit> splits,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
+        boolean unconvertibleColumnReadsNull,
         boolean unknownNativeTypes
     ) {
         Map<String, Object> splitConfig = new HashMap<>(config);
@@ -4202,6 +4207,7 @@ public class FileSplitProvider implements SplitProvider {
                 fileTypes,
                 foldedSourceMetadata,
                 implicitNulls,
+                unconvertibleColumnReadsNull,
                 unknownNativeTypes && fileTypes == null
             );
             splits.add(
@@ -4238,6 +4244,7 @@ public class FileSplitProvider implements SplitProvider {
         @Nullable Map<String, DataType> inferredFileTypes,
         @Nullable Map<String, Object> foldedSourceMetadata,
         boolean implicitNulls,
+        boolean unconvertibleColumnReadsNull,
         boolean unknownNativeTypes
     ) {
         Map<String, Object> stats = rawStats == null || rawStats.isEmpty() ? null : rawStats;
@@ -4259,7 +4266,7 @@ public class FileSplitProvider implements SplitProvider {
                 inferredFileTypes,
                 readSchema != null ? attributesToTypeMap(readSchema) : null,
                 implicitNulls,
-                declaredReadSpec.declaredTypeColumns()
+                unconvertibleColumnReadsNull
             );
             return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
         }
@@ -4325,7 +4332,7 @@ public class FileSplitProvider implements SplitProvider {
                 statsFileTypes,
                 attributesToTypeMap(readSchema),
                 implicitNulls,
-                declaredReadSpec.declaredTypeColumns()
+                unconvertibleColumnReadsNull
             );
             Map<String, Object> beforeFold = stats;
             stats = SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
@@ -4348,7 +4355,7 @@ public class FileSplitProvider implements SplitProvider {
             statsFileTypes,
             attributesToTypeMap(readSchema),
             implicitNulls,
-            declaredReadSpec.declaredTypeColumns()
+            unconvertibleColumnReadsNull
         );
         return SourceStatisticsSerializer.alignHarvestWithFold(stats, foldedSourceMetadata);
     }
@@ -4362,6 +4369,19 @@ public class FileSplitProvider implements SplitProvider {
     private boolean implicitNullsFor(FileTask task) {
         FormatReader reader = resolveConfiguredReader(task.filePath(), task.config());
         return reader != null && implicitNullsFor(reader);
+    }
+
+    /**
+     * Whether {@code reader} under {@code config} reads a column it cannot convert as nulls: the error mode is
+     * {@code null_field}. Only then may such a column's split statistics take the all-null contract. An invalid
+     * policy, which the read itself rejects, answers {@code false}, which withholds those statistics.
+     */
+    private static boolean unconvertibleColumnReadsNull(Map<String, Object> config, @Nullable FormatReader reader) {
+        try {
+            return ErrorPolicy.forReader(config, reader).mode() == ErrorPolicy.Mode.NULL_FIELD;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
     }
 
     private static boolean implicitNullsFor(FormatReader reader) {

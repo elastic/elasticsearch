@@ -46,8 +46,9 @@ final class RunningFileStatsFold {
 
     private final Mode mode;
     private final boolean implicitNullsForAbsentColumn;
+    /** Whether the read nulls a column it cannot convert ({@code null_field}); see {@link #firstFileWins}. */
+    private final boolean unconvertibleColumnReadsNull;
     private final Map<String, DataType> anchorTypes;
-    private final Set<String> declaredTypeColumns;
 
     private Map<String, DataType> runningTypes = Map.of();
     private SplitStats accumulator;
@@ -67,30 +68,31 @@ final class RunningFileStatsFold {
     private RunningFileStatsFold(
         Mode mode,
         boolean implicitNullsForAbsentColumn,
-        @Nullable Map<String, DataType> anchorTypes,
-        Set<String> declaredTypeColumns
+        boolean unconvertibleColumnReadsNull,
+        @Nullable Map<String, DataType> anchorTypes
     ) {
         this.mode = mode;
         this.implicitNullsForAbsentColumn = implicitNullsForAbsentColumn;
+        this.unconvertibleColumnReadsNull = unconvertibleColumnReadsNull;
         this.anchorTypes = anchorTypes == null ? Map.of() : anchorTypes;
-        this.declaredTypeColumns = declaredTypeColumns;
     }
 
     static RunningFileStatsFold reconciliation(boolean implicitNullsForAbsentColumn) {
-        return new RunningFileStatsFold(Mode.RECONCILIATION, implicitNullsForAbsentColumn, null, Set.of());
+        return new RunningFileStatsFold(Mode.RECONCILIATION, implicitNullsForAbsentColumn, false, null);
     }
 
+    /**
+     * {@code unconvertibleColumnReadsNull} is whether the read's error mode is {@code null_field}. Only then does a
+     * footer column nothing can convert to the anchor's type read as nulls, so only then may its statistics be
+     * published as the all-null contract; under {@code fail_fast} or {@code skip_row} the scan fails or drops the
+     * file's rows instead, and the column's statistics are withheld.
+     */
     static RunningFileStatsFold firstFileWins(
         Map<String, DataType> anchorTypes,
         boolean implicitNullsForAbsentColumn,
-        Set<String> declaredTypeColumns
+        boolean unconvertibleColumnReadsNull
     ) {
-        return new RunningFileStatsFold(
-            Mode.FIRST_FILE_WINS,
-            implicitNullsForAbsentColumn,
-            anchorTypes,
-            declaredTypeColumns == null ? Set.of() : declaredTypeColumns
-        );
+        return new RunningFileStatsFold(Mode.FIRST_FILE_WINS, implicitNullsForAbsentColumn, unconvertibleColumnReadsNull, anchorTypes);
     }
 
     /**
@@ -255,7 +257,7 @@ final class RunningFileStatsFold {
                 ExternalSourceResolver.attributesToTypeMap(meta.schema()),
                 anchorTypes,
                 implicitNullsForAbsentColumn,
-                declaredTypeColumns,
+                unconvertibleColumnReadsNull,
                 invalidCountColumns,
                 unsignedForeignDomainColumns
             );

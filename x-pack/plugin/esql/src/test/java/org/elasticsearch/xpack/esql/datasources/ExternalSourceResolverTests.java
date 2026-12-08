@@ -1348,7 +1348,12 @@ public class ExternalSourceResolverTests extends ESTestCase {
         }
     }
 
-    public void testFfwFooterAggregateRewritesUnrepresentableDatetimeColumn() {
+    /**
+     * A {@code DATE_NANOS} file under a {@code DATETIME} anchor has its instants narrowed per value, the
+     * same narrowing {@code ::datetime} performs, so the pre-narrowing extrema describe neither read and
+     * the column safe-misses. A column both files agree on is untouched by its neighbour's fate.
+     */
+    public void testFfwFooterAggregateSafeMissesANarrowedDatetimeColumn() {
         Map<String, Object> f1 = new HashMap<>();
         f1.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
         f1.put(SourceStatisticsSerializer.columnMinKey("ts"), 1000L);
@@ -1388,14 +1393,14 @@ public class ExternalSourceResolverTests extends ESTestCase {
             null
         );
 
-        Map<String, Object> agg = ExternalSourceResolver.aggregateFileStatistics(List.of(m1, m2), true);
+        Map<String, Object> agg = ExternalSourceResolver.aggregateFileStatistics(List.of(m1, m2), true, true);
         assertNotNull(agg);
-        assertEquals(1000L, agg.get(SourceStatisticsSerializer.columnMinKey("ts")));
-        assertEquals(5000L, agg.get(SourceStatisticsSerializer.columnMaxKey("ts")));
-        assertNull(agg.get(SourceStatisticsSerializer.columnMinUnservableKey("ts")));
-        assertNull(agg.get(SourceStatisticsSerializer.columnMaxUnservableKey("ts")));
-        assertEquals(2L, ((Number) agg.get(SourceStatisticsSerializer.columnValueCountKey("ts"))).longValue());
-        assertEquals(2L, ((Number) agg.get(SourceStatisticsSerializer.columnNullCountKey("ts"))).longValue());
+        assertNull(agg.get(SourceStatisticsSerializer.columnMinKey("ts")));
+        assertNull(agg.get(SourceStatisticsSerializer.columnMaxKey("ts")));
+        assertEquals(Boolean.TRUE, agg.get(SourceStatisticsSerializer.columnMinUnservableKey("ts")));
+        assertEquals(Boolean.TRUE, agg.get(SourceStatisticsSerializer.columnMaxUnservableKey("ts")));
+        assertNull(agg.get(SourceStatisticsSerializer.columnValueCountKey("ts")));
+        assertNull(agg.get(SourceStatisticsSerializer.columnNullCountKey("ts")));
         assertEquals(1L, agg.get(SourceStatisticsSerializer.columnMinKey("id")));
         assertEquals(9L, agg.get(SourceStatisticsSerializer.columnMaxKey("id")));
         assertEquals(4L, ((Number) agg.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
@@ -1403,28 +1408,55 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals(0L, ((Number) agg.get(SourceStatisticsSerializer.columnNullCountKey("id"))).longValue());
     }
 
-    public void testFfwFooterAggregateRewritesUnrepresentableColumnAndKeepsWidening() {
-        Map<String, Object> drift = ExternalSourceResolver.aggregateFileStatistics(
+    /**
+     * Three fates for a second file whose column type differs from the anchor's, and which one applies
+     * turns on the type pair alone. Narrowing is converted per value, so the extrema safe-miss; widening
+     * is exact, so they merge; a pair nothing can convert is null-filled whole, so the harvest becomes
+     * the all-null contract. None of the three consults who supplied the schema.
+     */
+    public void testFfwFooterAggregateDecidesByTypePairNotByDeclaration() {
+        Map<String, Object> narrowed = ExternalSourceResolver.aggregateFileStatistics(
             List.of(
                 fileWithColumn("file:///part-a.parquet", DataType.INTEGER, 1L, 2L),
                 fileWithColumn("file:///part-b.parquet", DataType.LONG, -10L, 20L)
             ),
+            true,
             true
         );
-        assertNotNull(drift);
-        assertEquals(1L, drift.get(SourceStatisticsSerializer.columnMinKey("x")));
-        assertEquals(2L, drift.get(SourceStatisticsSerializer.columnMaxKey("x")));
-        assertNull(drift.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
-        assertNull(drift.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
-        assertEquals(2L, ((Number) drift.get(SourceStatisticsSerializer.columnValueCountKey("x"))).longValue());
-        assertEquals(2L, ((Number) drift.get(SourceStatisticsSerializer.columnNullCountKey("x"))).longValue());
-        assertEquals(4L, ((Number) drift.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        assertNotNull(narrowed);
+        assertNull(narrowed.get(SourceStatisticsSerializer.columnMinKey("x")));
+        assertNull(narrowed.get(SourceStatisticsSerializer.columnMaxKey("x")));
+        assertEquals(Boolean.TRUE, narrowed.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+        assertEquals(Boolean.TRUE, narrowed.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
+        assertNull(narrowed.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+        assertNull(narrowed.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+        assertEquals(4L, ((Number) narrowed.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+
+        Map<String, Object> unconvertible = ExternalSourceResolver.aggregateFileStatistics(
+            List.of(
+                fileWithColumn("file:///bool/part-a.parquet", DataType.BOOLEAN, 0L, 1L),
+                fileWithColumn("file:///bool/part-b.parquet", DataType.INTEGER, -10L, 20L)
+            ),
+            true,
+            true
+        );
+        assertNotNull(unconvertible);
+        assertEquals(
+            "the second file reads as all-null, so the anchor's extrema stand",
+            0L,
+            unconvertible.get(SourceStatisticsSerializer.columnMinKey("x"))
+        );
+        assertEquals(1L, unconvertible.get(SourceStatisticsSerializer.columnMaxKey("x")));
+        assertEquals(2L, ((Number) unconvertible.get(SourceStatisticsSerializer.columnValueCountKey("x"))).longValue());
+        assertEquals(2L, ((Number) unconvertible.get(SourceStatisticsSerializer.columnNullCountKey("x"))).longValue());
+        assertEquals(4L, ((Number) unconvertible.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
 
         Map<String, Object> widen = ExternalSourceResolver.aggregateFileStatistics(
             List.of(
                 fileWithColumn("file:///widen/part-a.parquet", DataType.LONG, -10L, 20L),
                 fileWithColumn("file:///widen/part-b.parquet", DataType.INTEGER, 1L, 2L)
             ),
+            true,
             true
         );
         assertNotNull(widen);
@@ -1437,7 +1469,105 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals(4L, ((Number) widen.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
     }
 
-    public void testAlignHarvestWithAnchorTypesRewritesUnrepresentableFooterColumn() {
+    /**
+     * A later file's column nothing can convert to the anchor's type reads as nulls only under {@code null_field}. Under
+     * {@code fail_fast} the scan fails and under {@code skip_row} it drops the file's rows, so publishing the all-null
+     * contract there would let a {@code COUNT(x)} answer from statistics a query that scans differently. The fold
+     * withholds the column's counts and extrema instead, on both the running fold and the listing-order oracle, and on
+     * the split-side alignment.
+     */
+    public void testFfwFooterAggregateWithholdsAnUnconvertibleColumnUnlessNullField() {
+        List<SourceMetadata> files = List.of(
+            fileWithColumn("file:///bool/part-a.parquet", DataType.BOOLEAN, 0L, 1L),
+            fileWithColumn("file:///bool/part-b.parquet", DataType.INTEGER, -10L, 20L)
+        );
+        for (Map<String, Object> agg : List.of(
+            ExternalSourceResolver.aggregateFileStatistics(files, true, false),
+            ExternalSourceResolver.batchAggregateFileStatistics(files, true, false)
+        )) {
+            assertNotNull(agg);
+            assertNull(agg.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+            assertNull(agg.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+            assertNull(agg.get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertNull(agg.get(SourceStatisticsSerializer.columnMaxKey("x")));
+            assertEquals(Boolean.TRUE, agg.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+            assertEquals(Boolean.TRUE, agg.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
+            assertEquals("COUNT(*) is still served", 4L, ((Number) agg.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        }
+        Map<String, Object> nullField = ExternalSourceResolver.aggregateFileStatistics(files, true, true);
+        assertEquals(2L, ((Number) nullField.get(SourceStatisticsSerializer.columnNullCountKey("x"))).longValue());
+
+        Map<String, Object> harvest = Map.of(
+            SourceStatisticsSerializer.STATS_ROW_COUNT,
+            2L,
+            SourceStatisticsSerializer.columnMinKey("x"),
+            -10L,
+            SourceStatisticsSerializer.columnMaxKey("x"),
+            20L,
+            SourceStatisticsSerializer.columnValueCountKey("x"),
+            2L,
+            SourceStatisticsSerializer.columnNullCountKey("x"),
+            0L
+        );
+        Map<String, Object> aligned = ExternalSourceResolver.alignHarvestWithAnchorTypes(
+            harvest,
+            Map.of("x", DataType.INTEGER),
+            Map.of("x", DataType.BOOLEAN),
+            true,
+            false
+        );
+        assertNull(aligned.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+        assertNull(aligned.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+        assertEquals(Boolean.TRUE, aligned.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+    }
+
+    /**
+     * The same rule through the resolver's own first_file_wins gather: the error mode the read runs with, not a
+     * constant, decides whether a later file's unconvertible column publishes the all-null contract.
+     */
+    public void testFfwResolverAggregateFollowsTheReadsErrorMode() throws Exception {
+        String anchorPath = "s3://bucket/data/a.parquet";
+        String laterPath = "s3://bucket/data/b.parquet";
+        Map<String, List<Attribute>> schemas = Map.of(
+            anchorPath,
+            List.of(attr("x", DataType.BOOLEAN)),
+            laterPath,
+            List.of(attr("x", DataType.INTEGER))
+        );
+        List<StorageEntry> listing = List.of(entry(anchorPath, 100), entry(laterPath, 200));
+        for (String errorMode : List.of("fail_fast", "skip_row", "null_field")) {
+            StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemas, Map.of(anchorPath, 2L, laterPath, 2L)) {
+                @Override
+                Optional<Map<String, SourceStatistics.ColumnStatistics>> columnsFor(String path) {
+                    return Optional.of(Map.of("x", longColumnStats(0L, 1L, 2L)));
+                }
+            };
+            ExternalSourceResolver resolver = createResolverWithReader(
+                new StubStorageProvider(Map.of(PREFIX, listing), schemas),
+                reader,
+                null
+            );
+            Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
+            config.put("error_mode", errorMode);
+            PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+            resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, null, Set.of(GLOB), future);
+            Map<String, Object> meta = soleResolvedSource(future.actionGet(), GLOB).metadata().sourceMetadata();
+            assertEquals(errorMode, 4L, ((Number) meta.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+            if (errorMode.equals("null_field")) {
+                assertEquals(errorMode, 2L, ((Number) meta.get(SourceStatisticsSerializer.columnNullCountKey("x"))).longValue());
+            } else {
+                assertNull(errorMode, meta.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+                assertNull(errorMode, meta.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+            }
+        }
+    }
+
+    /**
+     * A footer column the scan cannot convert at all is null-filled whole, so its harvest becomes the
+     * all-null contract. {@code INTEGER} under a {@code BOOLEAN} target is that pair: the boolean mapper
+     * accepts only true/false tokens, so no value survives.
+     */
+    public void testAlignHarvestWithAnchorTypesRewritesUnconvertibleFooterColumn() {
         Map<String, Object> later = new HashMap<>();
         later.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
         later.put(SourceStatisticsSerializer.columnMinKey("x"), -10L);
@@ -1448,10 +1578,10 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
         Map<String, Object> aligned = ExternalSourceResolver.alignHarvestWithAnchorTypes(
             frozen,
-            Map.of("x", DataType.LONG),
             Map.of("x", DataType.INTEGER),
+            Map.of("x", DataType.BOOLEAN),
             true,
-            Set.of()
+            true
         );
 
         assertNotSame(frozen, aligned);
@@ -1475,7 +1605,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             Map.of("x", DataType.LONG),
             Map.of("x", DataType.UNSIGNED_LONG),
             true,
-            Set.of()
+            true
         );
 
         assertEquals(DeclaredTypeCoercions.coerceToUnsignedLong(0L), aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -1504,7 +1634,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 Map.of("x", DataType.UNSIGNED_LONG),
                 Map.of("x", DataType.DOUBLE),
                 implicitNulls,
-                Set.of()
+                true
             );
             assertNull(aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
             assertNull(aligned.get(SourceStatisticsSerializer.columnMaxKey("x")));
@@ -1535,7 +1665,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             Map.of("x", DataType.LONG),
             Map.of("x", DataType.UNSIGNED_LONG),
             true,
-            Set.of()
+            true
         );
 
         assertNull(aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -1548,7 +1678,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals(2L, ((Number) aligned.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
     }
 
-    public void testAlignHarvestWithAnchorTypesLeavesTextUnrepresentableForFold() {
+    public void testAlignHarvestWithAnchorTypesLeavesTextUnconvertibleForFold() {
         Map<String, Object> later = new HashMap<>();
         later.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
         later.put(SourceStatisticsSerializer.columnMinKey("x"), -10L);
@@ -1561,32 +1691,45 @@ public class ExternalSourceResolverTests extends ESTestCase {
             frozen,
             ExternalSourceResolver.alignHarvestWithAnchorTypes(
                 frozen,
-                Map.of("x", DataType.LONG),
                 Map.of("x", DataType.INTEGER),
+                Map.of("x", DataType.BOOLEAN),
                 false,
-                Set.of()
+                true
             )
         );
     }
 
-    public void testAlignHarvestWithAnchorTypesSkipsDeclaredCoercibleColumn() {
+    /**
+     * A column the scan converts per value has a harvest describing neither the file's values nor the
+     * converted ones, so its extrema and counts both go. {@code row_count} is the file's shape, not a
+     * claim about the column, and survives. This held only for declared columns before, which let the
+     * same harvest be served or dropped by declaration alone.
+     */
+    public void testAlignHarvestWithAnchorTypesDropsAConvertedColumnsCounts() {
         Map<String, Object> later = new HashMap<>();
         later.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
         later.put(SourceStatisticsSerializer.columnMinKey("x"), -10L);
         later.put(SourceStatisticsSerializer.columnMaxKey("x"), 20L);
         later.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        later.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
         Map<String, Object> frozen = Map.copyOf(later);
 
-        assertSame(
+        Map<String, Object> aligned = ExternalSourceResolver.alignHarvestWithAnchorTypes(
             frozen,
-            ExternalSourceResolver.alignHarvestWithAnchorTypes(
-                frozen,
-                Map.of("x", DataType.LONG),
-                Map.of("x", DataType.INTEGER),
-                true,
-                Set.of("x")
-            )
+            Map.of("x", DataType.LONG),
+            Map.of("x", DataType.INTEGER),
+            true,
+            true
         );
+
+        assertNull(aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
+        assertNull(aligned.get(SourceStatisticsSerializer.columnMaxKey("x")));
+        assertEquals(Boolean.TRUE, aligned.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+        assertEquals(Boolean.TRUE, aligned.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
+        assertNull(aligned.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+        assertNull(aligned.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+        assertEquals(2L, ((Number) aligned.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        assertEquals("the caller's map is not mutated", -10L, frozen.get(SourceStatisticsSerializer.columnMinKey("x")));
     }
 
     /**
@@ -1599,7 +1742,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 fileWithColumn("file:///part-a.csv", DataType.INTEGER, 1L, 2L),
                 fileWithColumn("file:///part-b.csv", DataType.LONG, -10L, 20L)
             ),
-            false
+            false,
+            true
         );
         assertNotNull(agg);
         assertNull(agg.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -1625,6 +1769,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 fileWithColumn("file:///part-a.parquet", DataType.UNSIGNED_LONG, encoded1, encoded2),
                 fileWithColumn("file:///part-b.parquet", DataType.LONG, 0L, 200L)
             ),
+            true,
             true
         );
         assertNotNull(agg);
@@ -1637,14 +1782,19 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals(4L, ((Number) agg.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
     }
 
-    public void testFfwFooterAggregateSafeMissesDeclaredCoercibleColumn() {
+    /**
+     * The fold's view of the same rule: an INTEGER anchor with a LONG second file converts per value, so
+     * the merged extrema and counts are dropped whoever declared the schema; no declared-column set is
+     * passed, because none is needed.
+     */
+    public void testFfwFooterAggregateSafeMissesAConvertedColumn() {
         Map<String, Object> agg = ExternalSourceResolver.aggregateFileStatistics(
             List.of(
                 fileWithColumn("file:///part-a.parquet", DataType.INTEGER, 1L, 2L),
                 fileWithColumn("file:///part-b.parquet", DataType.LONG, -10L, 20L)
             ),
             true,
-            Set.of("x")
+            true
         );
         assertNotNull(agg);
         assertNull(agg.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -1656,33 +1806,6 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertEquals(4L, ((Number) agg.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
     }
 
-    public void testPhysicalDeclaredTypeColumnsUseFileNamesForPathRename() {
-        DatasetMapping renamed = new DatasetMapping(
-            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("y", new DatasetFieldMapping("integer", "x")))
-        );
-        assertEquals(Set.of("x"), ExternalSourceResolver.physicalDeclaredTypeColumnsOf(renamed));
-
-        DatasetMapping sameName = new DatasetMapping(
-            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("integer", null)))
-        );
-        assertEquals(Set.of("x"), ExternalSourceResolver.physicalDeclaredTypeColumnsOf(sameName));
-        assertEquals(Set.of(), ExternalSourceResolver.physicalDeclaredTypeColumnsOf((DatasetMapping) null));
-
-        Map<String, Object> agg = ExternalSourceResolver.aggregateFileStatistics(
-            List.of(
-                fileWithColumn("file:///part-a.parquet", DataType.INTEGER, 1L, 2L),
-                fileWithColumn("file:///part-b.parquet", DataType.LONG, -10L, 20L)
-            ),
-            true,
-            ExternalSourceResolver.physicalDeclaredTypeColumnsOf(renamed)
-        );
-        assertNotNull(agg);
-        assertNull(agg.get(SourceStatisticsSerializer.columnValueCountKey("x")));
-        assertNull(agg.get(SourceStatisticsSerializer.columnNullCountKey("x")));
-        assertEquals(Boolean.TRUE, agg.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
-        assertEquals(Boolean.TRUE, agg.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
-    }
-
     public void testFfwFooterAggregatePoisonsUnsignedExtremaUnderDoubleAnchor() {
         long encoded1 = DeclaredTypeCoercions.coerceToUnsignedLong(1L);
         long encoded2 = DeclaredTypeCoercions.coerceToUnsignedLong(2L);
@@ -1691,6 +1814,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 fileWithAllNullColumn("file:///part-a.parquet", DataType.DOUBLE),
                 fileWithColumn("file:///part-b.parquet", DataType.UNSIGNED_LONG, encoded1, encoded2)
             ),
+            true,
             true
         );
         assertNotNull(agg);
@@ -1711,6 +1835,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 fileWithColumn("file:///part-a.parquet", DataType.UNSIGNED_LONG, encoded1, encoded2),
                 fileWithColumn("file:///part-b.parquet", DataType.LONG, -10L, 200L)
             ),
+            true,
             true
         );
         assertNotNull(agg);
@@ -1743,7 +1868,8 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 fileWithColumn("file:///part-a.csv", DataType.UNSIGNED_LONG, encoded1, encoded2),
                 fileWithColumn("file:///part-b.csv", DataType.LONG, 0L, 200L)
             ),
-            false
+            false,
+            true
         );
         assertNotNull(agg);
         assertNull(agg.get(SourceStatisticsSerializer.columnMinKey("x")));
@@ -5329,6 +5455,35 @@ public class ExternalSourceResolverTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("FieldAttribute"));
     }
 
+    private static SourceStatistics.ColumnStatistics longColumnStats(long min, long max, long valueCount) {
+        return new SourceStatistics.ColumnStatistics() {
+            @Override
+            public OptionalLong nullCount() {
+                return OptionalLong.of(0L);
+            }
+
+            @Override
+            public OptionalLong valueCount() {
+                return OptionalLong.of(valueCount);
+            }
+
+            @Override
+            public OptionalLong distinctCount() {
+                return OptionalLong.empty();
+            }
+
+            @Override
+            public Optional<Object> minValue() {
+                return Optional.of(min);
+            }
+
+            @Override
+            public Optional<Object> maxValue() {
+                return Optional.of(max);
+            }
+        };
+    }
+
     private ExternalSourceMetadata createStubMetadata(String location, List<Attribute> schema) {
         return new ExternalSourceMetadata() {
             @Override
@@ -7709,7 +7864,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             }
         };
 
-        Map<String, Object> merged = ExternalSourceResolver.aggregateFileStatistics(List.of(uncached, cached), true);
+        Map<String, Object> merged = ExternalSourceResolver.aggregateFileStatistics(List.of(uncached, cached), true, true);
         assertNotNull(merged);
         assertEquals(uncachedRowCount + cachedRowCount, ((Number) merged.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
 
@@ -7729,7 +7884,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 return "s3://bucket/missing.parquet";
             }
         };
-        assertNull(ExternalSourceResolver.aggregateFileStatistics(List.of(uncached, cached, missing), true));
+        assertNull(ExternalSourceResolver.aggregateFileStatistics(List.of(uncached, cached, missing), true, true));
     }
 
     private static SourceStatistics statsOf(long rowCount) {
@@ -7806,7 +7961,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
             }
         };
 
-        Map<String, Object> merged = ExternalSourceResolver.aggregateFileStatistics(List.of(uncached, cached), true);
+        Map<String, Object> merged = ExternalSourceResolver.aggregateFileStatistics(List.of(uncached, cached), true, true);
         assertNotNull(merged);
         assertEquals(uncachedRowCount + cachedRowCount, ((Number) merged.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
         assertEquals(

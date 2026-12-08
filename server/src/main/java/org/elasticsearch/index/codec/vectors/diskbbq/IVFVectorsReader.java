@@ -388,12 +388,17 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * Returns true if this field has an IVF structure (centroids), false if it should fall back to the raw delegate.
      */
     public boolean hasIvfStructure(String field) {
+        return numPostingLists(field) > 0;
+    }
+
+    /** How many posting lists the field holds in this segment, or 0 if it has no IVF structure. */
+    public int numPostingLists(String field) {
         final FieldInfo fieldInfo = state.fieldInfos.fieldInfo(field);
         if (fieldInfo == null || fieldInfo.getVectorDimension() == 0) {
-            return false;
+            return 0;
         }
         FieldEntry entry = fields.get(fieldInfo.number);
-        return entry != null && entry.numCentroids > 0;
+        return entry == null ? 0 : entry.numCentroids;
     }
 
     @Override
@@ -445,9 +450,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         final IVFSegmentScan scan = sharedScan(knnCollector);
         assert scan != null && hasIvfStructure(field) : "only a search of posting lists split into parts is planned ahead";
         final FieldQuery<E> query = fieldQuery(field, target, knnCollector, acceptDocs);
-        if (query != null) {
-            scan.plan(() -> planScan(query, knnCollector, acceptDocs, query.values(), scan));
-        }
+        scan.plan(query == null ? null : planScan(query, knnCollector, acceptDocs, scan));
     }
 
     /** A query of the segment's field: what planning a search and visiting posting lists both need. */
@@ -506,12 +509,8 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             return;
         }
         final IVFSegmentScan scan = sharedScan(knnCollector);
-        // A search on its own plans from zero. A part finds the plan made before the parts started (planSharedScan), and plans
-        // only if that was skipped, as a test may do: with vector values of its own, as another part than the one that built
-        // the plan may go on along its centroid order.
-        final IVFSegmentScan.PostingVisitPlan plan = scan == null
-            ? planScan(query, knnCollector, acceptDocs, query.values(), null)
-            : scan.plan(() -> planScan(query, knnCollector, acceptDocs, vectorValues(query.fieldInfo()), scan));
+        // a search on its own plans from zero; a part finds the plan made before the parts started (planSharedScan)
+        final IVFSegmentScan.PostingsScanPlan plan = scan == null ? planScan(query, knnCollector, acceptDocs, null) : scan.plan();
         if (plan == null) {
             return; // no vectors in this segment / slice
         }
@@ -519,7 +518,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         Bits visitorBits = acceptDocs instanceof ESAcceptDocs.BitsAcceptDocs ? acceptDocs.bits() : plan.acceptBits();
         PostingVisitor visitor = postingVisitor(query, visitorBits);
         if (scan == null) {
-            IVFSegmentScan.searchFrom(plan.rest(), plan, visitor, knnCollector, 0, 0);
+            IVFSegmentScan.visitPostingLists(plan.remainingCentroidIterator(), plan, visitor, knnCollector, 0, 0);
         } else {
             visitor.setQuantizedQueryCache(scan.quantizedQueryCache());
             scan.search(visitor, query.entry().postingListSlice(ivfClusters), knnCollector);
@@ -554,14 +553,14 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
      * @param scan the scan the search's parts share, which take their posting lists from an order listed here. Null for a
      *             search on its own.
      */
-    private IVFSegmentScan.PostingVisitPlan planScan(
+    private IVFSegmentScan.PostingsScanPlan planScan(
         FieldQuery<E> query,
         KnnCollector knnCollector,
         AcceptDocs acceptDocs,
-        KnnVectorValues values,
         IVFSegmentScan scan
     ) throws IOException {
         final E entry = query.entry();
+        final KnnVectorValues values = query.values();
         final ESAcceptDocs esAcceptDocs = query.esAcceptDocs();
         final IndexInput centroids = entry.centroidSlice(ivfCentroids);
         final int numVectors = getNumberOfVectors(entry, values, centroids, esAcceptDocs);
@@ -603,7 +602,7 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
             // A search on its own advances the centroid order as it goes, and prefetches one posting list ahead of the one it
             // scores. TODO we may want to prefetch more, with a limit so we don't prefetch many lists we won't end up scoring
             CentroidIterator postings = new PrefetchingCentroidIterator(centroidOrder, postingLists);
-            return new IVFSegmentScan.PostingVisitPlan(
+            return new IVFSegmentScan.PostingsScanPlan(
                 new PostingMetadata[0],
                 postings,
                 budget,
@@ -614,26 +613,80 @@ public abstract class IVFVectorsReader<E extends IVFVectorsReader.FieldEntry> ex
         }
         // Only one thread can advance the centroid order. So that no part of a scan waits for another, the lists they take are
         // listed here, and the first of them prefetched: one per part, each part's next list being on its way while it scores.
-        PostingMetadata[] order = postingOrder(centroidOrder, budget, (double) entry.postingListLength / values.size());
+        // A filtered search goes on past its budget, and its parts with it: the lists it may go on to are listed too.
+        PostingListBounds bounds = postingListBounds(query.fieldInfo(), entry);
+        long listed = acceptDocs.bits() == null ? budget : filteredContinuationBudget(budget, percentFiltered, knnCollector.k());
+        PostingMetadata[] order = postingOrder(centroidOrder, listed, bounds);
         for (int i = 0; i < Math.min(scan.parts(), order.length); i++) {
             postingLists.prefetch(order[i].offset(), order[i].length());
         }
-        return new IVFSegmentScan.PostingVisitPlan(order, centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
+        return new IVFSegmentScan.PostingsScanPlan(order, centroidOrder, budget, numVectors, percentFiltered, acceptDocs.bits());
     }
 
     /**
-     * The posting lists a budget of entries can reach, best first. How many entries a list holds is only known once it is
-     * read, so this goes by bytes: an entry takes no more of them than a vector does, every vector being in at least one list.
+     * How many entries a filtered search is expected to visit. Past its budget it goes on until it scored twice the filter's
+     * share of the budget, at most half of it and at least k: about twice the budget at the filter's share. A quarter more is
+     * listed for its parts to take, and never more than four times the budget.
      */
-    private static PostingMetadata[] postingOrder(CentroidIterator centroidOrder, long budget, double bytesPerVector) throws IOException {
+    static long filteredContinuationBudget(long budget, float percentFiltered, int k) {
+        if (percentFiltered <= 0f) {
+            return budget;
+        }
+        double expectedScored = Math.max(Math.min(2.0 * budget * percentFiltered, budget / 2.0), k);
+        return Math.clamp((long) Math.ceil(1.25 * expectedScored / percentFiltered), budget, 4 * budget);
+    }
+
+    /**
+     * The posting lists a budget of entries can reach, best first: listed until the fewest entries they hold, by their lengths,
+     * reach the budget. So a search on its own visits none past them within the budget.
+     */
+    static PostingMetadata[] postingOrder(CentroidIterator centroidOrder, long budget, PostingListBounds bounds) throws IOException {
         List<PostingMetadata> order = new ArrayList<>();
-        double bytes = budget * bytesPerVector;
-        for (long listed = 0; listed < bytes && centroidOrder.hasNext();) {
+        for (long fewestEntries = 0; fewestEntries < budget && centroidOrder.hasNext();) {
             PostingMetadata posting = centroidOrder.nextPosting();
             order.add(posting);
-            listed += posting.length();
+            fewestEntries += bounds.fewestEntries(posting.length());
         }
         return order.toArray(PostingMetadata[]::new);
+    }
+
+    /**
+     * The fewest entries the field's posting lists hold, by their lengths, as the format lays them out: what a scan's plan lists
+     * them by, a list's entry count being only in its header.
+     */
+    protected abstract PostingListBounds postingListBounds(FieldInfo fieldInfo, E entry) throws IOException;
+
+    /**
+     * The fewest entries a posting list holds, by its length in bytes.
+     * @param maxEntryBytes the most bytes an entry takes, its doc id included
+     * @param maxOverheadBytes the most bytes a list takes on top of {@code maxEntryBytes} an entry: its header, for one
+     */
+    protected record PostingListBounds(long maxEntryBytes, long maxOverheadBytes) {
+
+        /** The most bytes a vint takes. */
+        public static final int MAX_VINT_BYTES = 5;
+
+        public PostingListBounds {
+            assert 0 < maxEntryBytes && 0 <= maxOverheadBytes : "bounds [" + maxEntryBytes + ", " + maxOverheadBytes + "]";
+        }
+
+        /**
+         * For lists of a header, then blocks of entries, each led by its doc ids as {@link DocIdsWriter} writes them: any block
+         * of at least 3 entries takes at most 4 bytes a doc ({@code BPV_32} writes no vint and {@code DELTA_BPV_16} takes at most
+         * {@code 5 + 2 * count <= 4 * count}), and a shorter tail block exceeds 4 bytes a doc by at most {@link #MAX_VINT_BYTES},
+         * counted with the header.
+         * @param entryBytes the bytes an entry takes besides its doc id
+         * @param maxHeaderBytes the most bytes a list's header takes
+         */
+        public static PostingListBounds withDocIdBlocks(long entryBytes, long maxHeaderBytes, int blockSize) {
+            assert blockSize >= 3 : "DocIdsWriter bounds assume blockSize >= 3, got [" + blockSize + "]";
+            return new PostingListBounds(entryBytes + Integer.BYTES, maxHeaderBytes + MAX_VINT_BYTES);
+        }
+
+        /** The fewest entries a list of this length holds. */
+        long fewestEntries(long length) {
+            return Math.max(0, length - maxOverheadBytes) / maxEntryBytes;
+        }
     }
 
     /**

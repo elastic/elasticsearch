@@ -39,12 +39,14 @@ import org.elasticsearch.index.codec.vectors.VectorTestUtils;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan;
 import org.elasticsearch.index.codec.vectors.diskbbq.es95.ES950DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
+import org.elasticsearch.lucene.store.ThreadConfinedArena;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -59,7 +61,10 @@ import java.util.concurrent.locks.LockSupport;
 
 import static org.apache.lucene.index.VectorSimilarityFunction.DOT_PRODUCT;
 
-/** Threads ("parts") sharing an {@link IVFSegmentScan} must visit the posting lists, and return the hits, of a single search. */
+/**
+ * Threads ("parts") sharing an {@link IVFSegmentScan} must visit at least the posting lists of a single search, and so return
+ * hits at least as good. They may visit a few more: each counts a list's entries only once it has taken it.
+ */
 public class IVFSegmentScanConcurrencyTests extends ESTestCase {
 
     private static final String FIELD = "v";
@@ -78,7 +83,7 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
         threads = null;
     }
 
-    public void testPartsMatchASinglePart() throws Exception {
+    public void testPartsAtLeastMatchASinglePart() throws Exception {
         int dims = randomIntBetween(8, 64);
         float[] repeated = randomVector(dims);
         KnnVectorsFormat format = randomBoolean()
@@ -107,10 +112,9 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                     float visitRatio = randomBoolean() ? 0f : randomFloatBetween(0.01f, 0.3f, true);
                     Search search = new Search(leaf, query, randomAcceptBits(leaf), visitRatio, null);
                     Result alone = search.alone();
-                    assertEquals(alone, search.inParts(randomIntBetween(1, 8)));
-                    IVFSegmentScan planned = search.plannedThenInParts(randomIntBetween(1, 8));
-                    assertEquals(alone, result(planned));
-                    assertFalse("the parts share the query quantized per centroid", planned.quantizedQueryCache().isEmpty());
+                    IVFSegmentScan scan = search.inParts(randomIntBetween(1, 8));
+                    assertAtLeastAsGood(alone, result(scan));
+                    assertFalse("the parts share the query quantized per centroid", scan.quantizedQueryCache().isEmpty());
                 }
             }
         }
@@ -151,7 +155,7 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
         }
     }
 
-    public void testNestedPartsMatchASinglePart() throws Exception {
+    public void testNestedPartsAtLeastMatchASinglePart() throws Exception {
         int dims = randomIntBetween(8, 64);
         float[] repeated = randomVector(dims);
         KnnVectorsFormat format = new ES950DiskBBQVectorsFormat(64, randomIntBetween(2, 4));
@@ -182,10 +186,9 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                     float visitRatio = randomFrom(0f, 0.01f, 0.05f, 0.3f);
                     Search search = new Search(leaf, query, randomAcceptBits(leaf), visitRatio, parents);
                     Result alone = search.alone();
-                    assertEquals(alone, search.inParts(randomIntBetween(2, 8)));
-                    IVFSegmentScan planned = search.plannedThenInParts(randomIntBetween(1, 8));
-                    assertEquals(alone, result(planned));
-                    assertFalse("the parts share the query quantized per centroid", planned.quantizedQueryCache().isEmpty());
+                    IVFSegmentScan scan = search.inParts(randomIntBetween(2, 8));
+                    assertAtLeastAsGood(alone, result(scan));
+                    assertFalse("the parts share the query quantized per centroid", scan.quantizedQueryCache().isEmpty());
                 }
             }
         }
@@ -197,7 +200,9 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
             indexSegment(dir, dims, 4_000);
             try (DirectoryReader reader = DirectoryReader.open(dir)) {
                 Search search = new Search(getOnlyLeafReader(reader), randomVector(dims), null, 1f, null);
-                List<AbstractMaxScoreKnnCollector> collectors = search.collectors(new IVFSegmentScan(4), 4);
+                IVFSegmentScan scan = new IVFSegmentScan(4);
+                search.plan(scan);
+                List<AbstractMaxScoreKnnCollector> collectors = search.collectors(scan, 4);
                 // submitted first, with dozens of posting lists to take: it does collect
                 ((DelayingCollector) collectors.get(0)).failsOnFirstCollect = true;
                 Exception e = expectThrows(ExecutionException.class, () -> search.run(collectors));
@@ -223,7 +228,9 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                         collectors.add(new StallingCollector(K, strategy, usedAfterItsHitsWereTaken));
                         strategy.setCollector(collectors.get(p));
                     }
-                    new Search(leaf, randomVector(dims), null, 0.1f, null).run(collectors);
+                    Search search = new Search(leaf, randomVector(dims), null, 0.1f, null);
+                    search.plan(scan);
+                    search.run(collectors);
                     assertNotNull("the parts searched the segment", scan.finalCollector());
                     assertFalse("a part used its collector after another part took its hits", usedAfterItsHitsWereTaken.get());
                 }
@@ -231,13 +238,17 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
         }
     }
 
-    /** Parts prefetch one posting list each ahead: on serverless a list is a possible download, so no more than that. */
-    public void testPartsPrefetchAtMostAListEachPastASearchOnItsOwn() throws Exception {
+    /**
+     * Parts prefetch one posting list each ahead of those they visit: on serverless a list is a possible download, so no more than
+     * that. A posting list is visited if a visitor moved to its start.
+     */
+    public void testPartsPrefetchAtMostAListEachPastWhatTheyVisit() throws Exception {
         int dims = randomIntBetween(8, 64);
         Set<String> prefetched = ConcurrentHashMap.newKeySet();
+        Set<String> sought = ConcurrentHashMap.newKeySet();
         try (Directory dir = newDirectory()) {
             indexSegment(dir, dims, randomIntBetween(4_000, 8_000));
-            try (DirectoryReader reader = DirectoryReader.open(new PrefetchRecordingDirectory(dir, prefetched))) {
+            try (DirectoryReader reader = DirectoryReader.open(new PrefetchRecordingDirectory(dir, prefetched, sought))) {
                 LeafReader leaf = getOnlyLeafReader(reader);
                 warmUp(leaf, dims); // near-equal centroids are then ordered the same in every search
                 for (int q = 0; q < 10; q++) {
@@ -245,36 +256,14 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
                     float visitRatio = randomFloatBetween(0.01f, 0.1f, true);
                     Search search = new Search(leaf, randomVector(dims), randomAcceptBits(leaf), visitRatio, null);
                     int parts = randomIntBetween(1, 8);
-                    Set<String> alone = prefetches(prefetched, search::alone);
+                    Set<String> alone = prefetches(prefetched, sought, search::alone);
                     assertFalse("the search prefetches posting lists", alone.isEmpty());
-                    Set<String> inParts = prefetches(prefetched, () -> search.inParts(parts));
+                    Set<String> aloneNotVisited = notVisited(alone, sought);
+                    Set<String> inParts = prefetches(prefetched, sought, () -> search.inParts(parts));
                     assertTrue(parts + " parts prefetch what a search on its own does", inParts.containsAll(alone));
                     // a search on its own is one list ahead when it stops, the parts one each
-                    int more = inParts.size() - alone.size();
-                    assertTrue(parts + " parts prefetched " + more + " lists more", more <= parts - 1);
-                }
-            }
-        }
-    }
-
-    /** A scan lists every posting list its budget can reach, so its parts stay one list each ahead up to the last they take. */
-    public void testPartsPrefetchAListEachAheadToTheEndOfTheBudget() throws Exception {
-        int dims = randomIntBetween(8, 64);
-        Set<String> prefetched = ConcurrentHashMap.newKeySet();
-        try (Directory dir = newDirectory()) {
-            indexSegment(dir, dims, randomIntBetween(4_000, 8_000));
-            try (DirectoryReader reader = DirectoryReader.open(new PrefetchRecordingDirectory(dir, prefetched))) {
-                LeafReader leaf = getOnlyLeafReader(reader);
-                warmUp(leaf, dims); // near-equal centroids are then ordered the same in every search
-                for (int q = 0; q < 10; q++) {
-                    // no filter, so the search stops at its budget: over a dozen posting lists, with as many again past them
-                    Search search = new Search(leaf, randomVector(dims), null, randomFloatBetween(0.25f, 0.4f, true), null);
-                    int parts = randomIntBetween(2, 8);
-                    Set<String> alone = prefetches(prefetched, search::alone);
-                    Set<String> inParts = prefetches(prefetched, () -> search.plannedThenInParts(parts));
-                    assertTrue(parts + " parts prefetch what a search on its own does", inParts.containsAll(alone));
-                    // a search on its own is one list ahead when it stops, the parts one each
-                    assertEquals(parts + " parts", parts - 1, inParts.size() - alone.size());
+                    int more = notVisited(inParts, sought).size() - aloneNotVisited.size();
+                    assertTrue(parts + " parts prefetched " + more + " lists more that they did not visit", more <= parts - 1);
                 }
             }
         }
@@ -286,7 +275,8 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
         Set<String> prefetched = ConcurrentHashMap.newKeySet();
         try (Directory dir = newDirectory()) {
             indexSegment(dir, dims, randomIntBetween(4_000, 8_000));
-            try (DirectoryReader reader = DirectoryReader.open(new PrefetchRecordingDirectory(dir, prefetched))) {
+            Directory recording = new PrefetchRecordingDirectory(dir, prefetched, ConcurrentHashMap.newKeySet());
+            try (DirectoryReader reader = DirectoryReader.open(recording)) {
                 // half the segment: a budget of dozens of posting lists
                 Search search = new Search(getOnlyLeafReader(reader), randomVector(dims), null, 0.5f, null);
                 int parts = randomIntBetween(2, 8);
@@ -313,14 +303,8 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
             return result(collector, collector.visitedCount());
         }
 
-        Result inParts(int parts) throws Exception {
-            IVFSegmentScan scan = new IVFSegmentScan(parts);
-            run(collectors(scan, parts));
-            return result(scan);
-        }
-
         /** As IVFParallelScan does: the scan is planned first, which visits no posting list, then the parts run. */
-        IVFSegmentScan plannedThenInParts(int parts) throws Exception {
+        IVFSegmentScan inParts(int parts) throws Exception {
             IVFSegmentScan scan = new IVFSegmentScan(parts);
             plan(scan);
             run(collectors(scan, parts));
@@ -350,13 +334,14 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
             return collectors;
         }
 
+        /** Runs a search per collector, each on a thread and in a {@link ThreadConfinedArena} of its own, as a leaf or part is. */
         void run(List<? extends KnnCollector> collectors) throws Exception {
             List<Future<?>> searches = new ArrayList<>();
             for (KnnCollector collector : collectors) {
-                searches.add(threads.submit(() -> {
+                searches.add(threads.submit(() -> ThreadConfinedArena.withConfinedArena(() -> {
                     leaf.searchNearestVectors(FIELD, query, collector, acceptDocs(leaf, accept));
                     return null;
-                }));
+                })));
             }
             Exception failure = null;
             for (Future<?> search : searches) {
@@ -376,6 +361,15 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
         return result(scan.finalCollector(), scan.visitedCount());
     }
 
+    /** Having visited at least as many vectors, as many hits or more, each scoring at least as well as the other's at its rank. */
+    private static void assertAtLeastAsGood(Result alone, Result inParts) {
+        String what = inParts + " against " + alone;
+        assertTrue(what, inParts.visited() >= alone.visited() && inParts.scores().size() >= alone.scores().size());
+        for (int rank = 0; rank < alone.scores().size(); rank++) {
+            assertTrue(what, inParts.scores().get(rank) >= alone.scores().get(rank));
+        }
+    }
+
     private static Result result(KnnCollector collector, long visited) {
         List<Integer> docs = new ArrayList<>();
         List<Float> scores = new ArrayList<>();
@@ -392,6 +386,19 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
             float visitRatio = randomBoolean() ? 0f : randomFloatBetween(0.01f, 0.3f, true);
             new Search(leaf, randomVector(dims), randomAcceptBits(leaf), visitRatio, null).inParts(randomIntBetween(1, 8));
         }
+    }
+
+    /** Runs the search, and returns the positions it prefetched; {@code sought} then holds those it moved to. */
+    private static Set<String> prefetches(Set<String> prefetched, Set<String> sought, CheckedRunnable<Exception> search) throws Exception {
+        sought.clear();
+        return prefetches(prefetched, search);
+    }
+
+    /** The prefetched positions that were never moved to. */
+    private static Set<String> notVisited(Set<String> prefetches, Set<String> sought) {
+        Set<String> notVisited = new HashSet<>(prefetches);
+        notVisited.removeAll(sought);
+        return notVisited;
     }
 
     private static Set<String> prefetches(Set<String> prefetched, CheckedRunnable<Exception> search) throws Exception {
@@ -446,45 +453,55 @@ public class IVFSegmentScanConcurrencyTests extends ESTestCase {
 
     private static final class PrefetchRecordingDirectory extends FilterDirectory {
         private final Set<String> prefetched;
+        private final Set<String> sought;
 
-        PrefetchRecordingDirectory(Directory in, Set<String> prefetched) {
+        PrefetchRecordingDirectory(Directory in, Set<String> prefetched, Set<String> sought) {
             super(in);
             this.prefetched = prefetched;
+            this.sought = sought;
         }
 
         @Override
         public IndexInput openInput(String name, IOContext context) throws IOException {
-            return new PrefetchRecordingInput(name, 0, in.openInput(name, context), prefetched);
+            return new PrefetchRecordingInput(name, 0, in.openInput(name, context), prefetched, sought);
         }
     }
 
-    /** Records its prefetches by their position in the file. */
+    /** Records the positions in the file it prefetches, and those it moves to. */
     private static final class PrefetchRecordingInput extends FilterIndexInput {
         private final String file;
         private final long start; // where this input starts in the file
         private final Set<String> prefetched;
+        private final Set<String> sought;
 
-        PrefetchRecordingInput(String file, long start, IndexInput in, Set<String> prefetched) {
+        PrefetchRecordingInput(String file, long start, IndexInput in, Set<String> prefetched, Set<String> sought) {
             super("PrefetchRecordingInput(" + in + ")", in);
             this.file = file;
             this.start = start;
             this.prefetched = prefetched;
+            this.sought = sought;
         }
 
         @Override
         public void prefetch(long offset, long length) throws IOException {
-            prefetched.add(file + "@" + (start + offset) + "+" + length);
+            prefetched.add(file + "@" + (start + offset));
             in.prefetch(offset, length);
         }
 
         @Override
+        public void seek(long pos) throws IOException {
+            sought.add(file + "@" + (start + pos));
+            in.seek(pos);
+        }
+
+        @Override
         public IndexInput slice(String sliceDescription, long offset, long length) throws IOException {
-            return new PrefetchRecordingInput(file, start + offset, in.slice(sliceDescription, offset, length), prefetched);
+            return new PrefetchRecordingInput(file, start + offset, in.slice(sliceDescription, offset, length), prefetched, sought);
         }
 
         @Override
         public PrefetchRecordingInput clone() {
-            return new PrefetchRecordingInput(file, start, in.clone(), prefetched);
+            return new PrefetchRecordingInput(file, start, in.clone(), prefetched, sought);
         }
     }
 

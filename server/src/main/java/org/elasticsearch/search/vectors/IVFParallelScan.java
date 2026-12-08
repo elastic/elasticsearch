@@ -21,6 +21,7 @@ import org.apache.lucene.search.TotalHits;
 import org.apache.lucene.search.Weight;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFSegmentScan;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader;
+import org.elasticsearch.lucene.store.ThreadConfinedArena;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
 import org.elasticsearch.search.vectors.AbstractIVFKnnVectorQuery.LeafInput;
 
@@ -115,7 +116,10 @@ final class IVFParallelScan {
         executor.invokeAll(plans);
     }
 
-    /** Works out how to search the leaf's parts, and plans the scan they share: no posting list is visited. */
+    /**
+     * Works out how to search the leaf's parts, and plans the scan they share: no posting list is visited. Not in a
+     * {@link ThreadConfinedArena}: the plan outlives this call, and the parts read it on their own threads.
+     */
     private void planSplitLeaf(Leaf leaf) throws IOException {
         leaf.partSearch = query.partSearch(leaf.input.ctx(), filterWeight, leaf.input.usePrecondition());
         AbstractMaxScoreKnnCollector collector = newPartCollector(leaf);
@@ -209,13 +213,18 @@ final class IVFParallelScan {
         return IVFVectorsReader.visitBudget(ratio, numVectors);
     }
 
-    /** Searches a split leaf as one of its parts: with a collector of its own, through the leaf's scan. */
+    /**
+     * Searches a split leaf as one of its parts: with a collector of its own, through the leaf's scan. Like a whole-leaf search,
+     * in a {@link ThreadConfinedArena}, freed when the part ends: no other part reads what this one allocates off-heap.
+     */
     private void searchPart(Leaf leaf) throws IOException {
-        // no ThreadConfinedArena, unlike the whole-leaf search: other parts' threads read what this part allocates
-        AbstractMaxScoreKnnCollector collector = newPartCollector(leaf);
-        if (collector != null) {
-            leaf.partSearch.search().accept(collector);
-        }
+        ThreadConfinedArena.withConfinedArena(() -> {
+            AbstractMaxScoreKnnCollector collector = newPartCollector(leaf);
+            if (collector != null) {
+                leaf.partSearch.search().accept(collector);
+            }
+            return null;
+        });
     }
 
     /**

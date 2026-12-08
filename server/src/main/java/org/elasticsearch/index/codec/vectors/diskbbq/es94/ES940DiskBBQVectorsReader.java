@@ -614,6 +614,17 @@ public class ES940DiskBBQVectorsReader extends IVFVectorsReader<ES940DiskBBQVect
     }
 
     @Override
+    protected PostingListBounds postingListBounds(FieldInfo fieldInfo, NextFieldEntry entry) {
+        // as its posting visitor reads a list: a float distance to the parent, the size (a vint) and the doc id encoding (a byte),
+        // then blocks of entries, an entry being the quantized vector, three float corrections and an int component sum
+        return PostingListBounds.withDocIdBlocks(
+            entry.quantEncoding().getDocPackedLength(fieldInfo.getVectorDimension()) + 3 * Float.BYTES + Integer.BYTES,
+            Float.BYTES + PostingListBounds.MAX_VINT_BYTES + Byte.BYTES,
+            BULK_SIZE
+        );
+    }
+
+    @Override
     public PostingVisitor getPostingVisitor(
         FieldInfo fieldInfo,
         KnnVectorValues values,

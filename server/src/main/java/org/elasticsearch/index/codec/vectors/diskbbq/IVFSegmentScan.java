@@ -14,7 +14,6 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.util.Bits;
-import org.apache.lucene.util.IOSupplier;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.PostingVisitor;
 import org.elasticsearch.index.codec.vectors.diskbbq.IVFVectorsReader.QueryQuantizerResult;
 import org.elasticsearch.search.vectors.BulkKnnCollector;
@@ -27,66 +26,66 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * The posting lists one segment's IVF search visits: best centroid first up to the visit budget, then on until enough was
- * found ({@link #searchFrom}). Several threads ("parts"), each with its own visitor and collector, can share a scan and visit
- * what one thread would: within the budget they take posting lists in order, and past it one part gathers every part's hits
- * and goes on alone. No part waits for another: the order of the lists they take is there before they start.
+ * The posting lists one segment's IVF search visits: best centroid first until its budget of entries is used, then on until
+ * enough was found ({@link #visitPostingLists}). Several threads ("parts"), each with its own visitor and collector, can share
+ * the search: each takes the next posting list of an order planned before they start, while a search on its own would go on.
+ * The last part to finish gathers every part's hits and goes on alone if the search needs more. The parts visit the lists a
+ * search on its own would, and at most a few more. No part waits for another.
  */
 public final class IVFSegmentScan {
 
     /**
      * What a search needs before it visits a posting list. The budget is in posting list entries.
-     * @param order the posting lists a scan's parts take, best first: every list the budget can reach. None for a search on
-     *              its own.
-     * @param rest  the posting lists after those, best first
+     * @param order the posting lists a scan's parts take, best first: every list the budget can reach, and for a filtered
+     *              search those it is expected to go on to. None for a search on its own.
+     * @param remainingCentroidIterator the posting lists after those, best first
      */
-    record PostingVisitPlan(
+    record PostingsScanPlan(
         PostingMetadata[] order,
-        CentroidIterator rest,
+        CentroidIterator remainingCentroidIterator,
         long budget,
         int numVectors,
         float percentFiltered,
         Bits acceptBits
     ) {
-        /** The posting lists from the {@code from}-th of the order on: the rest of the order, then {@link #rest}. */
+        /** The posting lists from the {@code from}-th of the order on: the rest of the order, then the remaining ones. */
         CentroidIterator postingsFrom(int from) {
             return new CentroidIterator() {
                 private int next = from;
 
                 @Override
                 public boolean hasNext() {
-                    return next < order.length || rest.hasNext();
+                    return next < order.length || remainingCentroidIterator.hasNext();
                 }
 
                 @Override
                 public PostingMetadata nextPosting() throws IOException {
-                    return next < order.length ? order[next++] : rest.nextPosting();
+                    return next < order.length ? order[next++] : remainingCentroidIterator.nextPosting();
                 }
             };
         }
     }
 
-    /** How far the parts are: the posting lists they took, in order, and the entries those hold. */
-    private record Taken(int lists, long entries) {}
-
-    private static final PostingVisitPlan NOTHING_TO_SEARCH = new PostingVisitPlan(new PostingMetadata[0], null, 0, 0, 0f, null);
+    private static final PostingsScanPlan NOTHING_TO_SEARCH = new PostingsScanPlan(new PostingMetadata[0], null, 0, 0, 0f, null);
 
     private final int parts;
     private final ConcurrentMap<Integer, QueryQuantizerResult> quantizedQueryCache = new ConcurrentHashMap<>();
-    private final AtomicReference<PostingVisitPlan> plan = new AtomicReference<>();
+    private volatile PostingsScanPlan plan; // set before the parts start
 
-    private final AtomicReference<Taken> taken = new AtomicReference<>(new Taken(0, 0));
-    private final AtomicInteger visited = new AtomicInteger(); // posting lists taken and visited to the end
-    private final AtomicLong scored = new AtomicLong(); // docs scored within the budget
-    private final AtomicBoolean pastBudget = new AtomicBoolean(); // a part goes on past the budget
+    private final AtomicInteger nextList = new AtomicInteger(); // the place in the order of the next list to take
+    private final AtomicLong budgetUsed = new AtomicLong(); // entries of the lists taken within the budget
+    private final AtomicLong docsScored = new AtomicLong(); // in the visited lists
+    private final AtomicBoolean anyPartFull = new AtomicBoolean(); // some part's collector holds k hits, so the gathered ones do
+    private final AtomicInteger partsRunning; // the part that brings it to 0 finishes the search
     private final Queue<KnnCollector> collectors = new ConcurrentLinkedQueue<>(); // of the parts
-    private KnnCollector finalCollector; // holds every part's hits; set by the part past the budget, read after the search
+    private volatile KnnCollector finalCollector; // holds every part's hits; set by the part that finishes
 
+    /** A scan for that many parts. Each must search: the last one to finish gathers their hits. */
     public IVFSegmentScan(int parts) {
         this.parts = parts;
+        this.partsRunning = new AtomicInteger(parts);
     }
 
     /** How many parts share the scan. That many posting lists are prefetched ahead, one for each part to take next. */
@@ -100,16 +99,18 @@ public final class IVFSegmentScan {
     }
 
     /**
-     * The search's plan, made by the first search to ask for it: {@code IVFVectorsReader#planSharedScan}, before the parts
-     * start. Null if the segment has nothing to search. Parts that start together without that step each plan, and all use
-     * the plan set first.
+     * Sets the search's plan, once, before the parts start: {@code IVFVectorsReader#planSharedScan}. Null if the segment has
+     * nothing to search.
      */
-    PostingVisitPlan plan(IOSupplier<PostingVisitPlan> planner) throws IOException {
-        PostingVisitPlan plan = this.plan.get();
+    void plan(PostingsScanPlan plan) {
+        assert this.plan == null : "a scan is planned once";
+        this.plan = plan == null ? NOTHING_TO_SEARCH : plan;
+    }
+
+    /** The plan the parts search by, or null if the segment has nothing to search. */
+    PostingsScanPlan plan() {
         if (plan == null) {
-            PostingVisitPlan planned = planner.get();
-            this.plan.compareAndSet(null, planned == null ? NOTHING_TO_SEARCH : planned);
-            plan = this.plan.get();
+            throw new IllegalStateException("a part of a scan started before the scan was planned");
         }
         return plan == NOTHING_TO_SEARCH ? null : plan;
     }
@@ -129,61 +130,84 @@ public final class IVFSegmentScan {
     }
 
     /**
-     * Searches the planned segment as one part: takes posting lists within the budget, and may be the part that goes on past it.
+     * Searches the planned segment as one part, with the two loops of {@link #visitPostingLists}: within the budget, then past it
+     * while a filtered search on its own would go on. The last part to finish goes on alone.
      * @param postingLists the part's own view of the posting lists, to prefetch through: not the one its visitor reads
      */
     void search(PostingVisitor visitor, IndexInput postingLists, KnnCollector collector) throws IOException {
-        PostingVisitPlan plan = this.plan.get();
         collectors.add(collector);
-        while (takeNext(plan, visitor, postingLists)) {
-            int scoredDocs = visit(visitor, collector);
-            // Recorded last, the scored docs first: once every list is recorded, another part may take this collector's hits.
-            scored.addAndGet(scoredDocs);
-            visited.incrementAndGet();
+        int list;
+        while (budgetUsed.get() < plan.budget() && (list = takeNextList()) >= 0) {
+            // counted before the list is scored, so that the other parts stop as soon as the budget is used
+            budgetUsed.addAndGet(startList(list, visitor, postingLists));
+            scoreList(visitor, collector);
         }
-        // Only one part goes on past the budget: the first here once every posting list taken was visited.
-        Taken end = taken.get();
-        if (visited.get() < end.lists() || pastBudget.compareAndSet(false, true) == false) {
-            return;
+        if (plan.acceptBits() != null) {
+            while (partsGoOnPastTheBudget(collector) && (list = takeNextList()) >= 0) {
+                startList(list, visitor, postingLists);
+                scoreList(visitor, collector);
+            }
         }
-        gatherHitsInto(collector);
-        // alone from here, so one posting list ahead is prefetched, as in a search on its own
-        CentroidIterator postings = new PrefetchingCentroidIterator(plan.postingsFrom(end.lists()), postingLists);
-        searchFrom(postings, plan, visitor, collector, end.entries(), scored.get());
+        if (partsRunning.decrementAndGet() == 0) {
+            finish(visitor, postingLists, collector);
+        }
     }
 
     /**
-     * Takes the next posting list within the budget and moves the visitor onto it. False if none is left. A list's size is
-     * only known once a visitor is on it, and whether the next list is within the budget depends on it: so a part moves onto
-     * the next list in line, and takes it only if no other part did meanwhile.
+     * The place in the order of the next posting list, or -1 if none is left. A taken list is always visited, so the parts visit
+     * the first lists of the order, with no gap.
      */
-    private boolean takeNext(PostingVisitPlan plan, PostingVisitor visitor, IndexInput postingLists) throws IOException {
+    private int takeNextList() {
+        int list = nextList.getAndIncrement();
+        return list < plan.order().length ? list : -1;
+    }
+
+    /**
+     * Whether a filtered search's parts go on past the budget, as a search on its own would. Only once some part holds k hits:
+     * until its collector is full, a search on its own still counts the lists it visits towards the budget.
+     */
+    private boolean partsGoOnPastTheBudget(KnnCollector collector) {
+        return anyPartFull.get() && filteredSearchGoesOn(plan, budgetUsed.get(), docsScored.get(), collector.k());
+    }
+
+    /**
+     * Puts the visitor on the posting list, having asked for the one a part ahead, which is taken about when this one is scored.
+     * Returns the list's entries.
+     */
+    private long startList(int list, PostingVisitor visitor, IndexInput postingLists) throws IOException {
         PostingMetadata[] order = plan.order();
-        while (true) {
-            Taken before = taken.get();
-            int next = before.lists(); // lists are taken in order, so the next one is at this place
-            if (next == order.length || before.entries() >= plan.budget()) {
-                return false;
-            }
-            long entries = visitor.resetPostingsScorer(order[next]);
-            if (taken.compareAndSet(before, new Taken(next + 1, before.entries() + entries))) {
-                // one list per part ahead, so that a list is asked for shortly before it is scored
-                int ahead = next + parts;
-                if (ahead < order.length) {
-                    postingLists.prefetch(order[ahead].offset(), order[ahead].length());
-                }
-                return true;
-            }
+        if (list + parts < order.length) {
+            postingLists.prefetch(order[list + parts].offset(), order[list + parts].length());
+        }
+        return visitor.resetPostingsScorer(order[list]);
+    }
+
+    private void scoreList(PostingVisitor visitor, KnnCollector collector) throws IOException {
+        docsScored.addAndGet(visit(visitor, collector));
+        if (anyPartFull.get() == false && collector.minCompetitiveSimilarity() != Float.NEGATIVE_INFINITY) {
+            anyPartFull.set(true);
         }
     }
 
     /**
-     * Searches a segment as one thread does: on along {@code postings}, from {@code budgetUsed} entries visited and
-     * {@code scored} docs scored.
+     * Run by the last part to finish, once every taken list was visited: gathers every part's hits into this part's collector,
+     * then goes on alone from the first list not taken, while a search on its own would.
      */
-    static void searchFrom(
+    private void finish(PostingVisitor visitor, IndexInput postingLists, KnnCollector collector) throws IOException {
+        gatherHitsInto(collector);
+        int firstNotTaken = Math.min(nextList.get(), plan.order().length);
+        // alone from here, so one posting list ahead is prefetched, as in a search on its own
+        CentroidIterator postings = new PrefetchingCentroidIterator(plan.postingsFrom(firstNotTaken), postingLists);
+        visitPostingLists(postings, plan, visitor, collector, budgetUsed.get(), docsScored.get());
+    }
+
+    /**
+     * Searches a segment as one thread does: on along {@code postings}, having used {@code budgetUsed} entries and scored
+     * {@code scored} docs.
+     */
+    static void visitPostingLists(
         CentroidIterator postings,
-        PostingVisitPlan plan,
+        PostingsScanPlan plan,
         PostingVisitor visitor,
         KnnCollector collector,
         long budgetUsed,
@@ -198,15 +222,23 @@ public final class IVFSegmentScan {
         if (plan.acceptBits() == null) {
             return;
         }
-        // Filters and deletes skip docs: go on until twice the filter's share of the visited entries is scored, at most half.
         // TODO Adjust the value here when using centroid filtering
-        float unfilteredRatioVisited = (float) budgetUsed / plan.numVectors();
-        int filteredVectors = (int) Math.ceil(plan.numVectors() * plan.percentFiltered());
-        float expectedScored = Math.min(2 * filteredVectors * unfilteredRatioVisited, budgetUsed / 2f);
-        while (postings.hasNext() && (scored < expectedScored || scored < collector.k())) {
+        while (postings.hasNext() && filteredSearchGoesOn(plan, budgetUsed, scored, collector.k())) {
             visitor.resetPostingsScorer(postings.nextPosting());
             scored += visit(visitor, collector);
         }
+    }
+
+    /**
+     * Whether a filtered search goes on past its budget, having scored {@code scored} docs. Filters and deletes skip docs, so it
+     * goes on until it scored twice the filter's share of the {@code budgetUsed} entries it used before, at most half of them,
+     * and at least k.
+     */
+    private static boolean filteredSearchGoesOn(PostingsScanPlan plan, long budgetUsed, long scored, int k) {
+        float unfilteredRatioVisited = (float) budgetUsed / plan.numVectors();
+        int filteredVectors = (int) Math.ceil(plan.numVectors() * plan.percentFiltered());
+        float expectedScored = Math.min(2 * filteredVectors * unfilteredRatioVisited, budgetUsed / 2f);
+        return scored < expectedScored || scored < k;
     }
 
     /** Visits the posting list the visitor is on. Returns how many docs it scored. */

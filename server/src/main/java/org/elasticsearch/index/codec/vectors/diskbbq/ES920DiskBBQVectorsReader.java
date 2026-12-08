@@ -379,6 +379,20 @@ public class ES920DiskBBQVectorsReader extends IVFVectorsReader<IVFVectorsReader
     }
 
     @Override
+    protected PostingListBounds postingListBounds(FieldInfo fieldInfo, FieldEntry entry) {
+        // as its posting visitor reads a list: the centroid in floats, its float dot product, the size (a vint) and the doc id
+        // encoding (a byte), then blocks of entries, an entry being the 1-bit vector, three float corrections and a short
+        // component sum
+        int dims = fieldInfo.getVectorDimension();
+        long fixedHeaderBytes = (long) dims * Float.BYTES + Float.BYTES + Byte.BYTES;
+        return PostingListBounds.withDocIdBlocks(
+            discretize(dims, 64) / 8 + 3 * Float.BYTES + Short.BYTES,
+            fixedHeaderBytes + PostingListBounds.MAX_VINT_BYTES,
+            BULK_SIZE
+        );
+    }
+
+    @Override
     public PostingVisitor getPostingVisitor(
         FieldInfo fieldInfo,
         KnnVectorValues values,

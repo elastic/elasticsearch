@@ -42,6 +42,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.concurrent.ConcurrentHashMap;
 
+import static org.elasticsearch.simdvec.ES940OSQVectorsScorer.BULK_SIZE;
+
 /**
  * ASH-specific implementation of {@link IVFVectorsReader}. Scores posting lists using
  * {@link AshPostingsVisitor} with a precomputed projection matrix ({@link AshProjectionMatrix}).
@@ -271,6 +273,20 @@ public class ESNextDiskASHVectorsReader extends IVFVectorsReader<ESNextDiskASHVe
     /** Returns the bits per projected dimension the given field was written with in this segment, for tests. */
     int getBitsPerDimForTest(FieldInfo fieldInfo) {
         return fields.get(fieldInfo.number).ashBitsPerDim();
+    }
+
+    @Override
+    protected PostingListBounds postingListBounds(FieldInfo fieldInfo, ASHFieldEntry entry) throws IOException {
+        // as its posting visitor reads a list: the size and the centroid ordinal (vints), the centroid's float norm and the doc
+        // id encoding (a byte), then blocks of entries, an entry being the code of the projected vector and its corrections.
+        // Flushed sliced segments (numSlices == 0) omit doc ids and hold only one posting list, so they are never split.
+        assert entry.numSlices != 0 || entry.numCentroids() <= 1 : "flushed sliced segments hold at most one posting list";
+        int nDims = getQueryProjection(fieldInfo).nDims();
+        return PostingListBounds.withDocIdBlocks(
+            entry.ashBitsPerDim() * ((nDims + 7) >>> 3) + AshPostingsVisitor.CORRECTION_BYTES,
+            2 * PostingListBounds.MAX_VINT_BYTES + Float.BYTES + Byte.BYTES,
+            BULK_SIZE
+        );
     }
 
     @Override

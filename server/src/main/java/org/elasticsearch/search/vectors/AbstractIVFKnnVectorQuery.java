@@ -199,8 +199,12 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             }
         }
 
-        // Sharing a cutoff only helps when more than one leaf can search.
-        final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 ? new SharedMinCompetitiveScore() : null;
+        // a query that cannot split its leaves, or has no leaf worth splitting, is searched as without a parallel scan
+        final int maxParallelTasks = ContextIndexSearcher.maximumParallelTasks(indexSearcher);
+        final boolean maySplit = maxParallelTasks > 1 && canSplitLeaves() && ContextIndexSearcher.ivfParallelScanEnabled(indexSearcher);
+        // Sharing a cutoff only helps when more than one leaf, or the parts of a split leaf, can search. The parts of a leaf
+        // gather the best hits of all of theirs: none under a part's own cutoff is among them, so sharing it changes no hit.
+        final SharedMinCompetitiveScore sharedScore = leavesWithField > 1 || maySplit ? new SharedMinCompetitiveScore() : null;
         // Also shared by the named slices a sliced query searches within a single leaf, so created even when only one
         // leaf has the field. Formats that do not transform the query, and byte queries, leave it unused, which costs
         // only this allocation.
@@ -237,9 +241,6 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
             leafInputs.add(new LeafInput(context, knnCollectorManagerForSegment, usePrecondition));
         }
 
-        // a query that cannot split its leaves, or has no leaf worth splitting, is searched as without a parallel scan
-        final int maxParallelTasks = ContextIndexSearcher.maximumParallelTasks(indexSearcher);
-        final boolean maySplit = maxParallelTasks > 1 && canSplitLeaves() && ContextIndexSearcher.ivfParallelScanEnabled(indexSearcher);
         final IVFParallelScan parallelScan = maySplit
             ? new IVFParallelScan(this, filterWeight, visitRatio, leafInputs, maxParallelTasks)
             : null;
@@ -386,8 +387,9 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
     }
 
     /**
-     * The leaf's reader of the field's DiskBBQ posting lists, or null if the leaf is not searched by scanning them: a field can
-     * hold segments of other formats. Reached past the leaf's reader wrappers, which only the plan of a split leaf skips.
+     * The leaf's reader of the field's DiskBBQ posting lists, or null if the leaf has fewer than two posting lists to split
+     * across parts: a field can hold segments of other formats or single-cluster flushes. Reached past the leaf's reader
+     * wrappers, which only the plan of a split leaf skips.
      */
     static IVFVectorsReader<?> postingListsReader(LeafReader reader, String field) {
         SegmentReader segmentReader = Lucene.tryUnwrapSegmentReader(reader);
@@ -398,7 +400,7 @@ abstract class AbstractIVFKnnVectorQuery extends Query implements QueryProfilerP
         if (vectorsReader instanceof PerFieldKnnVectorsFormat.FieldsReader perField) {
             vectorsReader = perField.getFieldReader(field);
         }
-        return vectorsReader instanceof IVFVectorsReader<?> ivf && ivf.hasIvfStructure(field) ? ivf : null;
+        return vectorsReader instanceof IVFVectorsReader<?> ivf && ivf.numPostingLists(field) > 1 ? ivf : null;
     }
 
     /** How many of a leaf's vectors the query considers: all, unless it searches a data slice. Sizes the leaf's scoring estimate. */

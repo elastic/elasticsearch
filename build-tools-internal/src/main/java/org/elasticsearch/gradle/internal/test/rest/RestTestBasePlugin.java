@@ -197,7 +197,7 @@ public class RestTestBasePlugin implements Plugin<Project> {
                     .set(
                         providerFactory.systemProperty(TESTS_REST_MAX_PARALLEL_TASKS_SYSPROP)
                             .map(Integer::parseInt)
-                            .orElse(Math.max(1, maxWorkers / 4))
+                            .orElse(Math.max(1, maxWorkers * 3 / 8))
                     );
             });
         // Apply standard REST integ-test configuration to all REST integ test tasks (plain Test tasks registered

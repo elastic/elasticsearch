@@ -1,6 +1,5 @@
 area: Columnar
 issues:
- - 169144
  - 167785
 pr: 169065
 summary: Keep `_ignored` across peer recovery in columnar

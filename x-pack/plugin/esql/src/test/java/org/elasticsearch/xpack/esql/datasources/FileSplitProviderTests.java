@@ -245,6 +245,44 @@ public class FileSplitProviderTests extends ESTestCase {
         assertEquals(1, result.splits().size());
     }
 
+    /**
+     * {@code code:integer} cannot hold {@code 2147483648}, so the virtual column is null. With
+     * {@code code=account} that null must not be copied onto {@code account}: the file can still hold a non-null
+     * {@code account:long}, and {@code WHERE account IS NOT NULL} has to keep it.
+     */
+    public void testFailedCastIdentityBindDoesNotDropIsNotNullOnTheFileColumn() {
+        StoragePath path = StoragePath.of("s3://b/code=2147483648/file.parquet");
+        FileList fileList = GlobExpander.fileListOf(List.of(new StorageEntry(path, 100, Instant.EPOCH)), "s3://b/code=*/*.parquet");
+        Map<String, Object> partitionRow = new HashMap<>();
+        partitionRow.put("code", null);
+        PartitionMetadata partitions = new PartitionMetadata(Map.of("code", DataType.INTEGER), Map.of(path, partitionRow));
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaInfo = Map.of(
+            path,
+            new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(List.of(refAttr("account"))), null, null)
+        );
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+            null,
+            fileList,
+            schemaInfo,
+            Map.of(
+                PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+                "hive",
+                PartitionConfig.CONFIG_PARTITION_TYPES,
+                "code:integer",
+                PartitionSpec.CONFIG_PARTITION_SPEC,
+                "code=account"
+            ),
+            partitions,
+            List.of(new IsNotNull(SRC, fieldAttr("account"))),
+            ExternalSchema.EMPTY
+        );
+
+        SplitDiscoveryResult result = provider.discoverSplits(ctx);
+
+        assertEquals(1, result.filesScanned());
+        assertEquals(1, result.splits().size());
+    }
+
     public void testListingHintsForQueryDropsTimestampKeepsYearIn() {
         FieldAttribute ts = new FieldAttribute(
             SRC,
@@ -390,9 +428,10 @@ public class FileSplitProviderTests extends ESTestCase {
             Set.of("aws-region"),
             PartitionSpec.parse("aws-region=region")
         );
+        // The hive key carries the hint, and it stays a file-column comparison.
         assertEquals(
             List.of(
-                new PartitionFilterHintExtractor.PartitionFilterHint(
+                PartitionFilterHintExtractor.PartitionFilterHint.identityBind(
                     "aws-region",
                     PartitionFilterHintExtractor.Operator.EQUALS,
                     List.of("eu")
@@ -6207,6 +6246,180 @@ public class FileSplitProviderTests extends ESTestCase {
         }
     }
 
+    public void testRangeAwareSplitsReusePrebuiltSplitStats() {
+        Map<String, Object> raw = Map.of(
+            SourceStatisticsSerializer.STATS_ROW_COUNT,
+            100L,
+            SourceStatisticsSerializer.columnMinKey("id"),
+            1L,
+            SourceStatisticsSerializer.columnMaxKey("id"),
+            9L,
+            SourceStatisticsSerializer.columnValueCountKey("id"),
+            100L,
+            SourceStatisticsSerializer.columnNullCountKey("id"),
+            0L
+        );
+        SplitStats built = SplitStats.of(raw);
+        SplitRange range = new SplitRange(100, 500, raw).withSplitStats(built);
+        RangeAwareFormatReader mockReader = createMockRangeReader(List.of(range));
+        FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formatRegistry.registerLazy("parquet", (s, bf) -> mockReader, Settings.EMPTY, null);
+        formatRegistry.byName("parquet");
+        FileSplitProvider splitter = new FileSplitProvider(
+            FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+            new DecompressionCodecRegistry(),
+            createMockStorageRegistry(),
+            formatRegistry,
+            Settings.EMPTY
+        );
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
+        FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
+        List<Attribute> attributes = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG));
+        Map<String, DataType> types = Map.of("id", DataType.LONG);
+        ExternalSchema schema = new ExternalSchema(attributes);
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+            null,
+            fileList,
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, types)),
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            schema,
+            schema,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            DeclaredReadSpec.NONE
+        );
+
+        List<ExternalSplit> splits = splitter.discoverSplits(ctx).splits();
+
+        assertEquals(1, splits.size());
+        assertSame(built, ((FileSplit) splits.get(0)).splitStats());
+
+        DeclaredReadSpec declared = DeclaredReadSpec.of(Map.of(), Map.of("id", "epoch_second"), Set.of("id"));
+        SplitDiscoveryContext declaredCtx = new SplitDiscoveryContext(
+            null,
+            fileList,
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, Map.of("id", DataType.LONG))),
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            schema,
+            schema,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            declared
+        );
+        List<ExternalSplit> declaredSplits = splitter.discoverSplits(declaredCtx).splits();
+        assertEquals(1, declaredSplits.size());
+        assertNotSame(built, ((FileSplit) declaredSplits.get(0)).splitStats());
+    }
+
+    public void testRawSplitStatsNotReusedWhenNormalizationChangesTheMap() {
+        Map<String, Object> raw = Map.of(
+            SourceStatisticsSerializer.STATS_ROW_COUNT,
+            100L,
+            SourceStatisticsSerializer.columnMinKey("ts"),
+            1L,
+            SourceStatisticsSerializer.columnMaxKey("ts"),
+            9L,
+            SourceStatisticsSerializer.columnValueCountKey("ts"),
+            100L,
+            SourceStatisticsSerializer.columnNullCountKey("ts"),
+            0L
+        );
+        SplitStats built = SplitStats.of(raw);
+        assertSame(
+            built,
+            discoverStampedRange(
+                built,
+                raw,
+                DataType.DATE_NANOS,
+                DataType.DATE_NANOS,
+                Map.of("ts", DataType.DATE_NANOS),
+                DeclaredReadSpec.NONE,
+                null
+            ).splitStats()
+        );
+        assertNotSame(
+            built,
+            discoverStampedRange(built, raw, DataType.DATETIME, DataType.DATE_NANOS, null, DeclaredReadSpec.NONE, null).splitStats()
+        );
+        assertNotSame(
+            built,
+            discoverStampedRange(
+                built,
+                raw,
+                DataType.DATETIME,
+                DataType.DATETIME,
+                Map.of("ts", DataType.LONG),
+                DeclaredReadSpec.of(Map.of(), Map.of("ts", "epoch_second"), Set.of("ts")),
+                null
+            ).splitStats()
+        );
+        assertNotSame(
+            built,
+            discoverStampedRange(
+                built,
+                raw,
+                DataType.LONG,
+                DataType.LONG,
+                Map.of("ts", DataType.LONG),
+                DeclaredReadSpec.NONE,
+                Map.of(SourceStatisticsSerializer.columnMinUnservableKey("ts"), Boolean.TRUE)
+            ).splitStats()
+        );
+        assertNotSame(
+            built,
+            discoverStampedRange(
+                built,
+                raw,
+                DataType.LONG,
+                DataType.LONG,
+                Map.of("ts", DataType.UNSIGNED_LONG),
+                DeclaredReadSpec.NONE,
+                null
+            ).splitStats()
+        );
+    }
+
+    private static FileSplit discoverStampedRange(
+        SplitStats built,
+        Map<String, Object> raw,
+        DataType fileType,
+        DataType reconciledType,
+        @Nullable Map<String, DataType> inferred,
+        DeclaredReadSpec spec,
+        @Nullable Map<String, Object> folded
+    ) {
+        FileSplitProvider splitter = splitterFor(createMockRangeReader(List.of(new SplitRange(100, 500, raw).withSplitStats(built))));
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
+        FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
+        List<Attribute> fileAttrs = List.of(new ReferenceAttribute(Source.EMPTY, "ts", fileType));
+        List<Attribute> unifiedAttrs = List.of(new ReferenceAttribute(Source.EMPTY, "ts", reconciledType));
+        ExternalSchema unified = new ExternalSchema(unifiedAttrs);
+        SourceMetadata metadata = folded == null
+            ? null
+            : new SimpleSourceMetadata(unifiedAttrs, "parquet", "s3://b/*.parquet", null, null, folded, Map.of());
+        List<ExternalSplit> splits = splitter.discoverSplits(
+            new SplitDiscoveryContext(
+                metadata,
+                fileList,
+                Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(fileAttrs), null, null, inferred)),
+                Map.of(),
+                PartitionMetadata.EMPTY,
+                List.of(),
+                unified,
+                unified,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                () -> false,
+                spec
+            )
+        ).splits();
+        assertEquals(1, splits.size());
+        return (FileSplit) splits.get(0);
+    }
+
     public void testRangeAwareSplitsRekeyRenamesAndPoisonRetypesDeclaredStats() {
         // Footer range stats are keyed by PHYSICAL names (id, amount) and hold inferred-type values. A declaration
         // renames id->emp_id (same type: LONG) and re-types amount->price (LONG->KEYWORD). The split boundary must
@@ -7840,6 +8053,54 @@ public class FileSplitProviderTests extends ESTestCase {
                 "*do not fit the type the sample produced*hour=unknown*partition_sample_size*"
             )
         );
+    }
+
+    /**
+     * A declared type is the dataset's, not the sample's. An unfit folder past a bounded first-file-wins listing is
+     * named against {@code partition_types}. Raising {@code partition_sample_size} would not change that type.
+     */
+    public void testDeclaredPartitionTypeThatDoesNotFitNamesPartitionTypes() throws Exception {
+        Map<String, byte[]> payloads = new HashMap<>();
+        List<StorageEntry> everyFile = new ArrayList<>();
+        for (String folder : List.of("00", "unknown")) {
+            String objectName = "part-" + folder + ".parquet";
+            payloads.put(objectName, new byte[2000]);
+            everyFile.add(new StorageEntry(StoragePath.of("s3://b/hour=" + folder + "/" + objectName), 2000, Instant.EPOCH));
+        }
+        List<StorageEntry> prefix = List.of(everyFile.get(0));
+        Map<String, Object> config = Map.of(
+            PartitionConfig.CONFIG_PARTITIONING_DETECTION,
+            "hive",
+            PartitionConfig.CONFIG_PARTITION_TYPES,
+            "hour:integer"
+        );
+        PartitionMetadata overThePrefix = HivePartitionDetector.of(PartitionConfig.fromConfig(config).declaredTypes())
+            .detect(prefix, w -> {});
+        assertEquals(DataType.INTEGER, overThePrefix.partitionColumns().get("hour"));
+
+        ExternalSchema anchor = new ExternalSchema(List.of(new ReferenceAttribute(Source.EMPTY, "v", DataType.LONG)));
+        SplitDiscoveryContext handed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(anchor.attributes(), "parquet", "s3://b/" + "**/*.parquet"),
+            GlobExpander.truncatedFileListOf(prefix, "s3://b/" + "**/*.parquet"),
+            Map.of(prefix.get(0).path(), new SchemaReconciliation.FileSchemaInfo(anchor, null, null)),
+            config,
+            overThePrefix,
+            List.of(),
+            ExternalSchema.EMPTY
+        );
+        FileSplitProvider provider = rangeAwareProvider(
+            createMockRangeReader(List.of(new SplitRange(0, 2000))),
+            null,
+            Settings.EMPTY,
+            createMultiFileStorageRegistry(payloads, null, everyFile)
+        );
+
+        SplitDiscoveryResult result = provider.discoverSplits(handed);
+
+        assertThat(result.warnings(), hasSize(1));
+        assertThat(result.warnings().get(0), containsString("partition_types"));
+        assertThat(result.warnings().get(0), containsString("hour=unknown"));
+        assertThat(result.warnings().get(0), not(containsString("partition_sample_size")));
     }
 
     /**

@@ -727,3 +727,8 @@ tests:
   - :qa:packaging:destructiveDistroTest.default-docker
   method: test20RunWithBootstrapChecks
   issue: https://github.com/elastic/elasticsearch/issues/169176
+- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
+  tasks:
+  - :server:internalClusterTest
+  method: testDocumentFromTranslogWithoutRoomInBreakerFailsAlone
+  issue: https://github.com/elastic/elasticsearch/issues/169181

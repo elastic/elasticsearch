@@ -555,7 +555,7 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
     /**
      * The readers waiting for a write on all nodes.
      */
-    private static int waitingReaders() {
+    public static int waitingReaders() {
         int waiting = 0;
         for (StreamWriteNotifier notifier : internalCluster().getInstances(StreamWriteNotifier.class)) {
             waiting += notifier.waiterCount();

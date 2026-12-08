@@ -33,6 +33,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -86,6 +87,7 @@ import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_FAILURE;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
+import static org.elasticsearch.xpack.esql.streaming.TransportReadStreamPagesActionIT.waitingReaders;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
@@ -109,9 +111,6 @@ import static org.hamcrest.Matchers.nullValue;
  * </ul>
  * <p>
  * The cluster has several nodes, because a stream is stored in the index: any node can read a stream that another node ran.
- * <p>
- * None of the reads here sets a {@code wait_timeout}, so none waits for rows.
- * TODO (follow-up): test a read that waits: rows arriving and the stream completing during a wait.
  */
 @ESIntegTestCase.ClusterScope(scope = TEST, numDataNodes = 3, numClientNodes = 0)
 public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
@@ -299,6 +298,36 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat("the warnings stored so far are reported", read.last().get("warnings"), equalTo(List.of("a warning")));
     }
 
+    public void testAReadWaitsForRowsOfARunningStream() throws Exception {
+        Writer writer = createStream("waits-for-rows");
+        awaitStored();
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            Future<Read> read = executor.submit(() -> readWhileWaiting("waits-for-rows", 0));
+            assertBusy(() -> assertThat(waitingReaders(), equalTo(1)));
+
+            writer.append(3);
+
+            Read result = read.get(30, TimeUnit.SECONDS);
+            assertThat(result.values(), equalTo(range(0, 3)));
+            assertEnd(result, false, 3);
+        }
+    }
+
+    public void testAReadWaitsForTheEndOfARunningStream() throws Exception {
+        Writer writer = createStream("waits-for-end").append(3);
+        awaitStored();
+        try (ExecutorService executor = Executors.newSingleThreadExecutor()) {
+            Future<Read> read = executor.submit(() -> readWhileWaiting("waits-for-end", 3));
+            assertBusy(() -> assertThat(waitingReaders(), equalTo(1)));
+
+            writer.complete();
+
+            Read result = read.get(30, TimeUnit.SECONDS);
+            assertThat(result.values(), equalTo(List.of()));
+            assertEnd(result, true, 3);
+        }
+    }
+
     public void testFailedStream() throws Exception {
         createStream("failed").append(4).fail(new IllegalStateException("boom"));
         Read read = get("failed");
@@ -350,7 +379,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         createStream("cancelled").append(5).complete();
         awaitStored();
 
-        StoredRead read = readStored(readNode, id("cancelled"), null, 0, NO_LIMIT, NO_LIMIT, true);
+        StoredRead read = readStored(readNode, id("cancelled"), null, 0, NO_LIMIT, NO_LIMIT, null, true);
 
         assertThat(read.status(), equalTo(400));
         assertThat(String.join("\n", read.lines()), containsString("cancelled"));
@@ -414,7 +443,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertBusy(() -> assertTrue(client().prepareGet(INDEX, id + "_1").setRouting(id).get().isExists()));
         rewriteMetadata(id, source -> source.put(STREAM_STATUS, "FAILED"), false);
 
-        Read read = read(readStored(readNode, id, null, 0, NO_LIMIT, NO_LIMIT, false));
+        Read read = read(readStored(readNode, id, null, 0, NO_LIMIT, NO_LIMIT, null, false));
 
         assertThat("the rows that a search sees", read.values(), equalTo(range(0, 4)));
         assertThat(
@@ -472,11 +501,11 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         writer.complete();
         awaitStored();
 
-        Read all = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, false));
+        Read all = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, null, false));
         assertThat(all.values(), equalTo(range(0, 4)));
         assertThat("without a limit: " + all.last(), all.last().get("complete"), equalTo(true));
 
-        Read limited = read(readStored(readNode, id, foundRunning, 0, 4, NO_LIMIT, false));
+        Read limited = read(readStored(readNode, id, foundRunning, 0, 4, NO_LIMIT, null, false));
         assertThat(limited.values(), equalTo(range(0, 4)));
         assertThat("with a limit that ends at the last row: " + limited.last(), limited.last().get("complete"), equalTo(true));
         assertThat(limited.last().get("next_offset"), equalTo(4));
@@ -492,7 +521,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         deleteStream("deleted");
         indicesAdmin().prepareRefresh(INDEX).get();
 
-        Read read = read(readStored(readNode, id("deleted"), found, 0, NO_LIMIT, NO_LIMIT, false));
+        Read read = read(readStored(readNode, id("deleted"), found, 0, NO_LIMIT, NO_LIMIT, null, false));
 
         assertThat(read.values(), empty());
         assertThat("the last line: " + read.last(), read.last().get("status"), equalTo(200));
@@ -513,7 +542,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         writers.clear();
         indicesAdmin().prepareRefresh(INDEX).get();
 
-        Read read = read(readStored(readNode, id, found, 0, NO_LIMIT, NO_LIMIT, false));
+        Read read = read(readStored(readNode, id, found, 0, NO_LIMIT, NO_LIMIT, null, false));
 
         assertThat(read.values(), empty());
         assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
@@ -527,7 +556,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         assertThat(found.status(), equalTo(StreamMetadata.Status.COMPLETE));
         deleteStream("deleted-unseen");
 
-        Read read = read(readStored(readNode, id("deleted-unseen"), found, 0, NO_LIMIT, NO_LIMIT, false));
+        Read read = read(readStored(readNode, id("deleted-unseen"), found, 0, NO_LIMIT, NO_LIMIT, null, false));
 
         assertThat(read.values(), equalTo(range(0, 6)));
         assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
@@ -544,13 +573,13 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         awaitStored();
         deleteStream("deleted-running");
 
-        Read unseen = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, false));
+        Read unseen = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, null, false));
         int nextOffset = ((Number) unseen.last().get("next_offset")).intValue();
         assertThat("the last line: " + unseen.last(), unseen.values(), equalTo(range(0, nextOffset)));
         assertFailure(unseen, 404, nextOffset, id);
 
         indicesAdmin().prepareRefresh(INDEX).get();
-        Read seen = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, false));
+        Read seen = read(readStored(readNode, id, foundRunning, 0, NO_LIMIT, NO_LIMIT, null, false));
         assertThat(seen.values(), empty());
         assertThat("the last line: " + seen.last(), seen.last(), not(hasKey("error")));
         assertEnd(seen, false, 0);
@@ -564,7 +593,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         deleteStream("deleted-failed");
         indicesAdmin().prepareRefresh(INDEX).get();
 
-        Read read = read(readStored(readNode, id("deleted-failed"), found, 0, NO_LIMIT, NO_LIMIT, false));
+        Read read = read(readStored(readNode, id("deleted-failed"), found, 0, NO_LIMIT, NO_LIMIT, null, false));
 
         assertThat(read.values(), equalTo(range(0, 6)));
         assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
@@ -841,7 +870,11 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                 default -> throw new IllegalArgumentException("unknown parameter [" + params[i] + "]");
             }
         }
-        return readStored(node, streamId, null, offset, maxRows, maxBytes, false);
+        return readStored(node, streamId, null, offset, maxRows, maxBytes, null, false);
+    }
+
+    private Read readWhileWaiting(String label, long offset) throws IOException {
+        return read(readStored(readNode, id(label), null, offset, NO_LIMIT, NO_LIMIT, TimeValue.timeValueMinutes(1), false));
     }
 
     /**
@@ -856,6 +889,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         long offset,
         long maxRows,
         long maxBytes,
+        @Nullable TimeValue waitTimeout,
         boolean cancelBefore
     ) throws IOException {
         Client client = internalCluster().client(node);
@@ -867,6 +901,7 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
             offset,
             maxRows,
             maxBytes,
+            waitTimeout,
             cancelBefore
         );
     }

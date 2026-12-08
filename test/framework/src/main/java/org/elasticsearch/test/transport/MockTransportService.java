@@ -606,6 +606,13 @@ public class MockTransportService extends TransportService {
                         );
                         connection.sendRequest(requestId, action, clonedRequest, options);
                     }
+
+                    @Override
+                    public void onAfter() {
+                        // newRequest() returns a ref-counted request, same as the inbound path. Send copies or retains
+                        // what it needs before returning, so this ref is released once the attempt finishes.
+                        clonedRequest.decRef();
+                    }
                 });
 
                 // store the request to send it once the rule is cleared.

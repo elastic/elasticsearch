@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
-import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionArgument;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature;
 
@@ -100,7 +99,7 @@ public final class DatasetSourceFunction implements SourceFunction {
     ) {
         DatasetDefinitionValidator.BoundDataset bound = definitionValidator.validateInline(projectMetadata, inline);
         // A closed data source reads nothing, whether the dataset over it was registered or written here. Refused at
-        // planning as a registered one is, so the query never reaches a node; a data node refuses it again when binding.
+        // planning as a registered one is, so the query never reaches a node.
         if (bound.dataSource().enabled() == false) {
             throw new DatasetClosedException(inline.describe());
         }
@@ -130,10 +129,7 @@ public final class DatasetSourceFunction implements SourceFunction {
 
     /** The definition the call supplied, with a resource written on its own expanded into the definition it means. */
     private static Map<String, Object> definitionOf(SourceFunctionInvocation call) {
-        SourceFunctionArgument argument = call.arguments().get(1);
-        if (argument instanceof SourceFunctionArgument.Value resource) {
-            return Map.of(RESOURCE_FIELD, resource.value());
-        }
-        return ((SourceFunctionArgument.NamedValues) argument).values();
+        String resource = call.string(1);
+        return resource != null ? Map.of(RESOURCE_FIELD, resource) : call.namedValues(1);
     }
 }

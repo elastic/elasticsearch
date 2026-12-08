@@ -1625,6 +1625,90 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
     }
 
     /**
+     * Matching on __name__ compares the name the series carry, as this index stores it: one metric matches itself, two
+     * metrics stay apart although every other label is alike, also where a pattern adds series that store no name. Without the
+     * time series metadata functions raw operands stay rejected.
+     */
+    public void testPromqlMatchingOnMetricName() {
+        String index = "promql-matching-on-metric-name";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "rx", "rx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "tx", "tx", 3.0);
+        refresh(index);
+        if (EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled() == false) {
+            var error = expectThrows(Exception.class, () -> run(promqlQuery(index, "tx / on(__name__) rx")));
+            assertThat(error.getMessage(), containsString("vector matching requires operands with concrete label sets"));
+            return;
+        }
+        assertRowsAnyOrder(promqlQuery(index, "tx / on(__name__) tx") + " | KEEP result", List.of(List.of(1.0)));
+        assertRowsAnyOrder(promqlQuery(index, "tx / on(__name__, host) rx") + " | KEEP result", List.of());
+
+        // A pattern over this index and one that holds each metric as a field: the series of the second store no name, and
+        // Prometheus gives them the metric they are read as all the same.
+        String fields = index + "-fields";
+        assertAcked(
+            indicesAdmin().prepareCreate(fields)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", "cluster", "host")
+                        .put("index.time_series.start_time", "2024-05-10T00:00:00Z")
+                        .put("index.time_series.end_time", "2024-05-10T01:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "cluster",
+                    "type=keyword,time_series_dimension=true",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "tx",
+                    "type=double,time_series_metric=gauge",
+                    "rx",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        indexPromqlSample(fields, "cluster", "prod", "host", "b", "tx", 3.0, "rx", 2.0);
+        refresh(fields);
+        String both = index + "*";
+        assertRowsAnyOrder(promqlQuery(both, "tx / on(__name__, host) rx") + " | KEEP result", List.of());
+        assertRowsAnyOrder(promqlQuery(both, "tx / on(__name__, host) tx") + " | KEEP result", List.of(List.of(1.0), List.of(1.0)));
+        // group_left (__name__) copies the name of the one side's series, also of one that stores none.
+        assertRowsAnyOrder(
+            promqlQuery(both, "tx > on(host) group_left(__name__) rx") + " | KEEP result, host, __name__",
+            List.of(List.of(3.0, "a", "rx"), List.of(3.0, "b", "rx"))
+        );
+    }
+
+    /**
+     * A series that stores its own __name__ keeps it in a match, even where the field a selector reads is named otherwise, as
+     * two families held in one field are here: each family matches itself on (__name__, cluster), and group_left copies the
+     * stored name. The selector's metric only names a series that stores none.
+     */
+    public void testPromqlMatchingKeepsStoredMetricNames() {
+        assumeTrue(
+            "PromQL time series metadata functions are required",
+            EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()
+        );
+        String index = "promql-matching-keeps-stored-metric-names";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "m1", "optional", "x", "tx", 2.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "m2", "optional", "y", "tx", 4.0);
+        refresh(index);
+        // A filter comparison keeps the on labels, the stored name among them: each family matches itself.
+        assertRowsAnyOrder(
+            promqlQuery(index, "tx >= on(__name__, cluster) tx") + " | KEEP result, __name__",
+            List.of(List.of(2.0, "m1"), List.of(4.0, "m2"))
+        );
+        // m2 > m1 keeps m2's series, and group_left (__name__) writes m1's stored name over it.
+        assertRowsAnyOrder(
+            promqlQuery(index, "tx{optional=\"y\"} > on(cluster, host) group_left(__name__) tx{optional=\"x\"}")
+                + " | KEEP result, __name__",
+            List.of(List.of(4.0, "m1"))
+        );
+    }
+
+    /**
      * A Prometheus label value is a string, so a numeric or boolean dimension matches by its text: the label a selector reads
      * from the source, a number there, matches the same label an aggregate groups by, a column, whichever side each is on.
      * The unsigned_long mapper is a plugin this cluster lacks, and the time series metadata function tests cover its text.
@@ -1691,6 +1775,53 @@ public class TimeSeriesIT extends AbstractEsqlIntegTestCase {
         assertRowsAnyOrder(
             promqlQuery(index, "histogram_quantile(0.5,sum by(le,__name__,cluster)(tx))") + " | KEEP result",
             List.of(List.of(1.0), List.of(2.0 / 3.0))
+        );
+    }
+
+    /**
+     * Aggregates that group by other labels carry no metric name, in Prometheus and here, whether or not the series below
+     * them store one, as these do: __name__ is absent on both sides of the match, which is the one without it, and a group
+     * modifier copies nothing for it. An aggregate grouping by the name carries the name of its series, and so does an
+     * operand that keeps its labels in time series metadata, which the time series metadata functions match on.
+     */
+    public void testPromqlMatchingOnMetricNameBetweenAggregates() {
+        String index = "promql-matching-on-metric-name-between-aggregates";
+        createOptionalLabelMetricsIndex(index);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "rx", "rx", 60.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "__name__", "rx", "rx", 40.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "a", "__name__", "tx", "tx", 15.0);
+        indexPromqlSample(index, "cluster", "prod", "host", "b", "__name__", "tx", "tx", 10.0);
+        refresh(index);
+        for (String list : List.of("host", "__name__, host")) {
+            assertRowsAnyOrder(
+                promqlQuery(index, "sum by (host) (tx) / on(" + list + ") sum by (host) (rx)") + " | KEEP result, host",
+                List.of(List.of(0.25, "a"), List.of(0.25, "b"))
+            );
+        }
+        for (String included : List.of("", "__name__")) {
+            assertRowsAnyOrder(
+                promqlQuery(index, "sum by (cluster, host) (tx) / on(cluster) group_left(" + included + ") sum by (cluster) (rx)")
+                    + " | KEEP result, cluster, host",
+                List.of(List.of(0.15, "prod", "a"), List.of(0.1, "prod", "b"))
+            );
+        }
+        if (EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled() == false) {
+            return;
+        }
+        for (String q : List.of(
+            "sum by (host) (tx) / on(__name__, host) rx",
+            "sum by (__name__, host) (tx) / on(__name__, host) sum by (__name__, host) (rx)"
+        )) {
+            assertRowsAnyOrder(promqlQuery(index, q) + " | KEEP result", List.of());
+        }
+        assertRowsAnyOrder(
+            promqlQuery(index, "sum by (__name__, host) (tx) / on(__name__, host) sum by (__name__, host) (tx)") + " | KEEP result, host",
+            List.of(List.of(1.0, "a"), List.of(1.0, "b"))
+        );
+        assertRowsAnyOrder(
+            promqlQuery(index, "sum by (cluster, host) (tx) * on(cluster) group_left(__name__) sum by (__name__, cluster) (rx)")
+                + " | KEEP result, cluster, host",
+            List.of(List.of(1500.0, "prod", "a"), List.of(1000.0, "prod", "b"))
         );
     }
 

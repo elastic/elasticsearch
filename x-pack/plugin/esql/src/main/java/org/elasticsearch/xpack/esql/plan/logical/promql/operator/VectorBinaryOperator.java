@@ -20,11 +20,14 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
@@ -87,7 +90,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * The operands as the join sees them. A {@code group_right} probes the right operand, so the operator's value still
      * needs to know which side was the left one.
      */
-    private record Input(IntermediateResult probe, IntermediateResult build, boolean swapped) {
+    private record Input(
+        IntermediateResult probe,
+        IntermediateResult build,
+        LogicalPlan probeOperand,
+        LogicalPlan buildOperand,
+        boolean swapped
+    ) {
         Expression leftValue() {
             return swapped ? build.value() : probe.value();
         }
@@ -97,7 +106,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
 
         Input withSides(IntermediateResult probe, IntermediateResult build) {
-            return new Input(probe, build, swapped);
+            return new Input(probe, build, probeOperand, buildOperand, swapped);
         }
     }
 
@@ -388,9 +397,22 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return scalarOperand || (nestedMatch == false && countValues == false && hasMismatchedLabelSets() == false);
     }
 
-    /** Operands that keep labels in their time series metadata have no concrete columns to key on. */
+    /**
+     * Operands that keep labels in their time series metadata have no concrete columns to key on, and a match on {@code __name__}
+     * needs the metric name, which a source may not store although the selector names the metric.
+     */
     private boolean matchesOnTimeSeriesMetadata() {
-        return enableTsMetaFunctions && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()));
+        return enableTsMetaFunctions
+            && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()) || matchesOnMetricNames());
+    }
+
+    private boolean matchesOnMetricNames() {
+        return (listsMetricName() || match.groupingLabels().contains(LabelMatcher.NAME))
+            && (PromqlLabels.metricName(left()) != null || PromqlLabels.metricName(right()) != null);
+    }
+
+    private boolean listsMetricName() {
+        return match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME);
     }
 
     /**
@@ -505,16 +527,16 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         IntermediateResult build = sides.build();
 
         Attribute probeMetadata = timeSeriesMetadata(probe.plan());
-        Alias probeSignature = signature(context, probeMetadata);
+        Alias probeSignature = signature(context, probeMetadata, sides.probeOperand());
         LogicalPlan probePlan = new Eval(cmd.source(), probe.plan(), List.of(probeSignature));
 
         Attribute buildMetadata = timeSeriesMetadata(build.plan());
-        Alias buildSignature = signature(context, buildMetadata);
+        Alias buildSignature = signature(context, buildMetadata, sides.buildOperand());
         var buildColumns = new ArrayList<Alias>(List.of(buildSignature));
         List<Attribute> added = new ArrayList<>(List.of(build.valueColumn()));
         Map<String, Expression> includes = new HashMap<>();
         for (String included : match.groupingLabels()) {
-            Alias column = new Alias(cmd.source(), included, includeValue(context, buildMetadata, included));
+            Alias column = new Alias(cmd.source(), included, includeValue(context, buildMetadata, sides.buildOperand(), included));
             buildColumns.add(column);
             added.add(column.toAttribute());
             includes.put(included, column.toAttribute());
@@ -569,24 +591,52 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return context.fromTimeSeriesMetadata(joined.plan(), metadataColumn, wanted, declared, joined.valueColumn(), joined.step());
     }
 
-    /** The labels the match compares, the join key. Prometheus leaves {@code __name__} out of a signature unless {@code on} lists it. */
-    private Alias signature(TranslationContext context, Attribute metadata) {
+    /**
+     * The labels the match compares, the join key. Prometheus leaves {@code __name__} out of a signature unless {@code on}
+     * lists it, and a source that stores no {@code __name__} still reads one metric per selector, which such an {@code on}
+     * compares.
+     */
+    private Alias signature(TranslationContext context, Attribute metadata, LogicalPlan operand) {
+        String metric = listsMetricName() ? PromqlLabels.metricName(operand) : null;
+        Expression compared = metric == null ? metadata : withMetricName(context, metadata, metric);
         Expression signature;
         if (match.filter() == VectorMatch.Filter.ON) {
-            signature = filterLabels(context, metadata, match.filterLabels(), false);
+            signature = filterLabels(context, compared, match.filterLabels(), false);
         } else {
             var ignored = new TreeSet<>(match.filterLabels());
             ignored.add(LabelMatcher.NAME);
-            signature = filterLabels(context, metadata, ignored, true);
+            signature = filterLabels(context, compared, ignored, true);
         }
         return new Alias(context.cmd().source(), TranslationContext.SIGNATURE, signature);
     }
 
-    /** The value the one side holds for a label a {@code group_x} copies. */
-    private static Expression includeValue(TranslationContext context, Expression oneMetadata, String included) {
+    private static Expression withMetricName(TranslationContext context, Expression metadata, String metric) {
+        Source source = metadata.source();
+        Literal name = Literal.keyword(source, LabelMatcher.NAME);
+        return new Case(
+            source,
+            new IsNull(source, new TimeSeriesMetadataPath(source, metadata, name, context.roots())),
+            List.of(
+                new TimeSeriesMetadataSet(
+                    source,
+                    metadata,
+                    name,
+                    Literal.keyword(source, metric),
+                    context.labelPath(LabelMatcher.NAME),
+                    context.roots()
+                ),
+                metadata
+            )
+        );
+    }
+
+    /** A {@code group_x (__name__)} copies the metric name, which the one side may not store although its selector names it. */
+    private static Expression includeValue(TranslationContext context, Expression oneMetadata, LogicalPlan oneOperand, String included) {
         Source source = oneMetadata.source();
         Literal label = Literal.keyword(source, context.labelName(included));
-        return new TimeSeriesMetadataPath(source, oneMetadata, label, context.roots());
+        Expression stored = new TimeSeriesMetadataPath(source, oneMetadata, label, context.roots());
+        String metric = LabelMatcher.NAME.equals(included) ? PromqlLabels.metricName(oneOperand) : null;
+        return metric == null ? stored : new Coalesce(source, stored, List.of(Literal.keyword(source, metric)));
     }
 
     /** Prometheus' {@code resultMetric}, the many side's labels narrowed by a one-to-one match with {@code group_x} labels copied in. */
@@ -839,7 +889,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         boolean swapped = match.grouping() == Joining.RIGHT;
         IntermediateResult probe = swapped ? right : left;
         IntermediateResult build = reidentify(cmd, swapped ? left : right);
-        return new Input(probe, build, swapped);
+        return new Input(probe, build, swapped ? right() : left(), swapped ? left() : right(), swapped);
     }
 
     private HashJoin.Kind joinKind() {

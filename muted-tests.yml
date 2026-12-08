@@ -683,16 +683,6 @@ tests:
   - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
   method: testCrossClusterAsyncQuery
   issue: https://github.com/elastic/elasticsearch/issues/169188
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=esql/280_unmapped_load_fork/two-branches-multi-index-wildcard}
-  issue: https://github.com/elastic/elasticsearch/issues/169190
-- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
-  tasks:
-  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
-  method: test {yaml=esql/40_tsdb/load a document}
-  issue: https://github.com/elastic/elasticsearch/issues/169194
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
   - :qa:mixed-cluster:v9.6.1#yamlRestTest

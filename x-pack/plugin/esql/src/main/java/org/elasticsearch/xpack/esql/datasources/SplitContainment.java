@@ -49,11 +49,11 @@ public final class SplitContainment {
         final List<ResourcePath> resources;
         try {
             resources = resourcePaths(resource);
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException unparsable) {
+            // The parser's own message quotes the raw resource, credentials included, so it is not chained.
             throw new ElasticsearchStatusException(
                 "external resource [{}] cannot be parsed",
                 RestStatus.BAD_REQUEST,
-                e,
                 ExternalFailures.redactHttpUrl(resource)
             );
         }

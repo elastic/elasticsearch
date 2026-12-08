@@ -43,6 +43,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_SEARCH_STATS;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
  * A node executes the read a plan carries without consulting its own cluster state; the one check it makes is that every
@@ -139,6 +140,17 @@ public class SplitContainmentTests extends ESTestCase {
         );
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
         assertThat(e.getMessage(), equalTo("external resource [no-scheme-here] cannot be parsed"));
+        assertThat("the parser's message quotes the raw resource", e.getCause(), nullValue());
+    }
+
+    /** A refusal names the resource and split without the password or the presigned signature an HTTP URL can carry. */
+    public void testRefusalRedactsHttpCredentials() {
+        Read read = read("https://user:secret@host/export.csv?X-Amz-Signature=sig");
+        ElasticsearchStatusException e = expectThrows(
+            ElasticsearchStatusException.class,
+            () -> requireCovers(read, splits("https://user:secret@host/other.csv?X-Amz-Signature=sig"))
+        );
+        assertThat(e.getMessage(), equalTo("external resource [https://host/export.csv] does not cover split [https://host/other.csv]"));
     }
 
     /** What "within the resource" admits, store by store. */

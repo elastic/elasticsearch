@@ -1,4 +1,4 @@
-pr: 0
+pr: 169336
 summary: "`schema_max_fields` limits the schema an external dataset query reads with, not every file's width"
 area: ES|QL
 type: bug

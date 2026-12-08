@@ -15,6 +15,9 @@ import org.elasticsearch.gradle.internal.conventions.VersionPropertiesPlugin;
 import org.elasticsearch.gradle.internal.conventions.precommit.PrecommitPlugin;
 import org.elasticsearch.gradle.internal.conventions.precommit.PrecommitTaskPlugin;
 import org.elasticsearch.gradle.internal.info.BuildParameterExtension;
+import org.elasticsearch.gradle.internal.info.DevelopmentBranch;
+import org.elasticsearch.gradle.internal.info.DevelopmentBranchesValueSource;
+import org.gradle.api.GradleException;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
 import org.gradle.api.file.Directory;
@@ -33,6 +36,8 @@ import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams
 public class TransportVersionResourcesPlugin implements Plugin<Project> {
 
     public static final String TRANSPORT_REFERENCES_TOPIC = "transportReferences";
+
+    private static final String DIFF_CHUNK_SIZE_PROPERTY = "org.elasticsearch.transport.diffChunkSize";
 
     @Override
     public void apply(Project project) {
@@ -64,6 +69,17 @@ public class TransportVersionResourcesPlugin implements Plugin<Project> {
                 if (upstreamRef.isPresent()) {
                     spec.getParameters().getBaseRefOverride().set(upstreamRef.get());
                 }
+                // only meant for tests, to exercise splitting a large diff without creating a large number of files
+                Provider<String> diffChunkSize = project.getProviders().gradleProperty(DIFF_CHUNK_SIZE_PROPERTY);
+                if (diffChunkSize.isPresent()) {
+                    spec.getParameters().getDiffChunkSize().set(parseDiffChunkSize(diffChunkSize.get()));
+                }
+                spec.getParameters()
+                    .getDevelopmentBranches()
+                    .set(
+                        DevelopmentBranchesValueSource.developmentBranches(project)
+                            .map(branches -> branches.stream().map(DevelopmentBranch::name).toList())
+                    );
             });
 
         var depsHandler = project.getDependencies();
@@ -147,5 +163,18 @@ public class TransportVersionResourcesPlugin implements Plugin<Project> {
     private static String getResourceRoot(Project project) {
         Provider<String> resourceRootProperty = project.getProviders().gradleProperty("org.elasticsearch.transport.resourceRoot");
         return resourceRootProperty.isPresent() ? resourceRootProperty.get() : "transport";
+    }
+
+    private static int parseDiffChunkSize(String value) {
+        int chunkSize;
+        try {
+            chunkSize = Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            throw new GradleException("[" + DIFF_CHUNK_SIZE_PROPERTY + "] must be a positive integer but was [" + value + "]", e);
+        }
+        if (chunkSize <= 0) {
+            throw new GradleException("[" + DIFF_CHUNK_SIZE_PROPERTY + "] must be a positive integer but was [" + value + "]");
+        }
+        return chunkSize;
     }
 }

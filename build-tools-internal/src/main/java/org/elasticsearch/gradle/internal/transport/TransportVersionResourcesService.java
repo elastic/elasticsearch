@@ -13,6 +13,7 @@ import org.gradle.api.file.DirectoryProperty;
 import org.gradle.api.logging.Logger;
 import org.gradle.api.logging.Logging;
 import org.gradle.api.provider.Property;
+import org.gradle.api.provider.SetProperty;
 import org.gradle.api.services.BuildService;
 import org.gradle.api.services.BuildServiceParameters;
 import org.gradle.api.tasks.Optional;
@@ -67,6 +68,13 @@ public abstract class TransportVersionResourcesService implements BuildService<T
 
         @Optional
         Property<String> getBaseRefOverride();
+
+        /** The maximum number of paths passed to a single git diff command, for tests to exercise splitting large diffs. */
+        @Optional
+        Property<Integer> getDiffChunkSize();
+
+        /** The development branches, from branches.json. */
+        SetProperty<String> getDevelopmentBranches();
     }
 
     record IdAndDefinition(TransportVersionId id, TransportVersionDefinition definition) {}
@@ -82,14 +90,19 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     private final Path transportResourcesDir;
     private final Path rootDir;
     private final AtomicReference<String> baseRefName = new AtomicReference<>();
-    private final AtomicReference<Set<String>> upstreamResources = new AtomicReference<>(null);
-    private final AtomicReference<Set<String>> changedResources = new AtomicReference<>(null);
+    private final boolean baseRefOverridden;
+    private final int diffChunkSize;
+    private final Set<String> developmentBranches;
+    private final AtomicReference<TransportVersionChangeBase> changeBase = new AtomicReference<>();
 
     @Inject
     public TransportVersionResourcesService(Parameters params) {
         this.transportResourcesDir = params.getTransportResourcesDirectory().get().getAsFile().toPath();
         this.rootDir = params.getRootDirectory().get().getAsFile().toPath();
-        if (params.getBaseRefOverride().isPresent()) {
+        this.baseRefOverridden = params.getBaseRefOverride().isPresent();
+        this.diffChunkSize = params.getDiffChunkSize().getOrElse(TransportVersionChangeBase.DEFAULT_DIFF_CHUNK_SIZE);
+        this.developmentBranches = params.getDevelopmentBranches().get();
+        if (baseRefOverridden) {
             this.baseRefName.set(params.getBaseRefOverride().get());
         }
     }
@@ -164,14 +177,14 @@ public abstract class TransportVersionResourcesService implements BuildService<T
             StandardCharsets.UTF_8
         );
         gitCommand("add", path.toString());
-        changedResources.set(null);
+        invalidateChangedResources();
     }
 
     void deleteReferableDefinition(String name) throws IOException {
         Path path = transportResourcesDir.resolve(getDefinitionRelativePath(name, true));
         if (Files.deleteIfExists(path)) {
             gitCommand("rm", "--ignore-unmatch", path.toString());
-            changedResources.set(null);
+            invalidateChangedResources();
         }
     }
 
@@ -281,7 +294,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         Files.writeString(path, upperBound.definitionName() + "," + upperBound.definitionId().complete() + "\n", StandardCharsets.UTF_8);
 
         gitCommand("add", path.toString());
-        changedResources.set(null);
+        invalidateChangedResources();
     }
 
     /** Return the path within the repository of the given latest */
@@ -303,7 +316,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     void checkoutOriginalChange() {
         gitCommand("checkout", "--theirs", transportResourcesDir.toString());
         gitCommand("add", transportResourcesDir.toString());
-        changedResources.set(null);
+        invalidateChangedResources();
     }
 
     boolean checkIfDefinitelyOnReleaseBranch(Collection<TransportVersionUpperBound> upperBounds, String currentUpperBoundName) {
@@ -320,6 +333,8 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         return upperBounds.stream().anyMatch(u -> u.definitionId().complete() > currentUpperBound.definitionId().complete());
     }
 
+    // Return the first base, which limits what the current work is considered to have changed. When merging main into a long-lived
+    // branch a second base is also used, see TransportVersionChangeBase.
     private String getBaseRefName() {
         if (baseRefName.get() == null) {
             synchronized (baseRefName) {
@@ -329,7 +344,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
                 } else if (refExists("CHERRY_PICK_HEAD")) {
                     refName = gitCommand("rev-parse", "--verify", "CHERRY_PICK_HEAD").strip();
                 } else {
-                    String upstreamRef = findUpstreamRef();
+                    String upstreamRef = findRemoteRef(getTargetBranchName());
                     String mergeBase = gitCommandOrNull("merge-base", upstreamRef, "HEAD");
                     if (mergeBase == null || mergeBase.isBlank()) {
                         // merge-base can fail if the upstream ref has no common history (e.g. when a remote
@@ -399,53 +414,59 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         return branchName.strip();
     }
 
-    private String findUpstreamRef() {
-        String branchName = getTargetBranchName();
+    // Return the ref of the given branch on the elastic remote, after fetching it. Without an elastic remote the local branch is used.
+    private String findRemoteRef(String branchName) {
         String elasticRemote = findElasticRemoteName();
         if (elasticRemote == null) {
             logger.warn("No elastic github remotes found. Using 'main' branch as upstream ref for transport version resources");
             return branchName;
         }
 
-        gitCommand("fetch", elasticRemote, branchName);
+        // fetch into an explicit ref, since the default refspec of a single branch clone does not include other branches
+        gitCommand("fetch", elasticRemote, "+refs/heads/" + branchName + ":refs/remotes/" + elasticRemote + "/" + branchName);
 
         return elasticRemote + "/" + branchName;
     }
 
-    // Return the transport version resources paths that exist in upstream
-    private Set<String> getUpstreamResources() {
-        if (upstreamResources.get() == null) {
-            synchronized (upstreamResources) {
-                String output = gitCommand("ls-tree", "--name-only", "-r", getBaseRefName(), ".");
-
-                HashSet<String> resources = new HashSet<>();
-                Collections.addAll(resources, output.split("\n")); // git always outputs LF
-                upstreamResources.set(resources);
+    // Return the git state that changes to transport version resources are compared against
+    private TransportVersionChangeBase getChangeBase() {
+        TransportVersionChangeBase resolved = changeBase.get();
+        if (resolved == null) {
+            synchronized (changeBase) {
+                resolved = changeBase.get();
+                if (resolved == null) {
+                    resolved = TransportVersionChangeBase.resolve(
+                        this::gitCommand,
+                        getBaseRefName(),
+                        baseRefOverridden || refExists("MERGE_HEAD") || refExists("CHERRY_PICK_HEAD"),
+                        getTargetBranchName(),
+                        developmentBranches,
+                        () -> findRemoteRef(TransportVersionChangeBase.MAIN_BRANCH_NAME),
+                        diffChunkSize
+                    );
+                    changeBase.set(resolved);
+                }
             }
         }
-        return upstreamResources.get();
+        return resolved;
+    }
+
+    // Return the transport version resources paths that exist in upstream
+    private Set<String> getUpstreamResources() {
+        return getChangeBase().upstreamPaths();
     }
 
     // Return the transport version resources paths that have been changed relative to upstream
     private Set<String> getChangedResources() {
-        if (changedResources.get() == null) {
-            synchronized (changedResources) {
-                HashSet<String> resources = new HashSet<>();
+        return getChangeBase().changed();
+    }
 
-                String diffOutput = gitCommand("diff", "--name-only", "--relative", getBaseRefName(), ".");
-                if (diffOutput.strip().isEmpty() == false) {
-                    Collections.addAll(resources, diffOutput.split("\n")); // git always outputs LF
-                }
-
-                String untrackedOutput = gitCommand("ls-files", "--others", "--exclude-standard");
-                if (untrackedOutput.strip().isEmpty() == false) {
-                    Collections.addAll(resources, untrackedOutput.split("\n")); // git always outputs LF
-                }
-
-                changedResources.set(resources);
-            }
+    // Forget which resources changed, after modifying the working tree
+    private void invalidateChangedResources() {
+        TransportVersionChangeBase resolved = changeBase.get();
+        if (resolved != null) {
+            resolved.invalidateChanged();
         }
-        return changedResources.get();
     }
 
     private Set<String> getChangedNames(Path resourcesDir) {
@@ -466,11 +487,12 @@ public abstract class TransportVersionResourcesService implements BuildService<T
     // Read a transport version resource from the upstream, or return null if it doesn't exist there
     private <T> T getUpstreamFile(Path resourcePath, BiFunction<Path, String, T> parser) {
         String pathString = resourcePath.toString().replace('\\', '/'); // normalize to forward slash that git uses
-        if (getUpstreamResources().contains(pathString) == false) {
+        String originalRef = getChangeBase().originalRef(pathString);
+        if (originalRef == null) {
             return null;
         }
 
-        String content = gitCommand("show", getBaseRefName() + ":./" + pathString).strip();
+        String content = gitCommand("show", originalRef + ":./" + pathString).strip();
         return parser.apply(resourcePath, content);
     }
 
@@ -497,34 +519,21 @@ public abstract class TransportVersionResourcesService implements BuildService<T
 
     // run a git command, relative to the transport version resources directory
     private String gitCommand(String... args) {
-        ByteArrayOutputStream stdout = new ByteArrayOutputStream();
-
-        List<String> command = new ArrayList<>();
-        Collections.addAll(command, "git", "-C", getTransportResourcesDir().toString());
-        Collections.addAll(command, args);
-
-        ExecResult result = getExecOperations().exec(spec -> {
-            spec.setCommandLine(command);
-            spec.setStandardOutput(stdout);
-            spec.setErrorOutput(stdout);
-            spec.setIgnoreExitValue(true);
-        });
-
-        if (result.getExitValue() != 0) {
+        GitResult result = execGit(getTransportResourcesDir().toString(), args);
+        if (result.exitValue() != 0) {
             throw new RuntimeException(
                 "git command failed with exit code "
-                    + result.getExitValue()
+                    + result.exitValue()
                     + System.lineSeparator()
                     + "command: "
-                    + String.join(" ", command)
+                    + String.join(" ", result.command())
                     + System.lineSeparator()
                     + "output:"
                     + System.lineSeparator()
-                    + stdout.toString(StandardCharsets.UTF_8)
+                    + result.output()
             );
         }
-
-        return stdout.toString(StandardCharsets.UTF_8);
+        return result.output();
     }
 
     /** Read the alternate (non-serverless) upper bound from the working tree. */
@@ -556,15 +565,24 @@ public abstract class TransportVersionResourcesService implements BuildService<T
 
     // run a git command relative to the transport version resources directory, returning null on non-zero exit
     private String gitCommandOrNull(String... args) {
-        return execGitOrNull(getTransportResourcesDir().toString(), args);
+        return gitOutputOrNull(getTransportResourcesDir().toString(), args);
     }
 
     // run a git command from the repository root, returning null on non-zero exit
     private String rootDirGitCommandOrNull(String... args) {
-        return execGitOrNull(rootDir.toString(), args);
+        return gitOutputOrNull(rootDir.toString(), args);
     }
 
-    private String execGitOrNull(String workingDir, String... args) {
+    private String gitOutputOrNull(String workingDir, String... args) {
+        GitResult result = execGit(workingDir, args);
+        return result.exitValue() == 0 ? result.output() : null;
+    }
+
+    /** The outcome of a git command, with stdout and stderr combined into output. */
+    private record GitResult(List<String> command, int exitValue, String output) {}
+
+    // run a git command in the given working directory, never failing because of its exit value
+    private GitResult execGit(String workingDir, String... args) {
         ByteArrayOutputStream stdout = new ByteArrayOutputStream();
         List<String> command = new ArrayList<>();
         Collections.addAll(command, "git", "-C", workingDir);
@@ -575,9 +593,6 @@ public abstract class TransportVersionResourcesService implements BuildService<T
             spec.setErrorOutput(stdout);
             spec.setIgnoreExitValue(true);
         });
-        if (result.getExitValue() != 0) {
-            return null;
-        }
-        return stdout.toString(StandardCharsets.UTF_8);
+        return new GitResult(command, result.getExitValue(), stdout.toString(StandardCharsets.UTF_8));
     }
 }

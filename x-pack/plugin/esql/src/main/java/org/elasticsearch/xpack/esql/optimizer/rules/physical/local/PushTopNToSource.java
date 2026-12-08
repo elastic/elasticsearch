@@ -19,6 +19,8 @@ import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.DateEsField;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.Foldables;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.spatial.BinarySpatialFunction;
@@ -31,10 +33,13 @@ import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.TopNExec;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
+import org.elasticsearch.xpack.esql.stats.SearchStats;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.function.BiFunction;
 
 /**
@@ -64,6 +69,16 @@ import java.util.function.BiFunction;
  */
 public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<TopNExec, LocalPhysicalOptimizerContext> {
 
+    /**
+     * The types whose sort values Lucene keeps as the {@code long} or {@code int} that the field loads.
+     */
+    private static final Set<DataType> SORT_VALUE_TYPES = EnumSet.of(
+        DataType.DATETIME,
+        DataType.DATE_NANOS,
+        DataType.LONG,
+        DataType.INTEGER
+    );
+
     @Override
     protected PhysicalPlan rule(TopNExec topNExec, LocalPhysicalOptimizerContext ctx) {
         Pushable pushable = evaluatePushable(
@@ -71,9 +86,40 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
             ctx.foldCtx(),
             topNExec,
             LucenePushdownPredicates.from(ctx.searchStats(), ctx.flags()),
-            resolveMaxKeywordSortFields(ctx)
+            resolveMaxKeywordSortFields(ctx),
+            ctx.searchStats()
         );
         return pushable.rewrite(topNExec);
+    }
+
+    /**
+     * Pushes the sorts and the limit to the source. The source also copies the values of the sorted fields that it can
+     * from Lucene into its pages, so the plan doesn't load them again.
+     */
+    private static EsQueryExec pushSorts(EsQueryExec queryExec, List<EsQueryExec.Sort> sorts, Expression limit, SearchStats stats) {
+        List<FieldAttribute> sortValues = new ArrayList<>();
+        for (EsQueryExec.Sort sort : sorts) {
+            if (sort instanceof EsQueryExec.FieldSort fieldSort
+                && canReadSortValue(fieldSort.field(), stats)
+                && queryExec.outputSet().contains(fieldSort.field()) == false
+                && sortValues.contains(fieldSort.field()) == false) {
+                sortValues.add(fieldSort.field());
+            }
+        }
+        return queryExec.withSorts(sorts).withLimit(limit).withSortValues(sortValues);
+    }
+
+    /**
+     * Whether the value Lucene sorts a document by is the value of the field. Lucene keeps one value per document, the
+     * smallest for an ascending sort and the largest for a descending one, so the field must hold at most one value per
+     * document. The shards must also sort by the values the field loads: a union type converts them while it loads them,
+     * and a field that may be unmapped loads them from {@code _source} in the indices that don't map it.
+     */
+    private static boolean canReadSortValue(FieldAttribute field, SearchStats stats) {
+        Class<? extends EsField> fieldClass = field.field().getClass();
+        return SORT_VALUE_TYPES.contains(field.dataType())
+            && (fieldClass == EsField.class || fieldClass == DateEsField.class)
+            && stats.isSingleValue(field.fieldName());
     }
 
     /**
@@ -93,11 +139,9 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
         }
     }
 
-    record PushableQueryExec(EsQueryExec queryExec) implements Pushable {
+    record PushableQueryExec(EsQueryExec queryExec, SearchStats stats) implements Pushable {
         public PhysicalPlan rewrite(TopNExec topNExec) {
-            var sorts = buildFieldSorts(topNExec.order());
-            var limit = topNExec.limit();
-            return queryExec.withSorts(sorts).withLimit(limit);
+            return pushSorts(queryExec, buildFieldSorts(topNExec.order()), topNExec.limit(), stats);
         }
     }
 
@@ -126,10 +170,12 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
         }
     }
 
-    record PushableCompoundExec(EvalExec evalExec, EsQueryExec queryExec, List<EsQueryExec.Sort> pushableSorts) implements Pushable {
+    record PushableCompoundExec(EvalExec evalExec, EsQueryExec queryExec, List<EsQueryExec.Sort> pushableSorts, SearchStats stats)
+        implements
+            Pushable {
         public PhysicalPlan rewrite(TopNExec topNExec) {
             // We need to keep the EVAL in place because the coordinator will have its own TopNExec so we need to keep the distance
-            return evalExec.replaceChild(queryExec.withSorts(pushableSorts).withLimit(topNExec.limit()));
+            return evalExec.replaceChild(pushSorts(queryExec, pushableSorts, topNExec.limit(), stats));
         }
     }
 
@@ -138,7 +184,8 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
         FoldContext ctx,
         TopNExec topNExec,
         LucenePushdownPredicates lucenePushdownPredicates,
-        int maxKeywordSortFields
+        int maxKeywordSortFields,
+        SearchStats stats
     ) {
         PhysicalPlan child = topNExec.child();
         if (child instanceof EsQueryExec queryExec
@@ -147,7 +194,7 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
             && canPushLimit(topNExec, plannerSettings)
             && tooManyKeywordSortFields(topNExec.order(), maxKeywordSortFields) == false) {
             // With the simplest case of `FROM index | SORT ...` we only allow pushing down if the sort is on a field
-            return new PushableQueryExec(queryExec);
+            return new PushableQueryExec(queryExec, stats);
         }
         if (child instanceof EvalExec evalExec
             && evalExec.child() instanceof EsQueryExec queryExec
@@ -218,7 +265,7 @@ public class PushTopNToSource extends PhysicalOptimizerRules.ParameterizedOptimi
             // path (see canPushDownOrders) and keeps the compute-layer TopN authoritative whenever a non-pushable key is
             // present.
             if (pushableSorts.size() == orders.size() && tooManyKeywordFieldSorts(pushableSorts, maxKeywordSortFields) == false) {
-                return new PushableCompoundExec(evalExec, queryExec, pushableSorts);
+                return new PushableCompoundExec(evalExec, queryExec, pushableSorts, stats);
             }
         }
         return NO_OP;

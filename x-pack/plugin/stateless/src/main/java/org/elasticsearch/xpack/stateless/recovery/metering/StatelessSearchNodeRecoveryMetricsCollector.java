@@ -17,15 +17,19 @@ import java.util.Map;
 
 /// Collects recovery metrics specific to search nodes in stateless deployments.
 ///
-/// Extends [StatelessRecoveryMetricsCollector] to track bytes pulled from indexing nodes during recovery,
-/// which is unique to search nodes that replicate shard data from indexing nodes rather than directly from the object store.
+/// Extends [StatelessRecoveryMetricsCollector] to track bytes pulled from indexing nodes and bytes prefetched
+/// (from both the object store and indexing nodes) during recovery, which are unique to search nodes.
 public class StatelessSearchNodeRecoveryMetricsCollector extends StatelessRecoveryMetricsCollector {
 
     public static final String RECOVERY_BYTES_WARMED_FROM_INDEXING_METRIC = "es.recovery.shard.indexing_node.bytes_warmed.total";
     public static final String RECOVERY_BYTES_READ_FROM_INDEXING_METRIC = "es.recovery.shard.indexing_node.bytes_read.total";
+    public static final String RECOVERY_BYTES_PREFETCHED_FROM_OBJECT_STORE_METRIC = "es.recovery.shard.object_store.bytes_prefetched.total";
+    public static final String RECOVERY_BYTES_PREFETCHED_FROM_INDEXING_METRIC = "es.recovery.shard.indexing_node.bytes_prefetched.total";
 
     private final LongCounter shardRecoveryTotalBytesReadFromIndexingMetric;
     private final LongCounter shardRecoveryTotalBytesWarmedFromIndexingMetric;
+    private final LongCounter shardRecoveryTotalBytesPrefetchedFromObjectStoreMetric;
+    private final LongCounter shardRecoveryTotalBytesPrefetchedFromIndexingMetric;
 
     public StatelessSearchNodeRecoveryMetricsCollector(MeterRegistry meterRegistry) {
         super(meterRegistry);
@@ -39,6 +43,16 @@ public class StatelessSearchNodeRecoveryMetricsCollector extends StatelessRecove
             "Bytes warmed from indexing node during the shard recovery",
             "bytes"
         );
+        shardRecoveryTotalBytesPrefetchedFromObjectStoreMetric = meterRegistry.registerLongCounter(
+            RECOVERY_BYTES_PREFETCHED_FROM_OBJECT_STORE_METRIC,
+            "Bytes prefetched from object store during the shard recovery",
+            "bytes"
+        );
+        shardRecoveryTotalBytesPrefetchedFromIndexingMetric = meterRegistry.registerLongCounter(
+            RECOVERY_BYTES_PREFETCHED_FROM_INDEXING_METRIC,
+            "Bytes prefetched from indexing node during the shard recovery",
+            "bytes"
+        );
     }
 
     @Override
@@ -49,5 +63,10 @@ public class StatelessSearchNodeRecoveryMetricsCollector extends StatelessRecove
         final SearchDirectory searchDirectory = SearchDirectory.unwrapDirectory(store.directory());
         shardRecoveryTotalBytesReadFromIndexingMetric.incrementBy(searchDirectory.totalBytesReadFromIndexing(), metricLabels);
         shardRecoveryTotalBytesWarmedFromIndexingMetric.incrementBy(searchDirectory.totalBytesWarmedFromIndexing(), metricLabels);
+        shardRecoveryTotalBytesPrefetchedFromObjectStoreMetric.incrementBy(
+            searchDirectory.totalBytesPrefetchedFromObjectStore(),
+            metricLabels
+        );
+        shardRecoveryTotalBytesPrefetchedFromIndexingMetric.incrementBy(searchDirectory.totalBytesPrefetchedFromIndexing(), metricLabels);
     }
 }

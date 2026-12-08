@@ -56,6 +56,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.LongConsumer;
 import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 
@@ -75,6 +76,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
     private final CacheBlobReaderService cacheBlobReaderService;
     private final LongAdder totalBytesReadFromIndexing = new LongAdder();
     private final LongAdder totalBytesWarmedFromIndexing = new LongAdder();
+    private final LongAdder totalBytesPrefetchedFromObjectStore = new LongAdder();
+    private final LongAdder totalBytesPrefetchedFromIndexing = new LongAdder();
 
     private final AtomicReference<StatelessCompoundCommit> currentCommit = new AtomicReference<>(null);
     private final MutableObjectStoreUploadTracker objectStoreUploadTracker;
@@ -481,6 +484,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             fileName,
             blob,
             objectStoreUploadTracker,
+            totalBytesReadFromObjectStore::add,
+            totalBytesReadFromIndexing::add,
             BlobCacheMetrics.CachePopulationReason.CacheMiss,
             cacheService.getShardReadThreadPoolExecutor(),
             false
@@ -494,6 +499,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             blob.blobName(),
             blob,
             objectStoreUploadTracker,
+            totalBytesWarmedFromObjectStore::add,
+            totalBytesWarmedFromIndexing::add,
             BlobCacheMetrics.CachePopulationReason.Warming,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             true
@@ -512,10 +519,14 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
      * @return a CacheBlobReader for reading the specified file
      */
     public CacheBlobReader getCacheBlobReaderForSearchOnlineWarming(Blob blob) {
+        // Online prewarming is triggered only by live search requests, which cannot run during RECOVERING while searchReadyGate is
+        // closed, so counting it under totalBytesWarmed* cannot skew recovery warming accounting.
         return getCacheBlobReader(
             blob.blobName(),
             blob,
             objectStoreUploadTracker,
+            totalBytesWarmedFromObjectStore::add,
+            totalBytesWarmedFromIndexing::add,
             BlobCacheMetrics.CachePopulationReason.OnlinePrewarming,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             true
@@ -542,6 +553,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             blob.blobName(),
             blob,
             tracker,
+            totalBytesPrefetchedFromObjectStore::add,
+            totalBytesPrefetchedFromIndexing::add,
             BlobCacheMetrics.CachePopulationReason.PreFetchingNewCommit,
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
             true
@@ -552,6 +565,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
         String fileName,
         Blob blob,
         MutableObjectStoreUploadTracker tracker,
+        LongConsumer bytesFromObjectStore,
+        LongConsumer bytesFromIndexing,
         BlobCacheMetrics.CachePopulationReason cachePopulationReason,
         Executor executor,
         boolean speculativeFill
@@ -561,8 +576,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
             this::getBlobContainer,
             blob,
             tracker,
-            totalBytesWarmedFromObjectStore::add,
-            totalBytesWarmedFromIndexing::add,
+            bytesFromObjectStore,
+            bytesFromIndexing,
             cachePopulationReason,
             executor,
             fileName,
@@ -629,6 +644,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
                     fileName,
                     blob,
                     objectStoreUploadTracker,
+                    totalBytesWarmedFromObjectStore::add,
+                    totalBytesWarmedFromIndexing::add,
                     BlobCacheMetrics.CachePopulationReason.Warming,
                     getCacheService().getShardReadThreadPoolExecutor(),
                     false
@@ -641,6 +658,8 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
                     blob.blobName(),
                     blob,
                     objectStoreUploadTracker,
+                    totalBytesWarmedFromObjectStore::add,
+                    totalBytesWarmedFromIndexing::add,
                     BlobCacheMetrics.CachePopulationReason.Warming,
                     getCacheService().getShardReadThreadPoolExecutor(),
                     true
@@ -676,6 +695,20 @@ public class SearchDirectory extends BlobStoreCacheDirectory {
 
     public long totalBytesWarmedFromIndexing() {
         return totalBytesWarmedFromIndexing.sum();
+    }
+
+    /**
+     * Returns the total number of bytes fetched from the object store by commit prefetching.
+     */
+    public long totalBytesPrefetchedFromObjectStore() {
+        return totalBytesPrefetchedFromObjectStore.sum();
+    }
+
+    /**
+     * Returns the total number of bytes fetched from the indexing tier by commit prefetching.
+     */
+    public long totalBytesPrefetchedFromIndexing() {
+        return totalBytesPrefetchedFromIndexing.sum();
     }
 
     /**

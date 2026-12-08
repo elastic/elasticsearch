@@ -384,8 +384,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testForkBranchColumnIsWrittenToADynamicDestination() {
-        String dynamic = "dest-into-dynamic";
-        assertAcked(indicesAdmin().prepareCreate(dynamic));
+        String dynamic = createDynamicDestination();
         createSource();
         assertIntoTarget("FROM " + SOURCE + " | FORK (WHERE l < 2) (WHERE l > 2) | KEEP k, _fork", dynamic, 2);
         assertReadBackFrom(dynamic, "KEEP k, _fork | SORT k", List.of(List.of("a", "fork1"), List.of("c", "fork2")));
@@ -401,8 +400,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRawTimeSeriesSource() {
-        String dynamic = "dest-into-dynamic";
-        assertAcked(indicesAdmin().prepareCreate(dynamic));
+        String dynamic = createDynamicDestination();
         createTimeSeriesSource();
         assertIntoTarget("TS " + TS_SOURCE + " | KEEP host, cpu", dynamic, 3);
         assertReadBackFrom(dynamic, "KEEP host, cpu | SORT host, cpu", List.of(List.of("a", 1.5), List.of("a", 2.5), List.of("b", 3.5)));
@@ -410,8 +408,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testPromqlSource() {
         assumeTrue("requires PROMQL command", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
-        String dynamic = "dest-into-dynamic";
-        assertAcked(indicesAdmin().prepareCreate(dynamic));
+        String dynamic = createDynamicDestination();
         createTimeSeriesSource();
         assertIntoTarget(
             "PROMQL index="
@@ -424,8 +421,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testShowSource() {
-        String dynamic = "dest-into-dynamic";
-        assertAcked(indicesAdmin().prepareCreate(dynamic));
+        String dynamic = createDynamicDestination();
         assertIntoTarget("SHOW INFO", dynamic, 1);
     }
 
@@ -440,7 +436,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testForkBranchesAreNotCappedByTheImplicitLimit() {
         createSourceWithRows(between(2, 5), 1500, "r");
-        // FORK otherwise gets the implicit limit pushed into each branch
+        // Each branch has more rows than the default limit of 1000. INTO adds no limit, so none is pushed into the branches.
         assertInto("FROM " + SOURCE + " | FORK (WHERE true) (WHERE true) | KEEP k", 3000);
     }
 
@@ -962,6 +958,13 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         );
     }
 
+    /** Creates a destination without mappings, which accepts any field. */
+    private String createDynamicDestination() {
+        String name = "dest-into-dynamic";
+        assertAcked(indicesAdmin().prepareCreate(name));
+        return name;
+    }
+
     private void createTimeSeriesSource() {
         assertAcked(
             indicesAdmin().prepareCreate(TS_SOURCE)
@@ -983,9 +986,13 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         );
         // indexRandom adds routed bogus documents, which time series indices reject
         var bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
-        bulk.add(client().prepareIndex(TS_SOURCE).setSource("@timestamp", "2024-01-01T00:00:00Z", "host", "a", "cpu", 1.5));
-        bulk.add(client().prepareIndex(TS_SOURCE).setSource("@timestamp", "2024-01-01T00:01:00Z", "host", "a", "cpu", 2.5));
-        bulk.add(client().prepareIndex(TS_SOURCE).setSource("@timestamp", "2024-01-01T00:00:00Z", "host", "b", "cpu", 3.5));
+        Object[][] points = {
+            { "2024-01-01T00:00:00Z", "a", 1.5 },
+            { "2024-01-01T00:01:00Z", "a", 2.5 },
+            { "2024-01-01T00:00:00Z", "b", 3.5 } };
+        for (Object[] point : points) {
+            bulk.add(client().prepareIndex(TS_SOURCE).setSource("@timestamp", point[0], "host", point[1], "cpu", point[2]));
+        }
         assertFalse(bulk.get().hasFailures());
     }
 

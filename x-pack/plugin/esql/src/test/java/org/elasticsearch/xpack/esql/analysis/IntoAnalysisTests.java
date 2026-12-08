@@ -85,12 +85,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         analyzer().addIndex("remote:employees", "mapping-default.json").error("FROM remote:employees | INTO dst", containsString(error));
     }
 
-    public void testTimeSeriesAndShowAreEligibleSources() {
-        as(analyzer().addK8s().query("TS k8s | INTO dst"), Into.class);
-        as(analyzer().addK8s().query("TS k8s | STATS m = AVG(network.cost) BY pod | INTO dst"), Into.class);
-        as(analyzer().query("SHOW INFO | INTO dst"), Into.class);
-    }
-
     public void testSortWithLimitIsAnEligibleSource() {
         Into into = as(analyzer().addEmployees().query("FROM employees | SORT emp_no | LIMIT 10 | INTO dst"), Into.class);
         Limit limit = as(into.child(), Limit.class);

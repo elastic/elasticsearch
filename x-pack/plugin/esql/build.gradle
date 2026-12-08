@@ -41,7 +41,7 @@ base {
 
 configurations {
   /*
-   * Security and its test artifacts for DataNodeRequestDatasetAuthorizationIT. Kept out of internalClusterTestImplementation
+   * Security and its test artifacts for DataNodeExternalReadTrustIT. Kept out of internalClusterTestImplementation
    * because that one is exposed to every module consuming this project's internalClusterTest artifact, and security's
    * net.jcip:jcip-annotations defines the same classes as the com.github.stephenc.jcip:jcip-annotations that
    * repository-azure brings: jar hell there. It extends the regular internalClusterTest dependencies, so that both
@@ -167,7 +167,7 @@ dependencies {
   internalClusterTestImplementation project(":plugins:mapper-size")
   internalClusterTestImplementation project(xpackModule('inference:qa:test-service-plugin'))
   internalClusterTestImplementation(testArtifact(project(xpackModule('inference'))))
-  // DataNodeRequestDatasetAuthorizationIT runs a security-enabled internal cluster against crafted compute requests.
+  // DataNodeExternalReadTrustIT runs a security-enabled internal cluster against crafted compute requests.
   securityIntegTest(testArtifact(project(xpackModule('core'))))
   securityIntegTest(testArtifact(project(xpackModule('security'))))
   internalClusterTestImplementation project(path: xpackModule('mapper-constant-keyword'))

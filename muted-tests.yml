@@ -711,6 +711,7 @@ tests:
 - class: org.elasticsearch.packaging.test.DockerTests
   tasks:
   - :qa:packaging:destructiveDistroTest.default-docker
+  - :qa:packaging:destructiveDistroTest.default-dockerIronBank
   - :qa:packaging:destructiveDistroTest.default-dockerWolfi
   method: test011SecurityEnabledStatus
   issue: https://github.com/elastic/elasticsearch/issues/169165

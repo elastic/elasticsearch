@@ -1,0 +1,5 @@
+area: Snapshot/Restore
+issues: []
+pr: 169335
+summary: Only ask GCS for name and size when listing
+type: enhancement

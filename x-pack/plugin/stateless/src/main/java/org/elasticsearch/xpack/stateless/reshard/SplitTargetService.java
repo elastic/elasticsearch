@@ -749,7 +749,7 @@ public class SplitTargetService {
                     public void onNewClusterState(ClusterState state) {
                         if (isCancelled()) {
                             // It's very important to not simply return here since that leaks recovery listener.
-                            listener.onFailure(new CancellationException());
+                            listener.onFailure(new SplitCancelledException());
                             return;
                         }
 
@@ -900,7 +900,7 @@ public class SplitTargetService {
                         @Override
                         public void onNewClusterState(ClusterState state) {
                             if (cancelled.get()) {
-                                l.onFailure(new CancellationException());
+                                l.onFailure(new SplitCancelledException());
                                 return;
                             }
 
@@ -912,7 +912,7 @@ public class SplitTargetService {
                                 // The relocated shard is able to move to DONE since the primary term doesn't change during relocation.
                                 // Then during recovery of the relocation target shard we'll see that there is no metadata.
                                 // TODO this will be fixed with the grace period before moving source shards to DONE.
-                                l.onFailure(new CancellationException());
+                                l.onFailure(new SplitCancelledException());
                             } else {
                                 l.onResponse(state);
                             }
@@ -1021,10 +1021,10 @@ public class SplitTargetService {
             );
         }
 
-        // Just a wrapper to improve the logs.
+        // Just a wrapper to improve logs readability.
         private static class SplitCancelledException extends CancellationException {
             SplitCancelledException() {
-                super("Split target shard execution is cancelled because the shard is closed");
+                super("Split target shard state machine execution is cancelled because the shard is closed");
             }
         }
 

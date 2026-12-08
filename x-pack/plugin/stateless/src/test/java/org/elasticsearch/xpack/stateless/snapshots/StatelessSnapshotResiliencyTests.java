@@ -336,7 +336,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             .build();
     }
 
-    static class StatelessNodes extends TestClusterNodes {
+    class StatelessNodes extends TestClusterNodes {
 
         StatelessNodes(
             int masterNodes,
@@ -773,8 +773,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             }
 
             private void scheduleRemoveShutdownMetadata(String oldMasterNodeId) {
-                // Cluster schedule: wait-for-new-master is orchestration, not work owned by the abdicating node.
-                StatelessNodes.this.scheduleSoon(new Runnable() {
+                scheduleSoon(new Runnable() {
                     @Override
                     public void run() {
                         // Wait until all nodes agree on a new master that is not the old one
@@ -782,7 +781,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                         for (TestClusterNode node : nodes().values()) {
                             final String masterNodeId = node.clusterService().state().nodes().getMasterNodeId();
                             if (masterNodeId == null || masterNodeId.equals(oldMasterNodeId)) {
-                                StatelessNodes.this.scheduleSoon(this);
+                                scheduleSoon(this);
                                 return;
                             }
                             if (newMasterName == null) {

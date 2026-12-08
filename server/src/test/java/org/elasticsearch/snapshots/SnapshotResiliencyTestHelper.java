@@ -358,19 +358,6 @@ public class SnapshotResiliencyTestHelper {
             nodes.remove(node.node.getName());
         }
 
-        /**
-         * Cluster-scoped schedule: not gated by a node's {@link TestClusterNode#onNode}.
-         * Use for test orchestration and for work that must run even when no single node instance owns it
-         * (e.g. restart bootstrap).
-         */
-        protected void scheduleNow(Runnable runnable) {
-            deterministicTaskQueue.scheduleNow(runnable);
-        }
-
-        protected void scheduleSoon(Runnable runnable) {
-            deterministicTaskQueue.scheduleAt(deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L), runnable);
-        }
-
         public TestClusterNode randomDataNodeSafe(String... excludedNames) {
             return randomDataNode(excludedNames).orElseThrow(() -> new AssertionError("Could not find another data node."));
         }
@@ -1336,29 +1323,34 @@ public class SnapshotResiliencyTestHelper {
                 final ClusterState oldState = this.clusterService.state();
                 stop();
                 nodes.remove(node.getName());
-                // Cluster scheduleSoon: this instance is already removed from nodes,
+                // Schedule on the DTQ ungated: this instance is already removed from nodes,
                 // so anything gated on onNode would drop the task.
-                final Runnable startRunnable = new Runnable() {
-                    @Override
-                    public void run() {
-                        if (scheduleCondition.getAsBoolean() == false) {
-                            TestClusterNodes.this.scheduleSoon(this);
-                            return;
-                        }
-                        try {
-                            final TestClusterNode restartedNode = newNode(
-                                DiscoveryNodeUtils.create(node.getName(), node.getId(), node.getAddress(), emptyMap(), node.getRoles()),
-                                transportInterceptorFactory
-                            );
-                            restartedNode.init();
-                            nodes.put(node.getName(), restartedNode);
-                            restartedNode.onNode(() -> restartedNode.start(oldState)).run();
-                        } catch (IOException e) {
-                            throw new AssertionError(e);
+                deterministicTaskQueue.scheduleAt(
+                    deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L),
+                    new Runnable() {
+                        @Override
+                        public void run() {
+                            if (scheduleCondition.getAsBoolean() == false) {
+                                deterministicTaskQueue.scheduleAt(
+                                    deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L),
+                                    this
+                                );
+                                return;
+                            }
+                            try {
+                                final TestClusterNode restartedNode = newNode(
+                                    DiscoveryNodeUtils.create(node.getName(), node.getId(), node.getAddress(), emptyMap(), node.getRoles()),
+                                    transportInterceptorFactory
+                                );
+                                restartedNode.init();
+                                nodes.put(node.getName(), restartedNode);
+                                restartedNode.onNode(() -> restartedNode.start(oldState)).run();
+                            } catch (IOException e) {
+                                throw new AssertionError(e);
+                            }
                         }
                     }
-                };
-                TestClusterNodes.this.scheduleSoon(startRunnable);
+                );
             }
 
             public DiscoveryNode node() {

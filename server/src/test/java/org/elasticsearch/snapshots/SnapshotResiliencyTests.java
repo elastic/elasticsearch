@@ -2268,12 +2268,12 @@ public class SnapshotResiliencyTests extends ESTestCase {
         startCluster();
     }
 
-    private void scheduleSoon(Runnable runnable) {
-        testClusterNodes.scheduleSoon(runnable);
+    protected void scheduleSoon(Runnable runnable) {
+        deterministicTaskQueue.scheduleAt(deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L), runnable);
     }
 
     protected void scheduleNow(Runnable runnable) {
-        testClusterNodes.scheduleNow(runnable);
+        deterministicTaskQueue.scheduleNow(runnable);
     }
 
     protected Settings defaultIndexSettings(int shards) {

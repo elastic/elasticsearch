@@ -74,7 +74,8 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
                     case 0 -> 0;
                     case 1 -> old == null ? randomIntBetween(0, 64) : old.length; // same length, new contents
                     case 2 -> randomIntBetween(0, 5000);
-                    default -> randomIntBetween(0, 64);
+                    case 3, 4 -> randomIntBetween(0, 64);
+                    default -> throw new AssertionError("unexpected outcome");
                 };
                 byte[] bytes = randomByteArrayOfLength(length);
                 // Pad so the offset is exercised.

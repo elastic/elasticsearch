@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 169008
+pr: 169312
+summary: Release subquery pages before dispatch
+type: bug

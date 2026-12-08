@@ -134,7 +134,7 @@ public class StableAnalysisPluginsWithSettingsTests extends ESTestCase {
         AnalysisRegistry registry = setupRegistry();
 
         IndexSettings idxSettings = IndexSettingsModule.newIndexSettings("test", settings);
-        return registry.build(IndexCreationContext.CREATE_INDEX, idxSettings);
+        return closeBeforeLeakCheck(registry.build(IndexCreationContext.CREATE_INDEX, idxSettings));
     }
 
     private AnalysisRegistry setupRegistry() throws IOException {

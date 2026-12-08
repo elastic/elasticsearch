@@ -11,6 +11,7 @@ package org.elasticsearch.index.analysis;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.transport.LeakTracker;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -112,6 +113,11 @@ public interface IndexAnalyzers extends Closeable {
 
     default void close() throws IOException {}
 
+    /** For tests only. @return the references this instance holds on {@link AnalysisRegistry} cache entries, released by {@link #close}. */
+    default int heldReferences() {
+        return 0;
+    }
+
     static IndexAnalyzers of(Map<String, NamedAnalyzer> analyzers) {
         return of(analyzers, Map.of(), Map.of());
     }
@@ -146,12 +152,37 @@ public interface IndexAnalyzers extends Closeable {
         Map<String, NamedAnalyzer> whitespaceNormalizers,
         List<Releasable> releasables
     ) {
+        return of(analyzers, normalizers, whitespaceNormalizers, releasables, false);
+    }
+
+    /**
+     * As above. {@code ownedByIndexService} says the instance belongs to an {@code IndexService}, which closes it when the index closes,
+     * so it may legitimately stay open across tests until the test cluster shuts down. Otherwise the caller must close it, and tests
+     * require that by the end of the test.
+     */
+    static IndexAnalyzers of(
+        Map<String, NamedAnalyzer> analyzers,
+        Map<String, NamedAnalyzer> normalizers,
+        Map<String, NamedAnalyzer> whitespaceNormalizers,
+        List<Releasable> releasables,
+        boolean ownedByIndexService
+    ) {
         return new IndexAnalyzers() {
             // Idempotent close guard: each release handle must fire exactly once across the
             // lifetime of this IndexAnalyzers. Double-close on the same instance otherwise
             // re-releases every shared reference, dropping refcounts a second time and falsely
             // evicting cache entries that other indices still reference.
             private final AtomicBoolean closed = new AtomicBoolean();
+
+            // Fails any test that never closes an instance holding shared cache references.
+            private final Releasable leakTracker = releasables.isEmpty() ? () -> {}
+                : ownedByIndexService ? LeakTracker.trackUntilSuiteEnd(this)
+                : LeakTracker.track(this);
+
+            @Override
+            public int heldReferences() {
+                return closed.get() ? 0 : releasables.size();
+            }
 
             @Override
             public NamedAnalyzer getAnalyzer(AnalyzerType type, String name) {
@@ -179,6 +210,7 @@ public interface IndexAnalyzers extends Closeable {
                     .filter(a -> a.scope() == AnalyzerScope.INDEX)
                     .forEach(closeables::add);
                 closeables.addAll(releasables);
+                closeables.add(leakTracker::close);
                 IOUtils.close(closeables);
             }
 

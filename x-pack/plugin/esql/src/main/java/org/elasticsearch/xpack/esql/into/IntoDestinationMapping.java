@@ -26,10 +26,6 @@ import java.util.Set;
  * <p>
  * An index, alias or data stream resolves to the mapping of its write index. The parsed mapping is searched for the few paths
  * a query writes, instead of being flattened up front, as a destination may map thousands of fields.
- * <p>
- * Information disclosure: resolving and checking a destination tells the caller whether it exists, its field names and its
- * {@code dynamic} settings. Callers must therefore run this only after the caller's write access to the destination has been
- * authorized.
  */
 public final class IntoDestinationMapping {
     /** The root object's path. */

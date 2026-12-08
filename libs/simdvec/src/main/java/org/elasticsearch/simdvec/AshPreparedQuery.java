@@ -10,9 +10,9 @@
 package org.elasticsearch.simdvec;
 
 /**
- * A projected ASH query prepared for one of the layouts that need no per-document correction beyond scale and offset
- * ({@link AshFastScan}, {@link AshInt4Row}): the query the layout's scorer takes, and the affine map from the integer the
- * scorer returns for a code to the approximate dot product {@code <q, code - center>}.
+ * A projected ASH query prepared for a code layout that needs no per-document correction beyond scale and offset, such as
+ * {@link AshFastScan}: the query the layout's scorer takes, and the affine map from the integer the scorer returns for a
+ * code to the approximate dot product {@code <q, code - center>}.
  */
 public record AshPreparedQuery(ScoringQuery query, float scale, float bias) {
 

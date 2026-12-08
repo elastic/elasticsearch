@@ -691,21 +691,6 @@ class TransportVersionValidationFuncTest extends AbstractTransportVersionFuncTes
         assertOutputContains(result.output, "merge-base main HEAD")
     }
 
-    def "a second base without an available tree fails"() {
-        given:
-        setupDivergedSync("lucene_snapshot")
-        // remove the root tree of the main merge-base, as would be missing in a shallow clone
-        String tree = execute("git rev-parse main^{tree}").strip()
-        assert new File(testProjectDir.root, ".git/objects/${tree.substring(0, 2)}/${tree.substring(2)}").delete()
-
-        when:
-        def result = validateRunner("lucene_snapshot").buildAndFail()
-
-        then:
-        assertOutputContains(result.output, "git command failed")
-        assertOutputContains(result.output, "cat-file -e")
-    }
-
     def "the diff against the second base is split into chunks"() {
         given:
         setupDivergedSync("lucene_snapshot")

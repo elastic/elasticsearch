@@ -88,15 +88,13 @@ final class TransportVersionChangeBase {
     ) {
         // main is its own base, and release branches never sync with main, so there is no need to look at main for them
         boolean secondBasePossible = singleBaseOnly == false && developmentBranches.contains(targetBranch) == false;
-        String second = secondBasePossible ? resolveSecondBase(git, firstBase, mainRef) : null;
-        return new TransportVersionChangeBase(git, firstBase, second, diffChunkSize);
+        String secondBase = secondBasePossible ? resolveSecondBase(git, firstBase, mainRef) : null;
+        return new TransportVersionChangeBase(git, firstBase, secondBase, diffChunkSize);
     }
 
     private static String resolveSecondBase(Git git, String firstBase, Supplier<String> mainRefSupplier) {
         String mainRef = mainRefSupplier.get();
         String secondBaseSha = git.run("merge-base", mainRef, "HEAD").strip();
-        // in shallow CI clones the merge-base commit may exist but its tree may not have been fetched, which fails here
-        git.run("cat-file", "-e", secondBaseSha + "^{tree}");
 
         // the first base may be a ref name rather than a sha, if the target merge-base could not be used
         String firstBaseSha = git.run("rev-parse", "--verify", firstBase + "^{commit}").strip();

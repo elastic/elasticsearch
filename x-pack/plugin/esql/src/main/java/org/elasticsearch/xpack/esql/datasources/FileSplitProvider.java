@@ -2540,6 +2540,7 @@ public class FileSplitProvider implements SplitProvider {
             );
         }
         List<ExternalSplit> splits = new ArrayList<>(ranges.size());
+        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
         addRangeAwareSplits(
             file.filePath(),
             file.fileLength(),
@@ -2554,16 +2555,11 @@ public class FileSplitProvider implements SplitProvider {
             ranges,
             splits,
             file.foldedSourceMetadata(),
-            implicitNullsFor(file),
-            unconvertibleColumnReadsNull(file.config(), resolveConfiguredReader(file.filePath(), file.config())),
+            reader != null && implicitNullsFor(reader),
+            unconvertibleColumnReadsNull(file.config(), reader),
             file.unknownNativeTypes()
         );
         return new PlanResult.Splits(splits);
-    }
-
-    private boolean implicitNullsFor(ResolvedFile file) {
-        FormatReader reader = resolveConfiguredReader(file.filePath(), file.config());
-        return reader != null && implicitNullsFor(reader);
     }
 
     /**
@@ -4372,9 +4368,10 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     /**
-     * Whether {@code reader} under {@code config} reads a column it cannot convert as nulls: the error mode is
-     * {@code null_field}. Only then may such a column's split statistics take the all-null contract. An invalid
-     * policy, which the read itself rejects, answers {@code false}, which withholds those statistics.
+     * Whether {@code reader} under {@code config} runs with error mode {@code null_field}, the only mode under which a
+     * column no conversion reads is read as nulls whether or not it is declared. Only then may such a column's split
+     * statistics take the all-null contract. An invalid policy, which the read itself rejects, answers {@code false},
+     * which withholds those statistics.
      */
     private static boolean unconvertibleColumnReadsNull(Map<String, Object> config, @Nullable FormatReader reader) {
         try {

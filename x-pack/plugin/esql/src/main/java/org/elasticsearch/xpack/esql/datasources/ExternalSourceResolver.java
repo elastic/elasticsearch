@@ -3904,20 +3904,15 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Reapplies the FIRST_FILE_WINS per-file rewrite or unsigned encode onto a raw harvest so
-     * split merge cannot serve values the scan discards. A footer column the planner cannot
-     * represent becomes the all-null contract. A signed harvest under an {@code UNSIGNED_LONG}
-     * planner has its extrema encoded. Unsigned extrema under a non-unsigned planner are poisoned
-     * without changing counts. A column the scan converts per value has its extrema and its counts
-     * dropped here, because this harvest describes neither the all-null read nor the converted one.
-     * The all-null rewrite and the unsigned encode are footer-only ({@code implicitNulls} true) and text is left
-     * for {@link SourceStatisticsSerializer#alignHarvestWithFold} for those two; dropping a converted column's
-     * counts and poisoning unsigned extrema apply to a text harvest as well. Returns {@code harvest} when nothing
-     * changes.
-     * <p>
-     * {@code unconvertibleColumnReadsNull} is whether the read's error mode is {@code null_field}. Only then does a
-     * footer column nothing can convert read as nulls and take the all-null contract; under {@code fail_fast} or
-     * {@code skip_row} the scan fails or drops the file's rows, so the column's extrema and counts are withheld instead.
+     * Reapplies the FIRST_FILE_WINS per-file adjustment onto a raw harvest so split merge cannot serve values the scan
+     * does not return, for a column the planner type cannot represent. Where the pair is {@link #convertiblePair} a
+     * reader converts a declared column and nulls an undeclared one, so the harvest describes neither and its extrema
+     * and counts are dropped.
+     * Otherwise a footer column takes the all-null contract under {@code null_field} ({@code unconvertibleColumnReadsNull})
+     * and is withheld under any other mode, where a declared column fails the read or drops the file's rows. A signed
+     * harvest under an {@code UNSIGNED_LONG} planner has its extrema encoded, and unsigned extrema under another planner
+     * are poisoned without changing counts. The all-null rewrite and the encode are footer-only; text is left to
+     * {@link SourceStatisticsSerializer#alignHarvestWithFold} for those. Returns {@code harvest} when nothing changes.
      */
     @Nullable
     static Map<String, Object> alignHarvestWithAnchorTypes(
@@ -3943,9 +3938,9 @@ public class ExternalSourceResolver {
             DataType plannerType = plannerTypes.get(entry.getKey());
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(plannerType, fileType)) {
-                if (scanCoercesPerValue(fileType, plannerType)) {
-                    // The scan converts each value, so this harvest describes neither an all-null read
-                    // nor the converted one. Drop the extrema and the counts rather than serve either.
+                if (convertiblePair(fileType, plannerType)) {
+                    // A declared column is converted and an undeclared one read as nulls, so this harvest describes
+                    // neither read. Drop the extrema and the counts rather than serve either.
                     if (invalidCountColumns == null) {
                         invalidCountColumns = new LinkedHashSet<>();
                     }
@@ -3956,8 +3951,8 @@ public class ExternalSourceResolver {
                     }
                     rewriteColumns.add(entry.getKey());
                 } else if (implicitNullsForAbsentColumn) {
-                    // The scan fails or drops the file's rows rather than reading the column as nulls, so neither
-                    // the harvest nor the all-null contract describes it.
+                    // Outside null_field a declared column fails the read or drops the file's rows, so neither the
+                    // harvest nor the all-null contract is known to describe it.
                     if (invalidCountColumns == null) {
                         invalidCountColumns = new LinkedHashSet<>();
                     }
@@ -4020,11 +4015,10 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Whether the scan converts this column's values rather than discarding the column. True when the
-     * file type can be converted to the planner's type, which is a property of the two types and of
-     * nothing else.
+     * Whether a conversion exists from {@code fileType} to {@code plannerType}. A reader applies it to a declared
+     * column and reads an undeclared one as nulls, so a file's statistics for such a column describe neither read.
      */
-    private static boolean scanCoercesPerValue(DataType fileType, DataType plannerType) {
+    private static boolean convertiblePair(DataType fileType, DataType plannerType) {
         return DeclaredTypeCoercions.supports(fileType, plannerType);
     }
 
@@ -4033,8 +4027,8 @@ public class ExternalSourceResolver {
      * post-merge count drop. The anchor file is not passed here. {@code invalidCountColumns} and
      * {@code unsignedForeignDomainColumns} accumulate names whose merged counts are dropped after the fold.
      * The all-null rewrite applies only when {@code unconvertibleColumnReadsNull}, the read's error mode being
-     * {@code null_field}: under any other mode the scan fails or drops the file's rows instead of reading the
-     * column as nulls, so the column's counts are dropped like a converted one's.
+     * {@code null_field}: under any other mode a declared column fails the read or drops the file's rows instead of
+     * reading as nulls, so the column's counts are dropped like a convertible one's.
      */
     static Map<String, Object> rewriteNonAnchorHarvest(
         Map<String, Object> flat,
@@ -4051,20 +4045,20 @@ public class ExternalSourceResolver {
             DataType anchorType = anchorTypes.get(entry.getKey());
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(anchorType, fileType)) {
-                if (scanCoercesPerValue(fileType, anchorType)) {
-                    // The scan still coerces this column per value, so its harvest describes neither an
-                    // all-null read nor the coerced one: drop extrema and counts after the merge.
+                if (convertiblePair(fileType, anchorType)) {
+                    // A declared column is converted and an undeclared one read as nulls, so the harvest describes
+                    // neither read: drop extrema and counts after the merge.
                     invalidCountColumns.add(entry.getKey());
                 } else if (implicitNullsForAbsentColumn && unconvertibleColumnReadsNull) {
-                    // Footer readers null-fill the whole column under null_field, so the file's harvest becomes
-                    // all-null.
+                    // Under null_field a footer reader nulls the whole column, declared or not, so the file's harvest
+                    // becomes all-null.
                     if (rewriteColumns == null) {
                         rewriteColumns = new ArrayList<>();
                     }
                     rewriteColumns.add(entry.getKey());
                 } else {
-                    // Text readers decide per value under the error policy, and a footer reader under fail_fast or
-                    // skip_row fails or drops the file's rows: either way the harvest is not all-null.
+                    // Text readers decide per value under the error policy, and under fail_fast or skip_row a footer
+                    // reader fails or drops the file's rows for a declared column: the harvest is not known all-null.
                     invalidCountColumns.add(entry.getKey());
                 }
             } else if (signedHarvestUnderUnsignedPlanner(anchorType, fileType)) {
@@ -5308,9 +5302,9 @@ public class ExternalSourceResolver {
     }
 
     /**
-     * Whether a read of {@code sourceType} under {@code config} reads a column it cannot convert as nulls, which is
-     * {@code null_field} and no other mode. An invalid policy, which the data node rejects, answers {@code false}: the
-     * statistics that turn on this are then withheld rather than published.
+     * Whether a read of {@code sourceType} under {@code config} runs with error mode {@code null_field}, the only mode
+     * under which a column no conversion reads is read as nulls whether or not it is declared. An invalid policy, which
+     * the data node rejects, answers {@code false}: the statistics that turn on this are then withheld.
      */
     private boolean unconvertibleColumnReadsNull(String sourceType, Map<String, Object> config) {
         ErrorPolicy policy = effectiveErrorPolicy(sourceType, config);

@@ -119,6 +119,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -1349,9 +1350,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * A {@code DATE_NANOS} file under a {@code DATETIME} anchor has its instants narrowed per value, the
-     * same narrowing {@code ::datetime} performs, so the pre-narrowing extrema describe neither read and
-     * the column safe-misses. A column both files agree on is untouched by its neighbour's fate.
+     * A {@code DATE_NANOS} file under a {@code DATETIME} anchor is a convertible pair: a reader narrows a declared
+     * column's instants and reads an undeclared one as nulls, so the file's extrema describe neither read and the
+     * column safe-misses. A column both files agree on is untouched by its neighbour's fate.
      */
     public void testFfwFooterAggregateSafeMissesANarrowedDatetimeColumn() {
         Map<String, Object> f1 = new HashMap<>();
@@ -1410,9 +1411,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
 
     /**
      * Three fates for a second file whose column type differs from the anchor's, and which one applies
-     * turns on the type pair alone. Narrowing is converted per value, so the extrema safe-miss; widening
-     * is exact, so they merge; a pair nothing can convert is null-filled whole, so the harvest becomes
-     * the all-null contract. None of the three consults who supplied the schema.
+     * turns on the type pair alone. A convertible narrowing pair safe-misses; widening is exact, so the extrema
+     * merge; a pair nothing converts takes the all-null contract under {@code null_field}. None of the three consults
+     * who supplied the schema.
      */
     public void testFfwFooterAggregateDecidesByTypePairNotByDeclaration() {
         Map<String, Object> narrowed = ExternalSourceResolver.aggregateFileStatistics(
@@ -1470,11 +1471,10 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * A later file's column nothing can convert to the anchor's type reads as nulls only under {@code null_field}. Under
-     * {@code fail_fast} the scan fails and under {@code skip_row} it drops the file's rows, so publishing the all-null
-     * contract there would let a {@code COUNT(x)} answer from statistics a query that scans differently. The fold
-     * withholds the column's counts and extrema instead, on both the running fold and the listing-order oracle, and on
-     * the split-side alignment.
+     * A later file's column nothing converts to the anchor's type is read as nulls, declared or not, only under
+     * {@code null_field}. Under {@code fail_fast} a declared column fails the read and under {@code skip_row} it drops
+     * the file's rows, and the statistics cannot tell whether it was declared. The fold withholds the column's counts
+     * and extrema outside {@code null_field}, on the running fold, the listing-order oracle and the split alignment.
      */
     public void testFfwFooterAggregateWithholdsAnUnconvertibleColumnUnlessNullField() {
         List<SourceMetadata> files = List.of(
@@ -1535,7 +1535,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
             List.of(attr("x", DataType.INTEGER))
         );
         List<StorageEntry> listing = List.of(entry(anchorPath, 100), entry(laterPath, 200));
-        for (String errorMode : List.of("fail_fast", "skip_row", "null_field")) {
+        // null leaves error_mode unset, so the read runs with the reader's default, fail_fast.
+        for (String errorMode : Arrays.asList(null, "fail_fast", "skip_row", "null_field")) {
+            String label = String.valueOf(errorMode);
             StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemas, Map.of(anchorPath, 2L, laterPath, 2L)) {
                 @Override
                 Optional<Map<String, SourceStatistics.ColumnStatistics>> columnsFor(String path) {
@@ -1548,22 +1550,24 @@ public class ExternalSourceResolverTests extends ESTestCase {
                 null
             );
             Map<String, Object> config = new HashMap<>(configFor(FormatReader.SchemaResolution.FIRST_FILE_WINS));
-            config.put("error_mode", errorMode);
+            if (errorMode != null) {
+                config.put("error_mode", errorMode);
+            }
             PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
             resolvePaths(resolver, List.of(GLOB), Map.of(GLOB, config), null, null, Set.of(GLOB), future);
             Map<String, Object> meta = soleResolvedSource(future.actionGet(), GLOB).metadata().sourceMetadata();
-            assertEquals(errorMode, 4L, ((Number) meta.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
-            if (errorMode.equals("null_field")) {
-                assertEquals(errorMode, 2L, ((Number) meta.get(SourceStatisticsSerializer.columnNullCountKey("x"))).longValue());
+            assertEquals(label, 4L, ((Number) meta.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+            if ("null_field".equals(errorMode)) {
+                assertEquals(label, 2L, ((Number) meta.get(SourceStatisticsSerializer.columnNullCountKey("x"))).longValue());
             } else {
-                assertNull(errorMode, meta.get(SourceStatisticsSerializer.columnValueCountKey("x")));
-                assertNull(errorMode, meta.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+                assertNull(label, meta.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+                assertNull(label, meta.get(SourceStatisticsSerializer.columnNullCountKey("x")));
             }
         }
     }
 
     /**
-     * A footer column the scan cannot convert at all is null-filled whole, so its harvest becomes the
+     * Under {@code null_field} a footer column nothing converts is read as nulls whole, so its harvest becomes the
      * all-null contract. {@code INTEGER} under a {@code BOOLEAN} target is that pair: the boolean mapper
      * accepts only true/false tokens, so no value survives.
      */
@@ -1700,10 +1704,9 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * A column the scan converts per value has a harvest describing neither the file's values nor the
-     * converted ones, so its extrema and counts both go. {@code row_count} is the file's shape, not a
-     * claim about the column, and survives. This held only for declared columns before, which let the
-     * same harvest be served or dropped by declaration alone.
+     * A convertible pair's harvest describes neither a declared column's converted values nor an undeclared one's
+     * nulls, so its extrema and counts both go, declared or not. {@code row_count} is the file's shape, not a claim
+     * about the column, and survives.
      */
     public void testAlignHarvestWithAnchorTypesDropsAConvertedColumnsCounts() {
         Map<String, Object> later = new HashMap<>();
@@ -1783,7 +1786,7 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
-     * The fold's view of the same rule: an INTEGER anchor with a LONG second file converts per value, so
+     * The fold's view of the same rule: an INTEGER anchor with a LONG second file is a convertible pair, so
      * the merged extrema and counts are dropped whoever declared the schema; no declared-column set is
      * passed, because none is needed.
      */

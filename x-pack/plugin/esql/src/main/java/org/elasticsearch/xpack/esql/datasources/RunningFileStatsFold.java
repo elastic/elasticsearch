@@ -46,7 +46,7 @@ final class RunningFileStatsFold {
 
     private final Mode mode;
     private final boolean implicitNullsForAbsentColumn;
-    /** Whether the read nulls a column it cannot convert ({@code null_field}); see {@link #firstFileWins}. */
+    /** Whether the read's error mode is {@code null_field}; see {@link #firstFileWins}. */
     private final boolean unconvertibleColumnReadsNull;
     private final Map<String, DataType> anchorTypes;
 
@@ -82,10 +82,9 @@ final class RunningFileStatsFold {
     }
 
     /**
-     * {@code unconvertibleColumnReadsNull} is whether the read's error mode is {@code null_field}. Only then does a
-     * footer column nothing can convert to the anchor's type read as nulls, so only then may its statistics be
-     * published as the all-null contract; under {@code fail_fast} or {@code skip_row} the scan fails or drops the
-     * file's rows instead, and the column's statistics are withheld.
+     * {@code unconvertibleColumnReadsNull} is whether the read's error mode is {@code null_field}, the only mode
+     * under which a footer column that no conversion reads as the anchor's type is read as nulls whether or not it is
+     * declared. Only then are its statistics published as the all-null contract; otherwise they are withheld.
      */
     static RunningFileStatsFold firstFileWins(
         Map<String, DataType> anchorTypes,

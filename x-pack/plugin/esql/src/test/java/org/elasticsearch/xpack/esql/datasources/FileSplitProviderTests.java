@@ -7082,9 +7082,9 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
-     * A split's stamped statistics follow the same rule as the fold: a column the scan narrows per value
-     * cannot have its pre-narrowing extrema or counts served, so they are withheld rather than rewritten
-     * as all-null, which would have claimed the column holds no values at all.
+     * A split's stamped statistics follow the same rule as the fold: for a convertible narrowing pair the file's
+     * extrema and counts describe neither a declared column's converted values nor an undeclared one's nulls, so
+     * they are withheld.
      */
     public void testRangeAwareSplitsSafeMissANarrowedFooterColumn() {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
@@ -7420,11 +7420,10 @@ public class FileSplitProviderTests extends ESTestCase {
     }
 
     /**
-     * The all-null contract survives for a pair the scan cannot convert at all, under {@code null_field}: an
-     * {@code INTEGER} column read as {@code BOOLEAN} is null-filled whole by the footer reader, so the stamp says zero
-     * values and every row null rather than withholding the counts. Under {@code fail_fast} (the default) and
-     * {@code skip_row} the read fails or drops the file's rows instead of reading the column as nulls, so the column's
-     * counts and extrema are withheld and only the row count is stamped.
+     * The all-null contract holds for a pair nothing converts under {@code null_field}: an {@code INTEGER} column read
+     * as {@code BOOLEAN} is read as nulls whole by the footer reader, so the stamp says zero values and every row null.
+     * Under {@code fail_fast} (the default) and {@code skip_row} a declared column fails the read or drops the file's
+     * rows, so the column's counts and extrema are withheld and only the row count is stamped.
      */
     public void testCachedExtensionlessSplitsRewriteUnconvertibleFooterColumn() throws Exception {
         for (String mode : new String[] { "null_field", null, "skip_row" }) {

@@ -173,7 +173,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
             ),
             true
         );
-        // Converted per value: the merged counts are dropped, whether or not the column was declared.
+        // A convertible pair: the merged counts are dropped, whether or not the column was declared.
         assertFirstFileWinsMatches(
             List.of(
                 file("file:///part-a.parquet", DataType.INTEGER, 1L, 2L, 2L),
@@ -181,8 +181,8 @@ public class RunningFileStatsFoldTests extends ESTestCase {
             ),
             true
         );
-        // Not convertible at all, so the footer reader null-fills the column whole and the harvest
-        // becomes the all-null contract.
+        // Nothing converts this pair, so under null_field the footer reader reads the column as nulls and the
+        // harvest becomes the all-null contract; otherwise it is withheld.
         assertFirstFileWinsMatches(
             List.of(
                 file("file:///part-a.parquet", DataType.BOOLEAN, 0L, 1L, 2L),
@@ -261,7 +261,7 @@ public class RunningFileStatsFoldTests extends ESTestCase {
     }
 
     private void assertFirstFileWinsMatches(List<SourceMetadata> files, boolean implicitNulls) {
-        // Both answers to whether an unconvertible column reads as nulls (null_field or not) take the same fold.
+        // Under null_field and under any other mode, the running fold matches the batch fold.
         for (boolean unconvertibleReadsNull : new boolean[] { true, false }) {
             Map<String, Object> expected = ExternalSourceResolver.batchAggregateFileStatistics(
                 files,

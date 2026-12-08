@@ -127,13 +127,13 @@ import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessPersisted
 import org.elasticsearch.xpack.stateless.commits.BCCHeaderReadExecutor;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
 import org.elasticsearch.xpack.stateless.commits.GetVirtualBatchedCompoundCommitChunksPressure;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitCleaner;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.HollowShardsMetrics;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngineDynamicSettings;
@@ -429,19 +429,21 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             res.add(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING);
             res.add(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ABORT_THRESHOLD_SETTING);
             res.add(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TOTAL_TIMEOUT_CAP_SETTING);
-            res.add(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_IGNORE_NON_SEARCH_NODE_SHUTDOWNS_SETTING);
+            res.add(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_SHARE_SLOTS_WITH_SHUTTING_DOWN_NODES_SETTING);
+            res.add(SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_OTHER_NODE_SHUTDOWN_GRACE_ELAPSED_TIMEOUT_SETTING);
             res.add(SearchRecoveryTimeoutCalculationService.SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING);
             res.add(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_CACHE_RATIO_SETTING);
             res.add(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_FILTER_SOURCE_SHARDS_BY_TARGET_SETTING);
+            res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING);
             res.add(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING);
             res.add(TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING);
+            res.add(TransportStatelessPrimaryRelocationAction.SLOW_HANDOFF_THRESHOLD_SETTING);
             res.add(TransportStatelessPrimaryRelocationAction.ID_LOOKUP_RECENCY_THRESHOLD_SETTING);
             res.add(TransportStatelessPrimaryRelocationAction.ID_LOOKUP_PREWARM_MAX_SEGMENTS_SETTING);
             res.add(SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT);
             res.add(StatelessSnapshotSettings.STATELESS_SNAPSHOT_ENABLED_SETTING);
             res.add(StatelessSnapshotSettings.STATELESS_SNAPSHOT_WAIT_FOR_ACTIVE_PRIMARY_TIMEOUT_SETTING);
             res.add(StatelessSnapshotSettings.RELOCATION_DURING_SNAPSHOT_ENABLED_SETTING);
-            res.add(ObjectStoreService.OBJECT_STORE_UPLOAD_HOT_THREADS_LOG_INTERVAL);
             res.add(RemoveRefreshClusterBlockService.EXPIRE_AFTER_SETTING);
             res.add(StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING);
             res.add(StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_INDEXING_ENABLED_SETTING);
@@ -898,7 +900,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 searchRecoveryTimeoutCalculationService
             ) {
                 @Override
-                public void warmCacheBeforeUpload(VirtualBatchedCompoundCommit vbcc, ActionListener<Void> listener) {
+                public void warmCacheBeforeUpload(BlobUploadSource source, ActionListener<Void> listener) {
                     listener.onResponse(null);
                 }
 
@@ -916,14 +918,24 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 }
 
                 @Override
-                protected void warmCache(
+                protected void warmCacheForShardOpen(
                     Type type,
+                    IndexShard indexShard,
+                    StatelessCompoundCommit commit,
+                    BlobStoreCacheDirectory directory,
+                    boolean preWarmForIdLookup,
+                    ActionListener<Void> listener
+                ) {
+                    listener.onResponse(null);
+                }
+
+                @Override
+                protected void warmSearchCacheOffline(
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-                    boolean preWarmForIdLookup,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);
@@ -1022,22 +1034,6 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                                 throw new AssertionError("Engine is " + engineOrNull);
                             }
                         });
-                        translogReplicator.register(indexShard.shardId(), indexShard.getOperationPrimaryTerm(), seqNo -> {
-                            var engine = indexShard.getEngineOrNull();
-                            if (engine instanceof IndexEngine indexEngine) {
-                                indexEngine.objectStorePersistedSeqNoConsumer().accept(seqNo);
-                                try {
-                                    if (indexShard.routingEntry().state() != ShardRoutingState.INITIALIZING) {
-                                        indexShard.updateLocalCheckpointForShard(
-                                            indexShard.routingEntry().allocationId().getId(),
-                                            indexEngine.getPersistedLocalCheckpoint()
-                                        );
-                                    }
-                                } catch (Exception e) {
-                                    logger.debug(() -> "Failed to update local checkpoint", e);
-                                }
-                            }
-                        });
                         statelessCommitService.registerCommitNotificationSuccessListener(indexShard.shardId(), (gen) -> {
                             indexShard.withEngineOrNull(engine -> {
                                 if (engine instanceof IndexEngine e) {
@@ -1045,6 +1041,34 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                                 }
                                 return null;
                             });
+                        });
+                    }
+
+                    @Override
+                    public void beforeIndexShardRecovery(
+                        IndexShard indexShard,
+                        IndexSettings indexSettings,
+                        ActionListener<Void> listener
+                    ) {
+                        // Mirrors StatelessIndexNodeLifecycleListener, which registers with the translog replicator when recovery starts
+                        ActionListener.run(listener, l -> {
+                            translogReplicator.register(indexShard.shardId(), indexShard.getOperationPrimaryTerm(), seqNo -> {
+                                var engine = indexShard.getEngineOrNull();
+                                if (engine instanceof IndexEngine indexEngine) {
+                                    indexEngine.objectStorePersistedSeqNoConsumer().accept(seqNo);
+                                    try {
+                                        if (indexShard.routingEntry().state() != ShardRoutingState.INITIALIZING) {
+                                            indexShard.updateLocalCheckpointForShard(
+                                                indexShard.routingEntry().allocationId().getId(),
+                                                indexEngine.getPersistedLocalCheckpoint()
+                                            );
+                                        }
+                                    } catch (Exception e) {
+                                        logger.debug(() -> "Failed to update local checkpoint", e);
+                                    }
+                                }
+                            });
+                            l.onResponse(null);
                         });
                     }
 

@@ -12,6 +12,8 @@ package org.elasticsearch.index.codec.vectors.ash;
 import org.apache.lucene.search.TaskExecutor;
 import org.elasticsearch.common.CheckedIntFunction;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
+import org.elasticsearch.logging.LogManager;
+import org.elasticsearch.logging.Logger;
 import org.elasticsearch.simdvec.AshSphericalScalarQuantizer;
 import org.elasticsearch.simdvec.ESVectorUtil;
 import org.elasticsearch.simdvec.ESVectorizationProvider;
@@ -51,6 +53,8 @@ import java.util.function.IntUnaryOperator;
  */
 public final class AsymmetricHashingQuantizer {
 
+    private static final Logger logger = LogManager.getLogger(AsymmetricHashingQuantizer.class);
+
     private static final VectorScorerFactory FACTORY = ESVectorizationProvider.getInstance().getVectorScorerFactory();
 
     /** Training method for the projection matrix W. */
@@ -84,15 +88,6 @@ public final class AsymmetricHashingQuantizer {
      * iterations cost O(vectors * nDims^2) each, so it is bounded however large the training sample for the subspace is.
      */
     static final int MAX_PROCRUSTES_SAMPLES = 8192;
-
-    /**
-     * The fewest vectors from which a projection is learned; with fewer, a random projection is used. A segment is
-     * encoded with a projection learned from its own vectors, and with no more vectors than projected dimensions that
-     * projection keeps all of every vector's residual (the residuals span at most that many dimensions), where a random
-     * one keeps only about the fraction {@code nDims / originalDim} of it. A single vector has no residual from its own
-     * centroid, so there is nothing to learn from, and two is the smallest sample that has one.
-     */
-    static final int MIN_PCA_VECTORS = 2;
 
     /**
      * Largest bit width for which blocks are projected with int8 arithmetic. At 8 bits the int8 rounding
@@ -161,12 +156,11 @@ public final class AsymmetricHashingQuantizer {
      * learned, its id, and the number of vectors its subspace was estimated from, together with W itself, which encoding
      * needs. The quantizer is the sole owner of these, so callers must not re-derive them:
      * <ul>
-     *     <li>{@code learned} means W may be inherited or warm-started at merge. A random orthonormal fallback, or a
-     *     projection learned from fewer than twice as many vectors as projected dimensions, is not.</li>
-     *     <li>A new W gets a new id; the inherited matrix returned unchanged by {@link #trainWarmStart} keeps its own.</li>
-     *     <li>The training sample size is the number of vectors W's subspace was estimated from, 0 if none (a random
-     *     fallback, or a rotation without dimensionality reduction); for the inherited matrix returned unchanged, its
-     *     own.</li>
+     *     <li>{@code learned} means W may be inherited or warm-started at merge. The seeded projection is not.</li>
+     *     <li>A new W gets a new id; an existing matrix returned unchanged, by {@link #trainWarmStart} or for a merge that
+     *     reuses it as-is ({@link #unchangedProjection}), keeps its own.</li>
+     *     <li>The training sample size is the number of vectors W's subspace was estimated from, 0 if none (the seeded
+     *     projection); for an existing matrix returned unchanged, its own.</li>
      * </ul>
      *
      * @param w      the projection matrix W in row-major order, shape (originalDim, nDims)
@@ -181,21 +175,115 @@ public final class AsymmetricHashingQuantizer {
 
         /** Whether W may be inherited or warm-started at merge. */
         boolean learned() {
-            return matrix.isLearned();
+            return matrix.kind() == AshProjectionMatrix.Kind.LEARNED;
         }
     }
 
-    /** A newly trained projection, with a new id. */
-    private static TrainedProjection newProjection(float[] wT, int originalDim, int nDims, boolean learned, int trainingSampleSize) {
-        return new TrainedProjection(
-            ESVectorUtil.transposeMatrix(wT, nDims, originalDim),
-            new AshProjectionMatrix(wT, originalDim, nDims, learned, UUID.randomUUID(), trainingSampleSize)
-        );
+    /** A newly learned projection, with a new id. */
+    private static TrainedProjection newProjection(float[] wT, int originalDim, int nDims, int trainingSampleSize, float retainedEnergy) {
+        return withW(AshProjectionMatrix.of(wT, originalDim, nDims, UUID.randomUUID(), trainingSampleSize, retainedEnergy));
     }
 
-    /** The inherited projection, unchanged, keeping its id and training sample size. */
-    private static TrainedProjection inheritedProjection(AshProjectionMatrix inherited) {
-        return new TrainedProjection(ESVectorUtil.transposeMatrix(inherited.wT(), inherited.nDims(), inherited.originalDim()), inherited);
+    /**
+     * The fraction of the energy of the second-moment matrix {@code secondMoment} that the subspace spanned by the
+     * orthonormal rows of {@code basisT} retains, see {@link AshProjectionMatrix#retainedEnergy}; 0 if it has none.
+     */
+    private float retainedFraction(float[] secondMoment, float[] basisT, int originalDim, int nDims) {
+        double trace = trace(secondMoment, originalDim);
+        return trace <= 0 ? 0f : (float) (AshUtils.retainedEnergy(secondMoment, basisT, originalDim, nDims, executor) / trace);
+    }
+
+    /**
+     * The random orthonormal projection generated from this quantizer's seed, which segments store as the seed alone and
+     * share, see {@link AshProjectionMatrix#seeded}. Nothing is learned into it, so it is never inherited at merge.
+     */
+    private TrainedProjection seededProjection(int originalDim, int nDims) {
+        return withW(AshProjectionMatrix.seeded(originalDim, nDims, seed, executor));
+    }
+
+    private static TrainedProjection withW(AshProjectionMatrix matrix) {
+        return new TrainedProjection(ESVectorUtil.transposeMatrix(matrix.wT(), matrix.nDims(), matrix.originalDim()), matrix);
+    }
+
+    /** An existing projection, unchanged, keeping its id and training sample size. */
+    static TrainedProjection unchangedProjection(AshProjectionMatrix matrix) {
+        return withW(matrix);
+    }
+
+    /** The most vectors of a segment on which {@link #useSharedIfFits} estimates the energy a W retains. */
+    static final int FIT_CHECK_SAMPLE_SIZE = 1024;
+
+    /**
+     * Returns the seeded projection for a segment too small to learn W from; {@code shared} unchanged if, on a sample of
+     * the segment's vectors, it retains at least {@code 1 - tolerance} of its {@link AshProjectionMatrix#retainedEnergy};
+     * and otherwise a W learned as {@link #train} learns it. See {@link AshProjectionMatrix}.
+     */
+    TrainedProjection useSharedIfFits(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        int originalDim,
+        CheckedIntFunction<float[], IOException> centroids,
+        AshProjectionMatrix shared,
+        double tolerance
+    ) throws IOException {
+        int nDims = nDims(originalDim);
+        shared.requireShape(originalDim, nDims);
+        if (count < nDims * 2) {
+            return seededProjection(originalDim, nDims);
+        }
+        // W unchanged, transposed, as encoding needs it; the check uses that transposed W too
+        TrainedProjection unchanged = unchangedProjection(shared);
+        double retained = sampledRetainedEnergy(vectors, count, centroids, originalDim, unchanged.w(), nDims);
+        boolean fits = retained >= (1 - tolerance) * shared.retainedEnergy();
+        logger.debug(
+            "ASH shared projection check: [{}] retains [{}] of the segment's energy, [{}] of what it retained when learned, [{}]",
+            shared.id(),
+            retained,
+            retained / shared.retainedEnergy(),
+            fits ? "used" : "replaced"
+        );
+        return fits ? unchanged : train(vectors, count, originalDim, centroids);
+    }
+
+    /**
+     * The mean fraction of a segment's vectors, centered by cluster and normalized, that the subspace of W, row-major
+     * {@code (originalDim x nDims)}, retains, on up to {@link #FIT_CHECK_SAMPLE_SIZE} of them; vectors equal to their
+     * centroid are left out, and 1 if all are.
+     */
+    double sampledRetainedEnergy(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        CheckedIntFunction<float[], IOException> centroids,
+        int originalDim,
+        float[] w,
+        int nDims
+    ) throws IOException {
+        int[] sample = sampleIndices(count, Math.min(count, FIT_CHECK_SAMPLE_SIZE));
+        int blockRows = Math.min(sample.length, SECOND_MOMENT_BLOCK_ROWS);
+        float[] block = new float[blockRows * originalDim];
+        float[] projected = new float[blockRows * nDims];
+        double energy = 0;
+        int directions = 0;
+        for (int start = 0; start < sample.length; start += blockRows) {
+            int rows = 0;
+            for (int i = start; i < Math.min(sample.length, start + blockRows); i++) {
+                int base = rows * originalDim;
+                System.arraycopy(vectors.apply(sample[i]), 0, block, base, originalDim);
+                ESVectorUtil.linearCombination(-1f, centroids.apply(sample[i]), 0, block, base, originalDim); // vector - centroid
+                // a vector equal to its centroid has no direction: l2Normalize leaves it, and returns 0
+                if (ESVectorUtil.l2Normalize(block, base, originalDim) > 0) {
+                    rows++;
+                }
+            }
+            if (rows > 0) {
+                ESVectorUtil.matrixMultiply(block, w, rows, originalDim, nDims, projected, executor);
+                for (int r = 0; r < rows; r++) {
+                    energy += ESVectorUtil.dotProduct(projected, r * nDims, projected, r * nDims, nDims);
+                }
+                directions += rows;
+            }
+        }
+        return directions == 0 ? 1 : energy / directions;
     }
 
     /**
@@ -205,9 +293,11 @@ public final class AsymmetricHashingQuantizer {
      * same instance produce the same result, up to floating-point rounding: the vectorized kernels can round
      * differently depending on how they were compiled.
      * <p>
-     * With at least {@link #MIN_PCA_VECTORS} vectors the projection is learned, even from fewer vectors than
-     * projected dimensions (the remaining directions are random). It is reported as {@code learned}, and so
-     * eligible to be inherited at merge, only if there were at least twice as many vectors as projected dimensions.
+     * With fewer than twice as many vectors as projected dimensions, too few to estimate the projected subspace, the
+     * projection is the random orthonormal one generated from this quantizer's seed, which is not learned and so not
+     * inherited at merge. Such a segment stores only the seed, and shares the projection with every other segment that
+     * uses it, rather than storing a projection learned from its few vectors, which would be as large as one learned from
+     * many.
      *
      * @param vectors random-access provider of the segment's vectors by ordinal
      * @param count number of vectors in the segment
@@ -224,44 +314,53 @@ public final class AsymmetricHashingQuantizer {
         int nDims = nDims(originalDim);
 
         if (method == Method.RANDOM) {
-            return randomProjection(originalDim, nDims);
+            return seededProjection(originalDim, nDims);
         }
 
-        // Too few vectors for the sample to say anything about the data; use a random projection
-        if (count < MIN_PCA_VECTORS) {
-            return randomProjection(originalDim, nDims);
+        // Too few vectors to estimate all nDims directions well enough for merges to warm-start from: use the seeded
+        // projection
+        if (count < nDims * 2) {
+            return seededProjection(originalDim, nDims);
         }
-
-        // Only a projection estimated from enough vectors to resolve all nDims directions may be inherited at merge:
-        // warm-starting runs just a few iterations, which cannot repair a poorly estimated start
-        boolean learned = count >= nDims * 2;
 
         // No dimensionality reduction: W is a pure rotation, and any orthonormal basis spans the whole space. Procrustes
-        // iterations, when configured, still refine that rotation, so they take the general path below. Nothing is
-        // learned from a sample, so none is recorded.
+        // iterations, when configured, still refine that rotation, so they take the general path below. Otherwise the
+        // seeded rotation is used, as nothing is learned from a sample. Merges do not inherit it, as there is nothing to
+        // inherit, see ESNextDiskASHVectorsWriter#inheritsProjection.
         if (nDims == originalDim && nTrainingIterations == 0) {
-            return newProjection(randomOrthogonal(originalDim, nDims), originalDim, nDims, learned, 0);
+            return seededProjection(originalDim, nDims);
         }
 
         int trainingSize = Math.min(originalDim * trainingFactor, count);
         float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
         if (trace(secondMoment, originalDim) <= 0) {
             // every training vector is its own centroid: there is no variance to learn from
-            return randomProjection(originalDim, nDims);
+            return seededProjection(originalDim, nDims);
         }
 
+        return learnedFrom(secondMoment, trainingSize, vectors, count, centroids, originalDim);
+    }
+
+    /**
+     * A new W learned from the second-moment matrix of a training sample of {@code trainingSize} vectors, which has at
+     * least twice as many vectors as projected dimensions, so it can supply all of them.
+     */
+    private TrainedProjection learnedFrom(
+        float[] secondMoment,
+        int trainingSize,
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        CheckedIntFunction<float[], IOException> centroids,
+        int originalDim
+    ) throws IOException {
+        int nDims = nDims(originalDim);
         // Only the span of the top nDims eigenvectors matters, so we iterate to a subspace rather than
         // resolving eigenvectors, and then rotate it to spread the variance over the projected coordinates.
-        // A sample of m vectors has a second-moment matrix of rank at most m, so with fewer vectors than nDims it can
-        // only supply m directions. Take all of them, so that the projection keeps everything the sample spans, and
-        // complete the basis with random directions orthogonal to them.
-        int rank = Math.min(nDims, trainingSize);
-        float[] pT = AshUtils.dominantSubspace(secondMoment, originalDim, rank, seed, executor);
-        if (rank < nDims) {
-            pT = AshUtils.completeBasis(pT, originalDim, rank, nDims, new Random(seed + 2), executor);
-        }
+        float[] pT = AshUtils.dominantSubspace(secondMoment, originalDim, nDims, seed, executor);
+        // before rotating, which does not change it
+        float retainedEnergy = retainedFraction(secondMoment, pT, originalDim, nDims);
         float[] wT = rotated(pT, vectors, count, centroids, originalDim, nDims, trainingSize);
-        return newProjection(wT, originalDim, nDims, learned, trainingSize);
+        return newProjection(wT, originalDim, nDims, trainingSize, retainedEnergy);
     }
 
     /**
@@ -304,11 +403,6 @@ public final class AsymmetricHashingQuantizer {
         return trace;
     }
 
-    /** A random orthonormal projection, reported as not learned so that it is never inherited at merge. */
-    private TrainedProjection randomProjection(int originalDim, int nDims) {
-        return newProjection(randomOrthogonal(originalDim, nDims), originalDim, nDims, false, 0);
-    }
-
     /**
      * Warm-started training: refines an inherited projection matrix instead of learning W from
      * scratch. The {@code inherited} matrix's W^T (shape {@code (nDims, originalDim)}) is
@@ -329,12 +423,12 @@ public final class AsymmetricHashingQuantizer {
      * @param centroids     cluster centroids, fetched by vector ordinal
      * @param inherited     the inherited projection matrix, projecting {@code originalDim} to {@code nDims} dimensions
      * @param refineIterations most multiplications by the second-moment matrix to run
-     * @return the refined projection (W^T plus {@code learned=true}), a new random rotation without dimensionality
-     *         reduction, or the inherited matrix unchanged if there is nothing to refine it with: too few vectors, or no
-     *         variance in the merged vectors. The inherited matrix is always a learned matrix (the caller only
-     *         warm-starts from learned inputs), so the result is always learned.
+     * @return the refined projection, a new learned matrix, or the inherited matrix unchanged if there is nothing to refine
+     *         it with: too few vectors, or no variance in the merged vectors. The inherited matrix is always a learned matrix
+     *         (the caller only warm-starts from learned inputs), so the result is always learned.
      * @throws IllegalArgumentException if {@code inherited} does not project {@code originalDim} to this quantizer's
-     *         projected dimensions
+     *         projected dimensions, or if there is nothing to warm-start: without dimensionality reduction or Procrustes
+     *         iterations, W is the seeded rotation, which merges do not inherit
      */
     TrainedProjection trainWarmStart(
         CheckedIntFunction<float[], IOException> vectors,
@@ -344,51 +438,104 @@ public final class AsymmetricHashingQuantizer {
         AshProjectionMatrix inherited,
         int refineIterations
     ) throws IOException {
-        assert inherited != null : "trainWarmStart requires a non-null inherited matrix to fall back to";
+        // #160522: unlike reuseIfFits, no check of how well the refined W fits
+        Refinement refinement = refine(vectors, count, originalDim, centroids, inherited, refineIterations);
+        return refinement == null ? unchangedProjection(inherited) : warmStarted(refinement, vectors, count, centroids, originalDim);
+    }
+
+    /**
+     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - tolerance} of the energy of the
+     * segment's training sample that the subspace refined from it does, and at least {@code 1 - retainedEnergyTolerance}
+     * of the fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}); otherwise a new
+     * W learned from the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for why both.
+     */
+    TrainedProjection reuseIfFits(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        int originalDim,
+        CheckedIntFunction<float[], IOException> centroids,
+        AshProjectionMatrix candidate,
+        int refineIterations,
+        double tolerance,
+        double retainedEnergyTolerance
+    ) throws IOException {
+        Refinement refinement = refine(vectors, count, originalDim, centroids, candidate, refineIterations);
+        if (refinement == null) {
+            return unchangedProjection(candidate);
+        }
+        int nDims = nDims(originalDim);
+        double candidateEnergy = refinement.inheritedEnergy();
+        double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
+        double retained = candidateEnergy / trace(refinement.secondMoment(), originalDim);
+        boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy
+            && retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
+        logger.debug(
+            "ASH reuse check: candidate [{}] retains [{}] of the refined subspace's energy, and [{}] of what it retained when"
+                + " learned, [{}]",
+            candidate.id(),
+            candidateEnergy / refinedEnergy,
+            retained / candidate.retainedEnergy(),
+            fits ? "reused" : "replaced"
+        );
+        return fits
+            ? unchangedProjection(candidate)
+            : learnedFrom(refinement.secondMoment(), refinement.trainingSize(), vectors, count, centroids, originalDim);
+    }
+
+    /**
+     * The second-moment matrix of a segment's training sample, the subspace refined against it from an inherited matrix's,
+     * and the energy of the matrix that the inherited subspace retains.
+     */
+    private record Refinement(float[] secondMoment, float[] refinedT, double inheritedEnergy, int trainingSize) {}
+
+    /**
+     * Refines {@code inherited}'s subspace against the second-moment matrix of the segment's training sample, or returns
+     * {@code null} if there is nothing to refine it with: too few vectors, or no variance in them.
+     */
+    private Refinement refine(
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        int originalDim,
+        CheckedIntFunction<float[], IOException> centroids,
+        AshProjectionMatrix inherited,
+        int refineIterations
+    ) throws IOException {
+        assert inherited != null : "refining requires a non-null inherited matrix to fall back to";
         int nDims = nDims(originalDim);
 
-        // Warm-start: refine the inherited basis rather than recomputing it from scratch. We trust the
-        // inherited W (the largest learned input segment's) as a good starting point. Follow-up (#160522):
-        // add a residual-energy gate — compare energy retained by W (mean ||x·W||^2) against the total
-        // (mean ||x||^2); if the inherited basis fits the merged set poorly, cold re-train instead of
-        // warm-starting. This is a principled re-seed trigger to escape a poor local minimum.
-
-        if (inherited.originalDim() != originalDim || inherited.nDims() != nDims) {
-            // the caller only passes a matrix of the expected shape, so this is a bug rather than input to recover from
+        inherited.requireShape(originalDim, nDims);
+        if (nDims == originalDim && nTrainingIterations == 0) {
+            // the caller checks ESNextDiskASHVectorsWriter#inheritsProjection, so this is a bug rather than input to recover from
             throw new IllegalArgumentException(
-                "inherited projection matrix projects ["
-                    + inherited.originalDim()
-                    + "] to ["
-                    + inherited.nDims()
-                    + "] dims but expected ["
-                    + originalDim
-                    + "] to ["
-                    + nDims
-                    + "]"
+                "nothing to warm-start: without dimensionality reduction or Procrustes iterations, W is the seeded rotation"
             );
         }
         if (method != Method.LEARNED || count < nDims * 2 || refineIterations <= 0) {
-            // Not refinable — return the inherited matrix as-is
-            return inheritedProjection(inherited);
-        }
-
-        // No dimensionality reduction: the subspace is the whole space, so there is nothing to refine, and without
-        // Procrustes iterations the rotation applied afterwards is random. Skip the second-moment matrix, as train does.
-        if (nDims == originalDim && nTrainingIterations == 0) {
-            return newProjection(randomOrthogonal(originalDim, nDims), originalDim, nDims, true, 0);
+            return null;
         }
 
         int trainingSize = Math.min(originalDim * trainingFactor, count);
         float[] secondMoment = buildSecondMoment(vectors, count, centroids, originalDim, trainingSize);
         if (trace(secondMoment, originalDim) <= 0) {
-            // no variance in the merged vectors to refine the inherited matrix with
-            return inheritedProjection(inherited);
+            return null;
         }
-
         // refineSubspace overwrites its starting basis, and the inherited matrix stays in use by its segment
-        float[] refinedT = AshUtils.refineSubspace(secondMoment, originalDim, nDims, inherited.wT().clone(), refineIterations, executor);
-        float[] wT = rotated(refinedT, vectors, count, centroids, originalDim, nDims, trainingSize);
-        return newProjection(wT, originalDim, nDims, true, trainingSize);
+        var refined = AshUtils.refineSubspace(secondMoment, originalDim, nDims, inherited.wT().clone(), refineIterations, executor);
+        return new Refinement(secondMoment, refined.basisT(), refined.startingEnergy(), trainingSize);
+    }
+
+    /** The warm-started projection: the refined subspace, rotated, as a new matrix. */
+    private TrainedProjection warmStarted(
+        Refinement refinement,
+        CheckedIntFunction<float[], IOException> vectors,
+        int count,
+        CheckedIntFunction<float[], IOException> centroids,
+        int originalDim
+    ) throws IOException {
+        int nDims = nDims(originalDim);
+        float retainedEnergy = retainedFraction(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims);
+        float[] wT = rotated(refinement.refinedT(), vectors, count, centroids, originalDim, nDims, refinement.trainingSize());
+        return newProjection(wT, originalDim, nDims, refinement.trainingSize(), retainedEnergy);
     }
 
     /**
@@ -818,13 +965,6 @@ public final class AsymmetricHashingQuantizer {
 
         // W = P @ R (originalDim x nDims)
         return ESVectorUtil.matrixMultiply(p, r, originalDim, nDims, nDims, executor);
-    }
-
-    private float[] randomOrthogonal(int originalDim, int nDims) {
-        // orthonormalizeRows orthonormalizes rows, so it produces W^T (nDims x originalDim)
-        float[] qT = AshUtils.randomGaussians(new Random(seed), originalDim * nDims);
-        AshUtils.orthonormalizeRows(qT, originalDim, nDims, executor);
-        return qT;
     }
 
     /**

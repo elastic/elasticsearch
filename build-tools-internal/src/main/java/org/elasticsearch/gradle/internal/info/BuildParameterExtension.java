@@ -9,6 +9,7 @@
 
 package org.elasticsearch.gradle.internal.info;
 
+import org.elasticsearch.gradle.Version;
 import org.elasticsearch.gradle.internal.BwcVersions;
 import org.gradle.api.Action;
 import org.gradle.api.JavaVersion;
@@ -71,8 +72,12 @@ public interface BuildParameterExtension {
 
     Provider<BwcVersions> getBwcVersionsProvider();
 
-    /** The branches still under development, as listed in branches.json on main. */
-    Provider<List<DevelopmentBranch>> getDevelopmentBranchesProvider();
+    /**
+     * All Elasticsearch versions known to this build, read from the local {@code Version.java}. Unlike {@link #getBwcVersionsProvider()}
+     * this does not depend on {@code branches.json}, so tasks that load the development branches themselves (e.g. at execution
+     * time) can combine both without triggering an extra download.
+     */
+    Provider<List<Version>> getAllVersionsProvider();
 
     Provider<Random> getRandom();
 

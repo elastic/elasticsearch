@@ -16,6 +16,7 @@ import org.elasticsearch.gradle.internal.conventions.precommit.PrecommitPlugin;
 import org.elasticsearch.gradle.internal.conventions.precommit.PrecommitTaskPlugin;
 import org.elasticsearch.gradle.internal.info.BuildParameterExtension;
 import org.elasticsearch.gradle.internal.info.DevelopmentBranch;
+import org.elasticsearch.gradle.internal.info.DevelopmentBranchesValueSource;
 import org.gradle.api.GradleException;
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
@@ -76,7 +77,7 @@ public class TransportVersionResourcesPlugin implements Plugin<Project> {
                 spec.getParameters()
                     .getDevelopmentBranches()
                     .set(
-                        buildParams.flatMap(BuildParameterExtension::getDevelopmentBranchesProvider)
+                        DevelopmentBranchesValueSource.developmentBranches(project)
                             .map(branches -> branches.stream().map(DevelopmentBranch::name).toList())
                     );
             });

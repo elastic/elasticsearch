@@ -8,6 +8,7 @@ package org.elasticsearch.xpack.eql.action;
 
 import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.ShardOperationFailedException;
 import org.elasticsearch.action.search.SearchResponse;
@@ -21,7 +22,6 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.lucene.Lucene;
-import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
@@ -39,7 +39,6 @@ import org.elasticsearch.xpack.ql.async.QlStatusResponse;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -49,6 +48,10 @@ import static org.elasticsearch.xpack.eql.util.SearchHitUtils.qualifiedIndex;
 
 public class EqlSearchResponse extends ActionResponse implements ToXContentObject, QlStatusResponse.AsyncStatus {
 
+    public static final TransportVersion EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS = TransportVersion.fromName(
+        "eql_search_response_skipped_clusters"
+    );
+
     private final Hits hits;
     private final RefCounted refCounted = LeakTracker.wrap(new SimpleRefCounted());
     private final long tookInMillis;
@@ -56,8 +59,12 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
     private final String asyncExecutionId;
     private final boolean isRunning;
     private final boolean isPartial;
-    private final ShardSearchFailure[] shardFailures;
+    private final List<ShardSearchFailure> shardFailures;
+    private final List<EqlClusterShards> clusterShards;
     private DirectoryMetrics directoryMetrics = DirectoryMetrics.EMPTY;
+    private Map<String, List<ShardSearchFailure>> skippedClusters = Map.of();
+
+    public static final TransportVersion EQL_RESPONSE_CLUSTER_SHARDS = TransportVersion.fromName("eql_response_cluster_shards");
 
     private static final class Fields {
         static final String TOOK = "took";
@@ -75,7 +82,7 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
     private static final ParseField IS_PARTIAL = new ParseField(Fields.IS_PARTIAL);
     private static final ParseField SHARD_FAILURES = new ParseField(Fields.SHARD_FAILURES);
 
-    public EqlSearchResponse(Hits hits, long tookInMillis, boolean isTimeout, ShardSearchFailure[] shardFailures) {
+    public EqlSearchResponse(Hits hits, long tookInMillis, boolean isTimeout, List<ShardSearchFailure> shardFailures) {
         this(hits, tookInMillis, isTimeout, null, false, false, shardFailures);
     }
 
@@ -86,7 +93,30 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         String asyncExecutionId,
         boolean isRunning,
         boolean isPartial,
-        ShardSearchFailure[] shardFailures
+        List<ShardSearchFailure> shardFailures
+    ) {
+        this(hits, tookInMillis, isTimeout, asyncExecutionId, isRunning, isPartial, shardFailures, List.of());
+    }
+
+    public EqlSearchResponse(
+        Hits hits,
+        long tookInMillis,
+        boolean isTimeout,
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
+    ) {
+        this(hits, tookInMillis, isTimeout, null, false, false, shardFailures, clusterShards);
+    }
+
+    public EqlSearchResponse(
+        Hits hits,
+        long tookInMillis,
+        boolean isTimeout,
+        String asyncExecutionId,
+        boolean isRunning,
+        boolean isPartial,
+        List<ShardSearchFailure> shardFailures,
+        List<EqlClusterShards> clusterShards
     ) {
         super();
         this.hits = hits == null ? Hits.EMPTY : hits;
@@ -95,7 +125,8 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         this.asyncExecutionId = asyncExecutionId;
         this.isRunning = isRunning;
         this.isPartial = isPartial;
-        this.shardFailures = shardFailures;
+        this.shardFailures = List.copyOf(shardFailures);
+        this.clusterShards = List.copyOf(clusterShards);
     }
 
     public EqlSearchResponse(StreamInput in) throws IOException {
@@ -105,9 +136,17 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         asyncExecutionId = in.readOptionalString();
         isPartial = in.readBoolean();
         isRunning = in.readBoolean();
-        shardFailures = in.readArray(ShardSearchFailure::readShardSearchFailure, ShardSearchFailure[]::new);
+        shardFailures = in.readCollectionAsImmutableList(ShardSearchFailure::readShardSearchFailure);
         if (in.getTransportVersion().supports(SearchResponse.SEARCH_DIRECTORY_METRICS)) {
             directoryMetrics = new DirectoryMetrics(in);
+        }
+        if (in.getTransportVersion().supports(EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS)) {
+            skippedClusters = in.readImmutableMap(i -> i.readCollectionAsImmutableList(ShardSearchFailure::readShardSearchFailure));
+        }
+        if (in.getTransportVersion().supports(EQL_RESPONSE_CLUSTER_SHARDS)) {
+            clusterShards = in.readCollectionAsImmutableList(EqlClusterShards::new);
+        } else {
+            clusterShards = List.of();
         }
     }
 
@@ -119,9 +158,15 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         out.writeOptionalString(asyncExecutionId);
         out.writeBoolean(isPartial);
         out.writeBoolean(isRunning);
-        out.writeArray(shardFailures);
+        out.writeCollection(shardFailures);
         if (out.getTransportVersion().supports(SearchResponse.SEARCH_DIRECTORY_METRICS)) {
             directoryMetrics.writeTo(out);
+        }
+        if (out.getTransportVersion().supports(EQL_SEARCH_RESPONSE_SKIPPED_CLUSTERS)) {
+            out.writeMap(skippedClusters, StreamOutput::writeCollection);
+        }
+        if (out.getTransportVersion().supports(EQL_RESPONSE_CLUSTER_SHARDS)) {
+            out.writeCollection(clusterShards);
         }
     }
 
@@ -140,9 +185,9 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         builder.field(IS_RUNNING.getPreferredName(), isRunning);
         builder.field(TOOK.getPreferredName(), tookInMillis);
         builder.field(TIMED_OUT.getPreferredName(), isTimeout);
-        if (CollectionUtils.isEmpty(shardFailures) == false) {
+        if (shardFailures.isEmpty() == false) {
             builder.startArray(SHARD_FAILURES.getPreferredName());
-            for (ShardOperationFailedException shardFailure : ExceptionsHelper.groupBy(Arrays.asList(shardFailures))) {
+            for (ShardOperationFailedException shardFailure : ExceptionsHelper.groupBy(shardFailures)) {
                 shardFailure.toXContent(builder, params);
             }
             builder.endArray();
@@ -161,6 +206,14 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
 
     public void setDirectoryMetrics(DirectoryMetrics directoryMetrics) {
         this.directoryMetrics = directoryMetrics;
+    }
+
+    public Map<String, List<ShardSearchFailure>> skippedClusters() {
+        return skippedClusters;
+    }
+
+    public void setSkippedClusters(Map<String, List<ShardSearchFailure>> skippedClusters) {
+        this.skippedClusters = skippedClusters;
     }
 
     public boolean isTimeout() {
@@ -186,8 +239,12 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         return isPartial;
     }
 
-    public ShardSearchFailure[] shardFailures() {
+    public List<ShardSearchFailure> shardFailures() {
         return shardFailures;
+    }
+
+    public List<EqlClusterShards> clusterShards() {
+        return clusterShards;
     }
 
     @Override
@@ -203,12 +260,13 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
             && tookInMillis == that.tookInMillis
             && isTimeout == that.isTimeout
             && Objects.equals(asyncExecutionId, that.asyncExecutionId)
-            && Arrays.equals(shardFailures, that.shardFailures);
+            && Objects.equals(shardFailures, that.shardFailures)
+            && Objects.equals(clusterShards, that.clusterShards);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(hits, tookInMillis, isTimeout, asyncExecutionId, Arrays.hashCode(shardFailures));
+        return Objects.hash(hits, tookInMillis, isTimeout, asyncExecutionId, shardFailures, clusterShards);
     }
 
     @Override
@@ -278,7 +336,7 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
         private final boolean missing;
 
         public Event(SearchHit hit) {
-            this(qualifiedIndex(hit), hit.getId(), hit.getSourceRef(), hit.getDocumentFields(), false);
+            this(qualifiedIndex(hit), hit.getId(), hit.getSourceRef(), copyFetchFields(hit.getDocumentFields()), false);
         }
 
         /**
@@ -298,6 +356,11 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
             }
             // Retain refcount on pooled / composite _source bytes (CCS, fetch) without copying the buffer payload.
             return ReleasableBytesReference.adopt(src);
+        }
+
+        // Detach from SearchHit's map, which is cleared on SearchHit#decRef.
+        private static Map<String, DocumentField> copyFetchFields(Map<String, DocumentField> fields) {
+            return Map.copyOf(fields);
         }
 
         private Event(StreamInput in) throws IOException {

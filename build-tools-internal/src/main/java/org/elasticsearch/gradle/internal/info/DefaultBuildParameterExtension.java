@@ -9,6 +9,7 @@
 
 package org.elasticsearch.gradle.internal.info;
 
+import org.elasticsearch.gradle.Version;
 import org.elasticsearch.gradle.internal.BwcVersions;
 import org.gradle.api.Action;
 import org.gradle.api.JavaVersion;
@@ -44,9 +45,9 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
     private final Integer defaultParallel;
     private final Boolean snapshotBuild;
 
+    private final Provider<List<Version>> allVersions;
     // not final for testing
     private Provider<BwcVersions> bwcVersions;
-    private final Provider<List<DevelopmentBranch>> developmentBranches;
     private Provider<String> gitOrigin;
     private JavaVersion minimumRuntimeVersion;
 
@@ -64,8 +65,8 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
         boolean isCi,
         int defaultParallel,
         final boolean isSnapshotBuild,
-        Provider<BwcVersions> bwcVersions,
-        Provider<List<DevelopmentBranch>> developmentBranches
+        Provider<List<Version>> allVersions,
+        Provider<BwcVersions> bwcVersions
     ) {
         this.inFipsJvm = providers.systemProperty("tests.fips.enabled").map(DefaultBuildParameterExtension::parseBoolean);
         this.fipsMode = providers.systemProperty("tests.fips.mode");
@@ -83,8 +84,8 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
         this.isCi = isCi;
         this.defaultParallel = defaultParallel;
         this.snapshotBuild = isSnapshotBuild;
+        this.allVersions = cache(providers, allVersions);
         this.bwcVersions = cache(providers, bwcVersions);
-        this.developmentBranches = cache(providers, developmentBranches);
         this.gitOrigin = gitOrigin;
     }
 
@@ -241,13 +242,13 @@ public abstract class DefaultBuildParameterExtension implements BuildParameterEx
         }
     }
 
-    public Provider<BwcVersions> getBwcVersionsProvider() {
-        return bwcVersions;
+    @Override
+    public Provider<List<Version>> getAllVersionsProvider() {
+        return allVersions;
     }
 
-    @Override
-    public Provider<List<DevelopmentBranch>> getDevelopmentBranchesProvider() {
-        return developmentBranches;
+    public Provider<BwcVersions> getBwcVersionsProvider() {
+        return bwcVersions;
     }
 
     // for testing; not part of public api

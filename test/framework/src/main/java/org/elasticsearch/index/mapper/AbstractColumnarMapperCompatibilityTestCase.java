@@ -29,7 +29,10 @@ import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.NumericUtils;
+import org.elasticsearch.action.bulk.BulkItemRequest;
+import org.elasticsearch.action.bulk.BulkShardBatch;
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.Settings;
@@ -41,7 +44,11 @@ import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.engine.EngineBatch;
 import org.elasticsearch.index.engine.EngineTestCase;
+import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
+import org.elasticsearch.plugins.internal.DocumentParsingProvider;
 import org.elasticsearch.plugins.internal.XContentMeteringParserDecorator;
 import org.elasticsearch.sourcebatch.MappedColumns;
 import org.elasticsearch.sourcebatch.SourceSchema;
@@ -55,12 +62,13 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
+import java.util.TreeMap;
 
 /**
  * Abstract base for compatibility tests that verify the columnar batch-mapping path produces the
@@ -139,15 +147,53 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         SourceEncoder encoder,
         Batch... scenarios
     ) throws IOException {
+        assertColumnarMatchesXContent(mapping, indexSettings, encoder, randomBoolean(), scenarios);
+    }
+
+    /**
+     * Runs the parity check with {@code encoder} producing the source columns. With {@code floatElementsFromMapping}, the encoder
+     * parses the elements of the mapping's float vectors as floats, as the coordinating node does for the fields an index already
+     * maps; without it, it parses them as it does for fields the coordinating node does not know yet. The other entry points pick
+     * one at random, as both must match the row path; tests that depend on one pin it here.
+     */
+    protected final void assertColumnarMatchesXContent(
+        XContentBuilder mapping,
+        Settings indexSettings,
+        SourceEncoder encoder,
+        boolean floatElementsFromMapping,
+        Batch... scenarios
+    ) throws IOException {
+        assertColumnarMatchesXContent(mapping, indexSettings, encoder, floatElementsFromMapping, List.of(), scenarios);
+    }
+
+    // Parity check for batches that are one shard's part of a bulk. The documents of otherShardSources go to another shard of the
+    // same bulk, through the same encoder, so that the batch has a column for each of their fields without a value in it.
+    protected final void assertColumnarMatchesXContent(
+        XContentBuilder mapping,
+        Settings indexSettings,
+        List<String> otherShardSources,
+        Batch... scenarios
+    ) throws IOException {
+        assertColumnarMatchesXContent(mapping, indexSettings, SourceEncoder.SIMD, randomBoolean(), otherShardSources, scenarios);
+    }
+
+    private void assertColumnarMatchesXContent(
+        XContentBuilder mapping,
+        Settings indexSettings,
+        SourceEncoder encoder,
+        boolean floatElementsFromMapping,
+        List<String> otherShardSources,
+        Batch... scenarios
+    ) throws IOException {
         final MapperService mapperService = createMapperService(indexSettings, mapping);
         for (Batch scenario : scenarios) {
-            assertScenario(mapperService, scenario, encoder);
+            assertScenario(mapperService, scenario, encoder, floatElementsFromMapping, otherShardSources);
         }
         final Settings columnarStored = withColumnarStoredSource(indexSettings);
         if (columnarStored != null) {
             final MapperService columnarStoredService = createMapperService(columnarStored, mapping);
             for (Batch scenario : scenarios) {
-                assertScenario(columnarStoredService, scenario, encoder);
+                assertScenario(columnarStoredService, scenario, encoder, floatElementsFromMapping, otherShardSources);
             }
         }
     }
@@ -162,15 +208,16 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         Settings indexSettings,
         Batch... scenarios
     ) throws IOException {
+        final boolean floatElementsFromMapping = randomBoolean();
         final MapperService mapperService = createMapperService(indexVersion, indexSettings, mapping);
         for (Batch scenario : scenarios) {
-            assertScenario(mapperService, scenario, SourceEncoder.SIMD);
+            assertScenario(mapperService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of());
         }
         final Settings columnarStored = withColumnarStoredSource(indexSettings);
         if (columnarStored != null) {
             final MapperService columnarStoredService = createMapperService(indexVersion, columnarStored, mapping);
             for (Batch scenario : scenarios) {
-                assertScenario(columnarStoredService, scenario, SourceEncoder.SIMD);
+                assertScenario(columnarStoredService, scenario, SourceEncoder.SIMD, floatElementsFromMapping, List.of());
             }
         }
     }
@@ -239,7 +286,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 indexSettings,
                 new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY))
             );
-            EscfBatch escfBatch = encode(Arrays.asList(sourceBytesArray), encoder)
+            EscfBatch escfBatch = encode(Arrays.asList(sourceBytesArray), List.of(), encoder, floatElementPaths(mapperService))
         ) {
             final SourceSchema schema = escfBatch.schema();
             for (int c = 0; c < schema.leafCount(); c++) {
@@ -287,7 +334,13 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
      * {@code (seqNo, primaryTerm, version)} values to both paths after parsing, exactly as
      * {@code InternalEngine} does at indexing time.
      */
-    private void assertScenario(MapperService mapperService, Batch scenario, SourceEncoder encoder) throws IOException {
+    private void assertScenario(
+        MapperService mapperService,
+        Batch scenario,
+        SourceEncoder encoder,
+        boolean floatElementsFromMapping,
+        List<String> otherShardSources
+    ) throws IOException {
         final List<Doc> docs = scenario.docs();
         final int docCount = docs.size();
 
@@ -308,7 +361,14 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY))
             )
         ) {
-            try (EscfBatch escfBatch = encode(Arrays.asList(sourceBytesArray), encoder)) {
+            try (
+                EscfBatch escfBatch = encode(
+                    Arrays.asList(sourceBytesArray),
+                    otherShardSources.stream().<BytesReference>map(BytesArray::new).toList(),
+                    encoder,
+                    floatElementsFromMapping ? floatElementPaths(mapperService) : Set.of()
+                )
+            ) {
                 // Resolve the schema leaves exactly as production does, so the harness exercises every fallback decision that
                 // ShardBatchMapper makes before it calls a mapper, not just the mapper's own behaviour.
                 final ShardBatchMapper.BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
@@ -322,7 +382,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                             + scenario.name()
                             + "]: ShardBatchMapper.resolveMappers refused this mapping and schema, so production would fall back to the "
                             + "row path for it; test data must only include batches the batch path accepts. "
-                            + describeRefusal(mappingLookup, indexSettings, escfBatch.schema())
+                            + describeRefusal(mappingLookup, indexSettings, escfBatch)
                     );
                 }
                 // Drive every metadata mapper through its columnar hooks, mirroring the preParse-all / postParse-all ordering of the
@@ -343,7 +403,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     for (int i = 0; i < leafIndexes.length; i++) {
                         groupColumns[i] = escfBatch.column(leafIndexes[i]);
                     }
-                    group.mapper().mapColumnGroupBatch(ctx, groupColumns, group.relativeKeys());
+                    group.mapper().mapColumnGroupBatch(ctx, groupColumns, group.relativePaths());
                 }
 
                 for (MetadataFieldMapper m : metadataMappers) {
@@ -358,8 +418,9 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     mc.setVersion(i, docs.get(i).version());
                 }
 
-                // Materialize x-content descriptors up front.
-                final List<List<FieldDescriptor>> xcDescsPerDoc = new ArrayList<>(docCount);
+                // The expected blocks from x-content: the nested children of each document, then its root.
+                final IndexVersion indexVersionCreated = indexSettings.getIndexVersionCreated();
+                final List<DocBlock> xcBlocks = new ArrayList<>(docCount);
                 for (int i = 0; i < docCount; i++) {
                     final Doc doc = docs.get(i);
                     // When the doc carries a coordinator-computed tsid (time-series path), pass it to
@@ -380,38 +441,39 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                     // Apply the same engine values as the columnar path (mirrors InternalEngine lines 1910-1911).
                     pd.updateSeqID(doc.seqNo(), scenario.primaryTerm());
                     pd.version().setLongValue(doc.version());
-                    xcDescsPerDoc.add(toDescriptors(pd.rootDoc().getFields()));
+                    assertEquals(
+                        "Batch [" + scenario.name() + "] doc[" + i + "]: the root document must be the last of the parsed documents",
+                        pd.rootDoc(),
+                        pd.docs().getLast()
+                    );
+                    xcBlocks.add(toBlock(pd.docs(), indexVersionCreated));
                 }
 
-                // Materialize row-cursor descriptors.
-                final List<List<FieldDescriptor>> descsPerDoc = new ArrayList<>(docCount);
+                // Compare the blocks that the row cursor hands to the engine's row write with x-content.
                 final MappedColumns.RowCursor rowCursor = mc.rowCursor();
                 for (int i = 0; i < docCount; i++) {
-                    rowCursor.advance();
-                    descsPerDoc.add(toDescriptors(rowCursor.fields()));
-                }
-
-                // Compare row-cursor against x-content.
-                for (int i = 0; i < docCount; i++) {
-                    assertFieldSetsEqual(
-                        xcDescsPerDoc.get(i),
-                        descsPerDoc.get(i),
-                        "Batch ["
-                            + scenario.name()
-                            + "] doc["
-                            + i
-                            + "] id=["
-                            + docs.get(i).id()
-                            + "]: x-content vs row-cursor field sets differ"
+                    assertBlocksEqual(
+                        xcBlocks.get(i),
+                        actualBlock(rowCursor),
+                        "Batch [" + scenario.name() + "] doc[" + i + "] id=[" + docs.get(i).id() + "]: x-content vs row-cursor"
                     );
-                    descsPerDoc.get(i).clear();
                 }
 
-                // Populate the same per-doc lists with column-batch descriptors and compare.
+                // A column batch has one Lucene document per row and no place for nested children yet, so documents with children are
+                // only compared through the row cursor. Phase 2 of elastic/elasticsearch#167077 adds the block layout and removes this.
+                if (xcBlocks.stream().anyMatch(DocBlock::hasChildren)) {
+                    return;
+                }
+
+                // Compare the column batch with the x-content roots.
+                final List<List<FieldDescriptor>> descsPerDoc = new ArrayList<>(docCount);
+                for (int i = 0; i < docCount; i++) {
+                    descsPerDoc.add(new ArrayList<>());
+                }
                 populateColumnBatchDescriptors(mc, descsPerDoc);
                 for (int i = 0; i < docCount; i++) {
                     assertFieldSetsEqual(
-                        xcDescsPerDoc.get(i),
+                        xcBlocks.get(i).root(),
                         descsPerDoc.get(i),
                         "Batch ["
                             + scenario.name()
@@ -428,28 +490,202 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
         }
     }
 
-    private static EscfBatch encode(List<BytesReference> sources, SourceEncoder encoder) throws IOException {
-        try (EscfEncoder escfEncoder = new EscfEncoder(BytesRefRecycler.NON_RECYCLING_INSTANCE, encoder.allowSimd)) {
+    /**
+     * The paths whose array elements the coordinating node encodes as floats for this mapping, read from the mapping as
+     * {@code BulkBatchEncoders} reads them, so that the harness encodes the batch as production does.
+     */
+    private static Set<String> floatElementPaths(MapperService mapperService) {
+        final DocumentMapper documentMapper = mapperService.documentMapper();
+        return documentMapper == null || DenseVectorFieldMapper.sourceMayKeepVectorText(mapperService.getIndexSettings().getSettings())
+            ? Set.of()
+            : DenseVectorFieldMapper.floatElementPaths(
+                new MappingMetadata(documentMapper).sourceAsMap(),
+                mapperService.getIndexSettings().sourceKeepMode()
+            );
+    }
+
+    // Encodes sources as partition 0 of an encoder that also gets otherShardSources, in partition 1. The partitions share one schema,
+    // so the returned batch has the leaves of both, as a shard's batch of a bulk does.
+    private static EscfBatch encode(
+        List<BytesReference> sources,
+        List<BytesReference> otherShardSources,
+        SourceEncoder encoder,
+        Set<String> floatElementPaths
+    ) throws IOException {
+        // The coordinating node keeps the elements at float element paths in 4-byte children once every node supports them,
+        // and in 8-byte children before; the shard must index the same either way.
+        try (
+            EscfEncoder escfEncoder = new EscfEncoder(
+                BytesRefRecycler.NON_RECYCLING_INSTANCE,
+                encoder.allowSimd,
+                floatElementPaths,
+                randomBoolean()
+            )
+        ) {
+            // a leaf that the other shard adds first is filled with absent rows per document, one it adds last is backfilled
+            final boolean otherShardFirst = randomBoolean();
+            if (otherShardFirst) {
+                for (BytesReference source : otherShardSources) {
+                    escfEncoder.addDocument(source, XContentType.JSON, 1);
+                }
+            }
             for (BytesReference source : sources) {
                 escfEncoder.addDocument(source, XContentType.JSON, 0);
+            }
+            if (otherShardFirst == false) {
+                for (BytesReference source : otherShardSources) {
+                    escfEncoder.addDocument(source, XContentType.JSON, 1);
+                }
             }
             return escfEncoder.buildPartition(0);
         }
     }
 
     /**
+     * The Lucene documents of one input document, as the engine writes them in one block: the nested children grouped by
+     * {@code _nested_path}, each group in source order, then the root.
+     *
+     * @param childrenByNestedPath the field sets of the children of each nested path; empty without children
+     * @param root the field set of the root document
+     */
+    private record DocBlock(Map<String, List<List<FieldDescriptor>>> childrenByNestedPath, List<FieldDescriptor> root) {
+
+        boolean hasChildren() {
+            return childrenByNestedPath.isEmpty() == false;
+        }
+    }
+
+    /** Groups the documents of a parsed document: the last one is the root, and the others are children grouped by {@code _nested_path}. */
+    private static DocBlock toBlock(List<LuceneDocument> documents, IndexVersion indexVersionCreated) {
+        final String nestedPathField = NestedPathFieldMapper.name(indexVersionCreated);
+        final Map<String, List<List<FieldDescriptor>>> children = new TreeMap<>();
+        for (LuceneDocument child : documents.subList(0, documents.size() - 1)) {
+            final List<FieldDescriptor> descriptors = toDescriptors(child.getFields());
+            final List<BytesRef> paths = descriptors.stream()
+                .filter(d -> d.name().equals(nestedPathField))
+                .map(d -> d.bytesValue())
+                .toList();
+            assertEquals("a nested child document must have exactly one [" + nestedPathField + "] field: " + descriptors, 1, paths.size());
+            children.computeIfAbsent(paths.getFirst().utf8ToString(), p -> new ArrayList<>()).add(descriptors);
+        }
+        return new DocBlock(children, toDescriptors(documents.getLast().getFields()));
+    }
+
+    /**
+     * Reads the next document from the row cursor. For now a batch only has a root document, so the block has no children. Phase 1 of
+     * elastic/elasticsearch#167077 changes this when {@code MappedColumns} gets a block cursor.
+     */
+    private static DocBlock actualBlock(MappedColumns.RowCursor rowCursor) {
+        rowCursor.advance();
+        return new DocBlock(Map.of(), toDescriptors(rowCursor.fields()));
+    }
+
+    /** Asserts that two blocks have the same nested paths, the same children for each path in source order, and the same root. */
+    private void assertBlocksEqual(DocBlock expected, DocBlock actual, String message) {
+        assertEquals(message + ": nested paths", expected.childrenByNestedPath().keySet(), actual.childrenByNestedPath().keySet());
+        for (Map.Entry<String, List<List<FieldDescriptor>>> entry : expected.childrenByNestedPath().entrySet()) {
+            final String path = entry.getKey();
+            final List<List<FieldDescriptor>> expectedChildren = entry.getValue();
+            final List<List<FieldDescriptor>> actualChildren = actual.childrenByNestedPath().get(path);
+            assertEquals(message + ": number of children of nested path [" + path + "]", expectedChildren.size(), actualChildren.size());
+            for (int c = 0; c < expectedChildren.size(); c++) {
+                assertFieldSetsEqual(
+                    expectedChildren.get(c),
+                    actualChildren.get(c),
+                    message + ": field sets of child [" + c + "] of nested path [" + path + "] differ"
+                );
+            }
+        }
+        assertFieldSetsEqual(expected.root(), actual.root(), message + ": root field sets differ");
+    }
+
+    /** The shard state that {@link ShardBatchMapper#mapColumnBatch} reads, without a live shard. */
+    private record TestShardContext(MapperService mapperService, IndexSettings indexSettings) implements BatchMappingShardContext {
+
+        @Override
+        public long getOperationPrimaryTerm() {
+            return 1L;
+        }
+
+        @Override
+        public long getRelativeTimeInNanos() {
+            return System.nanoTime();
+        }
+    }
+
+    /**
+     * Asserts that the batch path does not take these documents, so production indexes them through the sequential path. The batch
+     * path can refuse in {@code resolveMappers} or in {@code mapColumnBatch}, which returns {@code null} for the data. Both are
+     * accepted, so a test does not depend on where Phase 1 of elastic/elasticsearch#167077 moves the refusal.
+     *
+     * @return where the batch path refused
+     */
+    protected final BatchRefusal assertBatchPathRefuses(MapperService mapperService, SourceEncoder encoder, String... sources)
+        throws IOException {
+        final List<BytesReference> sourceBytes = Arrays.stream(sources)
+            .<BytesReference>map(s -> new BytesArray(s.getBytes(StandardCharsets.UTF_8)))
+            .toList();
+        final MappingLookup mappingLookup = mapperService.mappingLookup();
+        final IndexSettings indexSettings = mapperService.getIndexSettings();
+        try (EscfBatch escfBatch = encode(sourceBytes, List.of(), encoder, floatElementPaths(mapperService))) {
+            final ShardBatchMapper.BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(
+                escfBatch,
+                mappingLookup,
+                indexSettings
+            );
+            if (resolution == null) {
+                return BatchRefusal.RESOLVE_MAPPERS;
+            }
+            final BulkItemRequest[] items = new BulkItemRequest[sources.length];
+            for (int i = 0; i < items.length; i++) {
+                items[i] = new BulkItemRequest(i, new IndexRequest("test-index").id("d" + i).source(BytesArray.EMPTY, XContentType.JSON));
+            }
+            BulkShardBatch.attachBatchToItems(escfBatch, items);
+            final EngineBatch mapped = ShardBatchMapper.mapColumnBatch(
+                items,
+                escfBatch,
+                new TestShardContext(mapperService, indexSettings),
+                0,
+                items.length,
+                resolution,
+                Engine.Operation.Origin.PRIMARY,
+                new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY)),
+                DocumentParsingProvider.EMPTY_INSTANCE
+            );
+            if (mapped != null) {
+                mapped.close();
+                fail("the batch path mapped documents that production must index through the sequential path: " + Arrays.toString(sources));
+            }
+            return BatchRefusal.MAP_COLUMN_BATCH;
+        }
+    }
+
+    /** Where the batch path refused documents, see {@link #assertBatchPathRefuses}. */
+    protected enum BatchRefusal {
+        /** {@code resolveMappers} refused the mapping and schema. */
+        RESOLVE_MAPPERS,
+        /** {@code resolveMappers} accepted them and {@code mapColumnBatch} returned {@code null} for the data. */
+        MAP_COLUMN_BATCH
+    }
+
+    /**
      * Best-effort explanation of why {@code resolveMappers} refused a batch, which it reports only at DEBUG level: names the metadata
      * mappers, field mappers and unresolved leaves that block the batch path. Empty-handed, it points at the debug log instead.
      */
-    private static String describeRefusal(MappingLookup mappingLookup, IndexSettings indexSettings, SourceSchema schema) {
+    private static String describeRefusal(MappingLookup mappingLookup, IndexSettings indexSettings, EscfBatch batch) {
+        final SourceSchema schema = batch.schema();
         final List<String> causes = new ArrayList<>();
         for (MetadataFieldMapper m : mappingLookup.getMapping().getSortedMetadataMappers()) {
             if (m.supportsColumnarMetadataParse(indexSettings) == false) {
                 causes.add("metadata mapper [" + m.typeName() + "] does not support columnar parse");
             }
         }
-        final Map<FieldMapper, Set<String>> groupKeys = new LinkedHashMap<>();
+        final Map<FieldMapper, Set<SubFieldPath>> groupPaths = new LinkedHashMap<>();
         for (int c = 0; c < schema.leafCount(); c++) {
+            // resolveMappers does not look at a column without values, so it is not a cause.
+            if (batch.column(c).hasPresentDoc() == false) {
+                continue;
+            }
             final String path = schema.getFullPath(c);
             final Mapper mapper = mappingLookup.getMapper(path);
             if (mapper instanceof FieldMapper fm) {
@@ -458,12 +694,10 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 }
             } else if (mapper == null) {
                 if (ColumnGroupResolver.findColumnGroup(path, mappingLookup) instanceof ColumnGroupResolver.ColumnGroupLookup.Owned owned) {
-                    groupKeys.computeIfAbsent(owned.mapper(), m -> new TreeSet<>()).add(owned.relativeKey());
-                    if (owned.mapper().resolvesColumnGroup() == FieldMapper.ColumnGroup.SINGLE_OBJECT
-                        && ColumnGroupResolver.isDirectlyInOwnerObject(schema, c, path, owned.ownerPath()) == false) {
-                        causes.add(
-                            "leaf [" + path + "] is not directly in an object at the group mapper's path [" + owned.ownerPath() + "]"
-                        );
+                    final ColumnGroupResolver.GroupLeaf groupLeaf = ColumnGroupResolver.locate(schema, c, path.length(), owned.ownerPath());
+                    groupPaths.computeIfAbsent(owned.mapper(), m -> new HashSet<>()).add(groupLeaf.relativePath());
+                    if (groupLeaf.ownerObject() < 0) {
+                        causes.add("leaf [" + path + "] is not in an object at the group mapper's path [" + owned.ownerPath() + "]");
                     }
                 } else {
                     causes.add("leaf [" + path + "] has no mapper");
@@ -472,15 +706,16 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 causes.add("leaf [" + path + "] resolves to a non-field mapper");
             }
         }
-        groupKeys.forEach((mapper, keys) -> {
-            if (mapper.supportsColumnarParse(indexSettings, keys) == false) {
+        groupPaths.forEach((mapper, paths) -> {
+            if (mapper.supportsColumnarParse(indexSettings, paths) == false) {
                 causes.add(
                     "field ["
                         + mapper.fullPath()
                         + "] has mapper ["
                         + mapper.typeName()
-                        + "] that does not support columnar parse of keys "
-                        + keys
+                        + "] that does not support columnar parse of paths "
+                // sorted only so that the message is stable
+                        + paths.stream().map(SubFieldPath::toString).sorted().toList()
                 );
             }
         });

@@ -13,10 +13,14 @@ import org.apache.lucene.index.DirectoryReader;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexFormatTooNewException;
 import org.apache.lucene.index.IndexFormatTooOldException;
+import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.index.SegmentReader;
 import org.apache.lucene.store.AlreadyClosedException;
+import org.apache.lucene.util.Accountable;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
@@ -28,7 +32,9 @@ import org.elasticsearch.index.engine.Engine.Searcher;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
 import org.elasticsearch.index.shard.ShardFieldStats;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.index.store.Store;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequestTests;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.reader.AtomicMutableObjectStoreUploadTracker;
@@ -65,6 +71,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
@@ -125,6 +133,66 @@ public class SearchEngineTests extends AbstractEngineTestCase {
             "[indices.merge.scheduler.use_thread_pool] setting was deprecated in Elasticsearch and will be removed in a future release. "
                 + "See the breaking changes documentation for the next major version."
         );
+    }
+
+    /**
+     * The index and search engines of a shard each have their own {@link Store}, the search engine's built on a
+     * {@link SearchDirectory}, and their segments reach that Store's {@link ShardCodecStateDirectory} through
+     * {@code SegmentInfo.dir}.
+     */
+    public void testSegmentsReachShardCodecStateOfTheirOwnStore() throws IOException {
+        final var indexConfig = indexConfig();
+        final var searchTaskQueue = new DeterministicTaskQueue();
+
+        try (
+            var indexEngine = newIndexEngine(indexConfig);
+            var searchEngine = newSearchEngineFromIndexEngine(indexEngine, searchTaskQueue)
+        ) {
+            int flushes = between(1, 5);
+            for (int i = 0; i < flushes; i++) {
+                indexEngine.index(randomDoc(String.valueOf(i)));
+                indexEngine.flush();
+            }
+            indexEngine.refresh("test");
+            notifyCommits(indexEngine, searchEngine);
+            searchTaskQueue.runAllRunnableTasks();
+
+            Store indexStore = indexEngine.config().getStore();
+            Store searchStore = searchEngine.config().getStore();
+            assertThat(SearchDirectory.unwrapDirectory(searchStore.directory()), notNullValue());
+            State indexState = ShardCodecStateDirectory.getOrCreate(indexStore.directory(), State.class, State::new);
+            State searchState = ShardCodecStateDirectory.getOrCreate(searchStore.directory(), State.class, State::new);
+            assertThat(searchState, not(sameInstance(indexState)));
+
+            assertSegmentsReachState(indexEngine, indexState);
+            assertSegmentsReachState(searchEngine, searchState);
+        }
+        assertWarnings(
+            "[indices.merge.scheduler.use_thread_pool] setting was deprecated in Elasticsearch and will be removed in a future release. "
+                + "See the breaking changes documentation for the next major version."
+        );
+    }
+
+    private static void assertSegmentsReachState(Engine engine, State expected) {
+        try (Searcher searcher = engine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
+            List<LeafReaderContext> leaves = searcher.getDirectoryReader().leaves();
+            assertThat(leaves, not(empty()));
+            for (LeafReaderContext leaf : leaves) {
+                SegmentReader segmentReader = Lucene.tryUnwrapSegmentReader(leaf.reader());
+                assertThat(segmentReader, notNullValue());
+                State state = ShardCodecStateDirectory.getOrCreate(segmentReader.getSegmentInfo().info.dir, State.class, () -> {
+                    throw new AssertionError("state must already exist");
+                });
+                assertThat(state, sameInstance(expected));
+            }
+        }
+    }
+
+    private static final class State implements Accountable {
+        @Override
+        public long ramBytesUsed() {
+            return 0;
+        }
     }
 
     public void testShardFieldStatsComputedFromCurrentReader() throws IOException {
@@ -791,7 +859,7 @@ public class SearchEngineTests extends AbstractEngineTestCase {
     public void testLastAcquiredSearcherTimestampIsRecorded() throws IOException {
         final AtomicLong primaryTerm = new AtomicLong(randomLongBetween(1L, 1_000L));
         final var indexConfig = indexConfig(Settings.EMPTY, Settings.EMPTY, primaryTerm::get);
-        final var searchTaskQueue = new DeterministicTaskQueue();
+        final var searchTaskQueue = new WallClockTaskQueue();
 
         try (
             var indexEngine = newIndexEngine(indexConfig);
@@ -803,6 +871,7 @@ public class SearchEngineTests extends AbstractEngineTestCase {
 
             try (var ignored = searchEngine.acquireSearcher("test", SplitShardCountSummary.IRRELEVANT)) {
                 assertThat(searchEngine.getLastSearcherAcquiredTime(), is(0L));
+                assertThat(searchEngine.getMillisSinceLastSearcherAcquired(), is(Long.MAX_VALUE));
             }
 
             try (
@@ -811,7 +880,8 @@ public class SearchEngineTests extends AbstractEngineTestCase {
                     SplitShardCountSummary.IRRELEVANT
                 )
             ) {
-                assertThat(searchEngine.getLastSearcherAcquiredTime(), is(searchTaskQueue.getCurrentTimeMillis()));
+                assertThat(searchEngine.getLastSearcherAcquiredTime(), is(searchTaskQueue.getCurrentWallClockMillis()));
+                assertThat(searchEngine.getMillisSinceLastSearcherAcquired(), is(0L));
             }
         }
         assertWarnings(
@@ -823,7 +893,7 @@ public class SearchEngineTests extends AbstractEngineTestCase {
     public void testSetLastSearcherIsOnlyUpdatedWhenNewer() throws IOException {
         final AtomicLong primaryTerm = new AtomicLong(randomLongBetween(1L, 1_000L));
         final var indexConfig = indexConfig(Settings.EMPTY, Settings.EMPTY, primaryTerm::get);
-        final var searchTaskQueue = new DeterministicTaskQueue();
+        final var searchTaskQueue = new WallClockTaskQueue();
 
         try (
             var indexEngine = newIndexEngine(indexConfig);
@@ -831,17 +901,54 @@ public class SearchEngineTests extends AbstractEngineTestCase {
         ) {
             assertThat(searchEngine.getLastSearcherAcquiredTime(), equalTo(0L));
 
-            searchEngine.setLastSearcherAcquiredTime(10L);
-            assertThat(searchEngine.getLastSearcherAcquiredTime(), equalTo(10L));
+            // values <= 0 mean that no search has happened
+            searchEngine.setLastSearcherAcquiredTime(randomLongBetween(Long.MIN_VALUE, 0L));
+            assertThat(searchEngine.getLastSearcherAcquiredTime(), equalTo(0L));
 
-            searchEngine.setLastSearcherAcquiredTime(5L);
-            assertThat(searchEngine.getLastSearcherAcquiredTime(), equalTo(10L));
+            final long now = searchTaskQueue.getCurrentWallClockMillis();
+            searchEngine.setLastSearcherAcquiredTime(now - 10L);
+            assertThat(searchEngine.getLastSearcherAcquiredTime(), equalTo(now - 10L));
+            assertThat(searchEngine.getMillisSinceLastSearcherAcquired(), equalTo(10L));
+
+            searchEngine.setLastSearcherAcquiredTime(now - 20L);
+            assertThat(searchEngine.getLastSearcherAcquiredTime(), equalTo(now - 10L));
+
+            searchEngine.setLastSearcherAcquiredTime(randomLongBetween(Long.MIN_VALUE, 0L));
+            assertThat(searchEngine.getLastSearcherAcquiredTime(), equalTo(now - 10L));
+
+            // a timestamp in the future, e.g. from a node whose clock is ahead, counts as a search that happened right now
+            searchEngine.setLastSearcherAcquiredTime(randomLongBetween(now + 1, Long.MAX_VALUE));
+            assertThat(searchEngine.getLastSearcherAcquiredTime(), equalTo(now));
+            assertThat(searchEngine.getMillisSinceLastSearcherAcquired(), equalTo(0L));
         }
 
         assertWarnings(
             "[indices.merge.scheduler.use_thread_pool] setting was deprecated in Elasticsearch and will be removed in a future release. "
                 + "See the breaking changes documentation for the next major version."
         );
+    }
+
+    /**
+     * A {@link DeterministicTaskQueue} whose thread pool has a wall clock with a realistic epoch offset from the relative clock. The
+     * default thread pool reports the same value for both clocks, so it cannot tell them apart.
+     */
+    private static class WallClockTaskQueue extends DeterministicTaskQueue {
+
+        private final long wallClockOffsetMillis = randomLongBetween(1_600_000_000_000L, 2_000_000_000_000L);
+
+        long getCurrentWallClockMillis() {
+            return getCurrentTimeMillis() + wallClockOffsetMillis;
+        }
+
+        @Override
+        public ThreadPool getThreadPool(Function<Runnable, Runnable> runnableWrapper) {
+            return new DeterministicThreadPool(runnableWrapper) {
+                @Override
+                public long absoluteTimeInMillis() {
+                    return getCurrentWallClockMillis();
+                }
+            };
+        }
     }
 
     /**

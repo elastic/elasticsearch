@@ -708,32 +708,29 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
             )
         );
 
-        // The first two are the two forms GCS accepts for the fields of each listed object; the third is exactly what the Java
-        // client sends
-        XContentTestUtils.JsonMapView listing;
-        for (String fields : List.of(
-            "items(name,size),nextPageToken,prefixes",
-            "items/name,items/size,nextPageToken,prefixes",
-            "nextPageToken,prefixes,items/bucket,items/name,items/size"
-        )) {
-            listing = listBlobsWithFields(handler, bucket, "/", null, fields, null);
-            assertNull(listing.get("kind"));
-            assertEquals(Set.of("a/"), new HashSet<>(listing.get("prefixes")));
-            final List<?> items = listing.get("items");
-            assertEquals(Set.of("c", "d", "e"), items.stream().map(i -> ((Map<?, ?>) i).get("name")).collect(Collectors.toSet()));
-            final Set<String> expectedItemFields = fields.contains("items/bucket")
-                ? Set.of("bucket", "name", "size")
-                : Set.of("name", "size");
-            for (Object item : items) {
-                assertEquals(expectedItemFields, ((Map<?, ?>) item).keySet());
-            }
+        // exactly what the Java client sends for BlobListOption.fields(NAME, SIZE)
+        XContentTestUtils.JsonMapView listing = listBlobsWithFields(
+            handler,
+            bucket,
+            "/",
+            null,
+            "nextPageToken,prefixes,items/bucket,items/name,items/size",
+            null
+        );
+        assertNull(listing.get("kind"));
+        assertEquals(Set.of("a/"), new HashSet<>(listing.get("prefixes")));
+        final List<?> items = listing.get("items");
+        assertEquals(Set.of("c", "d", "e"), items.stream().map(i -> ((Map<?, ?>) i).get("name")).collect(Collectors.toSet()));
+        for (Object item : items) {
+            assertEquals(Set.of("bucket", "name", "size"), ((Map<?, ?>) item).keySet());
         }
 
-        // paging still works when the mask keeps the page token
+        // paging still works when the mask keeps the page token, and a field the request leaves out is not returned
         final Set<String> pagedNames = new HashSet<>();
         String pageToken = null;
         do {
-            listing = listBlobsWithFields(handler, bucket, null, 1, "items(name),nextPageToken", pageToken);
+            listing = listBlobsWithFields(handler, bucket, null, 1, "nextPageToken,items/name", pageToken);
+            assertNull(listing.get("prefixes"));
             for (Object item : (List<?>) listing.get("items")) {
                 assertEquals(Set.of("name"), ((Map<?, ?>) item).keySet());
                 pagedNames.add((String) ((Map<?, ?>) item).get("name"));
@@ -741,24 +738,19 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
             pageToken = listing.get("nextPageToken");
         } while (pageToken != null);
         assertEquals(blobNames, pagedNames);
-
-        // "items" on its own asks for every field of each object
-        listing = listBlobsWithFields(handler, bucket, null, null, "items", null);
-        assertNull(listing.get("prefixes"));
-        for (Object item : (List<?>) listing.get("items")) {
-            assertTrue(((Map<?, ?>) item).keySet().containsAll(Set.of("kind", "bucket", "name", "size", "generation")));
-        }
     }
 
     public void testUnsupportedFieldMasksAreRejected() {
         for (String fields : List.of(
             "*",
+            "items",
             "items/*",
             "items/metadata/key",
-            "items(metadata(key))",
-            "prefixes(name)",
-            "items(name",
-            "items)"
+            "items(name,size)",
+            "name, size",
+            "",
+            "items/name,",
+            ",items/name"
         )) {
             expectThrows(IllegalArgumentException.class, () -> GoogleCloudStorageHttpHandler.ListFields.parse(fields));
         }

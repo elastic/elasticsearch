@@ -35,11 +35,9 @@ import java.io.IOException;
 import java.net.URLDecoder;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -135,6 +133,8 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 try {
                     fields = ListFields.parse(params.get("fields"));
                 } catch (IllegalArgumentException e) {
+                    // a request the fixture can't handle is a bug in the test, so fail the test rather than return an error that the
+                    // code under test might retry or swallow
                     throw failAndThrow(e.getMessage());
                 }
 
@@ -595,82 +595,43 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
     }
 
     /**
-     * The fields a list request asked for with the {@code fields} parameter. Real GCS leaves out every field that the
-     * request did not ask for, so the fixture does the same. That way a test fails if the client reads a field that its
-     * field mask does not include. Supports only simple field names and the two forms GCS accepts for fields of the
-     * listed objects, {@code items/name} and {@code items(name,size)}, which covers what the Java client sends. Anything
-     * else, such as {@code *} or a deeper path, fails loudly so that a change in the client shows up clearly.
+     * Which fields a list request asked for, from its {@code fields} parameter. Real GCS returns only the fields a request
+     * asks for, so the fixture does the same. Code that reads a field its request left out then sees null, just as it would
+     * against real GCS.
+     * <p>
+     * The fixture accepts only the form the Java client sends: a comma-separated list of top-level fields, such as
+     * {@code nextPageToken}, and fields of each listed object, such as {@code items/name}. It rejects any other form, so a
+     * change in what the client sends fails the tests instead of quietly returning the wrong fields.
      *
-     * @param topLevel   the fields to include at the top level of the response, or null for all of them
-     * @param itemFields the fields to include for each listed object, or null for all of them
+     * @param topLevel   the top-level fields to return, or null to return all of them
+     * @param itemFields the fields to return for each listed object, or null to return all of them
      */
     record ListFields(@Nullable Set<String> topLevel, @Nullable Set<String> itemFields) {
 
         static final ListFields ALL = new ListFields(null, null);
 
-        private static final Pattern FIELD_NAME = Pattern.compile("[A-Za-z]+");
+        private static final String ITEMS_PREFIX = "items/";
+        private static final Pattern FIELD = Pattern.compile("(items/)?[A-Za-z]+");
 
         static ListFields parse(@Nullable String fieldsParam) {
-            if (fieldsParam == null || fieldsParam.isBlank()) {
+            if (fieldsParam == null) {
                 return ALL;
             }
             final Set<String> topLevel = new HashSet<>();
-            Set<String> itemFields = new HashSet<>();
-            for (String field : splitTopLevel(fieldsParam)) {
-                final int paren = field.indexOf('(');
-                final int slash = field.indexOf('/');
-                final String name;
-                final List<String> subFields;
-                if (paren >= 0 && field.endsWith(")")) {
-                    name = field.substring(0, paren);
-                    subFields = splitTopLevel(field.substring(paren + 1, field.length() - 1));
-                } else if (paren < 0 && slash >= 0) {
-                    name = field.substring(0, slash);
-                    subFields = List.of(field.substring(slash + 1));
+            final Set<String> itemFields = new HashSet<>();
+            for (String field : fieldsParam.split(",", -1)) { // -1 keeps empty entries, so the check below rejects them
+                // "items" on its own would mean every field of each object, which the client never asks for
+                if (FIELD.matcher(field).matches() == false || field.equals("items")) {
+                    throw new IllegalArgumentException("unsupported fields parameter [" + fieldsParam + "]");
+                }
+                if (field.startsWith(ITEMS_PREFIX)) {
+                    topLevel.add("items");
+                    itemFields.add(field.substring(ITEMS_PREFIX.length()));
                 } else {
-                    name = field;
-                    subFields = null;
-                }
-                final boolean supported = FIELD_NAME.matcher(name).matches()
-                    && (subFields == null || ("items".equals(name) && subFields.stream().allMatch(f -> FIELD_NAME.matcher(f).matches())));
-                if (supported == false) {
-                    throw new IllegalArgumentException("Unsupported fields parameter: " + fieldsParam);
-                }
-                topLevel.add(name);
-                if ("items".equals(name) && itemFields != null) {
-                    if (subFields == null) {
-                        itemFields = null; // "items" on its own means every field of each item
-                    } else {
-                        itemFields.addAll(subFields);
-                    }
+                    topLevel.add(field);
                 }
             }
             return new ListFields(topLevel, itemFields);
-        }
-
-        private static List<String> splitTopLevel(String fields) {
-            final List<String> result = new ArrayList<>();
-            int depth = 0;
-            int start = 0;
-            for (int i = 0; i < fields.length(); i++) {
-                final char c = fields.charAt(i);
-                if (c == '(') {
-                    depth++;
-                } else if (c == ')') {
-                    depth--;
-                    if (depth < 0) {
-                        throw new IllegalArgumentException("Unbalanced parentheses in fields parameter: " + fields);
-                    }
-                } else if (c == ',' && depth == 0) {
-                    result.add(fields.substring(start, i).trim());
-                    start = i + 1;
-                }
-            }
-            if (depth != 0) {
-                throw new IllegalArgumentException("Unbalanced parentheses in fields parameter: " + fields);
-            }
-            result.add(fields.substring(start).trim());
-            return result;
         }
 
         boolean includesTopLevel(String field) {

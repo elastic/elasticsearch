@@ -11,7 +11,6 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 
-import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -33,7 +32,6 @@ import java.util.regex.Pattern;
 public final class SourceFunctionRegistry {
 
     private final Map<String, SourceFunction> byName;
-    private final SortedSet<String> snapshotOnlyNames;
 
     /**
      * The shape a registered name may take. Narrower than the shape a call can be <i>written</i> in, and
@@ -94,7 +92,6 @@ public final class SourceFunctionRegistry {
             }
         }
         this.byName = map;
-        this.snapshotOnlyNames = Collections.unmodifiableSortedSet(snapshotNames);
     }
 
     private static void declare(Map<String, SourceFunction> declared, SourceFunction function) {
@@ -111,14 +108,6 @@ public final class SourceFunctionRegistry {
         if (previous != null) {
             throw new IllegalStateException("duplicate source function [" + name + "]");
         }
-    }
-
-    /**
-     * Whether this name is one only a snapshot build registers. Answers about the declaration rather than about
-     * this registry's contents, so it is the same answer on either build.
-     */
-    boolean isSnapshotOnly(String name) {
-        return snapshotOnlyNames.contains(name);
     }
 
     /**

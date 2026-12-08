@@ -17,10 +17,11 @@ import java.util.Map;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.nullValue;
 
 /**
- * What an invocation says about itself when something logs one. A record's generated {@code toString} would render
- * every argument, and an argument can be a definition carrying a credential.
+ * What an invocation answers about its arguments, and what it says about itself when something logs one. A record's
+ * generated {@code toString} would render every argument, and an argument can be a definition carrying a credential.
  */
 public class SourceFunctionInvocationTests extends ESTestCase {
 
@@ -43,5 +44,20 @@ public class SourceFunctionInvocationTests extends ESTestCase {
         assertThat(call.toString(), equalTo("SourceFunctionInvocation[name=somefunc, arguments=2]"));
         assertThat(call.toString(), not(containsString(SECRET)));
         assertThat(call.toString(), not(containsString("a_name")));
+    }
+
+    /**
+     * A position declared with {@link SourceFunctionSignature#either} can hold either kind, so each accessor answers
+     * for the kind it reads and {@code null} for the other, rather than casting.
+     */
+    public void testEachAccessorAnswersOnlyForItsOwnKind() {
+        SourceFunctionInvocation call = callCarryingASecret();
+
+        assertThat(call.string(0), equalTo("a_name"));
+        assertThat(call.namedValues(0), nullValue());
+        assertThat(call.namedValues(1), equalTo(Map.of("token", SECRET)));
+        assertThat(call.string(1), nullValue());
+        assertThat(call.string(2), nullValue());
+        assertThat(call.namedValues(2), nullValue());
     }
 }

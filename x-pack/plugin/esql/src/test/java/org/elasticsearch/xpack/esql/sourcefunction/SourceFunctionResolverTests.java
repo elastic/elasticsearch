@@ -44,7 +44,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -273,24 +272,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
                 assertThat(function.asked.await(10, TimeUnit.SECONDS), equalTo(true));
             }
 
-            // One thread per call, all released from the barrier, so the answers overlap rather than queue.
-            CyclicBarrier start = new CyclicBarrier(calls);
-            List<Thread> threads = new ArrayList<>(calls);
-            for (Deferred function : functions) {
-                Thread thread = new Thread(() -> {
-                    try {
-                        start.await(10, TimeUnit.SECONDS);
-                    } catch (Exception e) {
-                        throw new AssertionError(e);
-                    }
-                    function.release();
-                });
-                threads.add(thread);
-                thread.start();
-            }
-            for (Thread thread : threads) {
-                thread.join();
-            }
+            // One thread per call, all started together, so the answers overlap rather than queue.
+            startInParallel(calls, i -> functions.get(i).release());
 
             LogicalPlan resolved = future.actionGet(10, TimeUnit.SECONDS);
             // Every child bound, and bound to a relation rather than to whatever another call's bind left behind.

@@ -11,7 +11,6 @@ package org.elasticsearch.test.transport;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.master.MasterNodeRequestHelper;
@@ -25,7 +24,6 @@ import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableAwareStreamInput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
-import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.network.NetworkService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
@@ -122,8 +120,6 @@ public class MockTransportService extends TransportService {
     private final AtomicReference<Consumer<Transport.Connection>> onConnectionClosedCallback = new AtomicReference<>();
 
     private final DelegatingTransportMessageListener messageListener = new DelegatingTransportMessageListener();
-
-    private final SetOnce<NamedWriteableRegistry> namedWriteableRegistry = new SetOnce<>();
 
     public static class TestPlugin extends Plugin {
         @Override
@@ -335,15 +331,6 @@ public class MockTransportService extends TransportService {
         transportAddresses.addAll(Arrays.asList(boundTransportAddress.boundAddresses()));
         transportAddresses.add(boundTransportAddress.publishAddress());
         return transportAddresses.toArray(new TransportAddress[transportAddresses.size()]);
-    }
-
-    /**
-     * Sets the registry used to read requests that {@link #addUnresponsiveRule(TransportAddress, TimeValue)} clones and holds back.
-     * Without it, cloning a request whose reader needs named writeables, such as a query, fails because the stream has no registry.
-     * The real inbound path reads requests with the node's registry too, see {@code InboundHandler}.
-     */
-    public void setNamedWriteableRegistry(NamedWriteableRegistry namedWriteableRegistry) {
-        this.namedWriteableRegistry.set(namedWriteableRegistry);
     }
 
     /**
@@ -591,12 +578,9 @@ public class MockTransportService extends TransportService {
                     request.writeTo(bStream);
                 }
                 RequestHandlerRegistry<?> reg = MockTransportService.this.getRequestHandler(action);
-                StreamInput clonedInput = bStream.bytes().streamInput();
-                NamedWriteableRegistry registry = namedWriteableRegistry.get();
-                if (registry != null) {
-                    clonedInput = new NamedWriteableAwareStreamInput(clonedInput, registry);
-                }
-                final TransportRequest clonedRequest = reg.newRequest(clonedInput);
+                final TransportRequest clonedRequest = reg.newRequest(
+                    new NamedWriteableAwareStreamInput(bStream.bytes().streamInput(), namedWriteableRegistry())
+                );
                 assert clonedRequest.getClass().equals(MasterNodeRequestHelper.unwrapTermOverride(request).getClass())
                     : clonedRequest + " vs " + request;
 
@@ -752,6 +736,20 @@ public class MockTransportService extends TransportService {
 
     public StubbableConnectionManager connectionManager() {
         return (StubbableConnectionManager) connectionManager;
+    }
+
+    /**
+     * Registry the underlying transport uses to read inbound requests. Delayed-request cloning reads the clone
+     * with this same registry, so a request that carries named writeables can be read.
+     */
+    private NamedWriteableRegistry namedWriteableRegistry() {
+        Transport transport = getOriginalTransport();
+        if (transport instanceof TcpTransport tcpTransport) {
+            return tcpTransport.getNamedWriteableRegistry();
+        }
+        throw new IllegalStateException(
+            "cannot clone a delayed request from [" + transport.getClass().getName() + "]; it has no NamedWriteableRegistry"
+        );
     }
 
     @SuppressWarnings("resource") // Close is handled elsewhere

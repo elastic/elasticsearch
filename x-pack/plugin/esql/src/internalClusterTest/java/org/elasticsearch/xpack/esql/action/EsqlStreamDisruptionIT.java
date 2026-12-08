@@ -126,6 +126,12 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
         .put(TransportSettings.CONNECT_TIMEOUT.getKey(), "10s")
         .build();
 
+    /**
+     * Must stay under the 5s leader, follower, and publish timeouts above. A check sent after the delay is armed is held
+     * for this whole delay, and one timeout removes the coordinator (retry count is 1), so the stream ends with ERROR.
+     */
+    private static final TimeValue NETWORK_DELAY_UNDER_FAULT_DETECTION = TimeValue.timeValueSeconds(1);
+
     @Override
     protected boolean addMockHttpTransport() {
         return false;
@@ -781,9 +787,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
 
     public void testSlowConsumerUnderNetworkDelay() throws Exception {
         assumeTrue("requires query pragmas for page_size", canUseQueryPragmas());
-        ServiceDisruptionScheme delay = installDisruption(
-            NetworkDisruption.NetworkDelay.random(random(), TimeValue.timeValueMillis(2000), TimeValue.timeValueMillis(5000))
-        );
+        ServiceDisruptionScheme delay = installDisruption(new NetworkDisruption.NetworkDelay(NETWORK_DELAY_UNDER_FAULT_DETECTION));
 
         StreamOutcome outcome = streamPausingAt(
             1,
@@ -802,7 +806,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
         dataNodes.remove(coordinatingNode);
         ServiceDisruptionScheme delay = installDisruption(
             new NetworkDisruption.TwoPartitions(Set.of(coordinatingNode), dataNodes),
-            NetworkDisruption.NetworkDelay.random(random(), TimeValue.timeValueMillis(2000), TimeValue.timeValueMillis(5000))
+            new NetworkDisruption.NetworkDelay(NETWORK_DELAY_UNDER_FAULT_DETECTION)
         );
         // The coordinator sends each data node request from the open-exchange response callback. Arming the delay while a data
         // node handles its open-exchange guarantees the data node requests are sent inside the delay window. Arming it before the
@@ -818,7 +822,7 @@ public class EsqlStreamDisruptionIT extends AbstractEsqlIntegTestCase {
                 });
         }
 
-        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000"), null, "batch_size=2");
+        StreamOutcome outcome = stream(streamBody("FROM " + STREAM_INDEX + " | LIMIT 1000"), null);
 
         assertTrue("the delay must have been armed", armed.get());
         assertServerFullyCleanedUp();

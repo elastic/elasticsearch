@@ -7,15 +7,11 @@
     },
     {
       "branch" : "9.6",
-      "version" : "9.6.0"
+      "version" : "9.6.1"
     },
     {
       "branch" : "9.5",
       "version" : "9.5.8"
-    },
-    {
-      "branch" : "9.4",
-      "version" : "9.4.11"
     },
     {
       "branch" : "8.19",

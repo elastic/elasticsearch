@@ -19,7 +19,9 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.WriteRequest;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
+import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
@@ -517,7 +519,27 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
      * and the failure looks like one of a read, which could go to the other copy of the shard.
      */
     public void testFailureDuringTheWriteIsNotRetried() {
+        internalCluster().ensureAtLeastNumDataNodes(3);
+        ensureStableCluster(internalCluster().size());
+        List<String> dataNodeNames = clusterService().state().nodes().getDataNodes().values().stream().map(DiscoveryNode::getName).toList();
+        String destinationNode = dataNodeNames.getFirst();
+        assertAcked(
+            indicesAdmin().prepareUpdateSettings(DESTINATION)
+                .setSettings(
+                    Settings.builder()
+                        .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+                        .put("index.routing.allocation.require._name", destinationNode)
+                )
+        );
+        ensureGreen(DESTINATION);
         createRetrySource();
+        assertAcked(
+            indicesAdmin().prepareUpdateSettings(RETRY_SOURCE)
+                .setSettings(
+                    Settings.builder().put("index.routing.allocation.include._name", dataNodeNames.get(1) + "," + dataNodeNames.get(2))
+                )
+        );
+        ensureGreen(RETRY_SOURCE);
         String wide = "x".repeat(2048);
         indexRandom(
             true,

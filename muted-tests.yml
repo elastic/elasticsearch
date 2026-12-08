@@ -772,3 +772,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testAFailedStreamIsNotReportedAsFailedBeforeItsRowsAreReadable
   issue: https://github.com/elastic/elasticsearch/issues/169130
+- class: org.elasticsearch.xpack.esql.action.ExternalLimitReadCountIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testStopWhileParkedOnFilteredRefill
+  issue: https://github.com/elastic/elasticsearch/issues/169207

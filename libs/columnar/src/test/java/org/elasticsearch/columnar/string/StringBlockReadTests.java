@@ -595,29 +595,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
     }
 
     /**
-     * A page is read as a sorted one only after its ordinals are seen not to go down, so a column whose flag is
-     * wrong for a page is not misread. The counting is checked directly, since a writer never sets the flag wrongly.
-     */
-    public void testRunsAreCountedOnlyWhereOrdinalsDoNotGoDown() throws IOException {
-        final BytesRef[] docValues = new BytesRef[600];
-        for (int d = 0; d < docValues.length; d++) {
-            docValues[d] = new BytesRef("term-" + (d / 100));
-        }
-        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
-            final DictionaryStringColumnReader dictionary = (DictionaryStringColumnReader) reader;
-            dictionary.pageOrdinals = new int[] { 5, 5, 5, 6, 8, 8, 9 };
-            assertEquals("runs of equal ordinals", 4, dictionary.countSortedRuns(7));
-            assertEquals("one value is one run", 1, dictionary.countSortedRuns(1));
-            dictionary.pageOrdinals = new int[] { 5, 5, 7, 6, 8 };
-            assertEquals("a drop is not sorted", -1, dictionary.countSortedRuns(5));
-            dictionary.pageOrdinals = new int[] { 5, 5, 5, 5 };
-            assertEquals("a single term", 1, dictionary.countSortedRuns(4));
-            dictionary.pageOrdinals = new int[] { 9, 5 };
-            assertEquals("a drop at the end", -1, dictionary.countSortedRuns(2));
-        });
-    }
-
-    /**
      * One escaped value is enough for a column not to be called sorted, though every page away from it is in order.
      * Those pages are still read by run, and the page holding the escape is read the general way.
      */
@@ -646,25 +623,62 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
     }
 
     /**
-     * A column not called sorted whose pages are not in order stops being tried, and is read the general way from
-     * then on. The pages still have to come back right when it does.
+     * Runs of one term cut by escaped values, and a term that comes back after an escape. A value equal to the one
+     * before it takes that one's slot, which must hold when an escape sits between two equal terms, and an escape
+     * repeated in a row still finds one slot by its bytes.
      */
-    public void testUnorderedColumnStopsBeingTried() throws IOException {
+    public void testRunsCutByEscapesKeepOneSlotATerm() throws IOException {
         final String[] terms = { "alpha", "bravo", "charlie" };
-        final BytesRef[] docValues = new BytesRef[between(4000, 8000)];
+        final BytesRef[] docValues = new BytesRef[between(1500, 4000)];
         for (int d = 0; d < docValues.length; d++) {
-            docValues[d] = new BytesRef(terms[(d / 3) % terms.length]);
+            docValues[d] = new BytesRef(terms[(d / 400) % terms.length]);
+        }
+        for (int d = 7; d < docValues.length; d += between(40, 90)) {
+            // Held by one or two neighbouring documents only, so the dictionary leaves it out.
+            docValues[d] = new BytesRef("escaped-" + d);
+            if (d + 1 < docValues.length && random().nextBoolean()) {
+                docValues[d + 1] = new BytesRef("escaped-" + d);
+            }
         }
         withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
-            assertFalse("the terms rotate", reader.valuesSorted());
+            assertThat("something escaped", reader.escapeCount(), greaterThan(0L));
             final int[] docs = new int[docValues.length];
             for (int d = 0; d < docs.length; d++) {
                 docs[d] = d;
             }
-            for (int from = 0; from < docs.length; from += 64) {
-                assertPage(reader, docValues, docs, from, Math.min(64, docs.length - from), Shape.ANY);
+            for (int page : new int[] { 64, 500, 2000 }) {
+                for (int from = 0; from < docs.length; from += page) {
+                    assertPage(reader, docValues, docs, from, Math.min(page, docs.length - from), Shape.ANY);
+                }
             }
+            assertDistinctPageDictionaries(reader, docValues, docs, 1000);
         });
+    }
+
+    /** Every dictionary entry of a page of ordinals is a different value, so the slot is the value's identity. */
+    private void assertDistinctPageDictionaries(StringColumnReader reader, BytesRef[] docValues, int[] docs, int page) throws IOException {
+        for (int from = 0; from < docs.length; from += page) {
+            final int count = Math.min(page, docs.length - from);
+            reader.readBlock(docs, from, count, new ValuesSink() {
+                @Override
+                public void appendOrdinals(
+                    int[] ordinals,
+                    int valueCount,
+                    int[] valueCounts,
+                    int docCount,
+                    BytesRef[] dictionary,
+                    int size
+                ) {
+                    final java.util.Set<String> seen = new java.util.HashSet<>();
+                    for (int i = 0; i < size; i++) {
+                        assertTrue("[" + dictionary[i].utf8ToString() + "] holds two slots", seen.add(dictionary[i].utf8ToString()));
+                    }
+                }
+
+                @Override
+                protected void page(List<BytesRef> values, int[] valueCounts, int docCount) {}
+            });
+        }
     }
 
     /** Random sorted columns, each page checked against the values the documents hold. */

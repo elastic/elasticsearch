@@ -175,17 +175,14 @@ public class DataNodeRequestBoundReadIT extends AbstractExternalDataSourceIT {
 
     /** Fetches pages from {@code sink} until it reports itself finished, counting their rows. */
     private static void drain(ExchangeSinkHandler sink, AtomicLong rows, ActionListener<Void> done) {
+        // The handler releases the response after this listener runs; only the page taken from it is ours to release.
         sink.fetchPageAsync(false, ActionListener.wrap(response -> {
-            boolean finished;
-            try (response) {
-                Page page = response.takePage();
-                if (page != null) {
-                    rows.addAndGet(page.getPositionCount());
-                    page.releaseBlocks();
-                }
-                finished = response.finished();
+            Page page = response.takePage();
+            if (page != null) {
+                rows.addAndGet(page.getPositionCount());
+                page.releaseBlocks();
             }
-            if (finished) {
+            if (response.finished()) {
                 done.onResponse(null);
             } else {
                 drain(sink, rows, done);

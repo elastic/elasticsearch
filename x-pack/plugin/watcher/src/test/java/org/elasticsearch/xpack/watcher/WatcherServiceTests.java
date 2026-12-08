@@ -56,6 +56,7 @@ import org.elasticsearch.xpack.core.watcher.watch.Watch;
 import org.elasticsearch.xpack.core.watcher.watch.WatchStatus;
 import org.elasticsearch.xpack.watcher.condition.InternalAlwaysCondition;
 import org.elasticsearch.xpack.watcher.execution.ExecutionService;
+import org.elasticsearch.xpack.watcher.execution.TriggeredWatch;
 import org.elasticsearch.xpack.watcher.execution.TriggeredWatchStore;
 import org.elasticsearch.xpack.watcher.input.none.ExecutableNoneInput;
 import org.elasticsearch.xpack.watcher.trigger.ScheduleTriggerEngineMock;
@@ -315,7 +316,7 @@ public class WatcherServiceTests extends ESTestCase {
             void stopExecutor() {}
         };
 
-        service.pauseExecution("pausing");
+        service.pauseExecution("pausing", 1);
         assertThat(triggerService.count(), is(0L));
         verify(triggerEngine).pauseExecution();
     }
@@ -673,5 +674,37 @@ public class WatcherServiceTests extends ESTestCase {
     @SuppressWarnings("unchecked")
     private static <T> ActionListener<T> anyActionListener() {
         return any(ActionListener.class);
+    }
+
+    public void testNormalStartupExecutesTriggeredWatches() throws Exception {
+        final ScheduleTriggerEngineMock engine = newEngineMock();
+        final TriggerService triggerService = new TriggerService(Set.of(engine));
+        final TriggeredWatchStore triggeredWatchStore = mock(TriggeredWatchStore.class);
+        final ExecutionService executionService = mock(ExecutionService.class);
+        final WatchParser parser = mock(WatchParser.class);
+        final Watch watch = createScheduleWatch("test-watch");
+        when(parser.parse(any(), eq(true), any(), eq(XContentType.JSON), anyLong(), anyLong())).thenReturn(watch);
+
+        final TriggeredWatch triggeredWatch = mock(TriggeredWatch.class);
+        when(triggeredWatchStore.findTriggeredWatches(any(), any())).thenReturn(List.of(triggeredWatch));
+
+        final WatcherService service = new WatcherService(
+            Settings.EMPTY,
+            triggerService,
+            triggeredWatchStore,
+            executionService,
+            parser,
+            client,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        ) {
+            @Override
+            void stopExecutor() {}
+        };
+
+        final ClusterState state = ClusterState.builder(new ClusterName("_name")).version(1).build();
+        service.start(state, () -> {}, e -> {});
+
+        // Verify that triggered watches were executed
+        verify(executionService).executeTriggeredWatches(eq(List.of(triggeredWatch)));
     }
 }

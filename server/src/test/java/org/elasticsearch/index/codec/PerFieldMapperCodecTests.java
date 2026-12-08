@@ -152,6 +152,27 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         }
         """;
 
+    private static final String COLUMNAR_IP_MAPPING = """
+        {
+            "properties": {
+                "ip": {
+                    "type": "ip"
+                },
+                "ip_single": {
+                    "type": "ip",
+                    "multi_value": false
+                },
+                "ip_points": {
+                    "type": "ip",
+                    "index": true
+                },
+                "ip_keyword": {
+                    "type": "keyword"
+                }
+            }
+        }
+        """;
+
     private static final String COLUMNAR_MAPPING = """
         {
             "properties": {
@@ -791,6 +812,44 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertFalse(supplier.getDocValuesFormatForField("category") instanceof ColumNARDocValuesFormat);
     }
 
+    public void testColumnarUsedForIpInColumnarMode() throws IOException {
+        for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_IP_FIELD, IndexVersion.current());
+            final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, version, COLUMNAR_IP_MAPPING);
+            assertThat("mode=" + mode, supplier.getDocValuesFormatForField("ip"), instanceOf(ColumNARDocValuesFormat.class));
+            assertThat("mode=" + mode, supplier.getDocValuesFormatForField("ip_single"), instanceOf(ColumNARDocValuesFormat.class));
+            assertEquals(StringColumnOptions.DEFAULT, supplier.columnarFields().stringOptionsOf("ip"));
+            assertEquals(StringColumnOptions.DEFAULT.withSingleValued(true), supplier.columnarFields().stringOptionsOf("ip_single"));
+        }
+    }
+
+    public void testColumnarUsedForIpWithPoints() throws IOException {
+        final IndexVersion version = IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_IP_FIELD, IndexVersion.current());
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), version, COLUMNAR_IP_MAPPING);
+        assertThat(supplier.getDocValuesFormatForField("ip_points"), instanceOf(ColumNARDocValuesFormat.class));
+        assertEquals(StringColumnOptions.DEFAULT, supplier.columnarFields().stringOptionsOf("ip_points"));
+    }
+
+    public void testColumnarNotUsedForIpBeforeColumnarIpFieldVersion() throws IOException {
+        final IndexVersion oldVersion = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IP_FIELD)
+        );
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(randomColumnarMode(), oldVersion, COLUMNAR_IP_MAPPING);
+        assertFalse(supplier.getDocValuesFormatForField("ip") instanceof ColumNARDocValuesFormat);
+        assertFalse(supplier.getDocValuesFormatForField("ip_single") instanceof ColumNARDocValuesFormat);
+        assertThat(supplier.getDocValuesFormatForField("ip_keyword"), instanceOf(ColumNARDocValuesFormat.class));
+    }
+
+    public void testColumnarNotUsedForIpInNonColumnarMode() throws IOException {
+        final IndexMode nonColumnarMode = randomFrom(IndexMode.STANDARD, IndexMode.LOGSDB);
+        final String mapping = """
+            {"properties": {"ip": {"type": "ip"}}}
+            """;
+        final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(nonColumnarMode, IndexVersion.current(), mapping);
+        assertFalse("mode=" + nonColumnarMode, supplier.getDocValuesFormatForField("ip") instanceof ColumNARDocValuesFormat);
+    }
+
     public void testColumnarUsedForTextInColumnarMode() throws IOException {
         for (IndexMode mode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             final PerFieldFormatSupplier supplier = createColumnarFormatSupplier(mode, randomColumnarEligibleIndexVersion());
@@ -1091,11 +1150,16 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     }
 
     private PerFieldFormatSupplier createColumnarFormatSupplier(final IndexMode mode, final IndexVersion indexVersion) throws IOException {
+        return createColumnarFormatSupplier(mode, indexVersion, COLUMNAR_MAPPING);
+    }
+
+    private PerFieldFormatSupplier createColumnarFormatSupplier(final IndexMode mode, final IndexVersion indexVersion, final String mapping)
+        throws IOException {
         final Settings.Builder settings = Settings.builder();
         settings.put(IndexSettings.MODE.getKey(), mode);
         settings.put(IndexMetadata.SETTING_VERSION_CREATED, indexVersion);
         final MapperService mapperService = MapperTestUtils.newMapperService(xContentRegistry(), createTempDir(), settings.build(), "test");
-        mapperService.merge("type", new CompressedXContent(COLUMNAR_MAPPING), MapperService.MergeReason.MAPPING_UPDATE);
+        mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
         return new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
     }
 

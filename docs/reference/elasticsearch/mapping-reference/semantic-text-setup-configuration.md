@@ -108,7 +108,7 @@ For details, refer to [potential issues when mixing embedding models across indi
 
 If a `semantic_text` field relies on the default {{infer}} endpoint, the model used to generate embeddings might change across versions or deployments. This can result in indices using different embedding models. {{es}} selects the default {{infer}} endpoint when the `semantic_text` field is mapped, not when the index is created. An existing field mapping keeps the selected endpoint. A field mapped later can use a different default {{infer}} endpoint.
 
-For example, if the `semantic_text` field is created without specifying `inference_id`, fields mapped on {{ecloud}} 9.3 use the `.elser-2-elastic` endpoint by default, while fields mapped on {{ecloud}} 9.4+ use `.jina-embeddings-v5-text-small`. As a result, older indices contain ELSER embeddings while newer indices contain Jina embeddings.
+For example, if the `semantic_text` field is created without specifying `inference_id`, fields mapped on {{ecloud}} 9.3 use the `.elser-2-elastic` endpoint by default. Fields mapped on {{ecloud}} 9.4+ use `.jina-embeddings-v5-text-small` when the index was created on 9.4 or later. An index created before 9.4 still uses `.elser-2-elastic`. As a result, older indices contain ELSER embeddings while newer indices contain Jina embeddings.
 
 Mixed embedding models across indices can occur in several common scenarios, including:
 - [Data streams](docs-content://manage-data/data-store/data-streams.md) with [{{ilm-init}} rollover](docs-content://manage-data/lifecycle/index-lifecycle-management.md): When a data stream rolls over, older backing indices may contain ELSER embeddings while newer indices created after an upgrade use Jina embeddings.

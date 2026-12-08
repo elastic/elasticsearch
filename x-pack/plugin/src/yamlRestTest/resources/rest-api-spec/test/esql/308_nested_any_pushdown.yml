@@ -184,14 +184,6 @@ setup:
 
 ---
 "an approximate conjunct beside an exact one in one nested predicate is pushed and still rechecked":
-  - requires:
-      test_runner_features: [capabilities]
-      capabilities:
-        - method: POST
-          path: /_query
-          parameters: []
-          capabilities: [fn_nested_any_partial_pushdown]
-      reason: "a NESTED_ANY with a conjunct Lucene cannot run is only pushed as a superset in newer versions"
   - do:
       indices.create:
         index: na_recheck

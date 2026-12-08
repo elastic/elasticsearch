@@ -18,6 +18,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.IndexShard;
 import org.elasticsearch.index.shard.IndexShardNotRecoveringException;
+import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.recovery.RecoveryState;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -78,6 +79,22 @@ public class StatelessPrimaryRelocationTargetService {
 
             final var indexService = indicesService.indexServiceSafe(request.shardId().getIndex());
             final var indexShard = indexService.getShard(request.shardId().id());
+            final var requestAllocationId = request.targetAllocationId();
+            final var shardAllocationId = indexShard.routingEntry().allocationId().getId();
+            if (requestAllocationId != null && requestAllocationId.equals(shardAllocationId) == false) {
+                logger.debug(
+                    "{} rejecting prewarming request, shard allocation id [{}] does not match requested target allocation id [{}]",
+                    request.shardId(),
+                    shardAllocationId,
+                    requestAllocationId
+                );
+                throw new ShardNotFoundException(
+                    request.shardId(),
+                    "expected allocation id [{}] but found [{}]",
+                    requestAllocationId,
+                    shardAllocationId
+                );
+            }
             final var latestBccBlob = request.latestBccBlob();
             // We don't need otherBlobs for prewarming
             final var sourceBlobsInfo = new StatelessCommitService.SourceBlobsInfo(

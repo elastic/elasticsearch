@@ -93,9 +93,13 @@ teardown:
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings.type: flattened }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.from.type: date }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.to.type: date }
-  - is_false: $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.settings
-  - is_false: $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.time_range_filter
-  - is_false: $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.view_settings
+
+  # Nothing maps the old root names: field_caps is keyed by field, so absence needs no index name.
+  - do:
+      field_caps:
+        index: logs-elasticsearch.querylog-default
+        fields: "elasticsearch.querylog.settings.*,elasticsearch.querylog.time_range_filter.*,elasticsearch.querylog.view_settings"
+  - length: { fields: 0 }
 
 ---
 "A document from a release that wrote the DSL fields at the root still indexes, and is read under dsl":

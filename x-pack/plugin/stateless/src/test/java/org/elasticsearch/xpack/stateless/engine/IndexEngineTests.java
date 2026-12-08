@@ -65,6 +65,7 @@ import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalCommitsTracker;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalReadersTracker;
@@ -348,19 +349,19 @@ public class IndexEngineTests extends AbstractEngineTestCase {
         StatelessCommitService commitService = mockCommitService(Settings.EMPTY);
         Set<PrimaryTermAndGeneration> openReaderGenerations = new HashSet<>();
         Set<Long> closedReaderGenerations = new HashSet<>();
-        when(commitService.getCommitBCCResolverForShard(any())).thenReturn(commitGeneration -> {
+        when(commitService.getCommitBlobsDependenciesResolverForShard(any())).thenReturn(commitGeneration -> {
             var commitPrimaryTermAndGeneration = new PrimaryTermAndGeneration(1, commitGeneration);
             openReaderGenerations.add(commitPrimaryTermAndGeneration);
-            return Set.of(commitPrimaryTermAndGeneration);
+            return Set.of(new BccBlob(commitPrimaryTermAndGeneration));
         });
         when(commitService.getShardLocalCommitsTracker(any())).thenReturn(
             new ShardLocalCommitsTracker(new ShardLocalReadersTracker((bccHoldingClosedCommit, openBCCs) -> {
                 for (PrimaryTermAndGeneration primaryTermAndGeneration : openReaderGenerations) {
-                    if (openBCCs.contains(primaryTermAndGeneration) == false) {
+                    if (openBCCs.contains(new BccBlob(primaryTermAndGeneration)) == false) {
                         closedReaderGenerations.add(primaryTermAndGeneration.generation());
                     }
                 }
-                openReaderGenerations.removeIf(gen -> openBCCs.contains(gen) == false);
+                openReaderGenerations.removeIf(gen -> openBCCs.contains(new BccBlob(gen)) == false);
             }), null)
         );
         Settings nodeSettings = Settings.builder().put(StatelessPlugin.STATELESS_ENABLED.getKey(), true).build();
@@ -950,7 +951,7 @@ public class IndexEngineTests extends AbstractEngineTestCase {
                 mock(SharedBlobCacheWarmingService.class),
                 new RefreshManagerService.Noop(),
                 mock(ReshardIndexService.class),
-                commitService.getCommitBCCResolverForShard(indexConfig.getShardId()),
+                commitService.getCommitBlobsDependenciesResolverForShard(indexConfig.getShardId()),
                 DocumentParsingProvider.EMPTY_INSTANCE,
                 new IndexEngine.EngineMetrics(TranslogRecoveryMetrics.NOOP, MergeMetrics.NOOP, HollowShardsMetrics.NOOP),
                 newIndexEngineDynamicSettings(indexConfig.getIndexSettings().getNodeSettings()),

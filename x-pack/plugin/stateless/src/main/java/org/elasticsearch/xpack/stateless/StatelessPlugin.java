@@ -1677,7 +1677,7 @@ public class StatelessPlugin extends Plugin
             sharedBlobCacheWarmingService,
             refreshManagerService,
             reshardIndexService,
-            statelessCommitService.getCommitBCCResolverForShard(engineConfig.getShardId()),
+            statelessCommitService.getCommitBlobsDependenciesResolverForShard(engineConfig.getShardId()),
             documentParsingProvider,
             engineMetrics,
             indexEngineDynamicSettings,

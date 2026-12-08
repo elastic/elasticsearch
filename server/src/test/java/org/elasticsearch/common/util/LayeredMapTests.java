@@ -88,6 +88,11 @@ public class LayeredMapTests extends ESTestCase {
         assertThat(base, equalTo(Map.of("a", 1L, "b", 2L)));
     }
 
+    public void testOfALayeredMapReturnsItWithoutNesting() {
+        final var map = LayeredMap.of(Map.of("a", 1L)).with("b", 2L);
+        assertThat(LayeredMap.of(map), sameInstance(map));
+    }
+
     public void testAddingAnEntryItAlreadyHasReturnsTheSameMap() {
         final var map = LayeredMap.of(Map.of("a", 1L)).with("b", 2L);
         assertThat(map.with("a", 1L), sameInstance(map));

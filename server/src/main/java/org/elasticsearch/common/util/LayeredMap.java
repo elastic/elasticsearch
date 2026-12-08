@@ -52,8 +52,11 @@ public final class LayeredMap<K, V> extends AbstractMap<K, V> {
         this.size = size;
     }
 
-    /** @param base an immutable map, which is shared and never copied */
+    /** @param base an immutable map, which is shared and never copied. A {@link LayeredMap} is returned as it is, rather than nested. */
     public static <K, V> LayeredMap<K, V> of(Map<K, V> base) {
+        if (base instanceof LayeredMap<K, V> layered) {
+            return layered;
+        }
         return new LayeredMap<>(base, List.of(), base.size());
     }
 

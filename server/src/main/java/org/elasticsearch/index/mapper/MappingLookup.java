@@ -712,12 +712,27 @@ public final class MappingLookup {
         SourceFieldMetrics metrics,
         @Nullable NestedDocuments nestedDocuments
     ) {
+        return newSourceLoader(filter, metrics, nestedDocuments, false);
+    }
+
+    /**
+     * Build something to load source {@code _source}.
+     *
+     * @param includeIgnoredField whether a synthetic source also holds {@code _ignored}, which is only meant for the source of
+     *                            operations that are replayed on another copy of the shard
+     */
+    public SourceLoader newSourceLoader(
+        @Nullable SourceFilter filter,
+        SourceFieldMetrics metrics,
+        @Nullable NestedDocuments nestedDocuments,
+        boolean includeIgnoredField
+    ) {
         if (isSourceSynthetic() || isSourceColumnarStored()) {
             SourceLoader loader = new SourceLoader.Synthetic(
                 // columnar_stored keeps a single _ignored_source entry, the whole-document blob named _source, which an include filter
                 // would drop by name. The root applies the filter while writing the blob out instead.
                 isSourceColumnarStored() ? null : filter,
-                () -> mapping.syntheticFieldLoader(filter, isSourceColumnarStored()),
+                () -> mapping.syntheticFieldLoader(filter, isSourceColumnarStored(), includeIgnoredField),
                 metrics,
                 mapping.ignoredSourceFormat()
             );

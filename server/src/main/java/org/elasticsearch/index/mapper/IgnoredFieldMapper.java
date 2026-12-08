@@ -126,8 +126,43 @@ public final class IgnoredFieldMapper extends MetadataFieldMapper {
         }
     }
 
+    private final boolean inSyntheticSource;
+
     private IgnoredFieldMapper(StringFieldType fieldType) {
+        this(fieldType, false);
+    }
+
+    private IgnoredFieldMapper(StringFieldType fieldType, boolean inSyntheticSource) {
         super(fieldType);
+        this.inSyntheticSource = inSyntheticSource;
+    }
+
+    /**
+     * A mapper that also writes {@code _ignored} into a synthetic source. Recovery needs it to replay the names that parsing the rebuilt
+     * source cannot derive (e.g. dynamic fields dropped beyond the limit).
+     */
+    IgnoredFieldMapper withSyntheticSource() {
+        return new IgnoredFieldMapper((StringFieldType) fieldType(), true);
+    }
+
+    @Override
+    protected SyntheticSourceSupport syntheticSourceSupport() {
+        if (inSyntheticSource == false) {
+            return super.syntheticSourceSupport();
+        }
+        return new SyntheticSourceSupport.Native(
+            () -> new CompositeSyntheticFieldLoader(NAME, NAME, new SortedSetDocValuesSyntheticFieldLoaderLayer(NAME) {
+                @Override
+                protected BytesRef convert(BytesRef value) {
+                    return value;
+                }
+
+                @Override
+                protected BytesRef preserve(BytesRef value) {
+                    return BytesRef.deepCopyOf(value);
+                }
+            })
+        );
     }
 
     @Override

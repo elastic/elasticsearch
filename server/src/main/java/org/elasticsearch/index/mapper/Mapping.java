@@ -151,7 +151,17 @@ public final class Mapping {
     }
 
     public SourceLoader.SyntheticFieldLoader syntheticFieldLoader(@Nullable SourceFilter filter, boolean columnarStored) {
-        var mappers = Stream.concat(Stream.of(metadataMappers), root.mappers.values().stream()).toList();
+        return syntheticFieldLoader(filter, columnarStored, false);
+    }
+
+    public SourceLoader.SyntheticFieldLoader syntheticFieldLoader(
+        @Nullable SourceFilter filter,
+        boolean columnarStored,
+        boolean includeIgnoredField
+    ) {
+        var mappers = Stream.concat(Stream.of(metadataMappers), root.mappers.values().stream())
+            .map(m -> includeIgnoredField && m instanceof IgnoredFieldMapper ignored ? ignored.withSyntheticSource() : m)
+            .toList();
         return root.syntheticFieldLoader(filter, mappers, false, columnarStored);
     }
 

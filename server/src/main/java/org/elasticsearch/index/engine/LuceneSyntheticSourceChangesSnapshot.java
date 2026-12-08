@@ -15,11 +15,9 @@ import org.apache.lucene.index.BinaryDocValues;
 import org.apache.lucene.index.DocValues;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.SortedDocValues;
-import org.apache.lucene.index.SortedSetDocValues;
 import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.util.ArrayUtil;
-import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.fieldvisitor.LeafStoredFieldLoader;
@@ -56,9 +54,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
     private final SourceLoader sourceLoader;
 
     private final boolean routingDocValues;
-    // The rebuilt source of a strict columnar index cannot reproduce all _ignored values (e.g. dynamic fields beyond the limit), so they
-    // are added to it.
-    private final boolean carryIgnoredFields;
     private int skippedOperations;
     private long lastSeenSeqNo;
 
@@ -97,7 +92,13 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
             : "either an empty index or synthetic/columnar_stored source must be enabled for proper functionality.";
         // ensure we can buffer at least one document
         this.maxMemorySizeInBytes = maxMemorySizeInBytes > 0 ? maxMemorySizeInBytes : 1;
-        this.sourceLoader = mapperService.mappingLookup().newSourceLoader(null, SourceFieldMetrics.NOOP, null);
+        this.sourceLoader = mapperService.mappingLookup()
+            .newSourceLoader(
+                null,
+                SourceFieldMetrics.NOOP,
+                null,
+                IgnoredFieldMapper.carriesIgnoredFieldsInReplayedSource(mapperService.getIndexSettings())
+            );
         Set<String> storedFields = sourceLoader.requiredStoredFields();
         String defaultCodec = EngineConfig.INDEX_CODEC_SETTING.get(mapperService.getIndexSettings().getSettings());
         // zstd best compression stores upto 2048 docs in a block, so it is likely that in this case docs are co-located in same block:
@@ -105,7 +106,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         this.storedFieldLoader = StoredFieldLoader.create(false, storedFields, forceSequentialReader);
         RoutingFieldMapper routingMapper = (RoutingFieldMapper) mapperService.mappingLookup().getMapper(RoutingFieldMapper.NAME);
         this.routingDocValues = routingMapper != null && routingMapper.docValues();
-        this.carryIgnoredFields = IgnoredFieldMapper.carriesIgnoredFieldsInReplayedSource(mapperService.getIndexSettings());
         this.lastSeenSeqNo = fromSeqNo - 1;
     }
 
@@ -206,7 +206,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         SourceLoader.Leaf leafSourceLoader = null;
         SortedDocValues leafRoutingDocValues = null;
         BinaryDocValues leafIdDocValues = null;
-        SortedSetDocValues leafIgnoredDocValues = null;
         for (int i = 0; i < documentRecords.size(); i++) {
             SearchRecord docRecord = documentRecords.get(i);
             if (docRecord.docID() >= docBase + maxDoc) {
@@ -248,9 +247,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
                 if (columnarId) {
                     leafIdDocValues = DocValues.getBinary(leafReaderContext.reader(), IdFieldMapper.NAME);
                 }
-                if (carryIgnoredFields) {
-                    leafIgnoredDocValues = DocValues.getSortedSet(leafReaderContext.reader(), IgnoredFieldMapper.NAME);
-                }
                 setNextSyntheticFieldsReader(leafReaderContext);
             }
             int segmentDocID = docRecord.docID() - docBase;
@@ -261,7 +257,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
                 leafSourceLoader,
                 leafRoutingDocValues,
                 leafIdDocValues,
-                leafIgnoredDocValues,
                 segmentDocID,
                 leafReaderContext
             );
@@ -275,7 +270,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
         SourceLoader.Leaf sourceLoader,
         SortedDocValues routingDocValues,
         BinaryDocValues leafIdDocValues,
-        @Nullable SortedSetDocValues ignoredDocValues,
         int segmentDocID,
         LeafReaderContext context
     ) throws IOException {
@@ -312,10 +306,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
                 }
             }
             var source = addSyntheticFields(sourceLoader.source(fieldLoader, segmentDocID), segmentDocID);
-            final List<String> ignoredFields = readIgnoredFields(ignoredDocValues, segmentDocID);
-            if (source != null && ignoredFields != null) {
-                source = source.withMutations(map -> map.put(IgnoredFieldMapper.NAME, ignoredFields));
-            }
             String routing = fieldLoader.routing();
             if (routing == null && routingDocValues != null) {
                 routing = readRoutingFromDocValues(routingDocValues, segmentDocID);
@@ -330,18 +320,6 @@ public final class LuceneSyntheticSourceChangesSnapshot extends SearchBasedChang
                 -1 // autogenerated timestamp
             );
         }
-    }
-
-    @Nullable
-    private static List<String> readIgnoredFields(@Nullable SortedSetDocValues ignoredDocValues, int segmentDocID) throws IOException {
-        if (ignoredDocValues == null || ignoredDocValues.advanceExact(segmentDocID) == false) {
-            return null;
-        }
-        final List<String> ignoredFields = new ArrayList<>(ignoredDocValues.docValueCount());
-        for (int i = 0; i < ignoredDocValues.docValueCount(); i++) {
-            ignoredFields.add(ignoredDocValues.lookupOrd(ignoredDocValues.nextOrd()).utf8ToString());
-        }
-        return ignoredFields;
     }
 
     private static String readRoutingFromDocValues(SortedDocValues routingDocValues, int segmentDocID) throws IOException {

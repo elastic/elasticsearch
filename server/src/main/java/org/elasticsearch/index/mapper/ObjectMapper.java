@@ -15,8 +15,10 @@ import org.apache.lucene.index.LeafReader;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.common.Explicit;
+import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
+import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.common.xcontent.support.XContentMapValues;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
@@ -30,7 +32,9 @@ import org.elasticsearch.index.mapper.flattened.UnmappedSinkSyntheticFieldLoader
 import org.elasticsearch.search.lookup.SourceFilter;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -1261,6 +1265,9 @@ public class ObjectMapper extends Mapper {
         // The _unmapped sink among the fields, if any. A document with absorbed keys can't use orderedWriters: they're merged in by name.
         @Nullable
         private final UnmappedSinkSyntheticFieldLoader unmappedSink;
+        // The _ignored loader among the fields, if any. A columnar_stored root writes a precomputed source that excludes it.
+        @Nullable
+        private final SourceLoader.SyntheticFieldLoader ignoredFieldLoader;
 
         private final boolean columnarStored;
 
@@ -1277,8 +1284,12 @@ public class ObjectMapper extends Mapper {
             this.fieldWriters = new FieldWriter.FieldLoader[fields.length];
             boolean ordered = true;
             UnmappedSinkSyntheticFieldLoader sink = null;
+            SourceLoader.SyntheticFieldLoader ignored = null;
             for (int i = 0; i < fields.length; i++) {
                 fieldWriters[i] = new FieldWriter.FieldLoader(fields[i]);
+                if (fields[i].fieldName().equals(IgnoredFieldMapper.NAME)) {
+                    ignored = fields[i];
+                }
                 if (i > 0 && fields[i - 1].fieldName().compareTo(fields[i].fieldName()) >= 0) {
                     ordered = false;
                 }
@@ -1288,6 +1299,7 @@ public class ObjectMapper extends Mapper {
             }
             this.fieldsOrderedByName = ordered;
             this.unmappedSink = sink;
+            this.ignoredFieldLoader = ignored;
             String fullPath = ObjectMapper.this.isRoot() ? null : fullPath();
             this.parserConfig = filter == null
                 ? XContentParserConfiguration.EMPTY
@@ -1444,7 +1456,11 @@ public class ObjectMapper extends Mapper {
                 var value = ignoredValues.get(0).value();
                 var type = XContentDataHelper.decodeType(value);
                 assert type.isPresent();
-                XContentDataHelper.decodeAndWriteXContent(parserConfig, b, type.get(), ignoredValues.get(0).value());
+                if (columnarStored && ignoredFieldLoader != null && ignoredFieldLoader.hasValue()) {
+                    writeSourceWithIgnoredField(b, type.get(), ignoredValues.get(0).value());
+                } else {
+                    XContentDataHelper.decodeAndWriteXContent(parserConfig, b, type.get(), ignoredValues.get(0).value());
+                }
                 softReset();
                 return;
             }
@@ -1463,6 +1479,30 @@ public class ObjectMapper extends Mapper {
 
             b.endObject();
             softReset();
+        }
+
+        /**
+         * Writes the precomputed source followed by {@code _ignored}. Only a source of operations that are replayed has the latter.
+         */
+        private void writeSourceWithIgnoredField(XContentBuilder b, XContentType type, BytesRef encodedSource) throws IOException {
+            XContentBuilder source = XContentBuilder.builder(type.xContent());
+            XContentDataHelper.decodeAndWriteXContent(parserConfig, source, type, encodedSource);
+            try (
+                XContentParser parser = XContentHelper.createParserNotCompressed(
+                    XContentParserConfiguration.EMPTY,
+                    BytesReference.bytes(source),
+                    type
+                )
+            ) {
+                b.startObject();
+                if (parser.nextToken() == XContentParser.Token.START_OBJECT) {
+                    while (parser.nextToken() == XContentParser.Token.FIELD_NAME) {
+                        b.copyCurrentStructure(parser);
+                    }
+                }
+                ignoredFieldLoader.write(b);
+                b.endObject();
+            }
         }
 
         /**

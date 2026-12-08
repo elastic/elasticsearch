@@ -48,7 +48,10 @@ public class ColumnarIgnoredFieldsSyntheticSourceChangesSnapshotTests extends Co
             .parse(new SourceToParse("1", new BytesArray("{\"value\":\"a\",\"beyond_limit\":42}"), XContentType.JSON));
         ParsedDocument withoutIgnored = mapperService.documentMapper()
             .parse(new SourceToParse("2", new BytesArray("{\"value\":\"b\"}"), XContentType.JSON));
+        ParsedDocument withTwoIgnored = mapperService.documentMapper()
+            .parse(new SourceToParse("3", new BytesArray("{\"value\":\"c\",\"beyond_a\":1,\"beyond_b\":2}"), XContentType.JSON));
         engine.index(indexForDoc(withIgnored));
+        engine.index(indexForDoc(withTwoIgnored));
         engine.index(indexForDoc(withoutIgnored));
         engine.refresh("test");
 
@@ -73,7 +76,7 @@ public class ColumnarIgnoredFieldsSyntheticSourceChangesSnapshotTests extends Co
                 var index = (Translog.Index) op;
                 Map<String, Object> source = XContentHelper.convertToMap(index.source(), false, XContentType.JSON).v2();
                 if (Uid.decodeId(index.uid().bytes, index.uid().offset, index.uid().length).equals("1")) {
-                    assertThat(source.get(IgnoredFieldMapper.NAME), equalTo(List.of("beyond_limit")));
+                    assertThat(source.get(IgnoredFieldMapper.NAME), equalTo("beyond_limit"));
                     // the replayed source restores _ignored, and only a replayed source may carry it
                     var replayed = new SourceToParse("1", index.source(), XContentType.JSON).asReplayed();
                     ParsedDocument parsed = mapperService.documentMapper().parse(replayed);
@@ -90,12 +93,14 @@ public class ColumnarIgnoredFieldsSyntheticSourceChangesSnapshotTests extends Co
                         DocumentParsingException.class,
                         () -> mapperService.documentMapper().parse(new SourceToParse("1", index.source(), XContentType.JSON))
                     );
+                } else if (Uid.decodeId(index.uid().bytes, index.uid().offset, index.uid().length).equals("3")) {
+                    assertThat(source.get(IgnoredFieldMapper.NAME), equalTo(List.of("beyond_a", "beyond_b")));
                 } else {
                     assertThat(source.containsKey(IgnoredFieldMapper.NAME), equalTo(false));
                 }
                 seen++;
             }
-            assertEquals(2, seen);
+            assertEquals(3, seen);
         }
     }
 }

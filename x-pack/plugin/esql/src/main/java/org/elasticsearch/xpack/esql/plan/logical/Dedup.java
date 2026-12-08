@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -23,6 +24,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * Removes duplicate rows from the result set (similar in spirit to SQL {@code DISTINCT}).
@@ -107,6 +109,13 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
     public void postAnalysisVerification(Failures failures) {
         if (surrogate() instanceof LimitBy limitBy) {
             limitBy.postAnalysisVerification(failures);
+        }
+    }
+
+    @Override
+    public void postAnalysisVerification(AnalysisRegistry analysisRegistry, Consumer<String> warnings, Failures failures) {
+        if (surrogate() instanceof LimitBy limitBy) {
+            limitBy.postAnalysisVerification(analysisRegistry, warnings, failures);
         }
     }
 

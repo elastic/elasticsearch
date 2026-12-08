@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasources;
 import com.github.luben.zstd.ZstdOutputStream;
 
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorOutputStream;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.SuppressForbidden;
 
 import java.io.ByteArrayOutputStream;
@@ -48,6 +49,8 @@ public final class CompressedFixtureGenerator {
             throw new IllegalArgumentException("Usage: CompressedFixtureGenerator <output-root> <input-root>...");
         }
         Path outputRoot = Path.of(args[0]).resolve(FIXTURES_DIR);
+        // Drop variants of fixtures that were removed or renamed since the last run.
+        IOUtils.rm(outputRoot);
         for (int i = 1; i < args.length; i++) {
             Path inputRoot = Path.of(args[i]).resolve(FIXTURES_DIR);
             if (Files.isDirectory(inputRoot) == false) {

@@ -383,7 +383,7 @@ public class FixtureUtils {
      * Gradle generates the variants before the tests run (see {@code compressed-text-fixtures.gradle}), so under Gradle this
      * writes nothing; it only fills them in for runs that skip that task, such as from an IDE. Rewriting an existing variant
      * would change its version under a concurrent test task that shares the directory and is reading it.
-     * Consequently an existing variant is never refreshed here: after editing a source fixture, delete its variants (or clean).
+     * Consequently an existing variant is only refreshed when it is older than its source fixture.
      */
     public static void writeCompressedVariantsToFixturesPath(Path fixturesPath) throws IOException {
         Files.walkFileTree(fixturesPath, new SimpleFileVisitor<>() {
@@ -395,7 +395,7 @@ public class FixtureUtils {
                     Path parent = file.getParent();
                     for (String suffix : COMPRESSED_EXTENSIONS) {
                         Path variant = parent.resolve(name + suffix);
-                        if (Files.exists(variant)) {
+                        if (Files.exists(variant) && Files.getLastModifiedTime(variant).compareTo(attrs.lastModifiedTime()) >= 0) {
                             continue;
                         }
                         if (content == null) {

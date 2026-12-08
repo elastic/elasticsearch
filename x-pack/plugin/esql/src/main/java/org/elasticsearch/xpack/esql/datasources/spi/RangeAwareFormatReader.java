@@ -56,9 +56,10 @@ public interface RangeAwareFormatReader extends FormatReader {
         long length,
         Map<String, Object> statistics,
         @Nullable Map<String, DataType> fileColumnTypes,
-        // Derived from {@code statistics} when a reader has already parsed the map. Ignored by
+        // Derived from {@code statistics} when a reader has already parsed the map. The SPI type,
+        // not the compact implementation: a caller that needs that class casts. Ignored by
         // equals/hashCode: two equal maps can yield different SplitStats column orders.
-        @Nullable org.elasticsearch.xpack.esql.datasources.SplitStats splitStats
+        @Nullable SplitStats splitStats
     ) {
         public SplitRange {
             if (statistics == null) {
@@ -84,7 +85,7 @@ public interface RangeAwareFormatReader extends FormatReader {
         }
 
         /** This range with {@code stats} as its {@link #splitStats}. */
-        public SplitRange withSplitStats(@Nullable org.elasticsearch.xpack.esql.datasources.SplitStats stats) {
+        public SplitRange withSplitStats(@Nullable SplitStats stats) {
             return new SplitRange(offset, length, statistics, fileColumnTypes, stats);
         }
 

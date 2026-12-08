@@ -416,40 +416,6 @@ public final class SourceStatisticsSerializer {
         return dotIdx <= 0 ? null : rest.substring(0, dotIdx);
     }
 
-    /**
-     * True when {@link #alignHarvestWithFold} would return every harvest unchanged. A fold with no
-     * unservable marker, and a count beside every min or max, never poisons or drops counts.
-     */
-    static boolean foldLeavesHarvestUnchanged(@Nullable Map<String, Object> folded) {
-        if (folded == null || folded.isEmpty()) {
-            return true;
-        }
-        Set<String> extrema = new HashSet<>();
-        Set<String> counts = new HashSet<>();
-        for (Map.Entry<String, Object> entry : folded.entrySet()) {
-            String key = entry.getKey();
-            if ((key.endsWith(MIN_UNSERVABLE_SUFFIX) || key.endsWith(MAX_UNSERVABLE_SUFFIX)) && Boolean.TRUE.equals(entry.getValue())) {
-                return false;
-            }
-            String name = columnNameOfStatKey(key);
-            if (name == null) {
-                continue;
-            }
-            if (key.endsWith(MIN_SUFFIX) || key.endsWith(MAX_SUFFIX)) {
-                extrema.add(name);
-            }
-            if (key.endsWith(NULL_COUNT_SUFFIX) || key.endsWith(VALUE_COUNT_SUFFIX)) {
-                counts.add(name);
-            }
-        }
-        for (String name : extrema) {
-            if (counts.contains(name) == false) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /** Every column name mentioned by a per-column stat key in {@code statsMap}. */
     private static Set<String> columnNamesIn(Map<String, Object> statsMap) {
         Set<String> names = new HashSet<>();

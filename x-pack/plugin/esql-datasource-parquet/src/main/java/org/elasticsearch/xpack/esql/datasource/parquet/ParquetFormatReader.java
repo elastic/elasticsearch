@@ -367,8 +367,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     weight += 32;
                 }
             }
-            SplitStats stats = range.splitStats();
-            if (stats != null) {
+            if (range.splitStats() instanceof SplitStats stats) {
                 weight += 128 + stats.columnCount() * 64L;
             }
         }

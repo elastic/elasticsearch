@@ -4188,36 +4188,25 @@ public class FileSplitProvider implements SplitProvider {
         splitConfig.put(RANGE_SPLIT_KEY, "true");
         splitConfig.put(FILE_LENGTH_KEY, Long.toString(fileLength));
 
-        // One decision for the file. Per-range work below only checks that this range already has SplitStats.
-        boolean reuseStats = canReuseRawSplitStats(
-            readSchema,
-            reconciledTypes,
-            declaredReadSpec,
-            inferredFileTypes,
-            foldedSourceMetadata,
-            implicitNulls,
-            unknownNativeTypes
-        );
         for (SplitRange range : ranges) {
-            Map<String, Object> rangeStats = range.statistics().isEmpty() ? null : range.statistics();
+            Map<String, Object> rawStats = range.statistics().isEmpty() ? null : range.statistics();
             // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just
             // read states this file's own types, which is what its stats are in, so interpret them like a warm
             // sibling's. Other paths keep their captured (or deliberately absent) types.
             Map<String, DataType> fileTypes = unknownNativeTypes ? range.fileColumnTypes() : inferredFileTypes;
-            boolean reuse = reuseStats && range.splitStats() != null;
-            assert reuse == false
-                || rangeStats == null
-                || normalizeSplitStats(
-                    rangeStats,
-                    readSchema,
-                    reconciledTypes,
-                    declaredReadSpec,
-                    fileTypes,
-                    foldedSourceMetadata,
-                    implicitNulls,
-                    unknownNativeTypes && fileTypes == null
-                ) == rangeStats : "reused split stats that normalization would change";
-            if (reuse) {
+            Map<String, Object> normalized = normalizeSplitStats(
+                rawStats,
+                readSchema,
+                reconciledTypes,
+                declaredReadSpec,
+                fileTypes,
+                foldedSourceMetadata,
+                implicitNulls,
+                unknownNativeTypes && fileTypes == null
+            );
+            // The cached SplitStats was built from the raw footer map. Reuse it only when normalization
+            // returned that same map. FileSplit stores the compact class, so the SPI value is cast here.
+            if (normalized == rawStats && range.splitStats() instanceof org.elasticsearch.xpack.esql.datasources.SplitStats compact) {
                 splits.add(
                     FileSplit.withSplitStats(
                         "file",
@@ -4228,22 +4217,12 @@ public class FileSplitProvider implements SplitProvider {
                         splitConfig,
                         partitionValues,
                         columnMapping,
-                        range.splitStats(),
+                        compact,
                         readSchema
                     )
                 );
                 continue;
             }
-            rangeStats = normalizeSplitStats(
-                rangeStats,
-                readSchema,
-                reconciledTypes,
-                declaredReadSpec,
-                fileTypes,
-                foldedSourceMetadata,
-                implicitNulls,
-                unknownNativeTypes && fileTypes == null
-            );
             splits.add(
                 FileSplit.withStatisticsAndReadSchema(
                     "file",
@@ -4254,68 +4233,11 @@ public class FileSplitProvider implements SplitProvider {
                     splitConfig,
                     partitionValues,
                     columnMapping,
-                    rangeStats,
+                    normalized,
                     readSchema
                 )
             );
         }
-    }
-
-    /**
-     * True when {@link #normalizeSplitStats} would return the raw footer map unchanged, so the
-     * {@link SplitStats} built with that map can be stamped on the split as-is. Uses the same type
-     * maps as {@link #normalizeSplitStats}. A false negative only costs the map rewrite.
-     */
-    static boolean canReuseRawSplitStats(
-        @Nullable List<Attribute> readSchema,
-        @Nullable Map<String, DataType> reconciledTypes,
-        DeclaredReadSpec declaredReadSpec,
-        @Nullable Map<String, DataType> inferredFileTypes,
-        @Nullable Map<String, Object> foldedSourceMetadata,
-        boolean implicitNulls,
-        boolean unknownNativeTypes
-    ) {
-        // A declaration rekeys, poisons, and may rescale. Unknown native types pin-overlay.
-        if (unknownNativeTypes || declaredReadSpec.isEmpty() == false) {
-            return false;
-        }
-        Map<String, DataType> plannerTypes = readSchema == null ? null : attributesToTypeMap(readSchema);
-        Map<String, DataType> statsFileTypes;
-        if (readSchema == null || reconciledTypes == null) {
-            // alignHarvestWithAnchorTypes only; normalizeStatsToReconciled is not called.
-            statsFileTypes = inferredFileTypes;
-        } else {
-            statsFileTypes = undeclaredStatsFileTypes(readSchema, inferredFileTypes);
-            if (unitsNeedNormalization(statsFileTypes, reconciledTypes)) {
-                return false;
-            }
-        }
-        if (ExternalSourceResolver.anchorAlignmentRequired(
-            statsFileTypes,
-            plannerTypes,
-            implicitNulls,
-            declaredReadSpec.declaredTypeColumns()
-        )) {
-            return false;
-        }
-        return SourceStatisticsSerializer.foldLeavesHarvestUnchanged(foldedSourceMetadata);
-    }
-
-    /** True when {@link SourceStatisticsSerializer#normalizeStatsToReconciled} might rewrite an extremum. */
-    private static boolean unitsNeedNormalization(
-        @Nullable Map<String, DataType> fileTypes,
-        @Nullable Map<String, DataType> reconciledTypes
-    ) {
-        if (fileTypes == null || reconciledTypes == null) {
-            return false;
-        }
-        for (Map.Entry<String, DataType> entry : reconciledTypes.entrySet()) {
-            DataType file = fileTypes.get(entry.getKey());
-            if (file != null && file != entry.getValue()) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**

@@ -6315,54 +6315,109 @@ public class FileSplitProviderTests extends ESTestCase {
         assertNotSame(built, ((FileSplit) declaredSplits.get(0)).splitStats());
     }
 
-    public void testRawSplitStatsNotReusedWhenFileTypeDiffersFromReconciled() {
-        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
-        Map<String, DataType> reconciled = Map.of("ts", DataType.DATE_NANOS);
-        assertFalse(FileSplitProvider.canReuseRawSplitStats(readSchema, reconciled, DeclaredReadSpec.NONE, null, Map.of(), true, false));
-        assertTrue(
-            FileSplitProvider.canReuseRawSplitStats(
-                List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATE_NANOS)),
-                reconciled,
-                DeclaredReadSpec.NONE,
+    public void testRawSplitStatsNotReusedWhenNormalizationChangesTheMap() {
+        Map<String, Object> raw = Map.of(
+            SourceStatisticsSerializer.STATS_ROW_COUNT,
+            100L,
+            SourceStatisticsSerializer.columnMinKey("ts"),
+            1L,
+            SourceStatisticsSerializer.columnMaxKey("ts"),
+            9L,
+            SourceStatisticsSerializer.columnValueCountKey("ts"),
+            100L,
+            SourceStatisticsSerializer.columnNullCountKey("ts"),
+            0L
+        );
+        SplitStats built = SplitStats.of(raw);
+        assertSame(
+            built,
+            discoverStampedRange(
+                built,
+                raw,
+                DataType.DATE_NANOS,
+                DataType.DATE_NANOS,
                 Map.of("ts", DataType.DATE_NANOS),
-                Map.of(),
-                true,
-                false
-            )
+                DeclaredReadSpec.NONE,
+                null
+            ).splitStats()
         );
-        assertFalse(
-            FileSplitProvider.canReuseRawSplitStats(
-                readSchema,
-                Map.of("ts", DataType.DATETIME),
-                DeclaredReadSpec.of(Map.of(), Map.of("ts", "epoch_second"), Set.of("ts")),
+        assertNotSame(
+            built,
+            discoverStampedRange(built, raw, DataType.DATETIME, DataType.DATE_NANOS, null, DeclaredReadSpec.NONE, null).splitStats()
+        );
+        assertNotSame(
+            built,
+            discoverStampedRange(
+                built,
+                raw,
+                DataType.DATETIME,
+                DataType.DATETIME,
                 Map.of("ts", DataType.LONG),
-                Map.of(),
-                true,
-                false
-            )
+                DeclaredReadSpec.of(Map.of(), Map.of("ts", "epoch_second"), Set.of("ts")),
+                null
+            ).splitStats()
         );
-        assertFalse(
-            FileSplitProvider.canReuseRawSplitStats(
-                List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG)),
-                Map.of("id", DataType.LONG),
+        assertNotSame(
+            built,
+            discoverStampedRange(
+                built,
+                raw,
+                DataType.LONG,
+                DataType.LONG,
+                Map.of("ts", DataType.LONG),
                 DeclaredReadSpec.NONE,
-                Map.of("id", DataType.LONG),
-                Map.of(SourceStatisticsSerializer.columnMinUnservableKey("id"), Boolean.TRUE),
-                true,
-                false
-            )
+                Map.of(SourceStatisticsSerializer.columnMinUnservableKey("ts"), Boolean.TRUE)
+            ).splitStats()
         );
-        assertFalse(
-            FileSplitProvider.canReuseRawSplitStats(
-                List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG)),
-                Map.of("id", DataType.LONG),
+        assertNotSame(
+            built,
+            discoverStampedRange(
+                built,
+                raw,
+                DataType.LONG,
+                DataType.LONG,
+                Map.of("ts", DataType.UNSIGNED_LONG),
                 DeclaredReadSpec.NONE,
-                Map.of("id", DataType.UNSIGNED_LONG),
-                Map.of(),
-                true,
-                false
-            )
+                null
+            ).splitStats()
         );
+    }
+
+    private static FileSplit discoverStampedRange(
+        SplitStats built,
+        Map<String, Object> raw,
+        DataType fileType,
+        DataType reconciledType,
+        @Nullable Map<String, DataType> inferred,
+        DeclaredReadSpec spec,
+        @Nullable Map<String, Object> folded
+    ) {
+        FileSplitProvider splitter = splitterFor(createMockRangeReader(List.of(new SplitRange(100, 500, raw).withSplitStats(built))));
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
+        FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
+        List<Attribute> fileAttrs = List.of(new ReferenceAttribute(Source.EMPTY, "ts", fileType));
+        List<Attribute> unifiedAttrs = List.of(new ReferenceAttribute(Source.EMPTY, "ts", reconciledType));
+        ExternalSchema unified = new ExternalSchema(unifiedAttrs);
+        SourceMetadata metadata = folded == null
+            ? null
+            : new SimpleSourceMetadata(unifiedAttrs, "parquet", "s3://b/*.parquet", null, null, folded, Map.of());
+        List<ExternalSplit> splits = splitter.discoverSplits(
+            new SplitDiscoveryContext(
+                metadata,
+                fileList,
+                Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(new ExternalSchema(fileAttrs), null, null, inferred)),
+                Map.of(),
+                PartitionMetadata.EMPTY,
+                List.of(),
+                unified,
+                unified,
+                SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+                () -> false,
+                spec
+            )
+        ).splits();
+        assertEquals(1, splits.size());
+        return (FileSplit) splits.get(0);
     }
 
     public void testRangeAwareSplitsRekeyRenamesAndPoisonRetypesDeclaredStats() {

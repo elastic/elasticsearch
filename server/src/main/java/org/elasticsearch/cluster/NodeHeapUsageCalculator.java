@@ -71,6 +71,7 @@ public final class NodeHeapUsageCalculator {
         ShardHeapUsageEstimates shardHeapUsageEstimates
     ) {
         assert nonShardHeapUsage >= 0;
+        final IndexHeapUsages indexHeapUsages = IndexHeapUsages.of(shardHeapUsageEstimates);
         final Map<String, NodeUsage> nodeUsages = Maps.newHashMapWithExpectedSize(routingNodes.size());
         for (RoutingNode routingNode : routingNodes) {
             final DiscoveryNode discoveryNode = routingNode.node();
@@ -78,7 +79,10 @@ public final class NodeHeapUsageCalculator {
                 // the NodeState is discarded as soon as it has been summed, so only one node's index set is live at a time
                 nodeUsages.put(
                     discoveryNode.getId(),
-                    new NodeUsage(discoveryNode, nodeStateForActiveShards(routingNode, shardHeapUsageEstimates).components())
+                    new NodeUsage(
+                        discoveryNode,
+                        nodeStateForActiveShards(routingNode, shardHeapUsageEstimates, indexHeapUsages).components()
+                    )
                 );
             }
         }
@@ -86,12 +90,20 @@ public final class NodeHeapUsageCalculator {
     }
 
     /** The state of one node, from the active shards the routing table places on it. */
-    private static NodeState nodeStateForActiveShards(RoutingNode routingNode, ShardHeapUsageEstimates shardHeapUsageEstimates) {
+    private static NodeState nodeStateForActiveShards(
+        RoutingNode routingNode,
+        ShardHeapUsageEstimates shardHeapUsageEstimates,
+        IndexHeapUsages indexHeapUsages
+    ) {
         final NodeState nodeState = new NodeState();
         for (var shardRouting : routingNode) {
             // Only active shards contribute. A relocating shard is still active on its source until the caller starts it on the target.
             if (shardRouting.active()) {
-                nodeState.add(shardRouting.shardId(), shardHeapUsageEstimates.getOrDefault(shardRouting.shardId()));
+                nodeState.add(
+                    shardRouting.shardId(),
+                    shardHeapUsageEstimates.getOrDefault(shardRouting.shardId()),
+                    indexHeapUsages.get(shardRouting.shardId().getIndex())
+                );
             }
         }
         return nodeState;
@@ -125,10 +137,13 @@ public final class NodeHeapUsageCalculator {
      */
     public static NodeHeapEstimates calculateForShardEstimates(long nonShardHeapUsage, ShardHeapUsageEstimates shardHeapUsageEstimates) {
         assert nonShardHeapUsage >= 0;
+        final IndexHeapUsages indexHeapUsages = IndexHeapUsages.of(shardHeapUsageEstimates);
         final NodeState nodeState = new NodeState();
         shardHeapUsageEstimates.perShard()
             .keySet()
-            .forEach(shardId -> nodeState.add(shardId, shardHeapUsageEstimates.getOrDefault(shardId)));
+            .forEach(
+                shardId -> nodeState.add(shardId, shardHeapUsageEstimates.getOrDefault(shardId), indexHeapUsages.get(shardId.getIndex()))
+            );
         final NodeHeapUsageComponents nodeHeapUsageComponents = nodeState.components();
         final long hostedShardsHeapUsage = Math.addExact(
             nodeHeapUsageComponents.shardAndIndexHeapUsage,
@@ -190,11 +205,12 @@ public final class NodeHeapUsageCalculator {
      * <p>
      * It is seeded from the routing table once. After that the caller reports each change to the set of active shards on a node, and
      * reading the result costs a pass over the nodes rather than over the shards. The result is the same as recomputing from the routing
-     * table, provided every change is reported and every shard of an index has the same index heap estimate.
+     * table, provided every change is reported.
      */
     static final class IncrementalRoutingNodeHeapCalculation implements RoutingDerivedMetric {
 
         private final ShardHeapUsageEstimates shardHeapUsageEstimates;
+        private final IndexHeapUsages indexHeapUsages;
         private final long nonShardHeapUsage;
         private final Map<String, DiscoveryNode> discoveryNodes = new HashMap<>();
         private final Map<String, NodeState> nodes = new HashMap<>();
@@ -207,6 +223,7 @@ public final class NodeHeapUsageCalculator {
         ) {
             assert nonShardHeapUsage >= 0;
             this.shardHeapUsageEstimates = shardHeapUsageEstimates;
+            this.indexHeapUsages = IndexHeapUsages.of(shardHeapUsageEstimates);
             this.nonShardHeapUsage = nonShardHeapUsage;
             for (RoutingNode routingNode : routingNodes) {
                 final DiscoveryNode discoveryNode = routingNode.node();
@@ -214,7 +231,7 @@ public final class NodeHeapUsageCalculator {
                     continue;
                 }
                 discoveryNodes.put(discoveryNode.getId(), discoveryNode);
-                nodes.put(discoveryNode.getId(), nodeStateForActiveShards(routingNode, shardHeapUsageEstimates));
+                nodes.put(discoveryNode.getId(), nodeStateForActiveShards(routingNode, shardHeapUsageEstimates, indexHeapUsages));
             }
         }
 
@@ -230,7 +247,7 @@ public final class NodeHeapUsageCalculator {
         void shardActivated(String nodeId, ShardId shardId) {
             final NodeState nodeState = nodes.get(nodeId);
             if (nodeState != null) {
-                nodeState.add(shardId, shardHeapUsageEstimates.getOrDefault(shardId));
+                nodeState.add(shardId, shardHeapUsageEstimates.getOrDefault(shardId), indexHeapUsages.get(shardId.getIndex()));
                 calculation = null;
             }
         }
@@ -256,6 +273,26 @@ public final class NodeHeapUsageCalculator {
         }
     }
 
+    /**
+     * The heap each index contributes to any node hosting it. Shards of one index can report different index heap while a mapping update
+     * is still propagating, and mappings only grow, so the largest value reported by any shard of the index is used. This makes the
+     * value independent of which shards are on a node, so incremental and one-shot calculations agree. An index with no shard in the
+     * estimates takes the default's index heap.
+     */
+    private record IndexHeapUsages(Map<Index, Long> perIndex, long defaultIndexHeapUsage) {
+
+        static IndexHeapUsages of(ShardHeapUsageEstimates shardHeapUsageEstimates) {
+            final Map<Index, Long> perIndex = new HashMap<>();
+            shardHeapUsageEstimates.perShard()
+                .forEach((shardId, usage) -> perIndex.merge(shardId.getIndex(), usage.indexHeapUsageBytes(), Math::max));
+            return new IndexHeapUsages(perIndex, shardHeapUsageEstimates.defaultForShardsWithoutMetrics().indexHeapUsageBytes());
+        }
+
+        long get(Index index) {
+            return perIndex.getOrDefault(index, defaultIndexHeapUsage);
+        }
+    }
+
     /** The heap contributed by an index to a node, and how many of its active shards are keeping it there. */
     private static final class IndexOnNode {
         private final long indexHeapUsage;
@@ -272,12 +309,12 @@ public final class NodeHeapUsageCalculator {
         private long indexHeapUsage;
         private long postingsHeapUsage;
 
-        private void add(ShardId shardId, ShardAndIndexHeapUsage usage) {
+        private void add(ShardId shardId, ShardAndIndexHeapUsage usage, long indexHeapUsageForIndex) {
             shardHeapUsageExcludingPostings = Math.addExact(shardHeapUsageExcludingPostings, usage.shardHeapUsageBytesExcludingPostings());
             postingsHeapUsage = Math.addExact(postingsHeapUsage, usage.postingsHeapUsageBytes());
             final IndexOnNode indexOnNode = indices.computeIfAbsent(shardId.getIndex(), ignored -> {
-                indexHeapUsage = Math.addExact(indexHeapUsage, usage.indexHeapUsageBytes());
-                return new IndexOnNode(usage.indexHeapUsageBytes());
+                indexHeapUsage = Math.addExact(indexHeapUsage, indexHeapUsageForIndex);
+                return new IndexOnNode(indexHeapUsageForIndex);
             });
             indexOnNode.activeShards++;
         }

@@ -100,6 +100,24 @@ public class NodeHeapUsageCalculatorTests extends ESTestCase {
         assertThat(result.nonShardHeapUsage(), equalTo(nonShardHeapUsage));
     }
 
+    public void testLargestIndexHeapIsUsedWhenShardsOfAnIndexDisagree() {
+        final Index index = new Index("index", "uuid");
+        final ShardId shard0 = new ShardId(index, 0);
+        final ShardId shard1 = new ShardId(index, 1);
+
+        // A mapping update may not have reached every shard yet, so the shards report different index heap
+        final var result = NodeHeapUsageCalculator.calculateForShardEstimates(
+            0L,
+            new ShardHeapUsageEstimates(
+                Map.of(shard0, new ShardAndIndexHeapUsage(10L, 100L, 5L), shard1, new ShardAndIndexHeapUsage(20L, 150L, 7L)),
+                ShardAndIndexHeapUsage.ZERO
+            )
+        );
+
+        // hosted = 10 + 20 + max(100, 150)
+        assertThat(result.hostedShardsHeapUsage(), equalTo(180L));
+    }
+
     public void testRoutingNodeCalculationIgnoresInactiveShards() {
         final ShardId shard = new ShardId(new Index("index", "uuid"), 0);
         final long nonShardHeapUsage = 50L;
@@ -204,7 +222,7 @@ public class NodeHeapUsageCalculatorTests extends ESTestCase {
         for (int i = 0; i < indexCount; i++) {
             final Index index = new Index("index-" + i, "uuid-" + i);
             final long indexHeapUsage = randomLongBetween(0, 1_000);
-            // Every shard of an index is expected to carry the same index heap, which the shards without estimates get from the default
+            // Shards of an index may report different index heap, and shards without estimates get the default
             final boolean hasEstimates = randomBoolean();
             final int shardCount = between(1, 6);
             for (int s = 0; s < shardCount; s++) {
@@ -212,7 +230,14 @@ public class NodeHeapUsageCalculatorTests extends ESTestCase {
                 currentNodeByShard.put(shardId, randomFrom(nodeIds));
                 if (hasEstimates) {
                     final long postings = randomLongBetween(0, 100);
-                    estimates.put(shardId, new ShardAndIndexHeapUsage(postings + randomLongBetween(0, 1_000), indexHeapUsage, postings));
+                    estimates.put(
+                        shardId,
+                        new ShardAndIndexHeapUsage(
+                            postings + randomLongBetween(0, 1_000),
+                            indexHeapUsage + randomLongBetween(0, 100),
+                            postings
+                        )
+                    );
                 }
             }
         }

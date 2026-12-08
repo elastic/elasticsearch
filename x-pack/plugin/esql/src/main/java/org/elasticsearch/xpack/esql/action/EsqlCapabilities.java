@@ -4388,6 +4388,13 @@ public class EsqlCapabilities {
         FIX_PROMQL_TOPK_OVER_AGGREGATE,
 
         /**
+         * Fix PromQL {@code scalar()} of a vector reading nothing but the step, such as {@code scalar(vector(time()))}: it is
+         * that expression at every step, rather than an aggregate over the documents of the index, which answered
+         * {@code NaN} alone and failed beside a vector.
+         */
+        FIX_PROMQL_SCALAR_OF_STEP_EXPRESSION,
+
+        /**
          * Support for the PromQL {@code label_replace} and {@code label_join} metadata-manipulation functions, when the
          * derived destination label is consumed by an enclosing {@code by(...)} aggregation. The destination may be a new
          * label or may overwrite a stored label (a dimension or {@code __name__}).
@@ -4449,6 +4456,31 @@ public class EsqlCapabilities {
          * failing to plan.
          */
         FIX_PROMQL_COUNT_VALUES_ABSENT_METRIC(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * Fix PromQL {@code clamp}, {@code clamp_min} and {@code clamp_max} over a metric no index maps: like Prometheus, no
+         * element, rather than failing with {@code 'field' must not be null in clamp()}.
+         */
+        FIX_PROMQL_CLAMP_UNMAPPED_METRIC(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * Fix PromQL {@code offset 0s}, {@code offset 0m} and the like: like Prometheus, a zero offset is no offset, rather than
+         * being rejected as a zero duration. A range or a subquery resolution of zero is still rejected.
+         */
+        FIX_PROMQL_ZERO_OFFSET(PROMQL_COMMAND_V0.isEnabled()),
+
+        /**
+         * PromQL {@code sort} and {@code sort_desc} below the top level. They pass their input through, and the result keeps
+         * their order through steps that pass the values through unchanged.
+         */
+        PROMQL_SORT_BELOW_TOP_LEVEL(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
+         * PromQL {@code histogram_quantile} and {@code histogram_fraction} over {@code topk}, {@code bottomk}, {@code limitk},
+         * {@code limit_ratio} or a {@code without(...)} aggregate: the buckets regroup by the label container without {@code le}.
+         * It takes the label container functions, so it is on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
+         */
+        PROMQL_HISTOGRAM_OVER_REDUCTION_OR_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
 
         /**
          * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
@@ -5248,6 +5280,16 @@ public class EsqlCapabilities {
         FIX_TS_GROUP_BY_SAME_DIMENSION_TWICE,
 
         /**
+         * Under {@code unmapped_fields="load"}, {@code "load_all"} and {@code "nullify"}, a {@code STATS} grouping alias whose definition
+         * reads an unmapped field of the same name, as in {@code BY tag = TO_UPPER(tag)}, loads or nullifies that field instead of
+         * failing with "Unknown column". So does a bare grouping with the name of an aliased grouping, as in
+         * {@code BY tag = TO_UPPER(x), tag}, and a reference outside the {@code STATS}, as in a subquery or a {@code FORK} branch, that has
+         * the name of an alias that a {@code STATS} defines.
+         * See <a href="https://github.com/elastic/elasticsearch/issues/165752">#165752</a>.
+         */
+        OPTIONAL_FIELDS_FIX_STATS_GROUPING_ALIAS_OF_UNMAPPED_FIELD,
+
+        /**
          * The ES|QL "Any" controls: the {@code param_any_value} query setting, and the query parameters holding its value, which stand
          * for "no filter on this". Snapshot-only for now: remove the snapshot check when the feature is released.
          */
@@ -5313,6 +5355,26 @@ public class EsqlCapabilities {
          * original field is not returned.
          */
         SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
+
+        /**
+         * Fix PromQL {@code timestamp()} over anything but a plain instant selector. Like Prometheus, it returns the evaluation
+         * time for each sample of a function, an operator or an aggregation, and the sample's own time for a selector with an
+         * {@code offset}. Before, {@code timestamp(rate(x[5m]))} failed or returned one row per step, a series without a sample
+         * got a timestamp, {@code timestamp(abs(x))} read the scrape time, and an {@code offset} shifted the result.
+         */
+        FIX_PROMQL_TIMESTAMP_OVER_FUNCTIONS,
+
+        /**
+         * {@code LOOKUP JOIN} on a {@code keyword} key that does not hold its values as terms (a runtime field, an alias,
+         * {@code index: false}, a normalizer) matches as a term query does, instead of matching nothing.
+         */
+        LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
+
+        /**
+         * Fix INLINE STATS whose aggregations all fold to null dropping left-hand side columns that only exist as aliases.
+         * https://github.com/elastic/elasticsearch/issues/161123
+         */
+        FIX_INLINE_STATS_NULL_AGGS_KEEP_LEFT_COLUMNS(INLINE_STATS.enabled),
 
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.

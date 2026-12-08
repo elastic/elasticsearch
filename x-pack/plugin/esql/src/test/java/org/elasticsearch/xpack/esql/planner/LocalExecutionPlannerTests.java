@@ -1098,12 +1098,8 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         assertThat(e.getMessage(), equalTo("external data sources are not available"));
     }
 
-    /**
-     * The credential backstop: a source with no registered dataset behind it cannot be bound to this node's definitions,
-     * and on a release build nothing honest plans one, so the operator build refuses it. The same exec passes on a
-     * snapshot build, where the inline {@code EXTERNAL} command legitimately has no dataset.
-     */
-    public void testExternalSourceWithoutDatasetRefusedOnReleaseBuild() throws IOException {
+    /** A source with no registered dataset name, as an inline definition plans one, is planned like any other. */
+    public void testExternalSourceWithoutDatasetIsPlanned() throws IOException {
         AtomicReference<SourceOperatorContext> captured = new AtomicReference<>();
         OperatorFactoryRegistry operatorFactoryRegistry = new OperatorFactoryRegistry(
             Map.of(),
@@ -1124,22 +1120,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             10
         );
 
-        ElasticsearchStatusException e = expectThrows(
-            ElasticsearchStatusException.class,
-            () -> planner(operatorFactoryRegistry, true, null, false).plan(
-                "test",
-                FoldContext.small(),
-                PlannerSettings.DEFAULTS,
-                exec,
-                EmptyIndexedByShardId.instance(),
-                randomBoolean()
-            )
-        );
-        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(e.getMessage(), equalTo("external dataset [] is not registered on this node"));
-        assertNull("no operator must be built for a refused source", captured.get());
-
-        planner(operatorFactoryRegistry, true, null, true).plan(
+        planner(operatorFactoryRegistry, true, null).plan(
             "test",
             FoldContext.small(),
             PlannerSettings.DEFAULTS,
@@ -1147,7 +1128,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             EmptyIndexedByShardId.instance(),
             randomBoolean()
         );
-        assertNotNull("a snapshot build plans the inline-EXTERNAL shape", captured.get());
+        assertNotNull(captured.get());
     }
 
     /**
@@ -1320,7 +1301,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         TaskId queryId = new TaskId("test-node", 7);
         var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(queryId, (nanos, cpuNanos, finishNanos) -> {}, null);
 
-        planner(operatorFactoryRegistry, true, null, true, externalCompute).plan(
+        planner(operatorFactoryRegistry, true, null, externalCompute).plan(
             "test",
             FoldContext.small(),
             PlannerSettings.DEFAULTS,
@@ -1360,7 +1341,6 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             operatorFactoryRegistry,
             true,
             null,
-            true,
             new LocalExecutionPlanner.ExternalComputeContext(new TaskId("test-node", 7), (nanos, cpuNanos, finishNanos) -> {}, null)
         ).plan(
             "test",
@@ -1447,7 +1427,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
                 (nanos, cpuNanos, finishNanos) -> ioCharged.addAndGet(nanos)
             );
 
-            planner(operatorFactoryRegistry, true, null, true, externalCompute).plan(
+            planner(operatorFactoryRegistry, true, null, externalCompute).plan(
                 "test",
                 FoldContext.small(),
                 PlannerSettings.DEFAULTS,
@@ -2823,7 +2803,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
 
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> planner(operatorFactoryRegistry, true, null, randomBoolean()).plan(
+            () -> planner(operatorFactoryRegistry, true, null).plan(
                 "test",
                 FoldContext.small(),
                 PlannerSettings.DEFAULTS,
@@ -3051,23 +3031,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         boolean federationEnabled,
         InferenceService inferenceService
     ) throws IOException {
-        // Most tests here plan a bare ExternalSourceExec with no dataset behind it, which only a snapshot build allows.
-        return planner(operatorFactoryRegistry, federationEnabled, inferenceService, true);
-    }
-
-    private LocalExecutionPlanner planner(
-        OperatorFactoryRegistry operatorFactoryRegistry,
-        boolean federationEnabled,
-        InferenceService inferenceService,
-        boolean snapshotBuild
-    ) throws IOException {
-        return planner(
-            operatorFactoryRegistry,
-            federationEnabled,
-            inferenceService,
-            snapshotBuild,
-            LocalExecutionPlanner.ExternalComputeContext.NONE
-        );
+        return planner(operatorFactoryRegistry, federationEnabled, inferenceService, LocalExecutionPlanner.ExternalComputeContext.NONE);
     }
 
     private LocalExecutionPlanner planner(
@@ -3079,7 +3043,6 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             operatorFactoryRegistry,
             true,
             null,
-            true,
             null,
             FetchOperatorProvider.UNSUPPORTED,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
@@ -3093,14 +3056,12 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         OperatorFactoryRegistry operatorFactoryRegistry,
         boolean federationEnabled,
         InferenceService inferenceService,
-        boolean snapshotBuild,
         LocalExecutionPlanner.ExternalComputeContext externalCompute
     ) throws IOException {
         return planner(
             operatorFactoryRegistry,
             federationEnabled,
             inferenceService,
-            snapshotBuild,
             null,
             FetchOperatorProvider.UNSUPPORTED,
             externalCompute,
@@ -3139,7 +3100,6 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             operatorFactoryRegistry,
             federationEnabled,
             inferenceService,
-            true,
             exchangeSourceSupplier,
             fetchOperators,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
@@ -3153,7 +3113,6 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
         OperatorFactoryRegistry operatorFactoryRegistry,
         boolean federationEnabled,
         InferenceService inferenceService,
-        boolean snapshotBuild,
         Supplier<ExchangeSource> exchangeSourceSupplier,
         FetchOperatorProvider fetchOperators,
         LocalExecutionPlanner.ExternalComputeContext externalCompute,
@@ -3187,7 +3146,6 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             ProjectMetadata.builder(randomProjectIdOrDefault()).build(),
             esPhysicalOperationProviders(shardContexts),
             operatorFactoryRegistry,
-            snapshotBuild,
             fetchOperators,
             null, // parallelWorkerExecutor - not needed for these tests
             0,    // esqlWorkerPoolSize - not needed for these tests
@@ -3237,7 +3195,6 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             null,
             true,
             null,
-            true,
             null,
             FetchOperatorProvider.UNSUPPORTED,
             LocalExecutionPlanner.ExternalComputeContext.NONE,
@@ -3297,7 +3254,7 @@ public class LocalExecutionPlannerTests extends MapperServiceTestCase {
             10
         ).withDeferredExtraction();
         ExternalFieldExtractExec extract = new ExternalFieldExtractExec(Source.EMPTY, source, List.of(wide), rowPos);
-        var plan = planner(operatorFactoryRegistry, true, null, true, externalCompute).plan(
+        var plan = planner(operatorFactoryRegistry, true, null, externalCompute).plan(
             "test",
             FoldContext.small(),
             PlannerSettings.DEFAULTS,

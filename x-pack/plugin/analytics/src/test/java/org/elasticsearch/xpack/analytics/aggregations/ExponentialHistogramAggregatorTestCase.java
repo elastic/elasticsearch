@@ -16,7 +16,6 @@ import org.elasticsearch.plugins.SearchPlugin;
 import org.elasticsearch.search.aggregations.AggregatorTestCase;
 import org.elasticsearch.xpack.analytics.AnalyticsPlugin;
 import org.elasticsearch.xpack.analytics.mapper.ExponentialHistogramFieldMapper;
-import org.elasticsearch.xpack.analytics.mapper.IndexWithCount;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -45,18 +44,8 @@ public abstract class ExponentialHistogramAggregatorTestCase extends AggregatorT
             if (histogram == null) {
                 iw.addDocument(List.of(additionalFields));
             } else {
-                ExponentialHistogramFieldMapper.HistogramDocValueFields docValues = ExponentialHistogramFieldMapper.buildDocValueFields(
-                    fieldName,
-                    histogram.scale(),
-                    IndexWithCount.fromIterator(histogram.negativeBuckets().iterator()),
-                    IndexWithCount.fromIterator(histogram.positiveBuckets().iterator()),
-                    histogram.zeroBucket().zeroThreshold(),
-                    histogram.valueCount(),
-                    histogram.sum(),
-                    histogram.min(),
-                    histogram.max()
-                );
-                iw.addDocument(Stream.concat(docValues.fieldsAsList().stream(), Arrays.stream(additionalFields)).toList());
+                List<IndexableField> docValues = ExponentialHistogramFieldMapper.buildDocValueFields(fieldName, histogram);
+                iw.addDocument(Stream.concat(docValues.stream(), Arrays.stream(additionalFields)).toList());
             }
         } catch (IOException e) {
             throw new RuntimeException(e);

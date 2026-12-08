@@ -84,6 +84,7 @@ import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommitTestUtils;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobCacheIndexInput;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
@@ -141,6 +142,7 @@ import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServ
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING_EARLY;
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING_MERGE;
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.SEARCH;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -176,6 +178,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -186,7 +189,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
 
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             vbcc.freeze();
@@ -321,6 +324,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -331,7 +335,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
 
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             vbcc.freeze();
@@ -384,6 +388,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(between(60, 80));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -393,12 +398,12 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 randomIntBetween(0, regionSize)
             );
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             while (vbcc.getTotalSizeInBytes() <= maxPrewarmSizeBytes + regionSize) {
                 indexCommits = fakeNode.generateIndexCommits(between(20, 40));
                 for (StatelessCommitRef ref : indexCommits) {
-                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 }
             }
             vbcc.freeze();
@@ -449,6 +454,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(between(60, 80));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -458,12 +464,12 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 randomIntBetween(0, regionSize)
             );
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             while (vbcc.getTotalSizeInBytes() <= regionSize) {
                 indexCommits = fakeNode.generateIndexCommits(between(20, 40));
                 for (StatelessCommitRef ref : indexCommits) {
-                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 }
             }
             vbcc.freeze();
@@ -587,6 +593,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 );
                 vbcc = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "fake-node-id",
                     primaryTerm,
                     indexCommits.get(0).getGeneration(),
@@ -596,7 +603,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
                 );
                 for (StatelessCommitRef ref : indexCommits) {
-                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 }
                 vbcc.freeze();
                 // upload vbcc
@@ -614,17 +621,15 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             }
             var lastCommit = vbcc.getFrozenBatchedCompoundCommit().lastCompoundCommit();
             fakeNode.searchDirectory.updateCommit(lastCommit);
-            // test harness to be able to call `warmingService.warmCache`
+            // test harness to be able to call `warmingService.warmSearchCacheOffline`
             var indexShard = mockIndexShard(fakeNode);
             PlainActionFuture<Void> refillCacheCompletionListener = new PlainActionFuture<>();
-            fakeNode.warmingService.warmCache(
-                SEARCH,
+            fakeNode.warmingService.warmSearchCacheOffline(
                 indexShard,
                 lastCommit,
                 fakeNode.searchDirectory,
                 mock(WarmingRatioProvider.class),
                 null,
-                false,
                 refillCacheCompletionListener
             );
             safeGet(refillCacheCompletionListener);
@@ -835,6 +840,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 var indexCommits = fakeNode.generateIndexCommits(randomIntBetween(1, 10), false);
                 VirtualBatchedCompoundCommit vbcc = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "fake-node-id",
                     primaryTerm,
                     indexCommits.get(0).getGeneration(),
@@ -1030,6 +1036,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(randomIntBetween(8, 16), false);
             VirtualBatchedCompoundCommit vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -1373,6 +1380,227 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * When the early regions are warmed first (queue ordered by blobOffset), a blob that got its slot is counted as running until
+     * it is warmed, even if its regions wait in the ordered runner, while the metrics of the ordered runner only count the regions that
+     * are being fetched as running, and the regions that wait for their turn as queued.
+     */
+    public void testOrderedRunnerMetricsWhenWarmingEarlyRegionsFirst() throws Exception {
+        final long primaryTerm = randomLongBetween(10, 42);
+        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
+        final long blobSize = 3 * regionSizeInBytes;
+        final String firstBlob = BccBlob.blobNameFromGeneration(1);
+        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        final var meterRegistry = new RecordingMeterRegistry();
+        final String thirdBlob = BccBlob.blobNameFromGeneration(3);
+        final var firstBlobRegion0ReadStarted = new CountDownLatch(1);
+        final var releaseFirstBlobRegion0Read = new CountDownLatch(1);
+        final var thirdBlobReadStarted = new CountDownLatch(1);
+        final var releaseThirdBlobRead = new CountDownLatch(1);
+
+        try (
+            var fakeNode = newCapturingWarmingNode(
+                primaryTerm,
+                regionSizeInBytes,
+                // the ordered runner fetches one region at a time, so the regions of the second blob wait behind the first blob
+                earlyRegionsFirstOneRegionAtATimeSettings(),
+                capturedTasks,
+                (name, position) -> {
+                    if (name.equals(firstBlob) && position == 0) {
+                        firstBlobRegion0ReadStarted.countDown();
+                        safeAwait(releaseFirstBlobRegion0Read);
+                    } else if (name.equals(thirdBlob)) {
+                        thirdBlobReadStarted.countDown();
+                        safeAwait(releaseThirdBlobRead);
+                    }
+                },
+                meterRegistry
+            )
+        ) {
+            try {
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 2, blobSize);
+                final var indexShard = mockSearchShard(fakeNode);
+
+                final var firstFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
+                final var secondFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 2, blobSize);
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(2L));
+                assertThat(runningBlobs(meterRegistry), equalTo(0L));
+                assertThat(runningRegions(meterRegistry), equalTo(0L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+
+                // the first blob gets its slot, and its first region is being read, which holds the only slot of the ordered runner, while
+                // its other 2 regions wait
+                capturedTasks.remove().onResponse(() -> {});
+                safeAwait(firstBlobRegion0ReadStarted);
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(1L));
+                assertThat(runningBlobs(meterRegistry), equalTo(1L));
+                assertThat(runningRegions(meterRegistry), equalTo(1L));
+                assertThat(queuedRegions(meterRegistry), equalTo(2L));
+
+                // the second blob gets its slot and submits its 3 regions, but none of them can be fetched yet: the blob is running, but
+                // none of its regions is
+                capturedTasks.remove().onResponse(() -> {});
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(0L));
+                assertThat(runningBlobs(meterRegistry), equalTo(2L));
+                assertThat(runningRegions(meterRegistry), equalTo(1L));
+                assertThat(queuedRegions(meterRegistry), equalTo(5L));
+
+                releaseFirstBlobRegion0Read.countDown();
+                safeGet(firstFuture);
+                safeGet(secondFuture);
+                // the blob metrics are updated before the listeners are completed, so they are already back to zero
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(0L));
+                assertThat(runningBlobs(meterRegistry), equalTo(0L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+                assertThat(
+                    measurementsTotal(
+                        meterRegistry,
+                        InstrumentType.LONG_COUNTER,
+                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC
+                    ),
+                    equalTo(2L)
+                );
+
+                // The slot of a region is released after the listener of its blob is completed, so the slots of the last regions of the
+                // blobs above may not be released yet. As the ordered runner fetches one region at a time, the only region of a third blob
+                // is read once they are, and then it is the only running region.
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 3, regionSizeInBytes);
+                final var thirdFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 3, regionSizeInBytes);
+                capturedTasks.remove().onResponse(() -> {});
+                safeAwait(thirdBlobReadStarted);
+                assertThat(runningRegions(meterRegistry), equalTo(1L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+                releaseThirdBlobRead.countDown();
+                safeGet(thirdFuture);
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(0L));
+                assertThat(runningBlobs(meterRegistry), equalTo(0L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+                // the slot of the last region is released after the listener of its blob is completed, so it may not be released yet
+                assertBusy(() -> assertThat(runningRegions(meterRegistry), equalTo(0L)));
+                assertThat(
+                    meterRegistry.getRecorder()
+                        .getMeasurements(
+                            InstrumentType.LONG_HISTOGRAM,
+                            "es.throttled_task_runner.warm_byte_range_ordered.tasks.queue.latency.histogram"
+                        ),
+                    not(empty())
+                );
+            } finally {
+                releaseFirstBlobRegion0Read.countDown();
+                releaseThirdBlobRead.countDown();
+            }
+        }
+    }
+
+    /**
+     * The regions that are still waiting in the ordered runner when the store closes are not fetched, but they still leave the runner,
+     * so the runner is drained, and the blobs are still counted as done.
+     */
+    public void testRegionsAreNotFetchedWhenStoreClosesWhileTheyWaitInOrderedRunner() throws Exception {
+        final long primaryTerm = randomLongBetween(10, 42);
+        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
+        final long blobSize = 3 * regionSizeInBytes;
+        final String firstBlob = BccBlob.blobNameFromGeneration(1);
+        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        final var meterRegistry = new RecordingMeterRegistry();
+        final var reads = Collections.synchronizedList(new ArrayList<String>());
+        final var firstBlobRegion0ReadStarted = new CountDownLatch(1);
+        final var releaseFirstBlobRegion0Read = new CountDownLatch(1);
+
+        try (
+            var fakeNode = newCapturingWarmingNode(
+                primaryTerm,
+                regionSizeInBytes,
+                // the ordered runner fetches one region at a time, so all the other regions wait behind the region 0 of the first blob
+                earlyRegionsFirstOneRegionAtATimeSettings(),
+                capturedTasks,
+                (name, position) -> {
+                    reads.add(name + "@" + position);
+                    if (name.equals(firstBlob) && position == 0) {
+                        firstBlobRegion0ReadStarted.countDown();
+                        safeAwait(releaseFirstBlobRegion0Read);
+                    }
+                },
+                meterRegistry
+            )
+        ) {
+            try {
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 2, blobSize);
+                final var indexShard = mockSearchShard(fakeNode);
+
+                final var firstFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
+                final var secondFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 2, blobSize);
+                capturedTasks.remove().onResponse(() -> {});
+                safeAwait(firstBlobRegion0ReadStarted);
+                // the second blob is not cancelled yet when it gets its slot, so its regions are queued
+                capturedTasks.remove().onResponse(() -> {});
+                assertThat(runningBlobs(meterRegistry), equalTo(2L));
+                assertThat(runningRegions(meterRegistry), equalTo(1L));
+                assertThat(queuedRegions(meterRegistry), equalTo(5L));
+
+                // when the queued regions leave the runner they are cancelled
+                fakeNode.searchStore.close();
+                releaseFirstBlobRegion0Read.countDown();
+                safeGet(firstFuture);
+                safeGet(secondFuture);
+
+                assertThat("only the region that was being fetched when the store closed is read", reads, contains(firstBlob + "@0"));
+                assertThat(runningBlobs(meterRegistry), equalTo(0L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+                assertThat(
+                    measurementsTotal(
+                        meterRegistry,
+                        InstrumentType.LONG_COUNTER,
+                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC
+                    ),
+                    equalTo(2L)
+                );
+                assertBusy(() -> assertThat(runningRegions(meterRegistry), equalTo(0L)));
+            } finally {
+                releaseFirstBlobRegion0Read.countDown();
+            }
+        }
+    }
+
+    private static long enqueuedBlobs(RecordingMeterRegistry meterRegistry) {
+        return measurementsTotal(
+            meterRegistry,
+            InstrumentType.LONG_UP_DOWN_COUNTER,
+            SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC
+        );
+    }
+
+    /// The number of regions being fetched, as reported by the metrics of the ordered runner of the fetches of the regions
+    private static long runningRegions(RecordingMeterRegistry meterRegistry) {
+        return orderedRunnerGauge(meterRegistry, "running.current");
+    }
+
+    /// The number of regions waiting for their turn to be fetched, as reported by the metrics of the ordered runner of the fetches of the
+    /// regions
+    private static long queuedRegions(RecordingMeterRegistry meterRegistry) {
+        return orderedRunnerGauge(meterRegistry, "queue.size");
+    }
+
+    private static long orderedRunnerGauge(RecordingMeterRegistry meterRegistry, String name) {
+        // the gauges are async, so they only record a measurement when they are collected, and every collection records a new one. The
+        // recorder is not reset, as that would also reset the measurements of the counters of the blobs.
+        meterRegistry.getRecorder().collect();
+        return meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, "es.throttled_task_runner.warm_byte_range_ordered.tasks." + name)
+            .getLast()
+            .getLong();
+    }
+
+    private static long runningBlobs(RecordingMeterRegistry meterRegistry) {
+        return measurementsTotal(
+            meterRegistry,
+            InstrumentType.LONG_UP_DOWN_COUNTER,
+            SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC
+        );
+    }
+
     public void testWarmByteRangeTaskFailureFailsWarmingAndReleasesItsSlot() throws Exception {
         final long primaryTerm = randomLongBetween(10, 42);
         final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
@@ -1518,7 +1746,26 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         Queue<AbstractWarmingTask> capturedTasks,
         CheckedBiConsumer<String, Long, IOException> onRead
     ) throws IOException {
-        return new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+        return newCapturingWarmingNode(primaryTerm, regionSizeInBytes, extraSettings, capturedTasks, onRead, null);
+    }
+
+    /// Same as above, and if `meterRegistry` is not null, the metrics of the warming service are recorded in it.
+    private FakeStatelessNode newCapturingWarmingNode(
+        long primaryTerm,
+        long regionSizeInBytes,
+        Settings extraSettings,
+        Queue<AbstractWarmingTask> capturedTasks,
+        CheckedBiConsumer<String, Long, IOException> onRead,
+        RecordingMeterRegistry meterRegistry
+    ) throws IOException {
+        return new FakeStatelessNode(
+            this::newEnvironment,
+            this::newNodeEnvironment,
+            xContentRegistry(),
+            primaryTerm,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+            meterRegistry
+        ) {
             @Override
             protected Settings nodeSettings() {
                 return Settings.builder()
@@ -1558,7 +1805,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 return new SharedBlobCacheWarmingService(
                     cacheService,
                     threadPool,
-                    telemetryProvider,
+                    meterRegistry == null ? telemetryProvider : telemetryProvider(meterRegistry),
                     clusterSettings,
                     searchRecoveryTimeoutCalculationService
                 ) {
@@ -1689,32 +1936,28 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
 
             PlainActionFuture<Void> future = new PlainActionFuture<>();
-            node.warmingService.warmCache(
-                SEARCH,
+            node.warmingService.warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
                 node.searchDirectory,
                 mock(WarmingRatioProvider.class),
                 null,
-                false,
+                () -> {},
                 future
             );
 
             // All tasks are enqueued (captured) but none has run yet.
             assertThat("expect at least one warming task to be enqueued", capturedTasks.isEmpty(), is(false));
-            assertFalse("warmCache listener must not have fired while tasks are still pending", future.isDone());
+            assertFalse("warmSearchCacheAndTimeIt listener must not have fired while tasks are still pending", future.isDone());
 
-            // Closing the store releases the self-ref. If warmCache still held a ref, hasReferences() would
-            // remain true. With the fix the store ref is released in warmCache's finally block, so the store
+            // Closing the store releases the self-ref. If warming still held a ref, hasReferences() would
+            // remain true. With the fix the store ref is released in the finally block, so the store
             // closes fully here.
             node.searchStore.close();
-            assertFalse(
-                "store ref must be released by warmCache before tasks execute, not held until they complete",
-                node.searchStore.hasReferences()
-            );
+            assertFalse("store ref must be released before tasks execute, not held until they complete", node.searchStore.hasReferences());
 
             // Drain captured tasks: store is now closing so isCancelled() = true → tasks skip all blob reads
-            // and release their listener chain, which eventually fires the warmCache listener.
+            // and release their listener chain, which eventually fires the warmSearchCacheAndTimeIt listener.
             for (var task : capturedTasks) {
                 task.onResponse(() -> {});
             }
@@ -1863,16 +2106,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     0,
                     node.sharedCacheService.getRegionSize()
                 );
-                node.warmingService.warmCache(
-                    SEARCH,
-                    indexShard,
-                    commit,
-                    node.searchDirectory,
-                    mock(WarmingRatioProvider.class),
-                    null,
-                    false,
-                    warmListener
-                );
+                node.warmingService.warmCacheForShardOpen(SEARCH, indexShard, commit, node.searchDirectory, false, warmListener);
                 assertThat(capturedTasks, not(empty()));
             } else {
                 final int numBlobs = randomIntBetween(1, 5);
@@ -1978,6 +2212,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -1988,7 +2223,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
 
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             vbcc.freeze();
@@ -2013,7 +2248,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             // update search directory with latest commit
             fakeNode.searchDirectory.updateCommit(frozenBcc.lastCompoundCommit());
 
-            // test harness to be able to call `warmingService.warmCache`
+            // test harness to be able to call `warmingService.warmSearchCacheAndTimeIt`
             var indexShard = mockIndexShard(fakeNode);
 
             // read disjoint ranges of BCC into cache effectively creating cache holes
@@ -2059,27 +2294,24 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             // re-populate cache and fill holes
             PlainActionFuture<Void> refillCacheCompletionListener = new PlainActionFuture<>();
-            fakeNode.warmingService.warmCache(
-                SEARCH,
+            fakeNode.warmingService.warmSearchCacheAndTimeIt(
                 indexShard,
                 frozenBcc.lastCompoundCommit(),
                 fakeNode.searchDirectory,
                 mock(WarmingRatioProvider.class),
                 null,
-                false,
+                () -> {},
                 refillCacheCompletionListener
             );
             safeGet(refillCacheCompletionListener);
 
-            // Assert that whole bcc is cached which implies absence of cache holes.
-            // `warmCache` above can actually complete before the entire region is filled
-            // because we don't wait for cache gaps to be filled during warming,
-            // only for them to be claimed.
-            // So, in scope of search shard prewarming (we use `SEARCH` type here)
-            // gaps for the entire region will be claimed.
-            // `ShardWarmer` then will do nothing given that all gaps are claimed.
-            // But again that doesn't mean that they are all filled since the search shard prewarming
-            // only waits for commit headers to be available (see `CacheFile#populate`) and not the full region.
+            // Assert that the whole bcc is cached, which implies the absence of cache holes.
+            // Both `warmCacheForShardOpen` (`ShardWarmer`) and `warmSearchCacheOffline` (`readReferencedCompoundCommitsUsingCache`)
+            // target region 0 of the single-region bcc concurrently. Whichever runs first claims all gaps in the full
+            // region with a single range fetch (`[0, regionSize)`), and the other sees those gaps already claimed and
+            // does not issue a second object-store read. Note that `readReferencedCompoundCommitsUsingCache` only waits
+            // for commit-header bytes to be populated (see `CacheFile#populate`), whereas `ShardWarmer` uses
+            // `awaitPendingFills = true` for `Type.SEARCH` and waits for the full claimed region to finish filling.
             assertBusy(() -> assertThat(cacheFile.tryRead(testBuffer.clear(), 0), equalTo(true)));
             // check that position and length were set only once
             assertThat(actualRangeInputStreamPosition.get(), equalTo(0L));
@@ -2136,13 +2368,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             node.indexingDirectory.getBlobStoreCacheDirectory().updateMetadata(blobFileRanges, randomNonNegativeLong());
 
             final PlainActionFuture<Void> future = new PlainActionFuture<>();
-            node.warmingService.warmCache(
+            node.warmingService.warmCacheForShardOpen(
                 INDEXING,
                 mockIndexShard(node),
                 commit,
                 node.indexingDirectory.getBlobStoreCacheDirectory(),
-                mock(WarmingRatioProvider.class),
-                Map.of(), // don't do any warming besides the regular shard recovery kind
                 false,
                 future
             );
@@ -2190,13 +2420,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
                 // Warm the cache and verify the range is fetched with minimization as expected
                 final PlainActionFuture<Void> future = new PlainActionFuture<>();
-                node.warmingService.warmCache(
+                node.warmingService.warmCacheForShardOpen(
                     randomFrom(Type.values()),
                     indexShard,
                     commit,
                     node.indexingDirectory.getBlobStoreCacheDirectory(),
-                    mock(WarmingRatioProvider.class),
-                    null,
                     false,
                     future
                 );
@@ -2256,13 +2484,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             // Warm the cache and verify the range is fetched with minimization as expected
             final PlainActionFuture<Void> future = new PlainActionFuture<>();
-            node.warmingService.warmCache(
+            node.warmingService.warmCacheForShardOpen(
                 randomValueOtherThanMany(t -> t.skipsWarmingForRegion0Locations, () -> randomFrom(Type.values())),
                 indexShard,
                 commit,
                 node.indexingDirectory.getBlobStoreCacheDirectory(),
-                mock(WarmingRatioProvider.class),
-                Map.of(), // don't do any warming besides the regular shard recovery kind
                 false,
                 future
             );
@@ -2330,13 +2556,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 );
 
                 final PlainActionFuture<Void> future = new PlainActionFuture<>();
-                node.warmingService.warmCache(
+                node.warmingService.warmCacheForShardOpen(
                     type,
                     indexShard,
                     commit,
                     node.indexingDirectory.getBlobStoreCacheDirectory(),
-                    mock(WarmingRatioProvider.class),
-                    Map.of(), // don't do any warming besides the regular shard recovery kind
                     false,
                     future
                 );
@@ -2392,13 +2616,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             // Warm the cache with INDEXING_EARLY or INDEXING type and preWarmForIdLookup=true
             final PlainActionFuture<Void> future = new PlainActionFuture<>();
-            node.warmingService.warmCache(
+            node.warmingService.warmCacheForShardOpen(
                 randomFrom(INDEXING_EARLY, INDEXING),
                 indexShard,
                 commit,
                 node.indexingDirectory.getBlobStoreCacheDirectory(),
-                mock(WarmingRatioProvider.class),
-                null,
                 preWarmRequested,
                 future
             );
@@ -2586,6 +2808,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(12, false);
             VirtualBatchedCompoundCommit vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -2596,7 +2819,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
             for (StatelessCommitRef ref : indexCommits) {
                 // skip replicated internal content: small files would otherwise be served from the region-0 header, not fetched
-                assertTrue(vbcc.appendCommit(ref, false, null));
+                assertTrue(vbcc.appendCommit(ref, false, LuceneSegmentsMetadata.EMPTY));
             }
             vbcc.freeze();
             var indexBlobContainer = fakeNode.getShardContainer();
@@ -2623,8 +2846,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             gateFetches.set(true);
             PlainActionFuture<Void> warmFuture = new PlainActionFuture<>();
             // Force caching of entire BCC file to ensure we hit the memory limit of FillCacheMemoryPressure.
-            fakeNode.warmingService.warmCache(
-                SEARCH,
+            fakeNode.warmingService.warmSearchCacheOffline(
                 indexShard,
                 lastCommit,
                 fakeNode.searchDirectory,
@@ -2636,7 +2858,6 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                         frozenBcc.calculateBccBlobLength()
                     )
                 ),
-                false,
                 warmFuture
             );
 
@@ -2714,6 +2935,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommits(randomIntBetween(1, 10), false);
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -3185,6 +3407,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommitsWithoutCompoundFiles(randomIntBetween(1, 5));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -3195,7 +3418,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
             // Mirror recovery: build the BCC first, then a single updateCommit with file ranges.
             for (StatelessCommitRef statelessCommitRef : indexCommits) {
-                assertTrue(vbcc.appendCommit(statelessCommitRef, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             vbcc.freeze();
 
@@ -3210,18 +3433,10 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             final IndexShard indexShard = mockIndexShard(fakeNode);
             final PlainActionFuture<Void> warmListener = new PlainActionFuture<>();
-            // Offline warming is disabled in the node settings, so SEARCH warmCache runs only the ShardWarmer recovery prewarming, which
-            // warms region 0 of every segment via maybeFetchRange (the call we capture).
-            fakeNode.warmingService.warmCache(
-                SEARCH,
-                indexShard,
-                lastCommit,
-                fakeNode.searchDirectory,
-                mock(WarmingRatioProvider.class),
-                null,
-                false,
-                warmListener
-            );
+            // Offline warming is disabled in the node settings, and warmCacheForShardOpen(SEARCH) runs only the ShardWarmer recovery
+            // prewarming,
+            // which warms region 0 of every segment via maybeFetchRange (the call we capture).
+            fakeNode.warmingService.warmCacheForShardOpen(SEARCH, indexShard, lastCommit, fakeNode.searchDirectory, false, warmListener);
             safeGet(warmListener);
             assertWarmingDurationMetricRecorded(
                 recordingMeterRegistry,
@@ -3287,7 +3502,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(4))
                     .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
                     .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSizeInBytes))
-                    // Disable the SEARCH offline-warming branch (it does real reads via fetchRange); this keeps warmCache(SEARCH) running
+                    // Disable the SEARCH offline-warming branch (it does real reads via fetchRange); this keeps SEARCH warming running
                     // only the ShardWarmer recovery prewarming, whose maybeFetchRange calls are the ones we capture and short-circuit.
                     .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), false)
                     .put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_PREFETCH_COMMITS_ENABLED_SETTING.getKey(), false)
@@ -3417,7 +3632,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         List<StatelessCommitRef> commits
     ) {
         for (StatelessCommitRef statelessCommitRef : commits) {
-            assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+            assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             var pendingCompoundCommits = VirtualBatchedCompoundCommitTestUtils.getPendingStatelessCompoundCommits(
                 virtualBatchedCompoundCommit
             );
@@ -3708,6 +3923,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommitsWithoutCompoundFiles(randomIntBetween(1, 5));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -3764,13 +3980,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
 
             IndexShard indexShard = mockIndexShard(fakeNode);
             var nonMergeWarmListener = SubscribableListener.<Void>newForked(
-                l -> warmingService.warmCache(
+                l -> warmingService.warmCacheForShardOpen(
                     randomValueOtherThanMany(t -> t == Type.INDEXING_MERGE || t == SEARCH, () -> randomFrom(Type.values())),
                     indexShard,
                     lastCommit,
                     fakeNode.indexingDirectory.getBlobStoreCacheDirectory(),
-                    mock(WarmingRatioProvider.class),
-                    null,
                     false,
                     l
                 )
@@ -3825,6 +4039,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             var indexCommits = fakeNode.generateIndexCommitsWithoutCompoundFiles(randomIntBetween(1, 5));
             var vbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "fake-node-id",
                 primaryTerm,
                 indexCommits.get(0).getGeneration(),
@@ -4124,6 +4339,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             try (
                 var vbcc = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "fake-node-id",
                     primaryTerm,
                     indexCommits.getFirst().getGeneration(),
@@ -4134,7 +4350,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 )
             ) {
                 for (StatelessCommitRef ref : indexCommits) {
-                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 }
                 vbcc.freeze();
                 var indexBlobContainer = fakeNode.getShardContainer();

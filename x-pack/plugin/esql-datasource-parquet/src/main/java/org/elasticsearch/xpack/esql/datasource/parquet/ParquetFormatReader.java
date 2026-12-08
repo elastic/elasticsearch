@@ -2934,7 +2934,8 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             }
             // Ordered before the schema flatten below, not after it: this path needs no attribute list, and
             // flattening one would hold a read that materialises nothing to the column cap - so a dataset whose
-            // declared types the strict probe checked against a wide footer resolved and then failed to scan.
+            // declared types the strict probe checked against a wide footer resolved and then failed to scan. A
+            // pushed predicate skips this path, and the flatten then covers only its columns (flattenScope).
             // Count-only fast path: when the planner asks for zero data columns (e.g. a query
             // that only references {@code _file.*} virtual columns or a bare {@code COUNT(*)}
             // atop the source) and no pushdown is active on this file, walk the row group
@@ -2959,7 +2960,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Reuse them to avoid redundant schema conversion work per split. We still read Parquet metadata to drive row groups.
             List<Attribute> attributes = resolvedAttributes != null && resolvedAttributes.isEmpty() == false
                 ? resolvedAttributes
-                : convertParquetSchemaToAttributes(parquetSchema);
+                : convertParquetSchemaToAttributes(flattenScope(parquetSchema, projectedColumns));
 
             List<Attribute> projectedAttributes = buildProjectedAttributes(projectedColumns, attributes);
 
@@ -4200,6 +4201,31 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * same convention so the two formats accept the same set of valid paths.
      */
     static final int MAX_STRUCT_FLATTENING_DEPTH = 64;
+
+    /**
+     * The part of the footer a read without a planner schema flattens into attributes. A read that projects no column
+     * under pushed expressions needs only the predicate's columns, so only the top-level fields those columns live in
+     * are flattened, and the column cap counts them rather than the footer: the cap bounds the schema a read resolves,
+     * and this read resolves only what its predicate names, as the metadata-only count path resolves nothing. Any
+     * other read, or a predicate naming no field of this file, flattens the whole footer.
+     */
+    private MessageType flattenScope(MessageType schema, List<String> projectedColumns) {
+        if (projectedColumns == null || projectedColumns.isEmpty() == false || pushedExpressions == null) {
+            return schema;
+        }
+        Set<String> predicateColumns = pushedExpressions.predicateColumnNames();
+        List<Type> fields = new ArrayList<>();
+        for (Type field : schema.getFields()) {
+            String name = field.getName();
+            for (String column : predicateColumns) {
+                if (column.equals(name) || column.startsWith(name + ".")) {
+                    fields.add(field);
+                    break;
+                }
+            }
+        }
+        return fields.isEmpty() ? schema : new MessageType(schema.getName(), fields);
+    }
 
     /**
      * Recursively converts a Parquet {@link MessageType} into ESQL {@link Attribute}s, flattening

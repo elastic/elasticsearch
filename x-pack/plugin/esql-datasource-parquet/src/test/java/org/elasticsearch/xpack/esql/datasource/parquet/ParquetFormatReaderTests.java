@@ -2843,6 +2843,33 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * A read that projects no column under a pushed filter (a {@code COUNT(*)} under a pushed {@code WHERE}) skips the
+     * metadata-only path but still reads only the filter's columns, so with no planner schema it flattens only those
+     * and the cap counts them, not the footer: the same file the bare {@code COUNT(*)} above reads uncapped is not
+     * refused once a filter is added. Both read paths, optimized and baseline.
+     */
+    public void testACountOnlyReadUnderAPushedFilterIsNotHeldToTheColumnCap() throws Exception {
+        byte[] data = wideOptionalLongFile(6);
+        ReferenceAttribute col0 = new ReferenceAttribute(Source.EMPTY, "col_0", DataType.LONG);
+        Expression col0EqualsOne = new Equals(Source.EMPTY, col0, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        for (boolean optimized : new boolean[] { true, false }) {
+            FormatReader capped = new ParquetFormatReader(blockFactory, optimized).withSchemaMaxFields(5)
+                .withPushedFilter(new ParquetPushedExpressions(List.of(col0EqualsOne)));
+            FormatReadContext ctx = FormatReadContext.builder().readSchema(List.of()).projectedColumns(List.of()).batchSize(100).build();
+            long rows = 0;
+            try (var it = capped.read(createStorageObject(data), ctx)) {
+                while (it.hasNext()) {
+                    Page page = it.next();
+                    assertThat("only the predicate column is read", page.getBlockCount(), lessThanOrEqualTo(1));
+                    rows += page.getPositionCount();
+                    page.releaseBlocks();
+                }
+            }
+            assertEquals("optimized=" + optimized, 1, rows); // the fixture's one row has col_0 == 1
+        }
+    }
+
+    /**
      * The width cap bounds a read whose types the dataset declared exactly as it bounds an inferred one: one file, one
      * outcome, decided by the file's width rather than by how the dataset was written down. Raising the cap is the way
      * to read a wide file, and it works the same either way.

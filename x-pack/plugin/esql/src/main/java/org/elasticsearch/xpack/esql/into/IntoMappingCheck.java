@@ -19,7 +19,9 @@ import org.elasticsearch.xpack.esql.plan.logical.Into;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -57,13 +59,12 @@ public final class IntoMappingCheck {
      * columns that {@code mapping} does not map and leaves out of the fields it indexes.
      */
     public static void check(Into into, IntoDestinationMapping mapping, Failures failures, Consumer<String> warnings) {
-        List<String> unindexed = new ArrayList<>();
+        // The columns that are left out, by the object whose dynamic: false leaves them out
+        Map<String, List<String>> unindexed = new LinkedHashMap<>();
         for (Attribute column : into.child().output()) {
             checkColumn(into, column, mapping, failures, unindexed);
         }
-        if (unindexed.isEmpty() == false) {
-            warnings.accept(unindexedWarning(into, unindexed));
-        }
+        unindexed.forEach((object, columns) -> warnings.accept(unindexedWarning(into, object, columns)));
     }
 
     /** Such a column holds only nulls, which the writer omits, so the destination never sees it. */
@@ -71,9 +72,18 @@ public final class IntoMappingCheck {
         return column.dataType() == DataType.NULL || column.dataType() == DataType.UNSUPPORTED;
     }
 
-    private static String unindexedWarning(Into into, List<String> columns) {
+    private static String unindexedWarning(Into into, String object, List<String> columns) {
         String subject = columns.size() == 1 ? "column [" + columns.getFirst() + "] is" : "columns " + columns + " are";
-        return "INTO " + subject + " not mapped in [" + into.destination() + "] and will not be indexed";
+        String owner = object.isEmpty() ? "its root object" : "its object [" + object + "]";
+        return "INTO "
+            + subject
+            + " not mapped in ["
+            + into.destination()
+            + "] and "
+            + owner
+            + " is [dynamic: false], so "
+            + (columns.size() == 1 ? "it" : "they")
+            + " will not be indexed";
     }
 
     /**
@@ -85,7 +95,7 @@ public final class IntoMappingCheck {
         Attribute column,
         IntoDestinationMapping mapping,
         Failures failures,
-        List<String> unindexed
+        Map<String, List<String>> unindexed
     ) {
         String name = column.name();
         // _id names the document and _doc_count is a built-in field, so neither is a field of the mapping
@@ -114,7 +124,7 @@ public final class IntoMappingCheck {
                         : fail(at, STRICT_UNMAPPED_IN_OBJECT, name, into.destination(), scope.object())
                 );
             }
-            case FALSE -> unindexed.add(name);
+            case FALSE -> unindexed.computeIfAbsent(scope.object(), object -> new ArrayList<>()).add(name);
             case TRUE, RUNTIME, FLATTENED -> {
                 // The destination adds a mapping for the column on its first write, or stores it in its flattened field.
             }

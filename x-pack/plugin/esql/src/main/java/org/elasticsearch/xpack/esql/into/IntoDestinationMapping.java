@@ -13,6 +13,7 @@ import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.mapper.ObjectMapper.Dynamic;
 
 import java.util.Locale;
 import java.util.Map;
@@ -37,24 +38,16 @@ public final class IntoDestinationMapping {
     private static final String DYNAMIC = "dynamic";
     private static final Set<String> OBJECT_TYPES = Set.of("object", "nested", "passthrough");
 
-    public enum Dynamic {
-        TRUE,
-        FALSE,
-        STRICT,
-        RUNTIME,
-        FLATTENED;
-
-        static Dynamic parse(Object value) {
-            return valueOf(value.toString().toUpperCase(Locale.ROOT));
-        }
-    }
-
     /**
      * The {@code dynamic} that applies to an unmapped field, and the object that sets it.
      *
      * @param object the full path of the object, or {@code ""} for the root object
      */
     public record DynamicScope(String object, Dynamic dynamic) {}
+
+    private static Dynamic parseDynamic(Object value) {
+        return Dynamic.valueOf(value.toString().toUpperCase(Locale.ROOT));
+    }
 
     private final Map<?, ?> root;
     /** A strict columnar index keeps the settings of its objects here, keyed by the path of the object, and not in {@code properties}. */
@@ -91,6 +84,9 @@ public final class IntoDestinationMapping {
         if (prefixes.get(path) instanceof Map<?, ?>) {
             return true;
         }
+        // TODO: only some types take a path below them, such as flattened or an object-valued type like a histogram, and not, say, a
+        // keyword. Telling them apart is FieldMapper#supportsParsingObject, which needs instantiated mappers, so until a way to get
+        // them at planning exists, the destination decides.
         for (String p = path; p != null && p.isEmpty() == false; p = parentOf(p)) {
             if (runtime.containsKey(p) || field(p) instanceof Map<?, ?> leaf && parsesAsObject(leaf) == false) {
                 return true;
@@ -113,7 +109,7 @@ public final class IntoDestinationMapping {
         for (String parent = parentOf(path); parent != null; parent = parentOf(parent)) {
             Map<?, ?> settings = settingsOf(parent);
             if (settings != null && settings.get(DYNAMIC) != null) {
-                return new DynamicScope(parent, Dynamic.parse(settings.get(DYNAMIC)));
+                return new DynamicScope(parent, parseDynamic(settings.get(DYNAMIC)));
             }
         }
         return new DynamicScope(ROOT, Dynamic.TRUE);

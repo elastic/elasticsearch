@@ -13,8 +13,8 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.mapper.ObjectMapper.Dynamic;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.Dynamic;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.DynamicScope;
 
 import java.util.List;

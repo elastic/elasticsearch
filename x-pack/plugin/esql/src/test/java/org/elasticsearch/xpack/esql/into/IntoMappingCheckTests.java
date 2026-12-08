@@ -32,6 +32,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.NULL;
 import static org.elasticsearch.xpack.esql.core.type.DataType.SOURCE;
+import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
@@ -159,11 +160,23 @@ public class IntoMappingCheckTests extends ESTestCase {
         IntoDestinationMapping mapping = mapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}");
         assertThat(
             warnings(mapping, column("a", LONG), column("k", KEYWORD)),
-            contains("INTO column [a] is not mapped in [dest] and will not be indexed")
+            contains("INTO column [a] is not mapped in [dest] and its root object is [dynamic: false], so it will not be indexed")
         );
         assertThat(
             warnings(mapping, column("a", LONG), column("b", LONG)),
-            contains("INTO columns [a, b] are not mapped in [dest] and will not be indexed")
+            contains("INTO columns [a, b] are not mapped in [dest] and its root object is [dynamic: false], so they will not be indexed")
+        );
+    }
+
+    public void testUnknownColumnsAreWarnedAboutPerObjectThatLeavesThemOut() {
+        IntoDestinationMapping mapping = mapping("""
+            {"dynamic": false, "properties": {"o": {"dynamic": false, "properties": {}}, "t": {"dynamic": true, "properties": {}}}}""");
+        assertThat(
+            warnings(mapping, column("a", LONG), column("o.x", LONG), column("t.y", LONG), column("o.z", LONG)),
+            contains(
+                "INTO column [a] is not mapped in [dest] and its root object is [dynamic: false], so it will not be indexed",
+                "INTO columns [o.x, o.z] are not mapped in [dest] and its object [o] is [dynamic: false], so they will not be indexed"
+            )
         );
     }
 
@@ -171,7 +184,10 @@ public class IntoMappingCheckTests extends ESTestCase {
     public void testUnknownColumnUnderFalseDynamicWithDisabledSourceWarnsTheSame() {
         IntoDestinationMapping mapping = mapping("""
             {"dynamic": false, "_source": {"enabled": false}, "properties": {}}""");
-        assertThat(warnings(mapping, column("a", LONG)), contains("INTO column [a] is not mapped in [dest] and will not be indexed"));
+        assertThat(
+            warnings(mapping, column("a", LONG)),
+            contains("INTO column [a] is not mapped in [dest] and its root object is [dynamic: false], so it will not be indexed")
+        );
     }
 
     public void testUnknownColumnUnderFlattenedDynamicIsAllowed() {
@@ -210,6 +226,12 @@ public class IntoMappingCheckTests extends ESTestCase {
         IntoDestinationMapping mapping = mapping("""
             {"dynamic": "strict", "properties": {"b": {"type": "boolean"}, "o": {"properties": {}}}}""");
         assertThat(failures(mapping, column("b", NULL), column("o", NULL), column("unknown", NULL)), empty());
+    }
+
+    public void testUnsupportedColumnIsNeverChecked() {
+        IntoDestinationMapping mapping = mapping("""
+            {"dynamic": "strict", "properties": {"b": {"type": "boolean"}, "o": {"properties": {}}}}""");
+        assertThat(failures(mapping, column("b", UNSUPPORTED), column("o", UNSUPPORTED), column("unknown", UNSUPPORTED)), empty());
     }
 
     private static List<String> failures(IntoDestinationMapping mapping, Attribute... columns) {

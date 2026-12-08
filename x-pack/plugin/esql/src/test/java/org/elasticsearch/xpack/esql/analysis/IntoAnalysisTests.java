@@ -202,7 +202,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
 
     public void testUnknownColumnIsAWarningUnderFalseDynamic() {
         analyzer().projectMetadata(projectWithDestinations()).query("ROW k = \"a\", nope = 1 | INTO loose");
-        assertWarnings("INTO column [nope] is not mapped in [loose] and will not be indexed");
+        assertWarnings("INTO column [nope] is not mapped in [loose] and its root object is [dynamic: false], so it will not be indexed");
     }
 
     public void testMetadataColumnsAreDroppedWithAWarning() {

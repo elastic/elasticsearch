@@ -5343,6 +5343,20 @@ public class EsqlCapabilities {
          */
         SPATIAL_SHAPE_DOC_VALUES_EXTRACTION,
 
+        /**
+         * Fix PromQL {@code timestamp()} over anything but a plain instant selector. Like Prometheus, it returns the evaluation
+         * time for each sample of a function, an operator or an aggregation, and the sample's own time for a selector with an
+         * {@code offset}. Before, {@code timestamp(rate(x[5m]))} failed or returned one row per step, a series without a sample
+         * got a timestamp, {@code timestamp(abs(x))} read the scrape time, and an {@code offset} shifted the result.
+         */
+        FIX_PROMQL_TIMESTAMP_OVER_FUNCTIONS,
+
+        /**
+         * {@code LOOKUP JOIN} on a {@code keyword} key that does not hold its values as terms (a runtime field, an alias,
+         * {@code index: false}, a normalizer) matches as a term query does, instead of matching nothing.
+         */
+        LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceStatistics;
@@ -32,8 +33,12 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -551,14 +556,7 @@ public final class SchemaReconciliation {
                     boolean attrNullable = attr.nullable() == Nullability.TRUE;
                     unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath));
                     if (unified.size() > maxFields) {
-                        throw ExternalClientException.schemaTooWide(
-                            "the union of the files' columns has more than [" + maxFields + "] columns; "
-                            // At the ceiling raising the cap is rejected too, so point at declaring the columns.
-                                + (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
-                                    ? "declare the dataset's columns with [dynamic: false] to skip inference"
-                                    : "raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields] "
-                                        + "to merge a wider schema")
-                        );
+                        throw unionTooWide("the union of the files' columns has more than [" + maxFields + "] columns", maxFields);
                     }
                 } else {
                     if (existing.type != attr.dataType()) {
@@ -570,8 +568,8 @@ public final class SchemaReconciliation {
             }
         }
 
-        emitKeywordFallbackWarnings(unified, contributions, warningSink, label);
-        emitPrecisionLossWarnings(unified, contributions, warningSink, label);
+        emitKeywordFallbackWarnings(unified, contributions, warningSink, label, Subject.COLUMN);
+        emitPrecisionLossWarnings(unified, contributions, warningSink, label, Subject.COLUMN);
 
         // Mark columns as nullable when missing from any file
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
@@ -627,6 +625,309 @@ public final class SchemaReconciliation {
         }
 
         return new Result(new ExternalSchema(unifiedSchema), Map.copyOf(perFileInfo));
+    }
+
+    private static ExternalClientException unionTooWide(String what, int maxFields) {
+        return ExternalClientException.schemaTooWide(what + "; "
+        // At the ceiling raising the cap is rejected too, so point at declaring the columns.
+            + (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
+                ? "declare the dataset's columns with [dynamic: false] to skip inference"
+                : "raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields] to merge a wider schema"));
+    }
+
+    /**
+     * The nested columns of a {@code strict} dataset: every file must describe the same ones, each readable or not in every
+     * file, with the same fields at the same types. Runs after {@link #reconcileStrict}, so every file already has the same
+     * columns. Two files that cannot read a column for different reasons describe it the same way.
+     *
+     * @return the reference file's description
+     * @throws IllegalArgumentException naming the first nested column, in name order, and the first of its fields that a file
+     *                                  describes differently from the reference file
+     */
+    static NestedColumns reconcileNestedStrict(StoragePath referenceFile, Map<StoragePath, SourceMetadata> fileMetadata) {
+        SourceMetadata referenceMeta = fileMetadata.get(referenceFile);
+        NestedColumns reference = referenceMeta.nestedColumns();
+        FileLabels label = new FileLabels(fileMetadata.keySet());
+        for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
+            if (entry.getKey().equals(referenceFile)) {
+                continue;
+            }
+            String difference = firstNestedDifference(
+                entry.getValue(),
+                label.apply(entry.getKey()),
+                referenceMeta,
+                reference,
+                label.apply(referenceFile)
+            );
+            if (difference != null) {
+                throw new IllegalArgumentException(difference);
+            }
+        }
+        return reference;
+    }
+
+    @Nullable
+    private static String firstNestedDifference(
+        SourceMetadata fileMeta,
+        String fileLabel,
+        SourceMetadata referenceMeta,
+        NestedColumns reference,
+        String referenceLabel
+    ) {
+        NestedColumns file = fileMeta.nestedColumns();
+        Set<String> paths = new TreeSet<>(file.columns().keySet());
+        paths.addAll(reference.columns().keySet());
+        for (String path : paths) {
+            NestedColumns.NestedColumn ours = file.get(path);
+            NestedColumns.NestedColumn theirs = reference.get(path);
+            if (ours == null || theirs == null) {
+                String describedIn = ours == null ? referenceLabel : fileLabel;
+                String lacking = ours == null ? fileLabel : referenceLabel;
+                String conflict = columnConflictAt(attributeNames(ours == null ? fileMeta : referenceMeta), path);
+                // Column reconciliation has passed, so the other file reads the path as something this build does not
+                // describe, or holds its enclosing structure as a value; union_by_name refuses both too.
+                return conflict == null || conflict.equals(path)
+                    ? notDescribedAsAList(path, describedIn, lacking)
+                    : enclosingValue(path, describedIn, conflict, lacking);
+            }
+            if ((ours.unreadable() == null) != (theirs.unreadable() == null)) {
+                return ours.unreadable() == null
+                    ? readableInOneFileOnly(path, fileLabel, referenceLabel, theirs.unreadable())
+                    : readableInOneFileOnly(path, referenceLabel, fileLabel, ours.unreadable());
+            }
+            NavigableSet<String> ourFields = new TreeSet<>(ours.leaves().keySet());
+            NavigableSet<String> theirFields = new TreeSet<>(theirs.leaves().keySet());
+            NavigableSet<String> fields = new TreeSet<>(ourFields);
+            fields.addAll(theirFields);
+            String prefix = path + ".";
+            for (String field : fields) {
+                // A field that holds a value in one file and a structure in the other: union_by_name refuses it too.
+                if (ourFields.contains(field) && isStructure(theirFields, field)) {
+                    return valueAndStructure(prefix + field, fileLabel, referenceLabel);
+                }
+                if (theirFields.contains(field) && isStructure(ourFields, field)) {
+                    return valueAndStructure(prefix + field, referenceLabel, fileLabel);
+                }
+                DataType type = ours.leaves().get(field);
+                DataType referenceType = theirs.leaves().get(field);
+                if (type != referenceType) {
+                    return "["
+                        + fileLabel
+                        + "]: nested field ["
+                        + prefix
+                        + field
+                        + "] is ["
+                        + nestedTypeName(type)
+                        + "], in ["
+                        + referenceLabel
+                        + "] it is ["
+                        + nestedTypeName(referenceType)
+                        + "]"
+                        + STRICT_MISMATCH_FIX;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String nestedTypeName(@Nullable DataType type) {
+        return type == null ? "absent" : type.typeName();
+    }
+
+    /** Whether {@code fields} holds a field inside a structure named {@code field}, which a dotted name says. */
+    private static boolean isStructure(NavigableSet<String> fields, String field) {
+        String next = fields.ceiling(field + ".");
+        return next != null && next.startsWith(field + ".");
+    }
+
+    private static NavigableSet<String> attributeNames(SourceMetadata meta) {
+        NavigableSet<String> names = new TreeSet<>();
+        for (Attribute attribute : meta.schema()) {
+            names.add(attribute.name());
+        }
+        return names;
+    }
+
+    /**
+     * The column of {@code names} that stands where the list at {@code path} would: {@code path} itself when a column of that
+     * name, or one under {@code path + "."}, reads it as another kind of column or as a structure's columns; the enclosing
+     * path when a dotted prefix of {@code path} is a column, which holds the list's enclosing structure as a value; otherwise
+     * {@code null}. A top-level column whose own name merely starts with the list's path and a dot cannot be told apart from
+     * a member of a structure read as columns, so it counts as one.
+     */
+    @Nullable
+    private static String columnConflictAt(NavigableSet<String> names, String path) {
+        String prefix = path + ".";
+        String next = names.ceiling(prefix);
+        if (names.contains(path) || (next != null && next.startsWith(prefix))) {
+            return path;
+        }
+        for (int dot = path.indexOf('.'); dot >= 0; dot = path.indexOf('.', dot + 1)) {
+            String enclosing = path.substring(0, dot);
+            if (names.contains(enclosing)) {
+                return enclosing;
+            }
+        }
+        return null;
+    }
+
+    private static String notDescribedAsAList(String path, String describedIn, String notDescribedIn) {
+        return "[" + path + "] is a list of structures in [" + describedIn + "] but not described as one in [" + notDescribedIn + "]";
+    }
+
+    private static String enclosingValue(String path, String describedIn, String enclosing, String valueIn) {
+        return "[" + path + "] is a list of structures in [" + describedIn + "] but [" + enclosing + "] is a value in [" + valueIn + "]";
+    }
+
+    private static String readableInOneFileOnly(String path, String readableIn, String unreadableIn, String reason) {
+        return "nested column [" + path + "] can be read in [" + readableIn + "] but not in [" + unreadableIn + "]: " + reason;
+    }
+
+    private static String valueAndStructure(String field, String valueIn, String structureIn) {
+        return "nested field [" + field + "] is a value in [" + valueIn + "] and a structure in [" + structureIn + "]";
+    }
+
+    /**
+     * The nested columns of a {@code union_by_name} dataset. A list described in some files and absent from the others stays
+     * described; its fields are the union of each file's, a field met at two types widened as a column is, with the same
+     * warnings under summaries of their own. Unreadable in every file that has it, it stays unreadable with the first file's
+     * reason. Files that disagree on a structure fail: no merge reads a structure as a string.
+     * <p>
+     * Each file's description is parsed twice, once to learn which lists exist and once to fold its fields, so only one is
+     * held at a time. Disagreements are collected per list and the first list in name order is reported, so which one fails
+     * does not depend on the order of the files.
+     *
+     * @param maxFields the most fields one list's united element may have, as the merged schema may have columns
+     * @throws IllegalArgumentException naming the first disagreement in path order: a list described in one file where another
+     *                                  has a column of that name, a structure's columns under it, or its enclosing structure as
+     *                                  a value; a list one file can read and another cannot; or a field that is a value in one
+     *                                  file and a structure in another
+     * @throws ExternalClientException  (400) when one list's united fields exceed {@code maxFields}
+     */
+    static NestedColumns reconcileNestedUnionByName(
+        Map<StoragePath, SourceMetadata> fileMetadata,
+        Consumer<String> warningSink,
+        int maxFields
+    ) {
+        NavigableMap<String, StoragePath> describedIn = new TreeMap<>();
+        Map<String, StoragePath> readableIn = new HashMap<>();
+        Map<String, StoragePath> unreadableIn = new HashMap<>();
+        Map<String, String> unreadableReason = new HashMap<>();
+        for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
+            for (NestedColumns.NestedColumn column : entry.getValue().nestedColumns().columns().values()) {
+                describedIn.putIfAbsent(column.path(), entry.getKey());
+                if (column.unreadable() == null) {
+                    readableIn.putIfAbsent(column.path(), entry.getKey());
+                } else if (unreadableIn.putIfAbsent(column.path(), entry.getKey()) == null) {
+                    unreadableReason.put(column.path(), column.unreadable());
+                }
+            }
+        }
+        if (describedIn.isEmpty()) {
+            return NestedColumns.NONE;
+        }
+        FileLabels label = new FileLabels(fileMetadata.keySet());
+        // Per list, the first file in listing order whose columns stand where the list is, and which column that is
+        Map<String, StoragePath> conflictIn = new HashMap<>();
+        Map<String, String> conflictColumn = new HashMap<>();
+        Map<String, NavigableSet<String>> fieldsByPath = new HashMap<>();
+        Set<String> overflowed = new HashSet<>();
+        LinkedHashMap<String, MergeEntry> unified = new LinkedHashMap<>();
+        LinkedHashMap<String, ColumnContributions> contributions = new LinkedHashMap<>();
+        for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
+            StoragePath file = entry.getKey();
+            NestedColumns record = entry.getValue().nestedColumns();
+            NavigableSet<String> names = null;
+            for (String path : describedIn.keySet()) {
+                NestedColumns.NestedColumn column = record.get(path);
+                if (column == null) {
+                    if (conflictIn.containsKey(path) == false) {
+                        names = names == null ? attributeNames(entry.getValue()) : names;
+                        String conflict = columnConflictAt(names, path);
+                        if (conflict != null) {
+                            conflictIn.put(path, file);
+                            conflictColumn.put(path, conflict);
+                        }
+                    }
+                    continue;
+                }
+                if (unreadableIn.containsKey(path) || overflowed.contains(path)) {
+                    continue;
+                }
+                NavigableSet<String> fields = fieldsByPath.computeIfAbsent(path, p -> new TreeSet<>());
+                String prefix = path + ".";
+                for (Map.Entry<String, DataType> leaf : column.leaves().entrySet()) {
+                    String key = prefix + leaf.getKey();
+                    DataType type = leaf.getValue();
+                    contributions.computeIfAbsent(key, ColumnContributions::new).add(file, type);
+                    MergeEntry existing = unified.get(key);
+                    if (existing == null) {
+                        unified.put(key, new MergeEntry(type, true, file));
+                        fields.add(leaf.getKey());
+                        if (fields.size() > maxFields) {
+                            // Folding stops here, so the scratch stays bounded by the cap
+                            overflowed.add(path);
+                            break;
+                        }
+                    } else if (existing.type != type) {
+                        existing.type = widenToCommonOrKeyword(existing.type, type);
+                    }
+                }
+            }
+        }
+        List<NestedColumns.NestedColumn> columns = new ArrayList<>(describedIn.size());
+        for (Map.Entry<String, StoragePath> described : describedIn.entrySet()) {
+            String path = described.getKey();
+            String describer = label.apply(described.getValue());
+            StoragePath conflictFile = conflictIn.get(path);
+            if (conflictFile != null) {
+                String conflict = conflictColumn.get(path);
+                throw new IllegalArgumentException(
+                    conflict.equals(path)
+                        ? notDescribedAsAList(path, describer, label.apply(conflictFile))
+                        : enclosingValue(path, describer, conflict, label.apply(conflictFile))
+                );
+            }
+            StoragePath readable = readableIn.get(path);
+            StoragePath unreadable = unreadableIn.get(path);
+            if (readable != null && unreadable != null) {
+                throw new IllegalArgumentException(
+                    readableInOneFileOnly(path, label.apply(readable), label.apply(unreadable), unreadableReason.get(path))
+                );
+            }
+            if (readable == null) {
+                columns.add(new NestedColumns.NestedColumn(path, Map.of(), unreadableReason.get(path)));
+                continue;
+            }
+            if (overflowed.contains(path)) {
+                throw unionTooWide(
+                    "the union of the files' fields in nested column [" + path + "] has more than [" + maxFields + "] fields",
+                    maxFields
+                );
+            }
+            String prefix = path + ".";
+            NavigableSet<String> fields = fieldsByPath.get(path);
+            Map<String, DataType> leaves = new HashMap<>();
+            for (String field : fields) {
+                if (isStructure(fields, field)) {
+                    String inside = fields.ceiling(field + ".");
+                    throw new IllegalArgumentException(
+                        valueAndStructure(
+                            prefix + field,
+                            label.apply(unified.get(prefix + field).firstSeenIn),
+                            label.apply(unified.get(prefix + inside).firstSeenIn)
+                        )
+                    );
+                }
+                leaves.put(field, unified.get(prefix + field).type);
+            }
+            columns.add(new NestedColumns.NestedColumn(path, leaves, null));
+        }
+        // Details follow field names, not the order the files happened to introduce them in
+        LinkedHashMap<String, MergeEntry> byName = new LinkedHashMap<>(new TreeMap<>(unified));
+        emitKeywordFallbackWarnings(byName, contributions, warningSink, label, Subject.NESTED_FIELD);
+        emitPrecisionLossWarnings(byName, contributions, warningSink, label, Subject.NESTED_FIELD);
+        return NestedColumns.of(columns);
     }
 
     static ColumnMapping computeMapping(List<Attribute> unifiedSchema, List<Attribute> fileSchema) {
@@ -835,11 +1136,29 @@ public final class SchemaReconciliation {
      */
     private static final int MAX_FILES_IN_WARNING_DETAIL = 3;
 
+    /**
+     * What a type-change warning is about. A column and a nested column's field get separate summaries, so a field's detail
+     * is never listed under the summary of the other kind of change.
+     */
+    private enum Subject {
+        COLUMN("column", "Columns"),
+        NESTED_FIELD("nested field", "Nested fields");
+
+        private final String noun;
+        private final String plural;
+
+        Subject(String noun, String plural) {
+            this.noun = noun;
+            this.plural = plural;
+        }
+    }
+
     private static void emitKeywordFallbackWarnings(
         LinkedHashMap<String, MergeEntry> unified,
         LinkedHashMap<String, ColumnContributions> contributions,
         Consumer<String> warningSink,
-        Function<StoragePath, String> label
+        Function<StoragePath, String> label,
+        Subject subject
     ) {
         // Column unified to KEYWORD and at least one contributing file inferred a non-string type.
         // A column that was KEYWORD in every file (and stayed KEYWORD) is not a degradation: the
@@ -859,11 +1178,11 @@ public final class SchemaReconciliation {
         }
         // The local is not stored anywhere; the side effect of add() is the emit.
         SkipWarnings warnings = new SkipWarnings(
-            "Columns whose type differs between files are read as [keyword]; set [schema_resolution] to [strict] to fail instead",
+            subject.plural + " whose type differs between files are read as [keyword]; set [schema_resolution] to [strict] to fail instead",
             warningSink
         );
         for (ColumnContributions fb : warned) {
-            warnings.add(fb.buildDetail(label));
+            warnings.add(fb.buildDetail(label, subject));
         }
     }
 
@@ -871,7 +1190,8 @@ public final class SchemaReconciliation {
         LinkedHashMap<String, MergeEntry> unified,
         LinkedHashMap<String, ColumnContributions> contributions,
         Consumer<String> warningSink,
-        Function<StoragePath, String> label
+        Function<StoragePath, String> label,
+        Subject subject
     ) {
         // Unified DOUBLE and both LONG and DOUBLE contributed. INTEGER + DOUBLE is a lossless
         // promotion and stays silent. LONG + DOUBLE + KEYWORD unifies to KEYWORD, so this gate
@@ -890,20 +1210,22 @@ public final class SchemaReconciliation {
             return;
         }
         SkipWarnings warnings = new SkipWarnings(
-            "Columns mixing [long] and [double] across files are read as [double], losing precision above 2^53; "
+            subject.plural
+                + " mixing [long] and [double] across files are read as [double], losing precision above 2^53; "
                 + "set [schema_resolution] to [strict] to fail instead",
             warningSink
         );
         for (ColumnContributions fb : warned) {
-            warnings.add(fb.buildDetail(label));
+            warnings.add(fb.buildDetail(label, subject));
         }
     }
 
     /**
-     * Per-column warning scratch. Keeps the first {@link #MAX_FILES_IN_WARNING_DETAIL} contributing
-     * files in glob order, the contributor count for the "+N more" suffix, and the distinct inferred
-     * types in first-seen order. A file that lacks the column is not a contributor. Discarded when
-     * {@link #reconcileUnionByName} returns, so it is not charged on the planning breaker.
+     * Per-column or per-nested-field warning scratch. Keeps the first {@link #MAX_FILES_IN_WARNING_DETAIL}
+     * contributing files in glob order, the contributor count for the "+N more" suffix, and the distinct
+     * inferred types in first-seen order. A file that lacks the column or field is not a contributor.
+     * Discarded when {@link #reconcileUnionByName} or {@link #reconcileNestedUnionByName} returns, so it is
+     * not charged on the planning breaker.
      */
     private static final class ColumnContributions {
         private final String columnName;
@@ -918,8 +1240,8 @@ public final class SchemaReconciliation {
         }
 
         void add(StoragePath file, DataType inferredType) {
-            // One pass per file, and validateNoDuplicateColumns already rejects two types for the same
-            // name in one file, so there is no per-file dedup to do here.
+            // One call per file and name: validateNoDuplicateColumns rejects a column name repeated in one
+            // file, and a nested column's fields are a map keyed by name, so there is no per-file dedup to do.
             if (contributorCount < MAX_FILES_IN_WARNING_DETAIL) {
                 sampleFiles[contributorCount] = file;
                 sampleTypes[contributorCount] = inferredType;
@@ -941,11 +1263,11 @@ public final class SchemaReconciliation {
             return distinctTypes.contains(DataType.LONG) && distinctTypes.contains(DataType.DOUBLE);
         }
 
-        String buildDetail(Function<StoragePath, String> label) {
+        String buildDetail(Function<StoragePath, String> label, Subject subject) {
             // Pair each sampled file with its inferred type so users can tell which file disagreed; the type
             // the column is read as is in the summary. Lists longer than the sample cap get a "+N more" suffix;
             // the distinct-type roll-up keeps an at-a-glance type picture even when files are truncated.
-            StringBuilder sb = new StringBuilder("column [").append(columnName).append("]: ");
+            StringBuilder sb = new StringBuilder(subject.noun).append(" [").append(columnName).append("]: ");
             int shown = Math.min(contributorCount, MAX_FILES_IN_WARNING_DETAIL);
             for (int i = 0; i < shown; i++) {
                 if (i > 0) {

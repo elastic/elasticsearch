@@ -23,6 +23,7 @@ import org.elasticsearch.core.Releasable;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -264,6 +265,11 @@ public class ExternalSourceResolver {
      * clear, so a failure that reaches the caller is.
      */
     private volatile boolean objectChangeRetryAhead;
+    /**
+     * Whether resolution reconciles the files' descriptions of their nested columns and publishes the dataset's. Off, the
+     * descriptions discovery records are dropped before a resolved source leaves the resolver.
+     */
+    private volatile boolean nestedColumnsEnabled = EsqlCapabilities.Cap.NESTED_EXPAND.isEnabled();
     /** The listings and file-metadata entries this query read from the caches, so a failure can drop exactly those. */
     private final Set<ListingCacheKey> usedListings = ConcurrentHashMap.newKeySet();
     private final Set<FileMetadataCacheKey> usedFileMetadata = ConcurrentHashMap.newKeySet();
@@ -950,7 +956,7 @@ public class ExternalSourceResolver {
                 finalSource = resolvedSource;
                 effectiveReadSpec = declaredReadSpec;
             }
-            resolved.put(spec, finalSource.withDeclaredReadSpec(effectiveReadSpec));
+            resolved.put(spec, publishNestedColumns(finalSource).withDeclaredReadSpec(effectiveReadSpec));
             // The spec, not the raw path: its toString redacts a pre-signed URL.
             LOGGER.debug("Successfully resolved external source: {}", spec);
             // Dispatch to the executor rather than calling directly: on a cache-hit the callback fires
@@ -1152,6 +1158,11 @@ public class ExternalSourceResolver {
     // Visible for testing: marks the first resolution pass as {@link #resolve} does.
     void objectChangeRetryAhead(boolean retryAhead) {
         this.objectChangeRetryAhead = retryAhead;
+    }
+
+    // Visible for testing: the capability is fixed per build, and both behaviours are tested in every build.
+    void nestedColumnsEnabled(boolean enabled) {
+        this.nestedColumnsEnabled = enabled;
     }
 
     // Package-private so the client-status recovery gate below can be tested directly.
@@ -1932,7 +1943,106 @@ public class ExternalSourceResolver {
         return replaceSourceMetadata(base, Map.copyOf(merged));
     }
 
-    /** Returns a wrapper that delegates to {@code base} but replaces {@code sourceMetadata()} with {@code replacement}. */
+    /**
+     * The source as it leaves the resolver, with the nested-column description it may carry. With the feature off there is
+     * none. With it on, a description is kept only for a column the resolved schema still reads as {@code unsupported} under
+     * that name, which a partition column shadowing a list is not.
+     */
+    ExternalSourceResolution.ResolvedSource publishNestedColumns(ExternalSourceResolution.ResolvedSource source) {
+        ExternalSourceMetadata metadata = source.metadata();
+        Map<String, Object> sourceMetadata = metadata.sourceMetadata();
+        if (NestedColumns.isRecordedIn(sourceMetadata) == false) {
+            return source;
+        }
+        ExternalSourceMetadata published;
+        if (nestedColumnsEnabled == false) {
+            published = withSourceMetadata(metadata, Collections.unmodifiableMap(NestedColumns.NONE.writeTo(sourceMetadata)));
+        } else {
+            Set<String> unsupported = new HashSet<>();
+            for (Attribute attribute : metadata.schema()) {
+                if (attribute.dataType() == DataType.UNSUPPORTED) {
+                    unsupported.add(attribute.name());
+                }
+            }
+            NestedColumns described = NestedColumns.read(sourceMetadata);
+            NestedColumns kept = described.retaining(unsupported::contains);
+            if (kept == described) {
+                return source;
+            }
+            published = withNestedColumns(metadata, kept);
+        }
+        return new ExternalSourceResolution.ResolvedSource(published, source.fileList(), source.schemaMap(), source.declaredReadSpec());
+    }
+
+    /**
+     * {@code base} recording {@code nested} as its nested columns, in place of any it recorded; {@code base} itself when it
+     * records none and there are none to record, which is every dataset without a list of structures.
+     */
+    static ExternalSourceMetadata withNestedColumns(ExternalSourceMetadata base, NestedColumns nested) {
+        if (nested.columns().isEmpty() && NestedColumns.isRecordedIn(base.sourceMetadata()) == false) {
+            return base;
+        }
+        return withSourceMetadata(base, Map.copyOf(nested.writeTo(base.sourceMetadata())));
+    }
+
+    /**
+     * {@code base} with {@code replacement} as its source metadata and everything else its own, statistics included, which
+     * {@link #replaceSourceMetadata} does not keep.
+     */
+    private static ExternalSourceMetadata withSourceMetadata(ExternalSourceMetadata base, Map<String, Object> replacement) {
+        return new ExternalSourceMetadata() {
+            @Override
+            public String location() {
+                return base.location();
+            }
+
+            @Override
+            public List<Attribute> schema() {
+                return base.schema();
+            }
+
+            @Override
+            public String sourceType() {
+                return base.sourceType();
+            }
+
+            @Override
+            public Map<String, Object> sourceMetadata() {
+                return replacement;
+            }
+
+            @Override
+            public Map<String, Object> config() {
+                return base.config();
+            }
+
+            @Override
+            public Optional<SourceStatistics> statistics() {
+                return base.statistics();
+            }
+
+            @Override
+            public Optional<List<String>> partitionColumns() {
+                return base.partitionColumns();
+            }
+
+            @Override
+            public List<WidenedColumn> widenedColumns() {
+                return base.widenedColumns();
+            }
+
+            @Override
+            public List<String> warnings() {
+                return base.warnings();
+            }
+        };
+    }
+
+    /**
+     * Returns a wrapper that delegates {@code location}, {@code schema}, {@code sourceType} and {@code config} to {@code base}
+     * and replaces {@code sourceMetadata()} with {@code replacement}. It keeps only those five: statistics, partition columns,
+     * widened columns and warnings fall back to their empty defaults. {@link #withSourceMetadata} keeps them.
+     */
     private static ExternalSourceMetadata replaceSourceMetadata(ExternalSourceMetadata base, Map<String, Object> replacement) {
         return new ExternalSourceMetadata() {
             @Override
@@ -2952,6 +3062,17 @@ public class ExternalSourceResolver {
                             schemaMaxFields(config)
                         );
                     }
+                    // Before partition shadowing, as the column check: a disagreement on a list a partition key shadows fails.
+                    NestedColumns nested = null;
+                    if (nestedColumnsEnabled) {
+                        nested = schemaResolution == FormatReader.SchemaResolution.STRICT
+                            ? SchemaReconciliation.reconcileNestedStrict(firstFile, allMetadata)
+                            : SchemaReconciliation.reconcileNestedUnionByName(
+                                allMetadata,
+                                pendingSchemaWarnings::add,
+                                schemaMaxFields(config)
+                            );
+                    }
 
                     // Shadow physical columns that collide with Hive partition keys: the partition (path-derived)
                     // value wins (Spark/DuckDB semantics), so the unified schema and every per-file mapping's
@@ -3008,6 +3129,10 @@ public class ExternalSourceResolver {
                         buildUnifiedMetadata(firstMeta, unifiedSchema, config, aggregatedStats),
                         datasetFormat
                     );
+                    if (nested != null) {
+                        // The unified metadata carries the first file's description, which is not the dataset's.
+                        extMetadata = withNestedColumns(extMetadata, nested);
+                    }
 
                     // Mirror the FFW invariants: file count enables canSkipSplitDiscovery. Partial-stats
                     // marking is gated on fileCount > 1 (a genuine single-file glob has no other file missing

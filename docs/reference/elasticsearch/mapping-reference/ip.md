@@ -49,6 +49,9 @@ You can also store ip ranges in a single field using an [ip_range data type](/re
 
 The following parameters are accepted by `ip` fields:
 
+`bloom_filter` {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview`
+:   Controls whether {{es}} writes [Bloom filters](/reference/elasticsearch/columnar/index.md#columnar-bloom-filters) for this field, so that `term` and `terms` queries skip values that can't match. Accepts `true` or `false`. If not set, the field follows the `index.mapping.bloom_filter.enabled` index setting. This parameter requires a [columnar](/reference/elasticsearch/columnar/index.md) index mode. It isn't allowed on the primary field of the index sort. After the field is mapped, you can't set, change, or remove it.
+
 [`doc_values`](/reference/elasticsearch/mapping-reference/doc-values.md)
 :   Should the field be stored on disk in a column-stride fashion, so that it can later be used for sorting, aggregations, or scripting? Accepts `true` (default) or `false`.
 

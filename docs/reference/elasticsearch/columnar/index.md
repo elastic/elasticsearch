@@ -351,6 +351,42 @@ Term-level queries (`term`, `terms`, `prefix`, `wildcard` and `regexp`) match a 
 
 Without term statistics, a document scores one point for each query term it matches, and a phrase counts as one term.
 
+## Bloom filters for exact-match lookups [columnar-bloom-filters]
+
+{applies_to}`stack: preview 9.7` {applies_to}`serverless: preview`
+
+`keyword` and `ip` fields can keep a Bloom filter for each chunk of values. `term` and `terms` queries use the filters to skip chunks that can't hold a value, which speeds up needle-in-a-haystack lookups. A filter can report a false positive, but never a false negative, so results stay exact. Filters use disk space: about 10 bits per value by default. The primary field of the index sort has none, because its values are in order and its bounds already let queries skip chunks.
+
+Two index settings control the filters. You can set them only when you create the index:
+
+`index.mapping.bloom_filter.enabled`
+:   Whether `keyword` and `ip` fields write Bloom filters by default. Defaults to `true`. This setting requires a columnar index mode and an index created on or after 9.7.
+
+`index.mapping.bloom_filter.bits_per_value`
+:   The bits each value uses in a filter, from `4` to `32`. Defaults to `10`. More bits lower the rate of false positives and use more disk space.
+
+Indices created before this feature write no filters.
+
+To choose per field, set the `bloom_filter` mapping parameter on a [`keyword`](/reference/elasticsearch/mapping-reference/keyword.md) or [`ip`](/reference/elasticsearch/mapping-reference/ip.md) field. A value of `true` or `false` wins over the index setting for that field. The number of bits per value stays the same for the whole index.
+
+```console
+PUT my-index
+{
+  "settings": {
+    "mode": "columnar",
+    "index.mapping.bloom_filter.enabled": false
+  },
+  "mappings": {
+    "properties": {
+      "trace_id": { "type": "keyword", "bloom_filter": true },
+      "client_ip": { "type": "ip" }
+    }
+  }
+}
+```
+
+In this example only `trace_id` writes Bloom filters.
+
 ## Limitations [columnar-limitations]
 
 The following features are not supported in columnar index modes:

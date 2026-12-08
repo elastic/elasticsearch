@@ -1347,7 +1347,7 @@ public final class IndexSettings {
      * flag is enabled.
      */
     public static final Setting<Boolean> COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING = Setting.boolSetting(
-        "index.columnar.membership_filter.enabled",
+        "index.mapping.bloom_filter.enabled",
         true,
         new Setting.Validator<>() {
             @Override
@@ -1395,7 +1395,7 @@ public final class IndexSettings {
 
     /** Bits a value the membership filter of a chunk spends; about 1% of absent terms pass a filter at 10. */
     public static final Setting<Integer> COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING = Setting.intSetting(
-        "index.columnar.membership_filter.bits_per_value",
+        "index.mapping.bloom_filter.bits_per_value",
         10,
         4,
         32,

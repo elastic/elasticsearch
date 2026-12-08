@@ -61,6 +61,7 @@ import org.elasticsearch.index.mapper.MappingLookup;
 import org.elasticsearch.index.mapper.MappingParserContext;
 import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
 import org.elasticsearch.index.store.FsDirectoryFactory;
+import org.elasticsearch.index.store.ShardCodecStateDirectory;
 import org.elasticsearch.script.ScriptCompiler;
 
 import java.io.IOException;
@@ -312,9 +313,10 @@ public class KnnIndexer {
         if (dir instanceof MMapDirectory mmapDir) {
             mmapDir.setReadAdvice(getReadAdviceFunc()); // enable madvise
             MappingLookup mapping = vectorFieldMapping(onDiskRescore);
-            return new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, 64, () -> mapping);
+            dir = new FsDirectoryFactory.HybridDirectory(NativeFSLockFactory.INSTANCE, mmapDir, 64, () -> mapping);
         }
-        return dir;
+        // per-shard codec state, as a shard's Store provides it; each call starts with empty state, as a shard does when it opens
+        return ShardCodecStateDirectory.wrap(dir);
     }
 
     /** A mapping holding only the vector field, as a disk BBQ field with the given {@code on_disk_rescore}. */

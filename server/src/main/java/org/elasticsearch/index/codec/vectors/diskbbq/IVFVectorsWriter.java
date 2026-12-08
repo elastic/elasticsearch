@@ -268,16 +268,21 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
     ) throws IOException;
 
     /**
-     * Creates a {@link CentroidSupplier} from off-heap centroid data, usually as part of a merge
+     * Creates a {@link CentroidSupplier} from off-heap centroid data as part of a merge. Clustering the centroids again
+     * for the second level can take a while on large merges, so the values the supplier exposes through
+     * {@link CentroidSupplier#asKmeansFloatVectorValues()} must poll {@link MergeState#checkAborted()} while they are
+     * read.
      *
      * @param centroidsInput        The centroids as concatenated float32 values
      * @param centroidAssignments   Centroid assignment information
      * @param fieldInfo             field info
+     * @param mergeState            the merge whose abort state the supplier polls
      */
     public abstract CentroidSupplier createCentroidSupplier(
         IndexInput centroidsInput,
         CentroidAssignments centroidAssignments,
-        FieldInfo fieldInfo
+        FieldInfo fieldInfo,
+        MergeState mergeState
     ) throws IOException;
 
     /**
@@ -622,6 +627,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
             writeMeta(fieldInfo, 0, 0, 0, 0, 0, null, 0, 0, 0, 0, IvfSegmentConfig.NONE, false);
         }
         // we merge the vectors at the end so we only have two copies of the vectors on disk at the same time.
+        mergeState.checkAborted();
         rawVectorDelegate.mergeOneField(fieldInfo, mergeState);
         return null;
     }
@@ -735,7 +741,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                 if (docsOut != null) {
                     docsFileName = docsOut.getName();
                 }
-                vectorCount = writeVectorValues(fieldInfo, docsOut, vectorsOut, mergedVectorValues, preconditioner);
+                vectorCount = writeVectorValues(fieldInfo, docsOut, vectorsOut, mergedVectorValues, preconditioner, mergeState);
                 CodecUtil.writeFooter(vectorsOut);
                 if (docsOut != null) {
                     CodecUtil.writeFooter(docsOut);
@@ -772,11 +778,17 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
             final ClusteringVectorValues<?> vectorValues;
             if (isByte) {
                 floatVectorValues = null;
-                byteVectorValues = KMeansByteVectorValues.build(vectors, docs, numVectors, fieldInfo.getVectorDimension());
+                byteVectorValues = KMeansByteVectorValues.build(
+                    vectors,
+                    docs,
+                    numVectors,
+                    fieldInfo.getVectorDimension(),
+                    mergeState::checkAborted
+                );
                 vectorValues = byteVectorValues;
             } else {
                 byteVectorValues = null;
-                floatVectorValues = getKMeansFloatVectorValues(fieldInfo, docs, vectors, numVectors);
+                floatVectorValues = getKMeansFloatVectorValues(fieldInfo, docs, vectors, numVectors, mergeState::checkAborted);
                 vectorValues = floatVectorValues;
             }
 
@@ -846,7 +858,7 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                     final CentroidSupplier centroidSupplier;
                     final CentroidOffsetAndLength centroidOffsetAndLength;
 
-                    centroidSupplier = createCentroidSupplier(centroidsInput, assignments, fieldInfo);
+                    centroidSupplier = createCentroidSupplier(centroidsInput, assignments, fieldInfo, mergeState);
 
                     // write initial centroid index (we might need to read it later for overspilling)
                     centroidOffset = ivfCentroids.alignFilePointer(Float.BYTES);
@@ -863,7 +875,13 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
                     ) {
                         final ClusteringVectorValues<?> postingsVectorValues = isByte
                             ? KMeansByteVectorValues.build(postingsVectors, docs, numVectors, fieldInfo.getVectorDimension())
-                            : getKMeansFloatVectorValues(fieldInfo, docs, postingsVectors, numVectors);
+                            : getKMeansFloatVectorValues(
+                                fieldInfo,
+                                docs,
+                                postingsVectors,
+                                numVectors,
+                                ClusteringVectorValues.NO_ABORT_CHECK
+                            );
                         centroidOffsetAndLength = buildAndWritePostingsLists(
                             fieldInfo,
                             centroidSupplier,
@@ -931,9 +949,10 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
         FieldInfo fieldInfo,
         IndexInput docs,
         IndexInput vectors,
-        int numVectors
+        int numVectors,
+        IORunnable abortCheck
     ) throws IOException {
-        return KMeansFloatVectorValues.build(vectors, docs, numVectors, fieldInfo.getVectorDimension());
+        return KMeansFloatVectorValues.build(vectors, docs, numVectors, fieldInfo.getVectorDimension(), abortCheck);
     }
 
     private static int writeVectorValues(
@@ -941,7 +960,8 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
         IndexOutput docsOut,
         IndexOutput vectorsOut,
         KnnVectorValues mergedVectorValues,
-        Preconditioner preconditioner
+        Preconditioner preconditioner,
+        MergeState mergeState
     ) throws IOException {
         int numVectors = 0;
         int dim = fieldInfo.getVectorDimension();
@@ -956,6 +976,9 @@ public abstract class IVFVectorsWriter<CI> extends KnnVectorsWriter {
 
         final KnnVectorValues.DocIndexIterator iterator = mergedVectorValues.iterator();
         for (int docV = iterator.nextDoc(); docV != NO_MORE_DOCS; docV = iterator.nextDoc()) {
+            if ((numVectors & (ClusteringVectorValues.ABORT_CHECK_INTERVAL - 1)) == 0) {
+                mergeState.checkAborted();
+            }
             numVectors++;
             switch (encoding) {
                 case BYTE -> {

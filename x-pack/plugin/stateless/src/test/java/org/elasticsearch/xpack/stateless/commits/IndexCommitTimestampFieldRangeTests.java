@@ -246,6 +246,7 @@ public class IndexCommitTimestampFieldRangeTests extends MapperServiceTestCase {
                 long firstCommitGeneration = indexCommits.get(0).getGeneration();
                 var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "node-id",
                     primaryTerm,
                     firstCommitGeneration,

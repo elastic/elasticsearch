@@ -452,6 +452,18 @@ schema:
       # e.g 2015-07-29 17:41:41,313
       format: "$date2 $timeMSc"
       description: "Zookeeper log formatted timestamp (YYYY-MM-DD HH:mm:ss,SSS)"
+    - name: "date-time-s-timestamp"
+      encoding_type: "%T"
+      format: "$date2 $timeS"
+      description: "Date and time with second resolution (YYYY-MM-DD HH:mm:ss)"
+    - name: "date-time-ms-timestamp"
+      encoding_type: "%T"
+      format: "$date2 $timeMS"
+      description: "Date and time with millisecond resolution (YYYY-MM-DD HH:mm:ss.SSS, e.g. OpenStack logs)"
+    - name: "date-time-us-timestamp"
+      encoding_type: "%T"
+      format: "$date2 $timeUS"
+      description: "Date and time with microsecond resolution (YYYY-MM-DD HH:mm:ss.ffffff)"
     - name: "hdfs-datetime-timestamp"
       encoding_type: "%T"
       # e.g 081109 203615

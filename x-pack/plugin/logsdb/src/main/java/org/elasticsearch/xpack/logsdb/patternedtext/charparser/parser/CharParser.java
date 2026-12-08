@@ -253,6 +253,70 @@ public final class CharParser implements Parser {
         return templateId;
     }
 
+    /**
+     * Emits the buffered sub-tokens {@code [from, to]} as generic arguments: a sub-token with a generic type becomes a typed argument,
+     * one holding digits becomes a keyword, and any other stays literal template text.
+     */
+    private void emitBufferedSubTokens(List<Argument<?>> templateArguments, String rawMessage, int from, int to) {
+        for (int i = from; i <= to; i++) {
+            Argument<?> argument = null;
+            // this is not about specific subToken types, here we are only dealing with generic subToken types, so we
+            // must switch off all specific subToken types, otherwise they have precedence
+            int subTokenBitmask = bufferedSubTokenBitmasks[i] & genericSubTokenTypesBitmask;
+            if (subTokenBitmask != 0) {
+                SubTokenType subTokenType = subTokenBitmaskRegistry.getHighestPriorityType(subTokenBitmask);
+                try {
+                    argument = switch (subTokenType.encodingType) {
+                        case INTEGER -> new IntegerArgument(
+                            bufferedSubTokenStartIndexes[i],
+                            bufferedSubTokenLengths[i],
+                            bufferedSubTokenIntValues[i],
+                            bufferedSubTokenSigns[i]
+                        );
+                        case DOUBLE -> new DoubleArgument(rawMessage, bufferedSubTokenStartIndexes[i], bufferedSubTokenLengths[i]);
+                        // A hex value must contain a digit. Without this, words and level letters spelled only with
+                        // a-f ("added", "a", "bad", "D") became variables; letters-only sub-tokens stay literal.
+                        case HEX -> bufferedSubTokenContainsDigits[i]
+                            ? new HexadecimalArgument(rawMessage, bufferedSubTokenStartIndexes[i], bufferedSubTokenLengths[i])
+                            : null;
+                        default -> null;
+                    };
+                } catch (IllegalArgumentException e) {
+                    // same policy as for tokens: an undecodable value (e.g. a sign inside a hex shape, or a double
+                    // shape that does not parse) becomes a keyword over the same text
+                    argument = new KeywordArgument(rawMessage, bufferedSubTokenStartIndexes[i], bufferedSubTokenLengths[i]);
+                }
+            } else if (bufferedSubTokenContainsDigits[i]) {
+                argument = new KeywordArgument(rawMessage, bufferedSubTokenStartIndexes[i], bufferedSubTokenLengths[i]);
+            }
+
+            if (argument != null) {
+                emitArgument(templateArguments, rawMessage, argument);
+            }
+        }
+    }
+
+    /**
+     * Whether the characters from {@code from} up to the next token delimiter or the line end are all sub-token delimiters or
+     * boundary characters, i.e. whether a sub-token delimiter just before {@code from} trails its token.
+     */
+    private boolean isTrailingDelimiterRun(String rawMessage, int from) {
+        for (int j = from; j < rawMessage.length(); j++) {
+            char c = rawMessage.charAt(j);
+            if (c >= ASCII_RANGE) {
+                return false;
+            }
+            byte type = charToCharType[c];
+            if (type == TOKEN_DELIMITER_CHAR_CODE) {
+                return true;
+            }
+            if (type != SUBTOKEN_DELIMITER_CHAR_CODE && type != TOKEN_BOUNDARY_CHAR_CODE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /** Adds an argument and extends the template with the literal text before it and its placeholder. */
     private void emitArgument(List<Argument<?>> templateArguments, String rawMessage, Argument<?> argument) {
         assert argument.startPosition() >= templateCursor : "arguments must be emitted in message order without overlap";
@@ -613,6 +677,18 @@ public final class CharParser implements Parser {
                         currentSubTokenBitmask &= charToSubTokenBitmask[currentChar];
                     }
                 }
+
+            // A sub-token delimiter that ends a non-empty token is a trailing suffix, like a trailing boundary character ("10.0.0.1."
+            // or "12:30:45:" at the end of a sentence or before a separator). It must not end the sub-token as a delimiter: that adds an
+            // empty last sub-token, which invalidates the token, so its typed value would be lost. It is a suffix only when every
+            // character up to the token delimiter or the line end is a sub-token delimiter or a boundary character. This runs after the
+            // special delimiter resolution above, so a ',' that separates milliseconds ("09:00:55,123") keeps its role.
+            if (charType == SUBTOKEN_DELIMITER_CHAR_CODE
+                && interiorBoundarySplit == false
+                && currentSubTokenStartIndex != indexWithinRawMessage
+                && isTrailingDelimiterRun(rawMessage, indexWithinRawMessage + 1)) {
+                charType = TOKEN_BOUNDARY_CHAR_CODE;
+            }
 
             switch (charType) {
                 case DIGIT_CHAR_CODE:
@@ -1113,56 +1189,16 @@ public final class CharParser implements Parser {
                                 emitArgument(templateArguments, rawMessage, argument);
                                 flushedTokens++;
                                 flushedSubTokens = bufferedTokenSubTokenLastIndexes[i] + 1;
+                            } else if (i < bufferedTokensIndex) {
+                                // A token with no argument of its own (e.g. a date that started a multi-token which did not
+                                // complete) still yields its sub-tokens, before the next token's argument. Otherwise the next
+                                // emitted token skips them, and they stay in the template as literal text (a template per day).
+                                emitBufferedSubTokens(templateArguments, rawMessage, flushedSubTokens, bufferedTokenSubTokenLastIndexes[i]);
+                                flushedSubTokens = bufferedTokenSubTokenLastIndexes[i] + 1;
                             }
                         }
 
-                        // for each buffered subToken: if the subToken bitmask is !=0, add placeholder to the pattern and add the
-                        // subToken as an argument,
-                        // else write the subToken as is to the pattern, then add the corresponding delimiter character to the pattern
-                        for (int i = flushedSubTokens; i <= bufferedSubTokensIndex; i++) {
-                            Argument<?> argument = null;
-                            // this is not about specific subToken types, here we are only dealing with generic subToken types, so we
-                            // must switch off all specific subToken types, otherwise they have precedence
-                            int subTokenBitmask = bufferedSubTokenBitmasks[i] & genericSubTokenTypesBitmask;
-                            if (subTokenBitmask != 0) {
-                                SubTokenType subTokenType = subTokenBitmaskRegistry.getHighestPriorityType(subTokenBitmask);
-                                try {
-                                    argument = switch (subTokenType.encodingType) {
-                                        case INTEGER -> new IntegerArgument(
-                                            bufferedSubTokenStartIndexes[i],
-                                            bufferedSubTokenLengths[i],
-                                            bufferedSubTokenIntValues[i],
-                                            bufferedSubTokenSigns[i]
-                                        );
-                                        case DOUBLE -> new DoubleArgument(
-                                            rawMessage,
-                                            bufferedSubTokenStartIndexes[i],
-                                            bufferedSubTokenLengths[i]
-                                        );
-                                        // A hex value must contain a digit. Without this, words and level letters spelled only with
-                                        // a-f ("added", "a", "bad", "D") became variables; letters-only sub-tokens stay literal.
-                                        case HEX -> bufferedSubTokenContainsDigits[i]
-                                            ? new HexadecimalArgument(
-                                                rawMessage,
-                                                bufferedSubTokenStartIndexes[i],
-                                                bufferedSubTokenLengths[i]
-                                            )
-                                            : null;
-                                        default -> null;
-                                    };
-                                } catch (IllegalArgumentException e) {
-                                    // same policy as for tokens: an undecodable value (e.g. a sign inside a hex shape, or a double
-                                    // shape that does not parse) becomes a keyword over the same text
-                                    argument = new KeywordArgument(rawMessage, bufferedSubTokenStartIndexes[i], bufferedSubTokenLengths[i]);
-                                }
-                            } else if (bufferedSubTokenContainsDigits[i]) {
-                                argument = new KeywordArgument(rawMessage, bufferedSubTokenStartIndexes[i], bufferedSubTokenLengths[i]);
-                            }
-
-                            if (argument != null) {
-                                emitArgument(templateArguments, rawMessage, argument);
-                            }
-                        }
+                        emitBufferedSubTokens(templateArguments, rawMessage, flushedSubTokens, bufferedSubTokensIndex);
                         resetMultiTokenState();
                         resetTokenState();
                         resetBuffers();

@@ -912,4 +912,44 @@ public class ParserTests extends ESTestCase {
         assertPattern("x 1.2.3 y", "x %I.%I.%I y");
         assertSingleDouble("x 3.14 y", "x %F y", 3.14);
     }
+
+    public void testDateOfIncompleteMultiTokenIsNotLiteral() throws ParseException {
+        // a date that starts a multi-token timestamp, followed by a token that does not complete it, yields its sub-tokens as
+        // arguments; it must never stay literal text, else every day gets a new template
+        assertPattern("x 17/05/16 10:00:00.123 y", "x %I/%I/%I %L y");
+        assertPattern("x 2017-05-16 10:00:00,1 y", "x %I-%I-%I %I:%I:%I,%I y");
+        assertPattern("2016-09-28 04:30:30, Info CBS", "%T, Info CBS");
+    }
+
+    public void testDateTimeTimestamps() throws ParseException {
+        // YYYY-MM-DD followed by a time with second, millisecond or microsecond resolution is one timestamp (e.g. OpenStack, Mac)
+        List<Argument<?>> parsed = assertPattern("2017-05-16 00:00:00.008 2931 INFO x", "%T %I INFO x");
+        assertThat(parsed.getFirst(), instanceOf(Timestamp.class));
+        assertEquals(1494892800008L, ((Timestamp) parsed.getFirst()).getTimestampMillis());
+        parsed = assertPattern("at 2017-07-01 17:08:20 x", "at %T x");
+        assertEquals(1498928900000L, ((Timestamp) parsed.get(0)).getTimestampMillis());
+        parsed = assertPattern("at 2017-07-01 17:08:20.123456 x", "at %T x");
+        assertEquals(1498928900123L, ((Timestamp) parsed.get(0)).getTimestampMillis());
+        // the comma-millisecond form keeps its own type
+        assertPattern("2015-07-29 17:41:44,747 - INFO", "%T - INFO");
+    }
+
+    public void testTrailingSubTokenDelimiter() throws ParseException {
+        // a sub-token delimiter at the end of a token is a suffix: the token keeps its type
+        assertPattern("connect to /10.86.165.66:51951. done", "connect to /%4:%I. done");
+        assertPattern("Received disconnect from 10.86.165.66: 11: Bye", "Received disconnect from %4: %I: Bye");
+        assertPattern("unknown lease 10.86.165.66.", "unknown lease %4.");
+        assertPattern("a (10.86.165.66). b", "a (%4). b");
+        assertSingleDouble("ratio 3.14. b", "ratio %F. b", 3.14);
+        assertPattern("at 12:30:45. b", "at %L. b");
+        assertPattern("id 123e4567-e89b-12d3-a456-426614174000. b", "id %U. b");
+        assertPattern("Jul  1 09:00:55, x", "%T, x");
+        // a delimiter followed by content is still a delimiter, and a comma that separates milliseconds keeps that role
+        assertPattern("at 12:30:45,123 b", "at %L b");
+        // no change to delimiter-only, sign and path tokens
+        assertPattern("a - b", "a - b");
+        assertPattern("x -5 y", "x %I y");
+        assertPattern("path /var/log/ x", "path /var/log/ x");
+        assertPattern("port 22. ok", "port %I. ok");
+    }
 }

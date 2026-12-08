@@ -135,7 +135,14 @@ $endif$
     $Type$BlockHash(int channel, BlockFactory blockFactory) {
         super(blockFactory);
         this.channel = channel;
+$if(int)$
+        // Speculate that the keys are small non-negative ints, which is cheaper than any hash. The first key out of range
+        // migrates to the regular hash. Without the Swiss hash, which cannot be partitioned anyway, keep the plain hash: it
+        // starts small and grows, while the arrays are a fixed 32 KB charge to the breaker for every hash.
+        this.hash = HashImplFactory.SWISS_HASH_AVAILABLE ? new SmallRangeIntHash(blockFactory) : HashImplFactory.newLongHash(blockFactory);
+$else$
         this.hash = HashImplFactory.new$Hash$(blockFactory);
+$endif$
     }
 
     @Override
@@ -621,12 +628,26 @@ $if(partitioned)$
         }
     }
 
+    /**
+     * The Swiss hash to partition, or {@code null} if this hash has none. Partitioning is only defined on the Swiss hash, so
+     * a hash that still speculates on a small key range migrates first.
+     */
+    private $swissHash$ swissForPartitioning() {
+$if(int)$
+        // The plain hash that stands in when there is no Swiss hash is never a Swiss hash
+        return hash instanceof SmallRangeIntHash small ? small.forceSwiss() : null;
+$else$
+        return hash instanceof $swissHash$ swiss ? swiss : null;
+$endif$
+    }
+
     @Override
     public PartitionedHashTable.PartitionedHashKeys splitPartition(
         CircuitBreaker breaker,
         PartitionedHashTable.PartitionSplitter partitionSplitter
     ) {
-        if (hash instanceof $swissHash$ swiss) {
+        $swissHash$ swiss = swissForPartitioning();
+        if (swiss != null) {
             // Swiss ordinals are 0-indexed but group IDs reserve 0 for null, so non-null keys start at 1.
             // withOffset(+1) shifts firstId so the aggregation splitter reads from the correct group-ID slots.
             var groupIdSplitter = PartitionedHashTable.PartitionSplitter.withOffset(partitionSplitter, 1);
@@ -656,7 +677,8 @@ $if(partitioned)$
 
     @Override
     public boolean combinePartition(PartitionedHashTable.PartitionedHashKeys keys, int partitionIndex, int[] resultIds) {
-        if (hash instanceof $swissHash$ swiss) {
+        $swissHash$ swiss = swissForPartitioning();
+        if (swiss != null) {
             PartitionedHashKeysWithSeenNull withSeenNull = (PartitionedHashKeysWithSeenNull) keys;
             int numNonNullKeys = withSeenNull.delegate().keysInPartition(partitionIndex);
             boolean appendOnly = swiss.combinePartition(withSeenNull.delegate(), partitionIndex, resultIds);
@@ -677,9 +699,16 @@ $if(partitioned)$
 
     @Override
     public void ensureCapacity(int size) {
+$if(int)$
+        if (hash instanceof SmallRangeIntHash small) {
+            // Don't migrate just to pre-size: the table remembers the size and applies it when it migrates
+            small.ensureCapacity(size);
+        }
+$else$
         if (hash instanceof $swissHash$ swiss) {
             swiss.ensureCapacity(size);
         }
+$endif$
     }
 
     @Override

@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 160970
-summary: COUNT(*) uses shipped file schema
-type: enhancement

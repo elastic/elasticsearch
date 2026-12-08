@@ -8,8 +8,11 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.cluster.metadata.DatasetFieldMapping;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -444,12 +447,60 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
+     * An unfiltered scan whose schema listing is a {@code first_file_wins} prefix must fan out on the
+     * <em>scan</em> rail, not only at schema time. {@code SORT} is reducing so it does not page today;
+     * {@code external_distribution=round_robin} pins {@code requestPagedListing} false so a later Step 2
+     * that pages reducing plans cannot divert this into paged LIST pages. The schema is a one-file
+     * sample, and Phase-2 lists the rest. Passes follow matching folders, padding does not add any,
+     * and a repeat is a cache hit.
+     */
+    public void testAnUnfilteredScanDoesNotListOncePerPartitionFolder() throws Exception {
+        String dataset = registerCountingDataset("scan_fanout", PADDING_FOLDERS, Map.of("partition_sample_size", 1));
+        String coordinator = internalCluster().getNodeNames()[0];
+        QueryPragmas keepEager = new QueryPragmas(
+            Settings.builder().put(QueryPragmas.EXTERNAL_DISTRIBUTION.getKey(), "round_robin").build()
+        );
+
+        query(coordinator, "FROM " + dataset + " | LIMIT 0").close();
+
+        CountingStorageProvider.reset();
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | SORT id", keepEager)) {
+            List<Integer> ids = getValuesList(response).stream().map(row -> (Integer) row.get(0)).toList();
+            assertThat(ids, equalTo(List.of(1, 2, 3, 4, 5, 6, 7, 8, 9)));
+        }
+        long coldPasses = CountingStorageProvider.listingPasses();
+        long coldChildren = CountingStorageProvider.childListings();
+
+        CountingStorageProvider.reset();
+        query(coordinator, "FROM " + dataset + " | SORT id", keepEager).close();
+        long warmPasses = CountingStorageProvider.listingPasses();
+        long warmChildren = CountingStorageProvider.childListings();
+
+        assertThat(
+            "the scan drains one matching folder per pass, not padding siblings the glob cannot match",
+            coldPasses,
+            equalTo((long) MATCHING_FOLDERS)
+        );
+        assertThat("the fan-out asks for the prefix's children", coldChildren, greaterThan(0L));
+        assertThat("a repeat scan is served from the listing cache", warmPasses, equalTo(0L));
+        assertThat("and a repeat asks for none", warmChildren, equalTo(0L));
+    }
+
+    /**
      * Runs {@code query} on a named node. The listing cache is a per-node singleton and the resolver runs on
      * whichever node coordinates, so a test that counts listings has to pin the coordinator or it counts a
      * different node's work from one run to the next.
      */
     private EsqlQueryResponse query(String coordinator, String query) {
-        return client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query)).actionGet();
+        return query(coordinator, query, null);
+    }
+
+    private EsqlQueryResponse query(String coordinator, String query, @Nullable QueryPragmas pragmas) {
+        EsqlQueryRequest request = syncEsqlQueryRequest(query);
+        if (pragmas != null) {
+            request.pragmas(pragmas).acceptedPragmaRisks(true);
+        }
+        return client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet();
     }
 
     private static List<String> columnsOf(EsqlQueryResponse response) {

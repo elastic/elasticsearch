@@ -1388,7 +1388,7 @@ public class TermsAggregatorTests extends AggregatorTestCase {
             false,
             false,
             false,
-            false,
+            null,
             IndexVersion.current(),
             null
         );

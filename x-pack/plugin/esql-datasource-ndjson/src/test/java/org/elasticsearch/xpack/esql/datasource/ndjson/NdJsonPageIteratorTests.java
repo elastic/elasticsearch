@@ -3083,14 +3083,13 @@ public class NdJsonPageIteratorTests extends ESTestCase {
     }
 
     /**
-     * Default segment size: 4 MiB less the array header, larger than the SPI's 1 MiB default. Locked in so a
-     * refactor that drops the override (and silently falls back to 1 MiB) trips a precommit failure, and so the
-     * header carve-out that keeps each chunk array out of an extra G1 humongous region is not rounded back
-     * up to an exact 4 MiB.
+     * Default segment size: 1 MiB less the array header. The footprint is at most 1 MiB, which is not
+     * G1-humongous at a 2 MiB or 4 MiB region. Locked in so a refactor that drops the override, or rounds
+     * it back up to an exact 1 MiB, trips a precommit failure.
      */
-    public void testMinimumSegmentSizeDefaultIsRegionFriendlyFourMiB() {
+    public void testMinimumSegmentSizeDefaultIsRegionFriendlyOneMiB() {
         assertEquals(
-            HeapFootprint.regionFriendlyLength(4 * 1024 * 1024),
+            HeapFootprint.regionFriendlyLength(1024 * 1024),
             new NdJsonFormatReader(Settings.EMPTY, blockFactory).minimumSegmentSize()
         );
     }

@@ -81,16 +81,12 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     public static final String SEGMENT_SIZE_SETTING = "esql.external.ndjson.segment_size";
 
     /**
-     * 4 MiB, larger than the SPI's 1 MiB; the effective segment is a few bytes under it, like any configured value
-     * (see {@link #effectiveSegmentSize(long)}). Each NDJSON segment pays a fixed Java/Jackson setup cost
-     * (schema lookup, {@link FormatReadContext} creation, {@link NdJsonPageIterator} +
-     * {@link NdJsonPageDecoder} construction, range-stream wrapping, queue coordination), so cutting
-     * the segment count by 4x cuts that overhead by ~4x. ClickHouse's 1 MiB sweet spot does not
-     * carry over because their per-chunk overhead is much lower (no per-chunk object allocation in
-     * the C++ path). Files below {@code 2 * segment_size} (~8 MiB at the default) parse
-     * single-threaded; that matches where per-chunk setup actually amortises.
+     * 1 MiB. {@link #effectiveSegmentSize(long)} trims the array header, so a pooled chunk occupies at most 1 MiB.
+     * On a 4 GB heap that is at or under half a G1 region (1 MiB when the region is 2 MiB, 2 MiB when it is pinned
+     * at 4 MiB), so the array is not humongous. A larger chunk is an explicit {@code segment_size}. Files below
+     * {@code 2 * segment_size} (~2 MiB at the default) parse single-threaded.
      */
-    public static final ByteSizeValue DEFAULT_SEGMENT_SIZE = ByteSizeValue.ofMb(4);
+    public static final ByteSizeValue DEFAULT_SEGMENT_SIZE = ByteSizeValue.ofMb(1);
 
     /** Below 64 KiB, per-chunk overhead dominates parse cost; reject silly configurations early. */
     static final ByteSizeValue MIN_SEGMENT_SIZE = ByteSizeValue.ofKb(64);

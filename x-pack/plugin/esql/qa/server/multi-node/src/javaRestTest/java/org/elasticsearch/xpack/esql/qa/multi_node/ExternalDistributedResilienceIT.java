@@ -144,7 +144,7 @@ public class ExternalDistributedResilienceIT extends AbstractExternalDistributed
 
     /**
      * End-to-end coverage of the <b>multi-segment</b> uncompressed external-read path (the path whose
-     * idle-socket reset this change fixes). The file is sized above twice NDJSON's 4 MiB minimum segment size, so
+     * idle-socket reset this change fixes). The file is sized above twice NDJSON's 1 MiB minimum segment size, so
      * {@code external_parsing_parallelism >= 2} splits it into several byte-range segments and the read goes
      * through {@code ParallelParsingCoordinator}'s multi-segment as-ready iterator rather than the
      * single-stream fallback. With the S3 fixture injecting connection resets on the data object's
@@ -160,7 +160,7 @@ public class ExternalDistributedResilienceIT extends AbstractExternalDistributed
      */
     public void testMultiSegmentNdjsonReadRecoversFromConnectionReset() throws Exception {
         int rows = 200_000;
-        // ~16 MiB of uncompressed NDJSON: comfortably above 2x the 4 MiB minimum segment size, so a
+        // ~16 MiB of uncompressed NDJSON: comfortably above 2x the 1 MiB minimum segment size, so a
         // external_parsing_parallelism of 4 yields multiple segments.
         byte[] ndjson = generateNdjson(rows);
         for (String mode : DISTRIBUTION_MODES) {
@@ -244,7 +244,7 @@ public class ExternalDistributedResilienceIT extends AbstractExternalDistributed
      */
     public void testMultiSegmentNdjsonReadRecoversFromMidReadReset() throws Exception {
         int rows = 200_000;
-        // ~16 MiB of uncompressed NDJSON: comfortably above 2x the 4 MiB minimum segment size, so a
+        // ~16 MiB of uncompressed NDJSON: comfortably above 2x the 1 MiB minimum segment size, so a
         // external_parsing_parallelism of 4 yields multiple segments.
         byte[] ndjson = generateNdjson(rows);
         for (String mode : DISTRIBUTION_MODES) {

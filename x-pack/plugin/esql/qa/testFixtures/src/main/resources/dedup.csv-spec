@@ -494,3 +494,21 @@ FROM client_cidr
 c:long
 1
 ;
+
+
+dedupIgnoresColumnOfUnsupportedAndNullSubqueries
+required_capability: dedup_command
+required_capability: subquery_in_from_command
+
+// client_cidr is ip_range in one subquery and null in the other, so it is null in every row and DEDUP leaves it out.
+FROM (FROM client_cidr | KEEP client_cidr, env), (FROM client_cidr | EVAL client_cidr = null | KEEP client_cidr, env)
+| DEDUP
+| KEEP env
+| SORT env
+;
+
+env:keyword
+Development
+Production
+QA
+;

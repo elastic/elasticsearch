@@ -434,6 +434,7 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
             res.add(SearchRecoveryTimeoutCalculationService.SEARCH_OFFLINE_WARMING_SOURCE_WARMING_INFO_ENABLED_SETTING);
             res.add(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_CACHE_RATIO_SETTING);
             res.add(SharedBlobCacheWarmingService.SEARCH_RECOVERY_WARMING_FILTER_SOURCE_SHARDS_BY_TARGET_SETTING);
+            res.add(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING);
             res.add(DefaultWarmingRatioProviderFactory.SEARCH_RECOVERY_WARMING_RATIO_SETTING);
             res.add(TransportStatelessPrimaryRelocationAction.SLOW_RELOCATION_THRESHOLD_SETTING);
             res.add(TransportStatelessPrimaryRelocationAction.SLOW_HANDOFF_THRESHOLD_SETTING);
@@ -913,14 +914,24 @@ public class StatelessSnapshotResiliencyTests extends SnapshotResiliencyTests {
                 }
 
                 @Override
-                protected void warmCache(
+                protected void warmCacheForShardOpen(
                     Type type,
+                    IndexShard indexShard,
+                    StatelessCompoundCommit commit,
+                    BlobStoreCacheDirectory directory,
+                    boolean preWarmForIdLookup,
+                    ActionListener<Void> listener
+                ) {
+                    listener.onResponse(null);
+                }
+
+                @Override
+                protected void warmSearchCacheOffline(
                     IndexShard indexShard,
                     StatelessCompoundCommit commit,
                     BlobStoreCacheDirectory directory,
                     WarmingRatioProvider warmingRatioProvider,
                     @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-                    boolean preWarmForIdLookup,
                     ActionListener<Void> listener
                 ) {
                     listener.onResponse(null);

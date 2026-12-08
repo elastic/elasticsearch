@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.datasources.spi;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.io.IOException;
 import java.util.List;
@@ -41,16 +43,31 @@ public interface RangeAwareFormatReader extends FormatReader {
      * A byte range within a file with optional per-range statistics (e.g. per-row-group
      * Parquet statistics). Statistics use the same {@code _stats.*} key convention as
      * {@code sourceMetadata} for consistency with {@code SourceStatisticsSerializer}.
+     * <p>
+     * {@code fileColumnTypes} is the ES|QL type the file's own metadata gives each column (physical name, the same
+     * map schema inference would produce for this file), or {@code null} when the reader does not report it. The
+     * statistics are expressed in those types. Split discovery needs them to interpret a file whose types resolution
+     * never captured (a {@code first_file_wins} sibling of the anchor on a cold cache): without them every column of
+     * that file has to be treated as untrusted.
      */
-    record SplitRange(long offset, long length, Map<String, Object> statistics) {
+    record SplitRange(long offset, long length, Map<String, Object> statistics, @Nullable Map<String, DataType> fileColumnTypes) {
         public SplitRange {
             if (statistics == null) {
                 statistics = Map.of();
             }
         }
 
+        public SplitRange(long offset, long length, Map<String, Object> statistics) {
+            this(offset, length, statistics, null);
+        }
+
         public SplitRange(long offset, long length) {
             this(offset, length, Map.of());
+        }
+
+        /** This range with {@code types} as its {@link #fileColumnTypes}. */
+        public SplitRange withFileColumnTypes(@Nullable Map<String, DataType> types) {
+            return new SplitRange(offset, length, statistics, types);
         }
     }
 

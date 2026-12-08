@@ -311,7 +311,6 @@ public class LetResolverTests extends ESTestCase {
      * inlined into the parser's union for the {@code FROM}, rather than nested inside it as one opaque branch.
      */
     public void testMixedFromBindingBesideLiteralSubqueryIsFlat() {
-        assumeTrue("requires SUBQUERY_IN_FROM_COMMAND capability", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         LogicalPlan result = parseAndResolveLet("LET top3 = (FROM logs | LIMIT 3); FROM real_index, top3, (FROM other)");
 
         assertThat(result, instanceOf(UnionAll.class));

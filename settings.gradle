@@ -199,6 +199,16 @@ if (extraProjects.exists()) {
 
 include 'qa:vector'
 
+static Set<String> allProjectPaths(ProjectDescriptor project) {
+  Set<String> paths = new TreeSet<>([project.path])
+  project.children.each { paths.addAll(allProjectPaths(it)) }
+  return paths
+}
+
+// Every project path of the build, for the CI part assignment generators (see the root build script). Read here, after
+// every include, because the beforeProject action below cannot reach the settings.
+Set<String> ciPartsProjectPaths = allProjectPaths(settings.rootProject)
+
 gradle.lifecycle.beforeProject { Project project ->
   // CI part tasks, like checkPartN, in every project with lifecycle tasks. Applied here rather than from the root build
   // script's allprojects block, which is a cross-project access under Isolated Projects.
@@ -209,6 +219,7 @@ gradle.lifecycle.beforeProject { Project project ->
     // Subprojects must not apply plugins to the root project (Isolated Projects). Apply it here as
     // plugins like develocity can trigger subproject configuration before the root build script runs.
     project.pluginManager.apply('elasticsearch.global-build-info')
+    project.extensions.extraProperties.set('ciPartsProjectPaths', ciPartsProjectPaths)
     return
   }
   project.pluginManager.apply('elasticsearch.base')

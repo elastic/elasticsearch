@@ -1,0 +1,97 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.streaming;
+
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
+import org.junit.After;
+import org.junit.Before;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.hamcrest.Matchers.equalTo;
+
+public class ShardRefresherTests extends ESTestCase {
+
+    private ThreadPool threadPool;
+    private ShardRefresher refresher;
+
+    @Before
+    public void createRefresher() {
+        threadPool = new TestThreadPool(getTestName());
+        refresher = new ShardRefresher(threadPool);
+    }
+
+    @After
+    public void terminateThreadPool() {
+        terminate(threadPool);
+    }
+
+    /**
+     * Readers that ask while a refresh runs share the next one: it starts after the last of them asked, and covers them all.
+     */
+    public void testConcurrentRefreshesOfOneShardAreShared() throws Exception {
+        ShardId shardId = new ShardId("index", "uuid", 0);
+        AtomicInteger refreshes = new AtomicInteger();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+
+        PlainActionFuture<Void> running = new PlainActionFuture<>();
+        refresher.refresh(shardId, () -> {
+            refreshes.incrementAndGet();
+            started.countDown();
+            safeAwait(release);
+        }, running);
+        safeAwait(started);
+
+        List<PlainActionFuture<Void>> waiting = new ArrayList<>();
+        for (int i = 0; i < between(2, 10); i++) {
+            PlainActionFuture<Void> future = new PlainActionFuture<>();
+            refresher.refresh(shardId, refreshes::incrementAndGet, future);
+            waiting.add(future);
+        }
+        assertFalse(running.isDone());
+        release.countDown();
+
+        running.actionGet();
+        waiting.forEach(PlainActionFuture::actionGet);
+        // the running one, and one for all that asked meanwhile
+        assertThat(refreshes.get(), equalTo(2));
+    }
+
+    public void testRefreshesOfOtherShardsAreNotShared() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        PlainActionFuture<Void> blocked = new PlainActionFuture<>();
+        refresher.refresh(new ShardId("index", "uuid", 0), () -> {
+            started.countDown();
+            safeAwait(release);
+        }, blocked);
+        safeAwait(started);
+
+        PlainActionFuture<Void> other = new PlainActionFuture<>();
+        refresher.refresh(new ShardId("index", "uuid", 1), () -> {}, other);
+        other.actionGet();
+        assertFalse(blocked.isDone());
+
+        release.countDown();
+        blocked.actionGet();
+    }
+
+    public void testFailureIsReported() {
+        PlainActionFuture<Void> future = new PlainActionFuture<>();
+        refresher.refresh(new ShardId("index", "uuid", 0), () -> { throw new IllegalStateException("boom"); }, future);
+        expectThrows(IllegalStateException.class, equalTo("boom"), future::actionGet);
+    }
+}

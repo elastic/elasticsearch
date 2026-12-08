@@ -59,6 +59,7 @@ import org.elasticsearch.compute.operator.topn.TopNOperatorStatus;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.features.NodeFeature;
+import org.elasticsearch.index.IndexModule;
 import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.logging.LogManager;
@@ -199,6 +200,8 @@ import org.elasticsearch.xpack.esql.querylog.EsqlQueryLog;
 import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
+import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
 import org.elasticsearch.xpack.esql.telemetry.StreamMetrics;
 import org.elasticsearch.xpack.esql.timeseries.TransportTsidPrefixHistogramAction;
 import org.elasticsearch.xpack.esql.view.DeleteViewAction;
@@ -426,6 +429,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     private final SetOnce<CircuitBreaker> storedStreamBreaker = new SetOnce<>();
     private final SetOnce<ClusterService> clusterService = new SetOnce<>();
     private final SetOnce<StreamMetrics> streamMetrics = new SetOnce<>();
+    private final SetOnce<StreamWriteNotifier> streamWriteNotifier = new SetOnce<>();
+    private final SetOnce<ShardRefresher> streamShardRefresher = new SetOnce<>();
 
     /** Closed by {@link #close()} on node shutdown to release S3/Azure workload-identity resources. */
     private volatile DataSourceModule dataSourceModule;
@@ -447,6 +452,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
         this.clusterService.set(services.clusterService());
+        StreamWriteNotifier writeNotifier = new StreamWriteNotifier(services.threadPool());
+        ShardRefresher shardRefresher = new ShardRefresher(services.threadPool());
+        this.streamWriteNotifier.set(writeNotifier);
+        this.streamShardRefresher.set(shardRefresher);
         // Streaming is unreleased: where its route is not registered, nothing could record these, so they are not registered either.
         this.streamMetrics.set(
             RestEsqlStreamQueryAction.ENABLED ? new StreamMetrics(services.telemetryProvider().getMeterRegistry()) : StreamMetrics.NOOP
@@ -711,6 +720,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         );
 
         return List.of(
+            writeNotifier,
+            shardRefresher,
             new PlanExecutor(
                 new IndexResolver(services.client(), flattenedDataTypeEnabled::get),
                 services.telemetryProvider().getMeterRegistry(),
@@ -762,6 +773,18 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 Federation.isAvailable(settings)
             )
         );
+    }
+
+    @Override
+    public void onIndexModule(IndexModule indexModule) {
+        if (EsqlStreamResultsIndexDescriptor.INDEX.equals(indexModule.getIndex().getName())) {
+            StreamWriteNotifier notifier = streamWriteNotifier.get();
+            ShardRefresher refresher = streamShardRefresher.get();
+            assert notifier != null && refresher != null : "indices are created after the components";
+            indexModule.addIndexOperationListener(notifier);
+            indexModule.addIndexEventListener(notifier);
+            indexModule.addIndexEventListener(refresher);
+        }
     }
 
     private void setupSharedSecrets() {

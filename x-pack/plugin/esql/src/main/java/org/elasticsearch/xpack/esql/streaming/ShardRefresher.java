@@ -1,0 +1,55 @@
+/*
+ * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
+ */
+
+package org.elasticsearch.xpack.esql.streaming;
+
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
+import org.elasticsearch.action.SingleResultDeduplicator;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.CheckedRunnable;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.index.shard.IndexEventListener;
+import org.elasticsearch.index.shard.IndexShard;
+import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.threadpool.ThreadPool;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/**
+ * Refreshes a shard of the stream index on behalf of readers, a node local call that needs no transport action and no privilege check.
+ * Readers that ask while a refresh runs share the next one, so many readers of one shard cost one refresh at a time rather than one
+ * each. A refresh that is shared is still never older than the request of a reader.
+ * <p>
+ * It must be added to the stream index as an {@link IndexEventListener}, to forget the shards that close.
+ */
+public final class ShardRefresher implements IndexEventListener {
+
+    private final ThreadPool threadPool;
+    private final Map<ShardId, SingleResultDeduplicator<Void>> deduplicators = new ConcurrentHashMap<>();
+
+    public ShardRefresher(ThreadPool threadPool) {
+        this.threadPool = threadPool;
+    }
+
+    /**
+     * Completes {@code listener} after a refresh that started after this call. {@code refresh} does the refresh, on the
+     * {@link ThreadPool.Names#REFRESH} thread pool. The first one passed for a shard is kept for all later refreshes of it, until the
+     * shard closes, so every caller must pass a refresh of that same shard.
+     */
+    public void refresh(ShardId shardId, CheckedRunnable<Exception> refresh, ActionListener<Void> listener) {
+        deduplicators.computeIfAbsent(shardId, id -> new SingleResultDeduplicator<>(threadPool.getThreadContext(), l -> {
+            threadPool.executor(ThreadPool.Names.REFRESH).execute(ActionRunnable.run(l, refresh));
+        })).execute(listener);
+    }
+
+    @Override
+    public void afterIndexShardClosed(ShardId shardId, @Nullable IndexShard indexShard, Settings indexSettings) {
+        deduplicators.remove(shardId);
+    }
+}

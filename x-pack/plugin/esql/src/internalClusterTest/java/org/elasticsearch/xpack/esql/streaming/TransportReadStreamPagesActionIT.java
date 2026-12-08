@@ -22,6 +22,7 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.routing.IndexRouting;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
@@ -174,6 +175,81 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         refreshPages();
         assertFalse(resultEnded(Request.fromSeq(streamId, 1)));
         assertFalse(resultEnded(Request.fromSeq(streamId, 2)));
+    }
+
+    /**
+     * The stream index is not refreshed while a stream runs. A read that finds nothing refreshes the shard, so the pages of a running
+     * stream are read without anybody refreshing the index.
+     */
+    public void testReadOfRunningStreamRefreshesToFindPages() {
+        String streamId = randomAlphaOfLength(12);
+        writeMetadata(running(streamId));
+        int pages = between(1, 4);
+        writePages(streamId, 0, randomBlobs(pages));
+
+        assertThat(seqsOf(Request.fromSeq(streamId, 0)), equalTo(seqs(0, pages)));
+        assertFalse(resultEnded(Request.fromSeq(streamId, pages)));
+        // the metadata was written without a refresh, and the stream is still running
+        writePages(streamId, pages, randomBlobs(1));
+        assertThat(seqsOf(Request.fromSeq(streamId, pages)), equalTo(seqs(pages, pages + 1)));
+    }
+
+    /**
+     * A read with a wait time waits for a write of its stream, and is not answered by a write of another stream.
+     */
+    public void testReadWaitsForWriteOfItsStream() throws Exception {
+        String streamId = randomAlphaOfLength(12);
+        writeMetadata(running(streamId));
+        ActionFuture<Response> read = client().execute(
+            TransportReadStreamPagesAction.TYPE,
+            Request.fromSeq(streamId, 0).waitTimeout(TimeValue.timeValueMinutes(1))
+        );
+        assertBusy(() -> assertThat(waitingReaders(), equalTo(1)));
+
+        writePages(randomValueOtherThan(streamId, () -> randomAlphaOfLength(12)), 0, randomBlobs(1));
+        assertFalse(read.isDone());
+        assertThat(waitingReaders(), equalTo(1));
+
+        int pages = between(1, 4);
+        writePages(streamId, 0, randomBlobs(pages));
+        assertThat(pagesOf(read).stream().map(PageDocument::seq).toList(), equalTo(seqs(0, pages)));
+        assertThat(waitingReaders(), equalTo(0));
+    }
+
+    /**
+     * The end of a result is a write too: a read waiting for pages is answered with the end when there are none left.
+     */
+    public void testWaitingReadIsAnsweredWhenResultEnds() throws Exception {
+        String streamId = randomAlphaOfLength(12);
+        StreamMetadata started = running(streamId);
+        writeMetadata(started);
+        writePages(streamId, 0, randomBlobs(2));
+        ActionFuture<Response> read = client().execute(
+            TransportReadStreamPagesAction.TYPE,
+            Request.fromSeq(streamId, 2).waitTimeout(TimeValue.timeValueMinutes(1))
+        );
+        assertBusy(() -> assertThat(waitingReaders(), equalTo(1)));
+
+        writeMetadata(started.complete(false, 10, 2, 20L));
+        Response response = read.actionGet(TEST_REQUEST_TIMEOUT);
+        try {
+            assertTrue(response.resultEnded());
+            assertThat(response.pages(), empty());
+        } finally {
+            response.decRef();
+        }
+    }
+
+    /**
+     * When the wait time is over, the read answers with what it finds, which may be nothing, and does not end the result.
+     */
+    public void testReadAnswersNothingWhenWaitTimeIsOver() {
+        String streamId = randomAlphaOfLength(12);
+        writeMetadata(running(streamId));
+        Request request = Request.fromSeq(streamId, 0).waitTimeout(TimeValue.timeValueMillis(between(1, 200)));
+        assertThat(seqsOf(request), empty());
+        assertFalse(resultEnded(request));
+        assertThat(waitingReaders(), equalTo(0));
     }
 
     /**
@@ -474,6 +550,17 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
 
     private Client esqlClient() {
         return new OriginSettingClient(client(), ClientHelper.ESQL_ORIGIN);
+    }
+
+    /**
+     * The readers waiting for a write on all nodes.
+     */
+    private static int waitingReaders() {
+        int waiting = 0;
+        for (StreamWriteNotifier notifier : internalCluster().getInstances(StreamWriteNotifier.class)) {
+            waiting += notifier.waiterCount();
+        }
+        return waiting;
     }
 
     private void refreshPages() {

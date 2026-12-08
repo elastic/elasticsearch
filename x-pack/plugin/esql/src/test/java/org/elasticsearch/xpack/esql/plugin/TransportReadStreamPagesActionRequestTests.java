@@ -15,6 +15,7 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesAction.PageDocument;
@@ -44,12 +45,24 @@ public class TransportReadStreamPagesActionRequestTests extends ESTestCase {
         assertInvalid(Request.fromSeq("r", randomIntBetween(Integer.MIN_VALUE, -2)), "[fromSeq]");
     }
 
+    public void testWaitTimeoutBounds() {
+        assertThat(Request.fromSeq("r", 0).waitTimeout(), equalTo(TimeValue.ZERO));
+        assertThat(Request.fromSeq("r", 0).waitTimeout(Request.MAX_WAIT_TIMEOUT).validate(), nullValue());
+        assertInvalid(
+            Request.fromSeq("r", 0).waitTimeout(TimeValue.timeValueMillis(Request.MAX_WAIT_TIMEOUT.millis() + 1)),
+            "[waitTimeout]"
+        );
+        assertInvalid(Request.fromSeq("r", 0).waitTimeout(TimeValue.MINUS_ONE), "[waitTimeout]");
+    }
+
     public void testRequestRoundTrip() throws IOException {
         String streamId = randomAlphaOfLength(8);
         Request request = randomBoolean()
             ? Request.fromSeq(streamId, randomIntBetween(-1, Integer.MAX_VALUE))
             : Request.fromRow(streamId, randomLongBetween(-1, Long.MAX_VALUE));
+        request.waitTimeout(TimeValue.timeValueMillis(randomLongBetween(0, Request.MAX_WAIT_TIMEOUT.millis())));
         Request copy = copyWriteable(request, new NamedWriteableRegistry(List.of()), Request::new);
+        assertThat(copy.waitTimeout(), equalTo(request.waitTimeout()));
         assertThat(copy.streamId(), equalTo(request.streamId()));
         assertThat(copy.fromSeq(), equalTo(request.fromSeq()));
         assertThat(copy.fromRow(), equalTo(request.fromRow()));

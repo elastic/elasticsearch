@@ -34,7 +34,7 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
     );
 
     private final Expression sampleProbability;
-    private final Expression seed;
+    private final long seed;
 
     public SampledTimeSeriesAggregateExec(
         Source source,
@@ -46,7 +46,7 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
         Integer estimatedRowSize,
         Bucket timeBucket,
         Expression sampleProbability,
-        Expression seed
+        long seed
     ) {
         super(source, child, groupings, aggregates, mode, intermediateAttributes, estimatedRowSize, timeBucket);
         this.sampleProbability = sampleProbability;
@@ -56,14 +56,14 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
     private SampledTimeSeriesAggregateExec(StreamInput in) throws IOException {
         super(in);
         this.sampleProbability = in.readNamedWriteable(Expression.class);
-        this.seed = in.readNamedWriteable(Expression.class);
+        this.seed = in.readLong();
     }
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         super.writeTo(out);
         out.writeNamedWriteable(sampleProbability);
-        out.writeNamedWriteable(seed);
+        out.writeLong(seed);
     }
 
     @Override
@@ -172,7 +172,7 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
         return sampleProbability;
     }
 
-    public Expression seed() {
+    public long seed() {
         return seed;
     }
 
@@ -187,6 +187,6 @@ public class SampledTimeSeriesAggregateExec extends TimeSeriesAggregateExec {
             return false;
         }
         SampledTimeSeriesAggregateExec other = (SampledTimeSeriesAggregateExec) obj;
-        return Objects.equals(sampleProbability, other.sampleProbability) && Objects.equals(seed, other.seed);
+        return Objects.equals(sampleProbability, other.sampleProbability) && seed == other.seed;
     }
 }

@@ -8,11 +8,14 @@
 package org.elasticsearch.xpack.esql.plan.physical;
 
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
+import org.elasticsearch.xpack.esql.expression.function.grouping.BucketSerializationTests;
 import org.elasticsearch.xpack.esql.plan.logical.AggregateSerializationTests;
 
 import java.io.IOException;
@@ -32,9 +35,9 @@ public class SampledTimeSeriesAggregateExecSerializationTests extends AbstractPh
             randomFrom(AggregatorMode.values()),
             randomFieldAttributes(0, 5, false),
             randomEstimatedRowSize(),
-            null,
+            randomTimeBucket(),
             randomProbability(),
-            randomSeed()
+            randomLong()
         );
     }
 
@@ -47,8 +50,9 @@ public class SampledTimeSeriesAggregateExecSerializationTests extends AbstractPh
         List<Attribute> intermediateAttributes = instance.intermediateAttributes();
         Integer estimatedRowSize = instance.estimatedRowSize();
         Expression sampleProbability = instance.sampleProbability();
-        Expression seed = instance.seed();
-        switch (between(0, 7)) {
+        Bucket timeBucket = instance.timeBucket();
+        long seed = instance.seed();
+        switch (between(0, 8)) {
             case 0 -> child = randomValueOtherThan(child, () -> randomChild(0));
             case 1 -> groupings = randomValueOtherThan(groupings, () -> randomFieldAttributes(0, 5, false));
             case 2 -> aggregates = randomValueOtherThan(aggregates, AggregateSerializationTests::randomAggregates);
@@ -62,7 +66,8 @@ public class SampledTimeSeriesAggregateExecSerializationTests extends AbstractPh
                 sampleProbability,
                 SampledTimeSeriesAggregateExecSerializationTests::randomProbability
             );
-            case 7 -> seed = randomValueOtherThan(seed, SampledTimeSeriesAggregateExecSerializationTests::randomSeed);
+            case 7 -> seed = randomValueOtherThan(seed, ESTestCase::randomLong);
+            case 8 -> timeBucket = randomValueOtherThan(timeBucket, this::randomTimeBucket);
             default -> throw new IllegalStateException();
         }
         return new SampledTimeSeriesAggregateExec(
@@ -73,7 +78,7 @@ public class SampledTimeSeriesAggregateExecSerializationTests extends AbstractPh
             mode,
             intermediateAttributes,
             estimatedRowSize,
-            instance.timeBucket(),
+            timeBucket,
             sampleProbability,
             seed
         );
@@ -83,8 +88,8 @@ public class SampledTimeSeriesAggregateExecSerializationTests extends AbstractPh
         return Literal.fromDouble(Source.EMPTY, randomDoubleBetween(0, 1, false));
     }
 
-    private static Expression randomSeed() {
-        return Literal.fromLong(Source.EMPTY, randomLong());
+    private Bucket randomTimeBucket() {
+        return randomBoolean() ? null : BucketSerializationTests.createRandomBucket(configuration());
     }
 
     @Override

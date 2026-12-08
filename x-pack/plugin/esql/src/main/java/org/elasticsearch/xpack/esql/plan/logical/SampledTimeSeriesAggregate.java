@@ -35,7 +35,7 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
     );
 
     private final Expression sampleProbability;
-    private final Expression seed;
+    private final long seed;
 
     public SampledTimeSeriesAggregate(
         Source source,
@@ -46,7 +46,7 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
         Expression timestamp,
         Origin origin,
         Expression sampleProbability,
-        Expression seed,
+        long seed,
         boolean singlePass
     ) {
         super(source, child, groupings, aggregates, timeBucket, timestamp, origin, singlePass);
@@ -57,7 +57,7 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
     /**
      * Returns the given time-series aggregate, with its input sampled by whole time series.
      */
-    public static SampledTimeSeriesAggregate of(TimeSeriesAggregate aggregate, Expression sampleProbability, Expression seed) {
+    public static SampledTimeSeriesAggregate of(TimeSeriesAggregate aggregate, Expression sampleProbability, long seed) {
         return new SampledTimeSeriesAggregate(
             aggregate.source(),
             aggregate.child(),
@@ -75,14 +75,14 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
     private SampledTimeSeriesAggregate(StreamInput in) throws IOException {
         super(in);
         this.sampleProbability = in.readNamedWriteable(Expression.class);
-        this.seed = in.readNamedWriteable(Expression.class);
+        this.seed = in.readLong();
     }
 
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         super.writeTo(out);
         out.writeNamedWriteable(sampleProbability);
-        out.writeNamedWriteable(seed);
+        out.writeLong(seed);
     }
 
     @Override
@@ -190,7 +190,7 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
         return sampleProbability;
     }
 
-    public Expression seed() {
+    public long seed() {
         return seed;
     }
 
@@ -205,6 +205,6 @@ public class SampledTimeSeriesAggregate extends TimeSeriesAggregate {
             return false;
         }
         SampledTimeSeriesAggregate other = (SampledTimeSeriesAggregate) obj;
-        return Objects.equals(sampleProbability, other.sampleProbability) && Objects.equals(seed, other.seed);
+        return Objects.equals(sampleProbability, other.sampleProbability) && seed == other.seed;
     }
 }

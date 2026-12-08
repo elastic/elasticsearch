@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical;
 
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -30,8 +31,8 @@ public class SampledTimeSeriesAggregateSerializationTests extends AbstractLogica
             AbstractExpressionSerializationTests.randomChild(),
             TimeSeriesAggregate.Origin.TS_COMMAND,
             randomProbability(),
-            randomSeed(),
-            false
+            randomLong(),
+            randomBoolean()
         );
     }
 
@@ -43,8 +44,10 @@ public class SampledTimeSeriesAggregateSerializationTests extends AbstractLogica
         Bucket timeBucket = instance.timeBucket();
         TimeSeriesAggregate.Origin origin = instance.origin();
         Expression sampleProbability = instance.sampleProbability();
-        Expression seed = instance.seed();
-        switch (between(0, 6)) {
+        Expression timestamp = instance.timestamp();
+        long seed = instance.seed();
+        boolean singlePass = instance.singlePass();
+        switch (between(0, 8)) {
             case 0 -> child = randomValueOtherThan(child, () -> randomChild(0));
             case 1 -> groupings = randomValueOtherThan(groupings, SampledTimeSeriesAggregateSerializationTests::randomGroupings);
             case 2 -> aggregates = randomValueOtherThan(aggregates, AggregateSerializationTests::randomAggregates);
@@ -54,7 +57,9 @@ public class SampledTimeSeriesAggregateSerializationTests extends AbstractLogica
                 sampleProbability,
                 SampledTimeSeriesAggregateSerializationTests::randomProbability
             );
-            case 6 -> seed = randomValueOtherThan(seed, SampledTimeSeriesAggregateSerializationTests::randomSeed);
+            case 6 -> seed = randomValueOtherThan(seed, ESTestCase::randomLong);
+            case 7 -> timestamp = randomValueOtherThan(timestamp, AbstractExpressionSerializationTests::randomChild);
+            case 8 -> singlePass = singlePass == false;
             default -> throw new IllegalStateException();
         }
         return new SampledTimeSeriesAggregate(
@@ -63,11 +68,11 @@ public class SampledTimeSeriesAggregateSerializationTests extends AbstractLogica
             groupings,
             aggregates,
             timeBucket,
-            instance.timestamp(),
+            timestamp,
             origin,
             sampleProbability,
             seed,
-            false
+            singlePass
         );
     }
 
@@ -77,10 +82,6 @@ public class SampledTimeSeriesAggregateSerializationTests extends AbstractLogica
 
     private static Expression randomProbability() {
         return Literal.fromDouble(Source.EMPTY, randomDoubleBetween(0, 1, false));
-    }
-
-    private static Expression randomSeed() {
-        return Literal.fromLong(Source.EMPTY, randomLong());
     }
 
     @Override

@@ -15,6 +15,9 @@ import org.elasticsearch.xpack.esql.CsvTestUtils.Type;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
+
 /**
  * Tests for how {@link CsvAssert#assertData} pairs the rows of a spec with the actual rows for an {@code ignoreOrder:true} comparison,
  * in particular when an expected value is a {@link Range}, as {@code 0.166579..0.166583} is in a csv-spec, or {@link CsvTestUtils#ANY}.
@@ -91,7 +94,28 @@ public class CsvAssertTests extends ESTestCase {
         );
         List<List<Object>> actual = new ArrayList<>(List.of(List.of("b"), List.of("c"), List.of("z")));
 
-        expectThrows(AssertionError.class, () -> CsvAssert.assertData(expected, actual, true, false, null));
+        AssertionError e = expectThrows(AssertionError.class, () -> CsvAssert.assertData(expected, actual, true, false, null));
+        // No actual row equals a, so the diff names a as the missing value rather than passing because {any} swallowed a spare row.
+        assertThat(e.getMessage(), containsString("expected \"a\" but"));
+    }
+
+    /**
+     * An expected row with no actual row to pair with is reported as missing at its own index, not dropped so that a later actual row
+     * shifts up into its place and the diff blames the wrong value (a Libra review example): expected {@code [a, b, c]} against actual
+     * {@code [a, c]} must report that data is missing after {@code b}, not a mismatch of {@code b} against {@code c}.
+     */
+    public void testIgnoreOrderReportsAnUnmatchedExpectedRowAsMissingNotAgainstALaterRow() {
+        TestResults expected = new TestResults(
+            List.of("k"),
+            List.of(Type.KEYWORD),
+            new ArrayList<>(List.of(List.of("a"), List.of("b"), List.of("c")))
+        );
+        List<List<Object>> actual = new ArrayList<>(List.of(List.of("a"), List.of("c")));
+
+        AssertionError e = expectThrows(AssertionError.class, () -> CsvAssert.assertData(expected, actual, true, false, null));
+        // a and c pair up, so b is the row left without an actual row: reported as missing, with no mismatch blaming c for b.
+        assertThat(e.getMessage(), containsString("Expected more data but no more entries found after [2]"));
+        assertThat(e.getMessage(), not(containsString("row 1 column 0")));
     }
 
     public void testIgnoreOrderStillFindsAValueOutsideTheRange() {
@@ -127,6 +151,21 @@ public class CsvAssertTests extends ESTestCase {
         List<List<Object>> actual = new ArrayList<>(List.of(List.of("a", "a"), List.of("b", "b")));
 
         CsvAssert.assertData(expected, actual, true, false, null);
+    }
+
+    /**
+     * With {@code ignoreValueOrder}, each expected value of a multivalue cell must pair with a distinct equal actual value - the two are
+     * compared as multisets (a Libra review example). A repeated expected value is not satisfied by a single matching actual one: expected
+     * {@code [a, a]} accepts actual {@code [a, a]} but not {@code [a, b]}, which a "find any equal one" comparison would wrongly accept.
+     */
+    public void testIgnoreValueOrderComparesAMultivalueCellAsAMultiset() {
+        TestResults expected = new TestResults(List.of("k"), List.of(Type.KEYWORD), new ArrayList<>(List.of(List.of(List.of("a", "a")))));
+
+        CsvAssert.assertData(expected, new ArrayList<>(List.of(List.of(List.of("a", "a")))), false, true, null);
+        expectThrows(
+            AssertionError.class,
+            () -> CsvAssert.assertData(expected, new ArrayList<>(List.of(List.of(List.of("a", "b")))), false, true, null)
+        );
     }
 
     /** The rows of the single {@code double} column, one per value. */

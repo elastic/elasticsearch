@@ -355,6 +355,40 @@ public class ShardChangesObserverTests extends ESAllocationTestCase {
         );
     }
 
+    public void testFailingPrimaryWithOnlyUnpromotableReplicasEmitsShardFailedForPrimaryOnly() {
+        final var allocationId = randomUUID();
+        final var indexMetadata = IndexMetadata.builder(randomIdentifier())
+            .settings(indexSettings(IndexVersion.current(), 1, 1))
+            .putInSyncAllocationIds(0, Set.of(allocationId))
+            .build();
+        final var shardId = new ShardId(indexMetadata.getIndex(), 0);
+        final var primary = shardRoutingBuilder(shardId, "node-1", true, ShardRoutingState.STARTED).withRole(ShardRouting.Role.INDEX_ONLY)
+            .withAllocationId(AllocationId.newInitializing(allocationId))
+            .build();
+        final var unpromotableReplica = shardRoutingBuilder(shardId, "node-2", false, ShardRoutingState.STARTED).withRole(
+            ShardRouting.Role.SEARCH_ONLY
+        ).build();
+        final var clusterState = ClusterState.builder(ClusterName.DEFAULT)
+            .nodes(DiscoveryNodes.builder().add(newNode("node-1")).add(newNode("node-2")))
+            .metadata(Metadata.builder().put(indexMetadata, false))
+            .routingTable(
+                RoutingTable.builder()
+                    .add(IndexRoutingTable.builder(indexMetadata.getIndex()).addShard(primary).addShard(unpromotableReplica))
+            )
+            .build();
+
+        createAllocationService(Settings.EMPTY, listener).applyFailedShards(
+            clusterState,
+            List.of(new FailedShard(primary, "primary failed", new RuntimeException("boom"), false)),
+            List.of()
+        );
+
+        // the replica is unassigned with reason UNPROMOTABLE_REPLICA, but is not reported as failed
+        final var failures = listener.events.stream().filter(e -> e.getFirst().equals("shardFailed")).toList();
+        assertThat(failures, hasSize(1));
+        assertThat(failures.getFirst().get(1), equalTo(primary));
+    }
+
     public void testDryRunRerouteCommandsDoNotPublishMovements() {
         final var allocationId = randomUUID();
         final var indexMetadata = IndexMetadata.builder(randomIdentifier())

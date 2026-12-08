@@ -58,6 +58,7 @@ import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
+import org.elasticsearch.xpack.esql.datasources.spi.AggregatePushdownSupport;
 import org.elasticsearch.xpack.esql.datasources.spi.Configured;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.ErrorPolicy;
@@ -7104,6 +7105,36 @@ public class FileSplitProviderTests extends ESTestCase {
         assertUnknownColumnStats(((FileSplit) splits.get(0)).statistics(), "x", 2L);
     }
 
+    /**
+     * A read that does not null absent columns, as a text read does, pinned to {@code KEYWORD} over a file whose own
+     * type is {@code INTEGER}: the pin returns each raw token and cannot fail, so the column keeps its counts.
+     */
+    public void testRangeAwareSplitsKeepCountsOfAColumnPinnedToKeyword() {
+        Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
+        RangeAwareFormatReader mockReader = createMockRangeReader(
+            List.of(new SplitRange(100, 500, rawStats)),
+            () -> {},
+            new AtomicInteger(),
+            false,
+            false
+        );
+        FileSplitProvider splitter = splitterFor(mockReader);
+        ExternalSchema pinned = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.KEYWORD)));
+        SplitDiscoveryContext ctx = singleFileStatsContext(
+            "s3://b/part-b.parquet",
+            "s3://b/*.parquet",
+            new SchemaReconciliation.FileSchemaInfo(pinned, null, null, Map.of("x", DataType.INTEGER)),
+            pinned,
+            Map.of("schema_resolution", "union_by_name")
+        );
+
+        List<ExternalSplit> splits = splitter.discoverSplits(ctx).splits();
+        assertEquals(1, splits.size());
+        Map<String, Object> stats = ((FileSplit) splits.get(0)).statistics();
+        assertEquals(2L, ((Number) stats.get(SourceStatisticsSerializer.columnValueCountKey("x"))).longValue());
+        assertEquals(0L, ((Number) stats.get(SourceStatisticsSerializer.columnNullCountKey("x"))).longValue());
+    }
+
     public void testUnknownFirstFileWinsNativeTypesPublishUnknownCountsNotAllNulls() {
         Map<String, Object> rawStats = harvestStats("x", -10L, 20L);
         RangeAwareFormatReader mockReader = createMockRangeReader(List.of(new SplitRange(100, 500, rawStats)));
@@ -9863,7 +9894,34 @@ public class FileSplitProviderTests extends ESTestCase {
         AtomicInteger discoverCalls,
         boolean serveCachedRanges
     ) {
+        return createMockRangeReader(ranges, onDiscover, discoverCalls, serveCachedRanges, true);
+    }
+
+    /** {@code implicitNulls} false stands in for a text reader, whose statistics do not cover absent columns. */
+    private static RangeAwareFormatReader createMockRangeReader(
+        List<SplitRange> ranges,
+        Runnable onDiscover,
+        AtomicInteger discoverCalls,
+        boolean serveCachedRanges,
+        boolean implicitNulls
+    ) {
+        AggregatePushdownSupport pushdown = implicitNulls ? AggregatePushdownSupport.UNSUPPORTED : new AggregatePushdownSupport() {
+            @Override
+            public Pushability canPushAggregates(List<Expression> aggregates, List<Expression> groupings) {
+                return Pushability.NO;
+            }
+
+            @Override
+            public boolean appliesImplicitNullsForAbsentColumn() {
+                return false;
+            }
+        };
         return new RangeAwareFormatReader() {
+
+            @Override
+            public AggregatePushdownSupport aggregatePushdownSupport() {
+                return pushdown;
+            }
 
             @Override
             public Configured<FormatReader> withConfigTrackingConsumedKeys(Map<String, Object> config) {

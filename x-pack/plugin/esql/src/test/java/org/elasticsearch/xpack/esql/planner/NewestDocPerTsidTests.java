@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.plan.physical.TimeSeriesAggregateExec;
 
 import java.util.List;
 
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
@@ -72,9 +73,29 @@ public class NewestDocPerTsidTests extends ESTestCase {
         assertDoesNotSuffice("TS k8s | STATS max(last_over_time(network.eth0.tx)) BY cluster, TBUCKET(1 hour)");
     }
 
+    /**
+     * Aggregations that can't use the newest document of each series keep reading from the standard source.
+     */
+    public void testStandardSource() {
+        assertSourceIndexMode("TS k8s | STATS max(max_over_time(network.eth0.tx))", IndexMode.STANDARD);
+        assertSourceIndexMode("TS k8s | STATS max(last_over_time(network.eth0.tx)) BY TBUCKET(1 hour)", IndexMode.STANDARD);
+        assertSourceIndexMode(
+            "TS k8s | STATS max(last_over_time(network.eth0.tx)), max(max_over_time(network.eth0.rx))",
+            IndexMode.STANDARD
+        );
+    }
+
     private static void assertSuffices(String query) {
         TimeSeriesAggregateExec aggregate = dataNodeAggregate(query);
         assertTrue(query + "\n" + aggregate, NewestDocPerTsid.suffices(aggregate));
+        // Only the time-series source can skip to the newest document of each series
+        assertSourceIndexMode(query, IndexMode.TIME_SERIES);
+    }
+
+    private static void assertSourceIndexMode(String query, IndexMode indexMode) {
+        List<EsQueryExec> sources = dataNodeAggregate(query).collect(EsQueryExec.class);
+        assertThat(query, sources, hasSize(1));
+        assertThat(query, sources.getFirst().indexMode(), equalTo(indexMode));
     }
 
     private static void assertDoesNotSuffice(String query) {

@@ -18,11 +18,10 @@ import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.DynamicScope;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
@@ -38,12 +37,16 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
 public final class IntoMappingCheck {
     private IntoMappingCheck() {}
 
-    private static final Set<String> DROPPED_METADATA_COLUMNS = Stream.concat(
-        IndicesModule.getBuiltInMetadataFields().stream(),
-        MetadataAttribute.ATTRIBUTES_MAP.keySet().stream()
-    )
-        .filter(name -> name.equals(DocCountFieldMapper.NAME) == false && name.equals(IdFieldMapper.NAME) == false)
-        .collect(Collectors.toUnmodifiableSet());
+    private static final Set<String> DROPPED_METADATA_COLUMNS = droppedMetadataColumns();
+
+    private static Set<String> droppedMetadataColumns() {
+        Set<String> names = new HashSet<>(IndicesModule.getBuiltInMetadataFields());
+        names.addAll(MetadataAttribute.ATTRIBUTES_MAP.keySet());
+        // _id names the document and _doc_count is a built-in field, so both are written
+        names.remove(IdFieldMapper.NAME);
+        names.remove(DocCountFieldMapper.NAME);
+        return Set.copyOf(names);
+    }
 
     public static boolean isMetadataColumn(String name) {
         return DROPPED_METADATA_COLUMNS.contains(name);

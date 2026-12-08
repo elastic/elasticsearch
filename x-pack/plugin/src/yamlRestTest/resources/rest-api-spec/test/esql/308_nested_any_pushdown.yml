@@ -529,6 +529,72 @@ setup:
           query: 'FROM na_runtime_mixed_* | WHERE NESTED_ANY(items.calculated IS NULL) | KEEP id | LIMIT 10'
 
 ---
+"two names that each index owns differently cannot be read by one predicate":
+  - do:
+      indices.create:
+        index: na_runtime_cross_a
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            runtime:
+              items.a:
+                type: long
+                script:
+                  source: "emit(1L)"
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  b: { type: long }
+  - do:
+      indices.create:
+        index: na_runtime_cross_b
+        body:
+          settings:
+            number_of_shards: 1
+          mappings:
+            runtime:
+              items.b:
+                type: long
+                script:
+                  source: "emit(2L)"
+            properties:
+              id: { type: keyword }
+              items:
+                type: nested
+                properties:
+                  a: { type: long }
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - { "index": { "_index": "na_runtime_cross_a", "_id": "a" } }
+          - { "id": "a", "items": [ { "b": 2 } ] }
+          - { "index": { "_index": "na_runtime_cross_b", "_id": "b" } }
+          - { "id": "b", "items": [ { "a": 1 } ] }
+  - match: { errors: false }
+  - do:
+      catch: '/NESTED_ANY cannot read \[items.a\], a runtime field in some indices, together with \[items.b\]/'
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_cross_* | WHERE NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id | LIMIT 10'
+  - do:
+      catch: '/NESTED_ANY cannot read \[items.a\], a runtime field in some indices, together with \[items.b\]/'
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_cross_* | EVAL hit = NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id, hit | LIMIT 10'
+  - do:
+      esql.query:
+        allow_partial_results: false
+        body:
+          query: 'FROM na_runtime_cross_* | WHERE NESTED_ANY(items.a == 1) | KEEP id | SORT id | LIMIT 10'
+  - match: { values: [["a"], ["b"]] }
+
+---
 "A LOOKUP JOIN column named like a nested child is not the runtime field of the parent":
   - do:
       indices.create:

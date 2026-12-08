@@ -2099,13 +2099,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                             )
                         );
                     }
-                    Alias parentValue = new Alias(
-                        expand.source(),
-                        Attribute.rawTemporaryName("nested_expand", "parent", childName),
-                        parentField,
-                        null,
-                        true
-                    );
+                    Alias parentValue = new Alias(expand.source(), parentValueName(expand.child(), childName), parentField, null, true);
                     parentValues.add(parentValue);
                     merged.add(
                         new Alias(
@@ -2124,6 +2118,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // name until it is merged back: each shard has only one of the two values.
             LogicalPlan parentWithValues = new Eval(expand.source(), expand.child(), parentValues);
             return new Eval(expand.source(), new NestedExpand(expand.source(), parentWithValues, null, path, expanded, paths), merged);
+        }
+
+        /**
+         * A name for the parent's value of {@code childName} that no column of {@code input} has. An {@code Eval} replaces a column
+         * of the same name, and the {@code $$} prefix does not keep a query from using it.
+         */
+        private static String parentValueName(LogicalPlan input, String childName) {
+            Set<String> names = new HashSet<>();
+            input.output().forEach(attribute -> names.add(attribute.name()));
+            String base = Attribute.rawTemporaryName("nested_expand", "parent", childName);
+            String name = base;
+            for (int suffix = 1; names.contains(name); suffix++) {
+                name = base + "$" + suffix;
+            }
+            return name;
         }
 
         /**

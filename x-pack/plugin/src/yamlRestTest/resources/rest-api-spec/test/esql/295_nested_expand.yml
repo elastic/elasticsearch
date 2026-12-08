@@ -1272,6 +1272,15 @@ setup:
   - match: { values.0: ["l", 9] }
   - match: { values.1: ["rl", 7] }
   - match: { values.2: ["rl", 7] }
+  # The query's own column takes the name the command could keep the parent's value under
+  - do:
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_long | EVAL `$$nested_expand$parent$items.v` = "keep me" | NESTED_EXPAND items | KEEP id, `$$nested_expand$parent$items.v`, items.v | SORT id, items.v | LIMIT 10'
+  - length: { values: 3 }
+  - match: { values.0: ["l", "keep me", 9] }
+  - match: { values.1: ["rl", "keep me", 7] }
+  - match: { values.2: ["rl", "keep me", 7] }
   # Without the command the runtime field is the column, and the index that maps a child of that name has no such column
   - do:
       esql.query:

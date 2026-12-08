@@ -144,8 +144,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
     /**
      * A name that one index defines as a runtime field and another maps as a child has a value on every shard, but only one of
      * the two. The parent comparison is null where the field is a child, and the nested predicate is false where it is a runtime
-     * field, so their disjunction reads whichever owner the shard has. A body that also reads a child with one owner cannot be
-     * split that way.
+     * field, so their disjunction reads whichever owner the shard has. A body that also reads another nested name cannot be
+     * split that way: an index can own the two names differently, so neither side would see both values.
      */
     private static Expression orRuntimeParents(
         NestedAny nested,
@@ -181,11 +181,12 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (parents.isEmpty()) {
             return predicate;
         }
-        if (onlyChildren.isEmpty() == false) {
-            String twin = parents.values().iterator().next().name();
+        if (parents.size() + onlyChildren.size() > 1) {
+            List<String> twins = parents.values().stream().map(FieldAttribute::name).toList();
+            String other = twins.size() > 1 ? twins.get(1) : onlyChildren.getFirst();
             throw error(
                 nested,
-                "NESTED_ANY cannot read [" + twin + "], a runtime field in some indices, together with [" + onlyChildren.getFirst() + "]"
+                "NESTED_ANY cannot read [" + twins.getFirst() + "], a runtime field in some indices, together with [" + other + "]"
             );
         }
         Expression onParent = body.transformUp(Attribute.class, attribute -> {

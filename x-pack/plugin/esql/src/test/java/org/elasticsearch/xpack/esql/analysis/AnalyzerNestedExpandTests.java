@@ -69,6 +69,8 @@ import static org.hamcrest.Matchers.startsWith;
  *     <li>{@code ne_rt_mix}: two indices, one defines {@code items.calc} as a runtime field and the other maps it as a child of
  *     nested {@code items}.</li>
  *     <li>{@code ne_rt_types}: as {@code ne_rt_mix}, but the child is a {@code keyword} and the runtime field a {@code long}.</li>
+ *     <li>{@code ne_rt_cross}: two indices, one defines {@code items.a} as a runtime field and maps {@code items.b} as a child of
+ *     nested {@code items}, and the other the other way around.</li>
  *     <li>{@code ne_ts}: a time-series index with nested {@code items}.</li>
  *     <li>{@code ne_types}: two indices that disagree on the type of {@code v} and {@code items.v} ({@code integer} and
  *     {@code keyword}), and of {@code n} and {@code items.n} ({@code short} and {@code integer}); {@code items.small} is a
@@ -456,6 +458,16 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         assertThat(names(plan.output()), everyItem(not(startsWith(Attribute.SYNTHETIC_ATTRIBUTE_NAME_PREFIX))));
     }
 
+    public void testTheParentValueKeptForAMergedNameDoesNotReplaceAQueryColumnOfThatName() {
+        String taken = Attribute.rawTemporaryName("nested_expand", "parent", "items.calc");
+        LogicalPlan plan = nestedAnalyzer().query(
+            "FROM ne_rt_mix | EVAL `" + taken + "` = \"keep me\" | NESTED_EXPAND items | KEEP id, `" + taken + "`, items.calc"
+        );
+        assertThat(names(plan.output()), contains("id", taken, "items.calc"));
+        assertThat(types(plan.output()), contains(DataType.KEYWORD, DataType.KEYWORD, DataType.LONG));
+        assertConsistent(plan);
+    }
+
     public void testNamesOnlyOneIndexOwnsAreNotMerged() {
         LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt | NESTED_EXPAND items");
         List<Eval> evals = new ArrayList<>();
@@ -611,6 +623,28 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                         field("id", "keyword"),
                         field("items", "nested"),
                         field("items.calc", "keyword")
+                    )
+                )
+            )
+            .addIndex(
+                "ne_rt_cross",
+                resolution(
+                    "ne_rt_cross",
+                    index(
+                        "ne_rt_cross_a",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        new IndexFieldCapabilitiesBuilder("items.a", "long").isRuntimeField(true).build(),
+                        field("items.b", "long")
+                    ),
+                    index(
+                        "ne_rt_cross_b",
+                        IndexMode.STANDARD,
+                        field("id", "keyword"),
+                        field("items", "nested"),
+                        field("items.a", "long"),
+                        new IndexFieldCapabilitiesBuilder("items.b", "long").isRuntimeField(true).build()
                     )
                 )
             )

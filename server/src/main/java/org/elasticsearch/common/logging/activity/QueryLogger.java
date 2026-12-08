@@ -167,11 +167,11 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
         if (threshold > 0 && context.getTookInNanos() < threshold) {
             return Optional.empty();
         }
-        Optional<QueryLogMessage> event = producer.produce(context, additionalFields, formatParams);
+        Optional<ESLogMessage> event = producer.produce(context, additionalFields, formatParams);
         if (isSystemSearch) {
-            event.ifPresent(message -> message.field(QueryLogging.IS_SYSTEM, true));
+            event.ifPresent(message -> message.field(QueryLogging.QUERY_FIELD_IS_SYSTEM, true));
         }
-        return event.map(QueryLogMessage::message);
+        return event;
     }
 
     private void write(ESLogMessage message) {

@@ -10,8 +10,6 @@ package org.elasticsearch.xpack.stack;
 import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.compress.CompressedXContent;
-import org.elasticsearch.common.logging.activity.ActivityLogProducer.Namespace;
-import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.test.ClusterServiceUtils;
@@ -149,26 +147,32 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
     }
 
     /**
-     * The root of the query log holds exactly the {@link QueryLogging#ROOT_FIELDS}, one object per producer {@link Namespace}, and the
-     * names a release wrote at the root before they moved under a namespace, which stay mapped because readers query them.
+     * The root of the query log holds the fields every query language means the same way, the language namespaces, and the names a
+     * release wrote at the root before they moved under a namespace, which stay mapped because readers query them. A field for something
+     * only one language has goes under that language's namespace, not here.
      */
-    public void testQueryLogRootHoldsExactlyRootFieldsNamespacesAndShippedNames() throws IOException {
-        Map<String, Object> root = castMap(queryLogMapping().get("properties"));
-        Set<String> expected = new HashSet<>(SHIPPED_ROOT_NAMES.keySet());
-        for (var field : QueryLogging.ROOT_FIELDS) {
-            expected.add(field.name().substring(QueryLogging.ES_QUERY_FIELDS_PREFIX.length()));
-        }
-        for (Namespace namespace : Namespace.values()) {
-            if (root.containsKey(namespace.key())) {
-                expected.add(namespace.key());
-            }
-        }
-        assertEquals(
-            "the root of the query log holds the root fields declared in QueryLogging.ROOT_FIELDS, the producer namespaces and the names a"
-                + " release shipped there; a field for something only one producer has goes under its namespace",
-            expected,
-            root.keySet()
+    public void testQueryLogRootHoldsOnlySharedFieldsNamespacesAndShippedNames() throws IOException {
+        Set<String> expected = new HashSet<>(
+            Set.of(
+                "type",
+                "took",
+                "took_millis",
+                "timed_out",
+                "query",
+                "result_count",
+                "indices",
+                "shards",
+                "is_system",
+                "filter",
+                "params",
+                "clusters",
+                "resources",
+                "dsl",
+                "esql"
+            )
         );
+        expected.addAll(SHIPPED_ROOT_NAMES.keySet());
+        assertEquals(expected, castMap(queryLogMapping().get("properties")).keySet());
     }
 
     /**

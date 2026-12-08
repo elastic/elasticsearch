@@ -202,17 +202,17 @@ public class EsqlQueryLogTests extends ESTestCase {
 
     /** The activity log follows the same rule as the legacy one: no snapshot-only setting, not even its default, on a release build. */
     public void testActivityLogSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
-        String setting = QuerySettings.PARAM_ANY_VALUE.name();
+        String field = EsqlLogProducer.SETTINGS_PREFIX + QuerySettings.PARAM_ANY_VALUE.name();
 
-        Map<String, Object> onSnapshot = new HashMap<>();
-        EsqlLogProducer.addSettingsFields(onSnapshot::put, RESOLVED_SETTINGS, true);
-        assertThat(onSnapshot.get(setting), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
+        ESLogMessage onSnapshot = new ESLogMessage();
+        new EsqlLogProducer().addSettingsFields(onSnapshot, RESOLVED_SETTINGS, true);
+        assertThat(onSnapshot.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
 
-        Map<String, Object> onRelease = new HashMap<>();
-        EsqlLogProducer.addSettingsFields(onRelease::put, RESOLVED_SETTINGS, false);
-        assertThat(onRelease, not(hasKey(setting)));
+        ESLogMessage onRelease = new ESLogMessage();
+        new EsqlLogProducer().addSettingsFields(onRelease, RESOLVED_SETTINGS, false);
+        assertThat(onRelease.getData(), not(hasKey(field)));
         // the settings that exist on every build are still logged
-        assertThat(onRelease.get("time_zone"), is("Europe/Paris"));
+        assertThat(onRelease.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), is("Europe/Paris"));
     }
 
     public void testPrioritiesOnSuccess() {
@@ -395,7 +395,7 @@ public class EsqlQueryLogTests extends ESTestCase {
             context,
             new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
             ToXContent.EMPTY_PARAMS
-        ).orElseThrow().message();
+        ).orElseThrow();
 
         String prefix = EsqlLogProducer.PROFILE_PREFIX;
         assertThat(msg.get(prefix + EsqlQueryProfile.PARSING + ".took"), equalTo(Long.toString(profile.parsing().timeTook().nanos())));
@@ -436,8 +436,7 @@ public class EsqlQueryLogTests extends ESTestCase {
             () -> result
         ).build(ActionResponse.Empty.INSTANCE);
         return new EsqlLogProducer().produce(context, new ActionLoggingFields(new ActionLoggingFieldsContext()) {}, ToXContent.EMPTY_PARAMS)
-            .orElseThrow()
-            .message();
+            .orElseThrow();
     }
 
     /** The datasets, data sources and views a query resolved are logged sorted, each once. */

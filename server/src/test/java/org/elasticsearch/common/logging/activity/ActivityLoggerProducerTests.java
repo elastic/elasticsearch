@@ -39,14 +39,19 @@ public class ActivityLoggerProducerTests extends ESTestCase {
 
     @Before
     public void setup() {
-        producer = new ActivityLogProducer<>(ActivityLogProducer.Namespace.DSL) {
+        producer = new ActivityLogProducer<>() {
             @Override
-            public Optional<QueryLogMessage> produce(
+            public Optional<ESLogMessage> produce(
                 QueryCaptureContext ctx,
                 ActionLoggingFields additionalFields,
                 ToXContent.Params formatParams
             ) {
                 return Optional.of(produceCommon(ctx, additionalFields));
+            }
+
+            @Override
+            public Namespace namespace() {
+                return Namespace.DSL;
             }
 
             @Override
@@ -90,16 +95,8 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         return fields;
     }
 
-    /** The message {@code produceCommon} returns writes a plain name under the producer's own namespace. */
-    public void testProduceCommonIsScopedToTheProducersNamespace() {
-        QueryLogMessage message = producer.produceCommon(makeSuccessContext(), makeFields());
-        message.field("total_count", 1);
-        assertThat(message.message().get("elasticsearch.querylog.dsl.total_count"), equalTo("1"));
-        assertNull(message.message().get("elasticsearch.querylog.total_count"));
-    }
-
     public void testSuccess() {
-        ESLogMessage message = producer.produce(makeSuccessContext(), makeFields(), ToXContent.EMPTY_PARAMS).get().message();
+        ESLogMessage message = producer.produce(makeSuccessContext(), makeFields(), ToXContent.EMPTY_PARAMS).get();
 
         assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo("test_task"));
         assertThat(message.get(TRACE_ID_FIELD), equalTo("test_trace_id"));
@@ -118,7 +115,7 @@ public class ActivityLoggerProducerTests extends ESTestCase {
     }
 
     public void testProduceCommonFailure() {
-        ESLogMessage message = producer.produce(makeFailContext(), makeFields(), ToXContent.EMPTY_PARAMS).get().message();
+        ESLogMessage message = producer.produce(makeFailContext(), makeFields(), ToXContent.EMPTY_PARAMS).get();
 
         assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo("test_task2"));
         assertThat(message.get(TRACE_ID_FIELD), equalTo("test_trace_id2"));

@@ -12,6 +12,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.aggregation.AggregatorMode;
+import org.elasticsearch.compute.aggregation.CountAggregatorFunction;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.SumIntAggregatorFunctionSupplier;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
@@ -44,6 +45,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -264,6 +266,148 @@ public class ParallelHashAggregationOperatorTests extends ComputeTestCase {
         driverContext.waitForAsyncActions(asyncActionsDone);
         safeGet(asyncActionsDone);
         assertThat(driverContext.cpuNanos(), equalTo(1000L));
+    }
+
+    public void testAppendOnly() {
+        final int numPages = between(60, 120);
+        runAppendOnly(numPages, p -> p == numPages / 2, p -> false);
+    }
+
+    public void testAppendOnlyWithRefusedPages() {
+        runAppendOnly(between(60, 120), p -> randomInt(3) == 0, p -> randomInt(3) == 0);
+    }
+
+    private void runAppendOnly(int numPages, IntPredicate nullKeys, IntPredicate nullValues) {
+        var config = new HashAggregationOperator.ParallelConfig(randomWorkerExecutor(), between(1, 8), between(1, 64), 512);
+        DriverContext driverContext = driverContext();
+        BlockFactory blockFactory = driverContext.blockFactory();
+        final boolean countAll = randomBoolean();
+        Map<Key, Long[]> expected = new HashMap<>();
+        List<Page> inputPages = new ArrayList<>();
+        List<Page> partialPages = new ArrayList<>();
+        List<Page> outputPages = new ArrayList<>();
+        var groupSpecs = List.of(new BlockHash.GroupSpec(0, ElementType.LONG), new BlockHash.GroupSpec(1, ElementType.INT));
+        Function<DriverContext, BlockHash> blockHashSupplier = dc -> BlockHash.build(
+            groupSpecs,
+            dc.blockFactory(),
+            between(128, 1024),
+            false
+        );
+        try {
+            long nextKey = 0;
+            for (int p = 0; p < numPages; p++) {
+                final boolean pageNullKeys = nullKeys.test(p);
+                final boolean pageNullValues = nullValues.test(p);
+                final int positions = between(100, 300);
+                try (
+                    LongBlock.Builder longKeys = blockFactory.newLongBlockBuilder(positions);
+                    IntBlock.Builder intKeys = blockFactory.newIntBlockBuilder(positions);
+                    IntBlock.Builder values = blockFactory.newIntBlockBuilder(positions)
+                ) {
+                    for (int i = 0; i < positions; i++) {
+                        final Key key;
+                        if (pageNullKeys && i % 7 == 0) {
+                            key = new Key(null, i % 3);
+                        } else if (nextKey > 0 && randomInt(1000) < 3) {
+                            key = new Key(randomLongBetween(0, nextKey - 1), 0);
+                        } else {
+                            key = new Key(nextKey++, 0);
+                        }
+                        if (key.longValue == null) {
+                            longKeys.appendNull();
+                        } else {
+                            longKeys.appendLong(key.longValue);
+                        }
+                        intKeys.appendInt(key.intValue);
+                        final Integer value = pageNullValues && i % 5 == 0 ? null : randomIntBetween(0, 1000);
+                        Long[] sumAndCount = expected.computeIfAbsent(key, k -> new Long[] { null, 0L });
+                        if (value == null) {
+                            values.appendNull();
+                        } else {
+                            values.appendInt(value);
+                            sumAndCount[0] = sumAndCount[0] == null ? value : sumAndCount[0] + value;
+                        }
+                        if (countAll || value != null) {
+                            sumAndCount[1]++;
+                        }
+                    }
+                    inputPages.add(new Page(longKeys.build(), intKeys.build(), values.build()));
+                }
+            }
+            HashAggregationOperator initialHash = new HashAggregationOperator(
+                AggregatorMode.INITIAL,
+                List.of(
+                    new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.INITIAL, List.of(2)),
+                    CountAggregatorFunction.supplier().groupingAggregatorFactory(AggregatorMode.INITIAL, countAll ? List.of() : List.of(2))
+                ),
+                blockHashSupplier,
+                randomIntBetween(1, 1024),
+                randomDouble(),
+                randomIntBetween(128, 4096),
+                null,
+                driverContext,
+                config,
+                true
+            );
+            try (
+                SourceOperator source = new CannedSourceOperator(inputPages.iterator());
+                Driver d = TestDriverFactory.create(driverContext, source, List.of(initialHash), new PageConsumerOperator(p -> {
+                    p.allowPassingToDifferentDriver();
+                    partialPages.add(p);
+                }), TimeValue.timeValueNanos(randomIntBetween(1, 1000_000_000)), () -> {})
+            ) {
+                new TestDriverRunner().run(d);
+            }
+            assertNotNull(initialHash.appendOnly());
+            assertThat(initialHash.appendOnly().emits(), greaterThan(0));
+            DriverContext finalDriverContext = driverContext(blockFactory.parent());
+            HashAggregationOperator finalHash = new HashAggregationOperator(
+                AggregatorMode.FINAL,
+                List.of(
+                    new SumIntAggregatorFunctionSupplier().groupingAggregatorFactory(AggregatorMode.FINAL, List.of(2, 3)),
+                    CountAggregatorFunction.supplier().groupingAggregatorFactory(AggregatorMode.FINAL, List.of(4, 5))
+                ),
+                blockHashSupplier,
+                randomIntBetween(1, 1024),
+                randomDouble(),
+                randomIntBetween(128, 4096),
+                null,
+                finalDriverContext,
+                config,
+                true
+            );
+            try (
+                SourceOperator source = new CannedSourceOperator(partialPages.iterator());
+                Driver d = TestDriverFactory.create(
+                    finalDriverContext,
+                    source,
+                    List.of(finalHash),
+                    new TestResultPageSinkOperator(outputPages::add),
+                    TimeValue.timeValueNanos(randomIntBetween(1, 1000_000_000)),
+                    () -> {}
+                )
+            ) {
+                new TestDriverRunner().run(d);
+            }
+            Map<Key, Long[]> actual = new HashMap<>();
+            for (Page page : outputPages) {
+                LongBlock longs = page.getBlock(0);
+                IntBlock ints = page.getBlock(1);
+                LongBlock sums = page.getBlock(2);
+                LongBlock counts = page.getBlock(3);
+                for (int i = 0; i < page.getPositionCount(); i++) {
+                    Key key = new Key(longs.isNull(i) ? null : longs.getLong(i), ints.isNull(i) ? null : ints.getInt(i));
+                    Long sum = sums.isNull(i) ? null : sums.getLong(i);
+                    assertNull(actual.put(key, new Long[] { sum, counts.getLong(i) }));
+                }
+            }
+            assertThat(actual.keySet(), equalTo(expected.keySet()));
+            for (Key k : actual.keySet()) {
+                assertArrayEquals(k.toString(), expected.get(k), actual.get(k));
+            }
+        } finally {
+            Releasables.close(Releasables.wrap(partialPages), Releasables.wrap(outputPages));
+        }
     }
 
     record Key(Long longValue, Integer intValue) {}

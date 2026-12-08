@@ -6542,6 +6542,11 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 .toList();
             // only do implicit casting for date and date_nanos types for now, to be consistent with queries without subqueries
             List<DataType> commonTypes = commonTypes(outputs);
+            // The same columns in the branches as they are now: a nested merge may have resolved its output in this pass.
+            List<List<Attribute>> currentOutputs = unionAll.children()
+                .stream()
+                .map(child -> MergeBranchAlignment.alignedColumns(typesFrom.output(), child))
+                .toList();
 
             // Collect UnsupportedAttributes by column index so that rebuildUnionAllOutput
             // can use them for the UnionAll output, preserving original_types metadata.
@@ -6567,6 +6572,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         commonTypes.get(i),
                         i,
                         outputs,
+                        currentOutputs,
                         unionAll,
                         outputToPlans,
                         isProduced ? newAliases : new ArrayList<>(),
@@ -6651,6 +6657,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             DataType targetType,
             int columnIndex,
             List<List<Attribute>> outputs,
+            List<List<Attribute>> currentOutputs,
             UnionAll unionAll,
             Map<Attribute, List<LogicalPlan>> outputToPlans,
             List<Alias> newAliases,
@@ -6658,7 +6665,16 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Configuration configuration
         ) {
             if (targetType == null) {
-                return createUnsupportedOrNull(oldAttr, columnIndex, outputs, unionAll, outputToPlans, newAliases, unsupportedAttributes);
+                return createUnsupportedOrNull(
+                    oldAttr,
+                    columnIndex,
+                    outputs,
+                    currentOutputs,
+                    unionAll,
+                    outputToPlans,
+                    newAliases,
+                    unsupportedAttributes
+                );
             }
 
             if (MergeBranchAlignment.alignmentDataType(oldAttr) != oldAttr.dataType()) {
@@ -6683,6 +6699,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Attribute oldAttr,
             int columnIndex,
             List<List<Attribute>> outputs,
+            List<List<Attribute>> currentOutputs,
             UnionAll unionAll,
             Map<Attribute, List<LogicalPlan>> outputToPlans,
             List<Alias> newAliases,
@@ -6700,7 +6717,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     new UnsupportedEsField(oldAttr.name(), dataTypes),
                     "Column [" + oldAttr.name() + "] has conflicting data types in subqueries: " + dataTypes,
                     oldAttr.id(),
-                    isAlwaysNullInEverySubquery(k, outputs)
+                    isAlwaysNullInEverySubquery(k, currentOutputs)
                 );
             });
 

@@ -3597,7 +3597,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * reader for its first chunk's metadata after the pin, which is why the width cap has to follow the pin rather than the
      * call site; the two sites that can only ever be locating names take {@link #MAX_HEADER_SPLIT_COLUMNS} directly.
      * This answers for {@code metadata()} and {@code schema()}. On a read the reader's schema is the query's output,
-     * not a pin, so a read that resolves its schema asks the read context instead ({@code CsvBatchIterator#readWidthBound}).
+     * not a pin; a read resolves its schema only when the read context carries none, so {@code schema_max_fields} bounds it.
      */
     private int widthBound() {
         return resolvedSchema != null && resolvedSchema.isEmpty() == false ? MAX_HEADER_SPLIT_COLUMNS : schemaMaxFields;
@@ -5245,7 +5245,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
                     if (counters != null) {
                         counters.markHeaderDetected();
                     }
-                    schema = parseSchema(headerLine, readWidthBound());
+                    schema = parseSchema(headerLine, schemaMaxFields);
                     if (schema == null) {
                         schema = inferSchemaFromBatchReader(headerLine);
                     }
@@ -5655,18 +5655,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
             }
         }
 
-        /**
-         * The width this read is held to when it resolves its own schema from the file. That happens only without a
-         * read schema in the read context, so {@code schema_max_fields} bounds it as it bounds {@code schema()}. The
-         * reader's {@code withSchema}, which {@link #widthBound} reads, is the query's output on a read rather than a
-         * pin, so it does not decide this; the read context's schema does.
-         */
-        private int readWidthBound() {
-            return pinnedSchema ? MAX_HEADER_SPLIT_COLUMNS : schemaMaxFields;
-        }
-
         private List<Attribute> inferSchemaFromBatchReader(String headerLine, HeaderBudget budget) throws IOException {
-            String[] columnNames = splitFieldsForOptions(headerLine, options, readWidthBound(), budget);
+            String[] columnNames = splitFieldsForOptions(headerLine, options, schemaMaxFields, budget);
             if (options.quoting()) {
                 // No type annotations on this path, so the fields are bare names — unwrap RFC 4180 quoting.
                 unquoteHeaderNames(columnNames, options.quoteChar());
@@ -5725,7 +5715,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             prefetchSample(sample);
             maybeHintUndecodedNullMarker(sample.rows(), messageLocation, warningSink);
             int columns = syntheticColumnCount(sample.rows());
-            checkColumnCap(columns, readWidthBound());
+            checkColumnCap(columns, schemaMaxFields);
             try (Releasable charge = chargeSyntheticColumns(columns)) {
                 boolean[] sawUndecodableTemporal = new boolean[columns];
                 List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();

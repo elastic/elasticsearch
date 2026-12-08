@@ -17,13 +17,21 @@ import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
+import java.util.List;
+
 import static org.elasticsearch.xpack.esql.core.expression.Literal.FALSE;
 import static org.elasticsearch.xpack.esql.core.expression.Literal.TRUE;
 
+/**
+ * Removes a filter whose condition is always {@code true} and empties the plan when it is never {@code true}, after folding the
+ * {@code null} operands of the {@code AND} and {@code OR} that join the condition's top level. A filter keeps a row only when its
+ * condition is {@code true}, so there a {@code null} operand drops the row as {@code false} does. Below any other expression,
+ * such as {@code NOT}, {@code IS NULL} or a function, {@code null} and {@code false} give different results, so it is kept.
+ */
 public class PruneFilters extends OptimizerRules.OptimizerRule<Filter> {
     @Override
     protected LogicalPlan rule(Filter filter) {
-        Expression condition = filter.condition().transformUp(BinaryLogic.class, PruneFilters::foldBinaryLogic);
+        Expression condition = foldWhereOnlyTrueMatters(filter.condition());
 
         if (condition instanceof Literal) {
             if (TRUE.equals(condition)) {
@@ -47,6 +55,16 @@ public class PruneFilters extends OptimizerRules.OptimizerRule<Filter> {
      */
     protected LogicalPlan handleAlwaysFalseFilter(Filter filter) {
         return PruneEmptyPlans.skipPlan(filter);
+    }
+
+    private static Expression foldWhereOnlyTrueMatters(Expression expression) {
+        if (expression instanceof BinaryLogic logic) {
+            Expression left = foldWhereOnlyTrueMatters(logic.left());
+            Expression right = foldWhereOnlyTrueMatters(logic.right());
+            boolean unchanged = left == logic.left() && right == logic.right();
+            return foldBinaryLogic(unchanged ? logic : (BinaryLogic) logic.replaceChildren(List.of(left, right)));
+        }
+        return expression;
     }
 
     private static Expression foldBinaryLogic(BinaryLogic binaryLogic) {

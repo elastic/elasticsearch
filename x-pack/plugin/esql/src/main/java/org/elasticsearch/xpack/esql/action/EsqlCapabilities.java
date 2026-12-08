@@ -5370,6 +5370,13 @@ public class EsqlCapabilities {
          */
         LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
 
+        /**
+         * A {@code WHERE} folds a {@code null} operand of {@code AND} or {@code OR} only where the operator joins the condition's
+         * top level, where {@code null} drops the row as {@code false} does. Below {@code NOT}, {@code IS NULL} or a function it
+         * is kept: {@code NOT (x OR null)} was folded to {@code NOT x}, keeping rows where {@code x} is {@code false}.
+         */
+        FIX_WHERE_FOLDS_NULL_ONLY_UNDER_AND_OR,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

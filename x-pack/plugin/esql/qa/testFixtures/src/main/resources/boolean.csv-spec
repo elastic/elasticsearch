@@ -432,3 +432,39 @@ from employees | where false in ("true", still_hired)  | sort emp_no | keep emp_
 emp_no:integer
 10003
 ;
+
+nullOperandOfADisjunctionUnderIsNullIsKept
+required_capability: fix_where_folds_null_only_under_and_or
+
+FROM employees
+| WHERE (emp_no > 10095 OR null) IS NULL
+| STATS c = COUNT()
+;
+
+c:long
+95
+;
+
+nullOperandOfAConjunctionUnderNotIsKept
+required_capability: fix_where_folds_null_only_under_and_or
+
+FROM employees
+| WHERE NOT (emp_no < 10005 AND null)
+| STATS c = COUNT()
+;
+
+c:long
+96
+;
+
+nullOperandOfADisjunctionUnderNotIsKept
+required_capability: fix_where_folds_null_only_under_and_or
+
+FROM employees
+| WHERE NOT (emp_no > 10095 OR null)
+| STATS c = COUNT()
+;
+
+c:long
+0
+;

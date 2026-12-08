@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.datasources.dataset.DatasetDefinitionValidat
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnresolvedExternalRelation;
+import org.elasticsearch.xpack.esql.session.EsqlLicenseChecker;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunction;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionInvocation;
 import org.elasticsearch.xpack.esql.sourcefunction.SourceFunctionSignature;
@@ -48,9 +49,15 @@ public final class DatasetSourceFunction implements SourceFunction {
     private static final String RESOURCE_FIELD = "resource";
 
     private final DatasetDefinitionValidator definitionValidator;
+    private final FederationLicense federationLicense;
 
-    public DatasetSourceFunction(DatasetDefinitionValidator definitionValidator) {
+    /**
+     * Constructed only where federation is available, so with federation switched off the function is not registered and a
+     * call is answered as any unknown function is, as {@code FROM <dataset>} answers as an unknown index.
+     */
+    public DatasetSourceFunction(DatasetDefinitionValidator definitionValidator, FederationLicense federationLicense) {
         this.definitionValidator = definitionValidator;
+        this.federationLicense = federationLicense;
     }
 
     @Override
@@ -97,12 +104,17 @@ public final class DatasetSourceFunction implements SourceFunction {
         ProjectMetadata projectMetadata,
         InlineDataset inline
     ) {
+        // Before anything is looked up, as for FROM <dataset>, so the license error does not depend on what is registered.
+        if (federationLicense.isAllowedWithoutTracking() == false) {
+            throw EsqlLicenseChecker.invalidLicenseForFederationException(federationLicense.get());
+        }
         DatasetDefinitionValidator.BoundDataset bound = definitionValidator.validateInline(projectMetadata, inline);
         // A closed data source reads nothing, whether the dataset over it was registered or written here. Refused at
         // planning as a registered one is, so the query never reaches a node.
         if (bound.dataSource().enabled() == false) {
-            throw new DatasetClosedException(inline.describe());
+            throw DatasetClosedException.ofDataSource(inline.dataSource());
         }
+        federationLicense.isAllowed(); // records feature usage, now that the query reads through an open data source
         return new UnresolvedExternalRelation(
             call.source(),
             Literal.keyword(call.source(), bound.dataset().resource()),

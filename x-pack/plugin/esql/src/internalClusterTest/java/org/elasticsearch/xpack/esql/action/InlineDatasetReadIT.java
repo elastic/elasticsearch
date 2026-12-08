@@ -142,7 +142,7 @@ public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {
             DatasetClosedException.class,
             () -> run(syncEsqlQueryRequest("FROM DATASET(\"" + DATA_SOURCE + "\", \"" + glob(dir) + "\")")).close()
         );
-        assertThat(e.getMessage(), containsString("dataset [" + DATA_SOURCE + "] is closed"));
+        assertThat(e.getMessage(), containsString("data source [" + DATA_SOURCE + "] is closed"));
     }
 
     /**

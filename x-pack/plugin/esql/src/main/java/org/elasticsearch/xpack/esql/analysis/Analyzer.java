@@ -5479,11 +5479,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // no METADATA grammar to be selective, so KEEP is how the user picks what surfaces. On
             // the FROM <dataset> path the user names metadata explicitly in a METADATA clause, so it
             // must surface unconditionally — KEEP there is ordinary projection, not a metadata gate.
-            // The two are distinguishable on the relation by whether a data source stands behind it: every
-            // FROM <dataset> leaf is configured from one, registered or written inline (DATASET(...), which
-            // has no dataset name), and the EXTERNAL shim's leaf is not.
+            // The two are distinguishable on the relation: a registered dataset's leaf carries its name, and one
+            // written in the query (DATASET(...), which has no name) carries the context of the data source behind
+            // it, which the resolver merges onto the resolved source's config. The EXTERNAL shim's leaf has neither.
             boolean hasExternalCommandRelation = plan.anyMatch(
                 p -> p instanceof ExternalRelation er
+                    && er.datasetName() == null
                     && er.metadata().config().containsKey(ExternalSourceResolver.DATASET_CONTEXT_KEY) == false
             );
             List<Attribute> output = plan.output();

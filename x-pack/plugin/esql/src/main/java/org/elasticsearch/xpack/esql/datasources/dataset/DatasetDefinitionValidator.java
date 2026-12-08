@@ -28,7 +28,8 @@ import java.util.Map;
  * Decides what a dataset definition means, or refuses it: which data source it reads through, which settings survive
  * that source's own validator, and what the declared mapping does to them. Everything a definition must satisfy is
  * here, so the two callers — a registration and an inline read — cannot come to disagree. What <em>registering</em>
- * additionally requires (a free name, the ceiling) stays with the registration.
+ * additionally requires (a free name, the ceiling) stays with the registration, and what <em>reading</em> requires (the
+ * federation license, an open data source) stays with the reader.
  */
 public final class DatasetDefinitionValidator {
 
@@ -50,6 +51,7 @@ public final class DatasetDefinitionValidator {
      * @throws ResourceNotFoundException if the definition names a data source this project does not have
      * @throws ValidationException if a setting shadows one of that source's secrets
      * @throws IllegalArgumentException if the source's own validator refuses a setting, or the mapping is not declarable
+     * @throws IllegalStateException if no validator is registered for the data source's type
      */
     public Dataset validate(ProjectMetadata project, PutDatasetAction.Request request) {
         return bind(project, request).dataset();
@@ -60,6 +62,9 @@ public final class DatasetDefinitionValidator {
      * {@code validate()} is run here because, unlike a REST registration, nothing in front of this will run it.
      */
     public BoundDataset validateInline(ProjectMetadata project, InlineDataset inline) {
+        // First, because the request below takes the data source's name as the dataset's, and a registration's name rules
+        // would otherwise answer for a data source that does not exist.
+        requireDataSource(project, inline.dataSource());
         PutDatasetAction.Request request = inline.asRegistrationRequest(UNUSED_TIMEOUT);
         ActionRequestValidationException invalid = request.validate();
         if (invalid != null) {

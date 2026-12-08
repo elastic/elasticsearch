@@ -700,7 +700,9 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             dataSourceModule.externalSourceMetrics()
         );
         List<SourceFunction> snapshotOnly = new ArrayList<>(snapshotSourceFunctions());
-        snapshotOnly.add(new DatasetSourceFunction(datasetService.definitionValidator()));
+        if (Federation.isAvailable(settings)) {
+            snapshotOnly.add(new DatasetSourceFunction(datasetService.definitionValidator(), new FederationLicense(this::getLicenseState)));
+        }
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(sourceFunctions(), snapshotOnly),
             services.threadPool().executor(ThreadPool.Names.SEARCH)

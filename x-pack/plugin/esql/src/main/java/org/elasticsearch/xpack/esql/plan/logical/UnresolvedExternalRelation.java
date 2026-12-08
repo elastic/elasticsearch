@@ -60,8 +60,8 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
     }
 
     /**
-     * Creates an unresolved external relation without a backing dataset name (the inline
-     * {@code EXTERNAL} command path or tests that exercise the analyzer with a bare path).
+     * Creates an unresolved external relation without a backing dataset name, as tests that exercise the analyzer
+     * with a bare path do.
      */
     public UnresolvedExternalRelation(
         Source source,
@@ -167,9 +167,9 @@ public final class UnresolvedExternalRelation extends LeafPlan implements Unreso
     }
 
     /**
-     * Registered dataset identifier, or {@code null} when this relation was produced by the inline
-     * {@code EXTERNAL} command path (no dataset mapping). Threaded to the operator factory so the
-     * {@code _index} per-file synthesizer can emit the user-facing dataset name.
+     * Registered dataset identifier, or {@code null} when no registered dataset stands behind this relation, which is
+     * also the case for a dataset written in the query. Threaded to the operator factory so the {@code _index}
+     * per-file synthesizer can emit the user-facing dataset name.
      */
     @Nullable
     public String datasetName() {

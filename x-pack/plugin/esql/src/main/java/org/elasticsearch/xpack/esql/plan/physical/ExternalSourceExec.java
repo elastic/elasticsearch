@@ -1133,7 +1133,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
 
     /**
      * Registered dataset identifier carried from {@link org.elasticsearch.xpack.esql.plan.logical.ExternalRelation},
-     * or {@code null} if this exec came from inline {@code EXTERNAL}. See
+     * or {@code null} when no registered dataset stands behind it. See
      * {@link org.elasticsearch.xpack.esql.plan.logical.ExternalRelation#datasetName()}.
      */
     @Nullable

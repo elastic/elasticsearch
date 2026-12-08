@@ -146,7 +146,7 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return executionInfo().map(info -> sorted(info.datasets())).orElse(null);
     }
 
-    /** The data sources of the datasets the query resolved, sorted; null without an execution info. */
+    /** The data sources the query read through, sorted; null without an execution info. */
     String[] getDataSources() {
         return executionInfo().map(info -> sorted(info.dataSources())).orElse(null);
     }
@@ -156,10 +156,13 @@ public class EsqlCaptureContext extends QueryCaptureContext {
         return sorted(getViewSettings().keySet());
     }
 
-    /** A query that read a dataset reads more than system indices, so it is not a system search, whatever indices it read. */
+    /**
+     * A query that read a dataset reads more than system indices, so it is not a system search, whatever indices it read. Every
+     * dataset read goes through a data source, including one written in the query that has no dataset name.
+     */
     @Override
     public boolean isSystemSearch(Predicate<String> systemChecker) {
-        if (executionInfo().map(info -> info.datasets().isEmpty() == false).orElse(false)) {
+        if (executionInfo().map(info -> info.dataSources().isEmpty() == false).orElse(false)) {
             return false;
         }
         return super.isSystemSearch(systemChecker);

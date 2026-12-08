@@ -15,6 +15,7 @@ import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.datasources.dataset.PutDatasetAction;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -32,7 +33,8 @@ public record InlineDataset(String dataSource, Map<String, Object> definition) {
 
     public InlineDataset {
         Objects.requireNonNull(dataSource, "dataSource");
-        definition = Map.copyOf(Objects.requireNonNull(definition, "definition"));
+        // Insertion order kept, as the argument it came from keeps it, so one bad definition is always reported the same way.
+        definition = Collections.unmodifiableMap(new LinkedHashMap<>(Objects.requireNonNull(definition, "definition")));
     }
 
     /** What a message names it by: the data source, the only name an inline read has. */

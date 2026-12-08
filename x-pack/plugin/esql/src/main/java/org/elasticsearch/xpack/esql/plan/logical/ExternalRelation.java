@@ -292,8 +292,8 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     }
 
     /**
-     * Registered dataset identifier, or {@code null} when this relation was produced by the inline
-     * {@code EXTERNAL} command path. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
+     * Registered dataset identifier, or {@code null} when no registered dataset stands behind this relation, as for
+     * a dataset written in the query. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
      */
     @Nullable
     public String datasetName() {

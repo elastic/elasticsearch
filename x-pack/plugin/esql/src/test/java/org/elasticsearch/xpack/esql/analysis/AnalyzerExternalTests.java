@@ -490,6 +490,29 @@ public class AnalyzerExternalTests extends ESTestCase {
     }
 
     /**
+     * A dataset written in the query has no dataset name, and its {@code METADATA} must still surface unconditionally, as
+     * for a registered one. With no {@code KEEP} the column reaches the output only if the analyzer tells the read from
+     * the command path by the data source behind it, whose context the resolved source carries as production merges it:
+     * a gate keyed on the dataset name alone strips the column.
+     */
+    public void testFileMetadataSurvivesForADatasetWithNoName() {
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+        Map<String, Object> config = Map.of(ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("datasource", "s3_main", "type", "s3"));
+        ExternalSourceResolution resolution = new ExternalSourceResolution(
+            Map.of(new ExternalSourceSpec(S3_PATH, config), resolvedSourceWith(employeesSchema(), config))
+        );
+        LogicalPlan plan = TEST_PARSER.parseQuery("FROM sales METADATA _file.path | LIMIT 3")
+            .transformUp(
+                UnresolvedRelation.class,
+                r -> new UnresolvedExternalRelation(r.source(), Literal.keyword(r.source(), S3_PATH), config, r.metadataFields(), null)
+            );
+
+        LogicalPlan analyzed = analyzer().externalSourceResolution(resolution).buildAnalyzer().analyze(plan);
+        List<String> outputNames = analyzed.output().stream().map(Attribute::name).toList();
+        assertThat(outputNames, hasItem("_file.path"));
+    }
+
+    /**
      * {@code KEEP _file*} pattern resolves every {@code _file.*} column requested via {@code METADATA}.
      */
     public void testFileMetadataExplicitPatternMatches() {
@@ -799,7 +822,17 @@ public class AnalyzerExternalTests extends ESTestCase {
 
     /** A resolved source over {@code schema}, with nothing listed: this case is about which schema binds where. */
     private static ExternalSourceResolution.ResolvedSource resolvedSourceWith(List<Attribute> schema) {
+        return resolvedSourceWith(schema, Map.of());
+    }
+
+    /** As above, carrying {@code config} on the resolved source, as the resolver merges a query's config onto it. */
+    private static ExternalSourceResolution.ResolvedSource resolvedSourceWith(List<Attribute> schema, Map<String, Object> config) {
         return new ExternalSourceResolution.ResolvedSource(new ExternalSourceMetadata() {
+            @Override
+            public Map<String, Object> config() {
+                return config;
+            }
+
             @Override
             public String location() {
                 return S3_PATH;

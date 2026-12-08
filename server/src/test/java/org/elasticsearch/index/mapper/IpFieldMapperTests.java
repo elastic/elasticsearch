@@ -745,11 +745,21 @@ public class IpFieldMapperTests extends MapperTestCase {
     }
 
     public void testColumnarArrayOrderRoundTrip() throws IOException {
+        // A newer index drops the null.
+        assertColumnarArrayOrderRoundTrip(IndexVersion.current(), false);
+    }
+
+    public void testLegacyColumnarArrayOrderRoundTrip() throws IOException {
+        // An index created before the version keeps the null in its place.
+        assertColumnarArrayOrderRoundTrip(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), true);
+    }
+
+    private void assertColumnarArrayOrderRoundTrip(IndexVersion version, boolean keepsNull) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(settings, mapping(b -> b.startObject("field").field("type", "ip").endObject()))
+        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> b.startObject("field").field("type", "ip").endObject()))
             .documentMapper();
 
-        // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); duplicate and null must survive.
+        // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); the duplicate must survive.
         String result = syntheticSource(mapper, b -> {
             b.startArray("field");
             b.value("192.168.1.10");
@@ -759,7 +769,8 @@ public class IpFieldMapperTests extends MapperTestCase {
             b.value("192.168.1.10");
             b.endArray();
         });
-        assertThat(result, containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\",null,\"172.16.5.4\",\"192.168.1.10\"]"));
+        String nullElement = keepsNull ? "null," : "";
+        assertThat(result, containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\"," + nullElement + "\"172.16.5.4\",\"192.168.1.10\"]"));
     }
 
     @Override

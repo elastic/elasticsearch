@@ -1,4 +1,6 @@
 setup:
+  - requires:
+      test_runner_features: [ allowed_warnings, warnings ]
   - do:
       indices.create:
         index: test-search-index1
@@ -27,6 +29,8 @@ setup:
               number_of_replicas: 0
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application
         body:
@@ -43,6 +47,8 @@ setup:
                 field_value: value1
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-with-list
         body:
@@ -62,6 +68,8 @@ setup:
               lang: "mustache"
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-with-list-invalid
         body:
@@ -100,17 +108,25 @@ setup:
 
 ---
 teardown:
+  - requires:
+      test_runner_features: [ allowed_warnings ]
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-with-list
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-with-list-invalid
         ignore: 404
@@ -134,6 +150,8 @@ teardown:
 "Render Query for Search Application with default parameters":
 
   - do:
+      warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.render_query:
         name: test-search-application
 
@@ -151,6 +169,8 @@ teardown:
 "Render query for search application overriding part of the parameters":
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.render_query:
         name: test-search-application
         body:
@@ -172,6 +192,8 @@ teardown:
 "Render query for search application overriding all parameters":
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.render_query:
         name: test-search-application
         body:
@@ -194,6 +216,8 @@ teardown:
 "Render query for search application with a list of parameters":
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.render_query:
         name: test-search-application-with-list
         body:
@@ -224,6 +248,8 @@ teardown:
 "Render query for search application with floats":
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.render_query:
         name: test-search-application-with-list
         body:
@@ -254,6 +280,8 @@ teardown:
 "Render query for search application - not found":
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: "missing"
       search_application.render_query:
         name: nonexisting-test-search-application
@@ -268,6 +296,8 @@ teardown:
       features: headers
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: unauthorized
       headers: { Authorization: "Basic ZW50c2VhcmNoLXVucHJpdmlsZWdlZDplbnRzZWFyY2gtdW5wcml2aWxlZ2VkLXVzZXI=" }  # unprivileged
       search_application.render_query:
@@ -279,6 +309,8 @@ teardown:
 ---
 "Render search application query fails on invalid rendered JSON":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: "bad_request"
       search_application.render_query:
         name: test-search-application-with-list-invalid

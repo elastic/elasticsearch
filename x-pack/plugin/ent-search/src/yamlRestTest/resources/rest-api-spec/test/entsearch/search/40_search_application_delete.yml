@@ -1,4 +1,6 @@
 setup:
+  - requires:
+      test_runner_features: [ allowed_warnings, warnings ]
   - do:
       indices.create:
         index: test-index
@@ -8,6 +10,8 @@ setup:
               number_of_shards: 1
               number_of_replicas: 0
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-to-delete
         body:
@@ -21,7 +25,11 @@ setup:
 
 ---
 teardown:
+  - requires:
+      test_runner_features: [ allowed_warnings ]
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-to-delete
         ignore: 404
@@ -32,24 +40,32 @@ teardown:
       features: headers
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: unauthorized
       headers: { Authorization: "Basic ZW50c2VhcmNoLXVucHJpdmlsZWdlZDplbnRzZWFyY2gtdW5wcml2aWxlZ2VkLXVzZXI=" }  # unprivileged
       search_application.delete:
         name: test-search-application-to-delete
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.get:
         name: test-search-application-to-delete
 
 ---
 "Delete Search Application":
   - do:
+      warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-to-delete
 
   - match: { acknowledged: true }
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: "missing"
       search_application.get:
         name: test-search-application-to-delete
@@ -63,6 +79,8 @@ teardown:
 ---
 "Delete Search Application - Index does not exist":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: "missing"
       search_application.delete:
         name: test-nonexistent-search-application
@@ -70,6 +88,8 @@ teardown:
 ---
 "Delete Search Application - Alias does not exist as indices were deleted":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       indices.delete:
         index: test-index
 
@@ -81,6 +101,8 @@ teardown:
 ---
 "Delete Search Application - Alias does not exist as alias was explicitly removed":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       indices.update_aliases:
         body:
           actions:

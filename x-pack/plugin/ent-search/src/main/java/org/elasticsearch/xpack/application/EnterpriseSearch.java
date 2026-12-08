@@ -216,6 +216,9 @@ public class EnterpriseSearch extends Plugin implements ActionPlugin, SystemInde
 
     public static final String SEARCH_APPLICATION_API_ENDPOINT = APPLICATION_API_ENDPOINT + "/search_application";
 
+    public static final String SEARCH_APPLICATION_DEPRECATION_MESSAGE =
+        "Search Applications are deprecated and will be removed in a future release.";
+
     public static final String BEHAVIORAL_ANALYTICS_API_ENDPOINT = APPLICATION_API_ENDPOINT + "/analytics";
 
     public static final String QUERY_RULES_API_ENDPOINT = "_query_rules";

@@ -1,4 +1,6 @@
 setup:
+  - requires:
+      test_runner_features: [ allowed_warnings, warnings ]
   - do:
       indices.create:
         index: test-index1
@@ -37,22 +39,32 @@ setup:
 
 ---
 teardown:
+  - requires:
+      test_runner_features: [ allowed_warnings ]
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: another-test-search-application
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-updated-search-application
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-re-creating-search-application
         ignore: 404
@@ -68,6 +80,8 @@ teardown:
       features: headers
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: unauthorized
       headers: { Authorization: "Basic ZW50c2VhcmNoLXVucHJpdmlsZWdlZDplbnRzZWFyY2gtdW5wcml2aWxlZ2VkLXVzZXI=" }  # unprivileged
       search_application.put:
@@ -96,6 +110,8 @@ teardown:
 ---
 "Create Search Application":
   - do:
+      warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application
         body:
@@ -123,6 +139,8 @@ teardown:
   - match: { test-index2.aliases.test-search-application: {} }
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.get:
         name: test-search-application
   - match: { indices: [ "test-index1", "test-index2" ] }
@@ -146,6 +164,8 @@ teardown:
 ---
 "Create Search Application with string encoded template script":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: another-test-search-application
         body:
@@ -168,6 +188,8 @@ teardown:
   - match: { test-index2.aliases.another-test-search-application: {} }
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.get:
         name: another-test-search-application
 
@@ -189,6 +211,8 @@ teardown:
       features: warnings
 
   - do:
+        allowed_warnings:
+          - "Search Applications are deprecated and will be removed in a future release."
         warnings:
           - "Using default search application template which is subject to change. We recommend storing a template to avoid breaking changes."
         search_application.put:
@@ -197,6 +221,8 @@ teardown:
             indices: [ "test-index1", "test-index2" ]
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       warnings:
         - "Using default search application template which is subject to change. We recommend storing a template to avoid breaking changes."
       search_application.put:
@@ -215,6 +241,8 @@ teardown:
   - match: { test-index4.aliases.test-updated-search-application: { } }
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       warnings:
         - "Using default search application template which is subject to change. We recommend storing a template to avoid breaking changes."
       search_application.get:
@@ -232,6 +260,8 @@ teardown:
 ---
 "Update Search Application - Dictionary is not a valid JSON Schema":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: bad_request
       search_application.put:
         name: test-updated-search-application
@@ -251,6 +281,8 @@ teardown:
 ---
 "Create Search Application - Index does not exist":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: bad_request
       search_application.put:
         name: test-error-search-application
@@ -260,6 +292,8 @@ teardown:
 ---
 "Create Search Application - Resource already exists":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-re-creating-search-application
         create: true
@@ -275,6 +309,8 @@ teardown:
   - match: { result: "created" }
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: conflict
       search_application.put:
         name: test-re-creating-search-application
@@ -287,6 +323,8 @@ teardown:
 ---
 "Create Search Application - Insufficient privilege":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: forbidden
       search_application.put:
         name: another-search-application
@@ -299,6 +337,8 @@ teardown:
 ---
 "Create Search Application - Incorrect template language":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: bad_request
       search_application.put:
         name: test-error-template-language-search-application
@@ -316,6 +356,8 @@ teardown:
 ---
 "Create Search Application - Cluster State Template":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: bad_request
       search_application.put:
         name: test-error-cluster-state-template-search-application
@@ -328,6 +370,8 @@ teardown:
 ---
 "Create Search Application - Script missing from template":
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: bad_request
       search_application.put:
         name: test-search-application-with-invalid-template

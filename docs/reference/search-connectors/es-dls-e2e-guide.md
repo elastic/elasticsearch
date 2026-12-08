@@ -14,6 +14,12 @@ This page pertains to a specific implementation of DLS for Elastic content crawl
 Refer to [controlling-access-at-document-field-level](docs-content://deploy-manage/users-roles/cluster-or-deployment-auth/controlling-access-at-document-field-level.md) to learn about the {{es}} DLS feature.
 :::
 
+:::{admonition} Deprecated in 9.7
+:class: warning
+
+Search Applications are deprecated and will be removed in a future release. Use [search templates](docs-content://solutions/search/search-templates.md) instead.
+:::
+
 This guide explains how to ensure document-level security (DLS) for documents ingested by [Elastic content crawlers](/reference/search-connectors/index.md), when building a search application.
 
 In this example we will:

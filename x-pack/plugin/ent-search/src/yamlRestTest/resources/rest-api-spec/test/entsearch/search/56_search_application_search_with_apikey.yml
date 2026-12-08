@@ -30,6 +30,7 @@ setup:
 
   - do:
       allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
         - "Behavioral Analytics is deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application
@@ -56,6 +57,7 @@ setup:
 
   - do:
       allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
         - "Behavioral Analytics is deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-1
@@ -79,6 +81,8 @@ setup:
                 field_value:
                   type: string
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.put:
         name: test-search-application-with-list
         body:
@@ -125,16 +129,22 @@ teardown:
   - requires:
       test_runner_features: [ allowed_warnings ]
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-1
         ignore: 404
 
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       search_application.delete:
         name: test-search-application-with-list
         ignore: 404
@@ -193,6 +203,8 @@ teardown:
 
   # Query Search Application with default parameters:
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       headers:
         Authorization: ApiKey ${api_key_encoded}
       search_application.search:
@@ -205,6 +217,8 @@ teardown:
 
   # Query Search Application overriding part of the parameters:
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       headers:
         Authorization: ApiKey ${api_key_encoded}
       search_application.search:
@@ -219,6 +233,8 @@ teardown:
 
   # Query Search Application overriding all parameters:
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       headers:
         Authorization: ApiKey ${api_key_encoded}
       search_application.search:
@@ -234,6 +250,8 @@ teardown:
 
   # Query Search Application with list of parameters:
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       headers:
         Authorization: ApiKey ${api_key_encoded}
       search_application.search:
@@ -255,6 +273,8 @@ teardown:
 
   # Query Search Application with invalid parameter validation:
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: "bad_request"
       headers:
         Authorization: ApiKey ${api_key_encoded}
@@ -267,6 +287,8 @@ teardown:
 
   # Query Search Application without required parameter:
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: "bad_request"
       headers:
         Authorization: ApiKey ${api_key_encoded}
@@ -278,6 +300,8 @@ teardown:
 
   # Query Search Application - not found:
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: forbidden
       headers:
         Authorization: ApiKey ${api_key_encoded}
@@ -369,6 +393,8 @@ teardown:
 
   # Query Search Application 'test-search-application' should be denied since API key (api_key_encoded_1) does not have required index privilege
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       catch: forbidden
       headers:
         Authorization: ApiKey ${api_key_encoded_1}
@@ -380,6 +406,8 @@ teardown:
 
   # Query Search Application 'test-search-application-1' with new API key (api_key_encoded_1) should be allowed:
   - do:
+      allowed_warnings:
+        - "Search Applications are deprecated and will be removed in a future release."
       headers:
         Authorization: ApiKey ${api_key_encoded_1}
       search_application.search:

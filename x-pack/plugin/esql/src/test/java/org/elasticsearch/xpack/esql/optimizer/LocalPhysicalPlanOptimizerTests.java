@@ -4026,6 +4026,11 @@ public class LocalPhysicalPlanOptimizerTests extends AbstractLocalPhysicalPlanOp
                 public boolean isIndexed(FieldAttribute.FieldName field) {
                     return false;
                 }
+
+                @Override
+                public boolean hasDocValues(FieldAttribute.FieldName field) {
+                    return false;
+                }
             };
             var plan = unionTypes.plan(query, stats);
             // the rule must reach the statistics for the type check to be what decides

@@ -491,3 +491,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
   method: test
   issue: https://github.com/elastic/elasticsearch/issues/167507
+- class: org.elasticsearch.compute.operator.ParallelHashAggregationOperatorTests
+  tasks:
+  - :x-pack:plugin:esql:compute:test
+  method: testWorkerCpuIsInDriverCpu
+  issue: https://github.com/elastic/elasticsearch/issues/169195

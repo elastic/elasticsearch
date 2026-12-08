@@ -7118,11 +7118,11 @@ public class FileSplitProviderTests extends ESTestCase {
             false,
             false
         );
-        FileSplitProvider splitter = splitterFor(mockReader);
+        FileSplitProvider splitter = splitterFor(mockReader, "csv", ".csv");
         ExternalSchema pinned = new ExternalSchema(List.of(new ReferenceAttribute(SRC, "x", DataType.KEYWORD)));
         SplitDiscoveryContext ctx = singleFileStatsContext(
-            "s3://b/part-b.parquet",
-            "s3://b/*.parquet",
+            "s3://b/part-b.csv",
+            "s3://b/*.csv",
             new SchemaReconciliation.FileSchemaInfo(pinned, null, null, Map.of("x", DataType.INTEGER)),
             pinned,
             Map.of("schema_resolution", "union_by_name")
@@ -7595,6 +7595,19 @@ public class FileSplitProviderTests extends ESTestCase {
         FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
         formatRegistry.registerLazy("parquet", (s, bf) -> reader, Settings.EMPTY, null);
         formatRegistry.byName("parquet");
+        return splitterFor(formatRegistry);
+    }
+
+    /** Registers {@code reader} under {@code formatName} and {@code extension}, beside the extensions it declares itself. */
+    private static FileSplitProvider splitterFor(RangeAwareFormatReader reader, String formatName, String extension) {
+        FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formatRegistry.registerLazy(formatName, (s, bf) -> reader, Settings.EMPTY, null);
+        formatRegistry.registerExtension(extension, formatName);
+        formatRegistry.byName(formatName);
+        return splitterFor(formatRegistry);
+    }
+
+    private static FileSplitProvider splitterFor(FormatReaderRegistry formatRegistry) {
         return new FileSplitProvider(
             FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
             new DecompressionCodecRegistry(),

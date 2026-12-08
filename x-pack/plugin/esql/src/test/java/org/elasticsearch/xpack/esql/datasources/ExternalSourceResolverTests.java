@@ -1736,6 +1736,39 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     /**
+     * A text read converts each value of a convertible column under the error policy, so at a non-string planner type
+     * its harvest describes the read no better than a footer's does: extrema and counts go under every error mode.
+     */
+    public void testAlignHarvestWithAnchorTypesDropsATextConvertedColumnsCounts() {
+        Map<String, Object> later = new HashMap<>();
+        later.put(SourceStatisticsSerializer.STATS_ROW_COUNT, 2L);
+        later.put(SourceStatisticsSerializer.columnMinKey("x"), -10L);
+        later.put(SourceStatisticsSerializer.columnMaxKey("x"), 20L);
+        later.put(SourceStatisticsSerializer.columnValueCountKey("x"), 2L);
+        later.put(SourceStatisticsSerializer.columnNullCountKey("x"), 0L);
+        Map<String, Object> frozen = Map.copyOf(later);
+
+        for (boolean unconvertibleColumnReadsNull : List.of(false, true)) {
+            Map<String, Object> aligned = ExternalSourceResolver.alignHarvestWithAnchorTypes(
+                frozen,
+                Map.of("x", DataType.LONG),
+                Map.of("x", DataType.INTEGER),
+                false,
+                unconvertibleColumnReadsNull
+            );
+
+            assertNull(aligned.get(SourceStatisticsSerializer.columnMinKey("x")));
+            assertNull(aligned.get(SourceStatisticsSerializer.columnMaxKey("x")));
+            assertEquals(Boolean.TRUE, aligned.get(SourceStatisticsSerializer.columnMinUnservableKey("x")));
+            assertEquals(Boolean.TRUE, aligned.get(SourceStatisticsSerializer.columnMaxUnservableKey("x")));
+            assertNull(aligned.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+            assertNull(aligned.get(SourceStatisticsSerializer.columnNullCountKey("x")));
+            assertEquals(2L, ((Number) aligned.get(SourceStatisticsSerializer.STATS_ROW_COUNT)).longValue());
+        }
+        assertEquals("the caller's map is not mutated", 2L, frozen.get(SourceStatisticsSerializer.columnValueCountKey("x")));
+    }
+
+    /**
      * Text FIRST_FILE_WINS does not whole-column null-fill, so an unrepresentable column's
      * extrema are poisoned and its counts stay unknown.
      */

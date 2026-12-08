@@ -6246,6 +6246,125 @@ public class FileSplitProviderTests extends ESTestCase {
         }
     }
 
+    public void testRangeAwareSplitsReusePrebuiltSplitStats() {
+        Map<String, Object> raw = Map.of(
+            SourceStatisticsSerializer.STATS_ROW_COUNT,
+            100L,
+            SourceStatisticsSerializer.columnMinKey("id"),
+            1L,
+            SourceStatisticsSerializer.columnMaxKey("id"),
+            9L,
+            SourceStatisticsSerializer.columnValueCountKey("id"),
+            100L,
+            SourceStatisticsSerializer.columnNullCountKey("id"),
+            0L
+        );
+        SplitStats built = SplitStats.of(raw);
+        SplitRange range = new SplitRange(100, 500, raw).withSplitStats(built);
+        RangeAwareFormatReader mockReader = createMockRangeReader(List.of(range));
+        FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formatRegistry.registerLazy("parquet", (s, bf) -> mockReader, Settings.EMPTY, null);
+        formatRegistry.byName("parquet");
+        FileSplitProvider splitter = new FileSplitProvider(
+            FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE,
+            new DecompressionCodecRegistry(),
+            createMockStorageRegistry(),
+            formatRegistry,
+            Settings.EMPTY
+        );
+        StorageEntry entry = new StorageEntry(StoragePath.of("s3://b/data.parquet"), 2000, Instant.EPOCH);
+        FileList fileList = GlobExpander.fileListOf(List.of(entry), "s3://b/*.parquet");
+        List<Attribute> attributes = List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG));
+        Map<String, DataType> types = Map.of("id", DataType.LONG);
+        ExternalSchema schema = new ExternalSchema(attributes);
+        SplitDiscoveryContext ctx = new SplitDiscoveryContext(
+            null,
+            fileList,
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, types)),
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            schema,
+            schema,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            DeclaredReadSpec.NONE
+        );
+
+        List<ExternalSplit> splits = splitter.discoverSplits(ctx).splits();
+
+        assertEquals(1, splits.size());
+        assertSame(built, ((FileSplit) splits.get(0)).splitStats());
+
+        DeclaredReadSpec declared = DeclaredReadSpec.of(Map.of(), Map.of("id", "epoch_second"), Set.of("id"));
+        SplitDiscoveryContext declaredCtx = new SplitDiscoveryContext(
+            null,
+            fileList,
+            Map.of(entry.path(), new SchemaReconciliation.FileSchemaInfo(schema, null, null, Map.of("id", DataType.LONG))),
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of(),
+            schema,
+            schema,
+            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
+            () -> false,
+            declared
+        );
+        List<ExternalSplit> declaredSplits = splitter.discoverSplits(declaredCtx).splits();
+        assertEquals(1, declaredSplits.size());
+        assertNotSame(built, ((FileSplit) declaredSplits.get(0)).splitStats());
+    }
+
+    public void testRawSplitStatsNotReusedWhenFileTypeDiffersFromReconciled() {
+        List<Attribute> readSchema = List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATETIME));
+        Map<String, DataType> reconciled = Map.of("ts", DataType.DATE_NANOS);
+        assertFalse(FileSplitProvider.canReuseRawSplitStats(readSchema, reconciled, DeclaredReadSpec.NONE, null, Map.of(), true, false));
+        assertTrue(
+            FileSplitProvider.canReuseRawSplitStats(
+                List.of(new ReferenceAttribute(Source.EMPTY, "ts", DataType.DATE_NANOS)),
+                reconciled,
+                DeclaredReadSpec.NONE,
+                Map.of("ts", DataType.DATE_NANOS),
+                Map.of(),
+                true,
+                false
+            )
+        );
+        assertFalse(
+            FileSplitProvider.canReuseRawSplitStats(
+                readSchema,
+                Map.of("ts", DataType.DATETIME),
+                DeclaredReadSpec.of(Map.of(), Map.of("ts", "epoch_second"), Set.of("ts")),
+                Map.of("ts", DataType.LONG),
+                Map.of(),
+                true,
+                false
+            )
+        );
+        assertFalse(
+            FileSplitProvider.canReuseRawSplitStats(
+                List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG)),
+                Map.of("id", DataType.LONG),
+                DeclaredReadSpec.NONE,
+                Map.of("id", DataType.LONG),
+                Map.of(SourceStatisticsSerializer.columnMinUnservableKey("id"), Boolean.TRUE),
+                true,
+                false
+            )
+        );
+        assertFalse(
+            FileSplitProvider.canReuseRawSplitStats(
+                List.of(new ReferenceAttribute(Source.EMPTY, "id", DataType.LONG)),
+                Map.of("id", DataType.LONG),
+                DeclaredReadSpec.NONE,
+                Map.of("id", DataType.UNSIGNED_LONG),
+                Map.of(),
+                true,
+                false
+            )
+        );
+    }
+
     public void testRangeAwareSplitsRekeyRenamesAndPoisonRetypesDeclaredStats() {
         // Footer range stats are keyed by PHYSICAL names (id, amount) and hold inferred-type values. A declaration
         // renames id->emp_id (same type: LONG) and re-types amount->price (LONG->KEYWORD). The split boundary must

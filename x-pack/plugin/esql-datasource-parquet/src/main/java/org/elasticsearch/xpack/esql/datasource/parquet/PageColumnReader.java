@@ -415,16 +415,12 @@ final class PageColumnReader implements Releasable {
 
     /**
      * Decodes the surviving rows of one two-phase batch. Per-run ({@link #readBatchSparse}) when
-     * survivors are rare, form one run, this reader skips pages, or a fused string parse would
-     * reject a row the filter already dropped. Otherwise one bulk decode of the batch and a filter
-     * ({@link #readBatchFiltered}), which casts after selection.
+     * survivors are rare, form one run, this reader skips pages, or the decode could fail or warn on
+     * a row the filter already dropped ({@link ParquetColumnDecoding#decodeCanFailOrWarn}). Otherwise
+     * one bulk decode of the batch and a filter ({@link #readBatchFiltered}), which casts after selection.
      *
      * <p>Bulk is safe only when {@link #rowRanges} is null or {@link RowRanges#isAll()}. A filtered
      * page store omits gaps, and the positions are source coordinates.
-     *
-     * <p>A {@code date_nanos} decode warns once when a decoded value falls outside 1677-2262. A bulk
-     * read can warn on a dropped row. Survivor values stay correct, and the single-phase late
-     * materialization read warns the same way.
      */
     Block readSurvivors(int sourceRows, BlockFactory blockFactory, int[] positions, int count) {
         lastReadWasBulk = preferBulkDecode(rowRanges == null || rowRanges.isAll(), info, sourceRows, positions, count);
@@ -454,16 +450,7 @@ final class PageColumnReader implements Releasable {
         if (positions[count - 1] - positions[0] == count - 1) {
             return false;
         }
-        // A fused string->datetime parse runs inside the decode, so a bulk read would reject or
-        // warn on a value the filter has already dropped. castBlock pairs decode at the file type
-        // and cast after the filter, which is safe.
-        return fusedDecodeCanReject(info) == false;
-    }
-
-    /** String to datetime is parsed inside the decode. Every other fused pair does not reject a value. */
-    private static boolean fusedDecodeCanReject(ColumnInfo info) {
-        return info.esqlType() == DataType.DATETIME
-            && ParquetColumnDecoding.datetimeDecodeFor(info) == ParquetColumnDecoding.DatetimeDecode.STRING_PARSE;
+        return ParquetColumnDecoding.decodeCanFailOrWarn(info) == false;
     }
 
     /**

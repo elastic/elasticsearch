@@ -2506,6 +2506,23 @@ public class PageColumnReaderCorrectnessTests extends ESTestCase {
             null
         );
         assertFalse(PageColumnReader.preferBulkDecode(true, parsed, source, dense, dense.length));
+
+        LogicalTypeAnnotation micros = LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS);
+        ColumnInfo microsNanos = new ColumnInfo(null, INT64, DataType.DATE_NANOS, 0, 0, micros);
+        assertFalse(PageColumnReader.preferBulkDecode(true, microsNanos, source, dense, dense.length));
+        ColumnInfo microsAsDatetime = microsNanos.targetTyped(DataType.DATETIME, null);
+        assertTrue(PageColumnReader.preferBulkDecode(true, microsAsDatetime, source, dense, dense.length));
+        ColumnInfo intToLong = new ColumnInfo(null, INT32, DataType.INTEGER, 0, 0, null).targetTyped(DataType.LONG, null);
+        assertTrue(PageColumnReader.preferBulkDecode(true, intToLong, source, dense, dense.length));
+        ColumnInfo nanos = new ColumnInfo(
+            null,
+            INT64,
+            DataType.DATE_NANOS,
+            0,
+            0,
+            LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.NANOS)
+        );
+        assertTrue(PageColumnReader.preferBulkDecode(true, nanos, source, dense, dense.length));
     }
 
     /**

@@ -513,6 +513,9 @@ public class LocalExecutionPlanner {
         @Nullable SharedSortBound sortBound
     ) {
         final boolean timeSeries = localPhysicalPlan.anyMatch(p -> p instanceof TimeSeriesAggregateExec);
+        final boolean reducingExternalScan = localPhysicalPlan.anyMatch(
+            p -> p instanceof AggregateExec || p instanceof TopNExec || p instanceof TopNByExec || p instanceof LimitByExec
+        );
         var context = new LocalExecutionPlannerContext(
             description,
             new ArrayList<>(),
@@ -529,7 +532,8 @@ public class LocalExecutionPlanner {
             new Holder<>(),
             new Holder<>(),
             singleNodeOptimizations,
-            sortBound
+            sortBound,
+            reducingExternalScan
         );
 
         // workaround for https://github.com/elastic/elasticsearch/issues/99782
@@ -2629,8 +2633,9 @@ public class LocalExecutionPlanner {
         if (useSliceQueue) {
             sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation);
         }
+        int taskConcurrency = context.queryPragmas().taskConcurrency(context.settings());
         if (splitCount > 1) {
-            instanceCount = limitDriverCount(pushedLimit, splitCount, context.queryPragmas().taskConcurrency(context.settings()));
+            instanceCount = limitDriverCount(pushedLimit, splitCount, taskConcurrency);
         }
         // The drivers a LIMIT without a filter starts, covering-split cap included. With a pushed filter the LIMIT cannot
         // bound the scan, so every driver starts, and the reader ramp opens this many splits first so a large LIMIT does
@@ -2643,9 +2648,14 @@ public class LocalExecutionPlanner {
         );
         // Without a filter the ramp start is already the final count; with one the scan is unbounded, so the covering-split
         // cap (scanBoundingLimit is NO_LIMIT) is a no-op and every driver starts.
-        instanceCount = filterPushed && splitCount > 1
-            ? fullScanDriverCount(splitCount, context.queryPragmas().taskConcurrency(context.settings()))
-            : filteredLimitRampStart;
+        instanceCount = filterPushed && splitCount > 1 ? fullScanDriverCount(splitCount, taskConcurrency) : filteredLimitRampStart;
+        // A paged reducing scan must fill task_concurrency from page 1, even when that page holds 0 or 1
+        // splits. limitDriverCount(splitCount<=1) would start a single driver and refill would feed it
+        // alone. LIMIT-only paging, including unpushed WHERE | LIMIT (filter not pushed so LIMIT is
+        // not either, pushedLimit == NO_LIMIT), keeps the existing driver count.
+        if (listingContinuation != null && pushedLimit == FormatReader.NO_LIMIT && context.reducingExternalScan()) {
+            instanceCount = Math.max(1, taskConcurrency);
+        }
         int effectiveBufferSize = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the
         // node-safe accessor, not the fileList: on a data node the resolved FileList is not serialized
@@ -3875,7 +3885,8 @@ public class LocalExecutionPlanner {
         Holder<TopNExec> lastVisitedTopN,
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
         boolean singleNodeOptimizations,
-        @Nullable SharedSortBound sortBound
+        @Nullable SharedSortBound sortBound,
+        boolean reducingExternalScan
     ) {
         void addDriverFactory(DriverFactory driverFactory) {
             driverFactories.add(driverFactory);

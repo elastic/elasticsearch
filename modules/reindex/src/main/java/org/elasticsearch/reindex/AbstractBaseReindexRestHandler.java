@@ -115,6 +115,8 @@ public abstract class AbstractBaseReindexRestHandler<
             request.setRequestsPerSecond(requestsPerSecond);
         }
 
+        request.setBulkMaxSize(restRequest.paramAsSize("bulk_max_size", null));
+
         if (restRequest.hasParam("max_docs")) {
             setMaxDocsValidateIdentical(request, restRequest.paramAsInt("max_docs", -1));
         }

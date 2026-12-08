@@ -226,11 +226,14 @@ public final class ReindexSettings {
         }
 
         /**
-         * The configured size, capped at the ceiling. A project value wins over the cluster-wide one, and a configured {@code -1} gives
-         * {@link Long#MAX_VALUE} so that a page is never split and the ceiling doesn't apply.
+         * The size to use, capped at the ceiling. The request value wins over a project value, which wins over the cluster-wide one.
+         * A request value is always positive because the request rejects anything else, so it always splits. A configured {@code -1}
+         * gives {@link Long#MAX_VALUE} so that a page is never split and the ceiling doesn't apply.
+         *
+         * @param requested the {@code bulk_max_size} of the request, or {@code null} when the request doesn't set one
          */
-        public long inBytes() {
-            long configured = configuredInBytes();
+        public long inBytes(@Nullable ByteSizeValue requested) {
+            long configured = requested != null ? requested.getBytes() : configuredInBytes();
             if (configured == NO_SPLITTING) {
                 return Long.MAX_VALUE;
             }

@@ -679,7 +679,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         try {
             built = buildBulk(
                 asyncResponse.peekHits(hitsAvailable),
-                bulkBudget.inBytes(),
+                bulkBudget.inBytes(mainRequest.getBulkMaxSize()),
                 bulkReservedBytes,
                 asyncResponse.response().hasReservation()
             );

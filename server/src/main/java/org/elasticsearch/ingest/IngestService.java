@@ -1540,7 +1540,15 @@ public class IngestService implements ClusterStateApplier, ReportingService<Inge
                     final BytesReference originalSource = indexRequest.indexSource().bytes();
                     final XContentType originalContentType = indexRequest.getContentType();
                     final long originalSourceLength = indexRequest.indexSource().byteLength();
-                    updateIndexRequestSource(indexRequest, ingestDocument);
+                    try {
+                        updateIndexRequestSource(indexRequest, ingestDocument);
+                    } catch (Exception ex) {
+                        // e.g. the document holds a value that cannot be serialized. Fail the document here rather than throw: an async
+                        // processor that called back on this thread (like a pipeline processor) would treat the exception as its own
+                        // failure, finishing its metrics a second time and invoking this handler again.
+                        exceptionHandler.accept(ex);
+                        return; // document failed!
+                    }
                     /*
                      * Charge how much the pipelines grew the source.
                      * The original source is already accounted for in the admitted size and retained until the bulk completes. Not

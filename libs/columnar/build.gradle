@@ -37,3 +37,8 @@ tasks.named('forbiddenApisMain').configure {
 tasks.named('forbiddenApisTest').configure {
   replaceSignatureFiles 'jdk-signatures'
 }
+
+// The BWC fixtures are binary segment files, which the check cannot read as text.
+tasks.named("forbiddenPatterns").configure {
+  exclude '**/columnar/bwc/**'
+}

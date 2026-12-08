@@ -380,9 +380,9 @@ public class FixtureUtils {
 
     /**
      * Writes the compressed variants of the text fixtures next to their sources, skipping variants that already exist.
-     * Gradle generates the variants before the tests run (see {@code compressed-text-fixtures.gradle}), so under Gradle this
-     * writes nothing; it only fills them in for runs that skip that task, such as from an IDE. Rewriting an existing variant
-     * would change its version under a concurrent test task that shares the directory and is reading it.
+     * Gradle generates the variants before the tests run (see the {@code elasticsearch.esql-qa-fixtures} plugin), so under
+     * Gradle this writes nothing; it only fills them in for runs that skip that task, such as from an IDE. Rewriting an existing
+     * variant would change its version under a concurrent test task that shares the directory and is reading it.
      * Consequently an existing variant is only refreshed when it is older than its source fixture.
      */
     public static void writeCompressedVariantsToFixturesPath(Path fixturesPath) throws IOException {

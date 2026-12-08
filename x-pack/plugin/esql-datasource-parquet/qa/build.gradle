@@ -8,6 +8,7 @@
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.esql-datasource-bwc'
+apply plugin: 'elasticsearch.esql-qa-fixtures'
 apply plugin: org.elasticsearch.gradle.internal.precommit.CheckstylePrecommitPlugin
 apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenApisPrecommitPlugin
 apply plugin: org.elasticsearch.gradle.internal.precommit.ForbiddenPatternsPrecommitPlugin
@@ -65,12 +66,12 @@ dependencies {
 
 // Generate Parquet fixtures at build time from CSV.
 // Uses shared ParquetFixtureGenerator from esql:qa:server.
-ext.serverProject = project(xpackModule('esql:qa:server'))
-ext.parquetFixtureOutputDir = file("${buildDir}/parquet-fixtures/iceberg-fixtures")
-def parquetFixtureDir = file("${ext.parquetFixtureOutputDir}/standalone")
-ext.testFixturesProject = project(xpackModule('esql:qa:testFixtures'))
-ext.testFixturesDataDir = ext.testFixturesProject.file('src/main/resources/data')
-ext.csvToParquetFixtures = ['employees', 'web_logs', 'books', 'nested_events', 'employees_no_mv', 'uint32_pushdown', 'uint64_pushdown', 'null_batch_keyword', 'md_collision', 'repro_zoo', 'pre_epoch_nanos', 'list_uint32', 'time_of_day', 'list_time', 'micros_timestamp']
+def serverProject = project(xpackModule('esql:qa:server'))
+def parquetFixtureOutputDir = file("${buildDir}/parquet-fixtures/iceberg-fixtures")
+def parquetFixtureDir = file("${parquetFixtureOutputDir}/standalone")
+def testFixturesProject = project(xpackModule('esql:qa:testFixtures'))
+def testFixturesDataDir = testFixturesProject.file('src/main/resources/data')
+def csvToParquetFixtures = ['employees', 'web_logs', 'books', 'nested_events', 'employees_no_mv', 'uint32_pushdown', 'uint64_pushdown', 'null_batch_keyword', 'md_collision', 'repro_zoo', 'pre_epoch_nanos', 'list_uint32', 'time_of_day', 'list_time', 'micros_timestamp']
 
 tasks.register('syncIcebergFixtures', Sync) {
   dependsOn testFixturesProject.tasks.named('processResources')
@@ -81,7 +82,7 @@ tasks.register('syncIcebergFixtures', Sync) {
   into parquetFixtureDir
 }
 
-ext.generateParquetTasks = []
+def generateParquetTasks = []
 csvToParquetFixtures.each { baseName ->
   def taskName = "generateParquet_${baseName}"
   def csvInput = new File(testFixturesDataDir, "${baseName}.csv")
@@ -294,8 +295,15 @@ generateParquetTasks.add(tasks.named('generateHiveShadowParquet_employees'))
 
 // Generate compressed Parquet fixtures for each supported internal codec.
 // Each codec gets its own directory: standalone-snappy/, standalone-gzip/, etc.
-ext.generateAllCompressedMultifileCodecs = true
-apply from: serverProject.file('compressed-parquet-fixtures.gradle')
+esqlQaFixtures {
+  parquetCodecFixtures {
+    csvDir = testFixturesDataDir
+    outputDir = parquetFixtureOutputDir
+    csvFixtures = csvToParquetFixtures
+    allMultifileCodecs = true
+  }
+}
+generateParquetTasks.add(tasks.named('generateParquetCodecFixtures'))
 
 tasks.register('generateParquetFixtures') {
   dependsOn generateParquetTasks
@@ -389,6 +397,9 @@ esqlDataSourceBwc {
 
 // Compressed variants of the CSV fixtures (synced into the parquet fixture root) for the LOCAL storage backend. They are generated
 // here because the test tasks of this project share the resource directory and run in parallel.
-ext.compressedFixtureInputRoots = [file("${buildDir}/parquet-fixtures")]
-ext.compressedFixtureInputTasks = ['syncIcebergFixtures', 'generateParquetFixtures']
-apply from: serverProject.file('compressed-text-fixtures.gradle')
+esqlQaFixtures {
+  compressedTextFixtures {
+    roots.from(file("${buildDir}/parquet-fixtures"))
+    roots.builtBy 'syncIcebergFixtures', 'generateParquetFixtures'
+  }
+}

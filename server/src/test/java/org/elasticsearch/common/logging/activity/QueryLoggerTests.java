@@ -84,7 +84,9 @@ public class QueryLoggerTests extends ESTestCase {
 
         ESLogMessage randomMessage = randomMessage();
 
-        when(producer.produce(eq(context), eq(loggingFields), any())).thenReturn(Optional.of(randomMessage));
+        when(producer.produce(eq(context), eq(loggingFields), any())).thenReturn(
+            Optional.of(new QueryLogMessage(randomMessage, QueryLogging.QueryLanguage.DSL))
+        );
 
         interceptor.notifySinks(context);
 
@@ -106,7 +108,9 @@ public class QueryLoggerTests extends ESTestCase {
         TestContext context = new TestContext(TimeValue.timeValueMillis(150).nanos());
         ESLogMessage randomMessage = randomMessage();
 
-        when(producer.produce(eq(context), eq(loggingFields), any())).thenReturn(Optional.of(randomMessage));
+        when(producer.produce(eq(context), eq(loggingFields), any())).thenReturn(
+            Optional.of(new QueryLogMessage(randomMessage, QueryLogging.QueryLanguage.DSL))
+        );
 
         interceptor.notifySinks(context);
 
@@ -115,7 +119,9 @@ public class QueryLoggerTests extends ESTestCase {
 
     public void testVectorFormatSettingIsPassedToProducer() {
         enableLogger();
-        when(producer.produce(any(), any(), any())).thenReturn(Optional.of(randomMessage()));
+        when(producer.produce(any(), any(), any())).thenReturn(
+            Optional.of(new QueryLogMessage(randomMessage(), QueryLogging.QueryLanguage.DSL))
+        );
 
         // raw is the default
         assertThat(producedFormat(), equalTo("raw"));

@@ -69,7 +69,7 @@ public interface QueryLogging {
          * Whether {@code name} is a field under this language's namespace.
          */
         public boolean owns(String name) {
-            return name.length() > prefix.length() && name.startsWith(prefix);
+            return name.length() > prefix.length() && name.startsWith(prefix) && name.endsWith(".") == false;
         }
     }
 
@@ -170,6 +170,9 @@ public interface QueryLogging {
      * Whether {@code name} is one of the {@link #SHARED_FIELDS}, or under one of its groups.
      */
     static boolean isSharedField(String name) {
+        if (name.endsWith(".")) {
+            return false;
+        }
         for (String shared : SHARED_FIELDS) {
             boolean matches = shared.endsWith(".") ? name.length() > shared.length() && name.startsWith(shared) : name.equals(shared);
             if (matches) {

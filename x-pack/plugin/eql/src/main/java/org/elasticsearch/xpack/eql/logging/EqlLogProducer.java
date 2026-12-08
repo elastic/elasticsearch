@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.eql.logging;
 
-import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogging;
@@ -25,7 +24,11 @@ public class EqlLogProducer implements ActivityLogProducer<EqlCaptureContext> {
     }
 
     @Override
-    public Optional<ESLogMessage> produce(EqlCaptureContext context, ActionLoggingFields additionalFields, ToXContent.Params formatParams) {
+    public Optional<QueryLogMessage> produce(
+        EqlCaptureContext context,
+        ActionLoggingFields additionalFields,
+        ToXContent.Params formatParams
+    ) {
         QueryLogMessage msg = produceCommon(context, additionalFields);
         msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery(formatParams));
         msg.field(QueryLogging.QUERY_FIELD_INDICES, context.getIndices());
@@ -38,6 +41,6 @@ public class EqlLogProducer implements ActivityLogProducer<EqlCaptureContext> {
             msg.field(QueryLogging.QUERY_FIELD_REMOTES, remotes);
             // We do not know statuses & shards for EQL
         }
-        return Optional.of(msg.message());
+        return Optional.of(msg);
     }
 }

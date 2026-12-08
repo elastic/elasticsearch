@@ -41,12 +41,12 @@ public class ActivityLoggerProducerTests extends ESTestCase {
     public void setup() {
         producer = new ActivityLogProducer<>() {
             @Override
-            public Optional<ESLogMessage> produce(
+            public Optional<QueryLogMessage> produce(
                 QueryCaptureContext ctx,
                 ActionLoggingFields additionalFields,
                 ToXContent.Params formatParams
             ) {
-                return Optional.of(produceCommon(ctx, additionalFields).message());
+                return Optional.of(produceCommon(ctx, additionalFields));
             }
 
             @Override
@@ -103,7 +103,7 @@ public class ActivityLoggerProducerTests extends ESTestCase {
     }
 
     public void testSuccess() {
-        ESLogMessage message = producer.produce(makeSuccessContext(), makeFields(), ToXContent.EMPTY_PARAMS).get();
+        ESLogMessage message = producer.produce(makeSuccessContext(), makeFields(), ToXContent.EMPTY_PARAMS).get().message();
 
         assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo("test_task"));
         assertThat(message.get(TRACE_ID_FIELD), equalTo("test_trace_id"));
@@ -122,7 +122,7 @@ public class ActivityLoggerProducerTests extends ESTestCase {
     }
 
     public void testProduceCommonFailure() {
-        ESLogMessage message = producer.produce(makeFailContext(), makeFields(), ToXContent.EMPTY_PARAMS).get();
+        ESLogMessage message = producer.produce(makeFailContext(), makeFields(), ToXContent.EMPTY_PARAMS).get().message();
 
         assertThat(message.get(X_OPAQUE_ID_FIELD), equalTo("test_task2"));
         assertThat(message.get(TRACE_ID_FIELD), equalTo("test_trace_id2"));

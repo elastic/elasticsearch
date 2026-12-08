@@ -14,10 +14,10 @@ If it is unclear whether a field means the same thing in every language, ask who
 
 ## How it is enforced
 
-A producer writes through the `QueryLogMessage` that `produceCommon` returns, which is scoped to the producer's language. `QueryLogMessage.field` asserts that the name is a shared field or under that language's namespace, so a field at the root that is not in `SHARED_FIELDS`, or under another language, fails every test that runs the producer. Do not write query log fields on the underlying `ESLogMessage`: that skips the check.
+A producer writes through the `QueryLogMessage` that `produceCommon` returns, which is scoped to the producer's language, and returns it from `produce`. `QueryLogMessage.field` asserts that the name is a shared field or under that language's namespace, so a field at the root that is not in `SHARED_FIELDS`, or under another language, fails every test that reaches that write. Do not write query log fields on the underlying `ESLogMessage`: that skips the check.
 
-`QueryLoggingTemplateRegistryTests` checks the mapping from the other side: the root holds only the shared fields, the language namespaces, and aliases that keep the old name of a field that moved into a namespace; and every shared field is mapped.
+`QueryLoggingTemplateRegistryTests` checks the mapping from the other side: the root holds only the shared fields, the language namespaces, and fields that moved into a namespace after a release wrote them at the root, each with a `copy_to` into its namespace; and every shared field is mapped.
 
 ## When the schema changes
 
-Declaring a shared field, or adding, removing or moving a mapped field, changes the query log schema, so it needs the query log schema owners' review. A mapping change also bumps `QueryLoggingTemplateRegistry.INDEX_TEMPLATE_VERSION`. Moving a field that has shipped in a release keeps its old name as an alias at the root, as `has_aggregations` and `is_remote` do.
+Declaring a shared field, or adding, removing or moving a mapped field, changes the query log schema, so it needs the query log schema owners' review. A mapping change also bumps `QueryLoggingTemplateRegistry.INDEX_TEMPLATE_VERSION`. Moving a field that a release mapped at the root keeps it mapped there with a `copy_to` into its new name, as `has_aggregations` and `is_remote` do, so documents from that release still index: an alias would reject them, because a document cannot write to an alias.

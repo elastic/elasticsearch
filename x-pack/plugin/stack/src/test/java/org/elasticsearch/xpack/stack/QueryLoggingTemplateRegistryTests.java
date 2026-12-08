@@ -150,7 +150,8 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
 
     /**
      * The root of the query log holds the {@link QueryLogging#SHARED_FIELDS shared fields} and one namespace per {@link QueryLanguage}.
-     * The only other thing mapped there is an alias that keeps the old name of a field that moved into its language's namespace.
+     * The only other thing mapped there is a field that moved into its language's namespace after a release wrote it at the root: it
+     * stays mapped, so that release's documents still index, and copies into its new name.
      */
     public void testQueryLogRootHoldsOnlySharedFieldsAndLanguageNamespaces() throws IOException {
         Map<String, Object> root = castMap(queryLogMapping().get("properties"));
@@ -161,15 +162,10 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
         for (Map.Entry<String, Object> entry : root.entrySet()) {
             String field = entry.getKey();
             Map<String, Object> mapping = castMap(entry.getValue());
-            if ("alias".equals(mapping.get("type"))) {
-                String path = (String) mapping.get("path");
+            if (mapping.get("copy_to") instanceof String copyTo) {
                 assertTrue(
-                    "["
-                        + field
-                        + "] is an alias at the root of the query log for ["
-                        + path
-                        + "], which is not under a language's namespace",
-                    Arrays.stream(QueryLanguage.values()).anyMatch(language -> language.owns(path))
+                    "[" + field + "] at the root of the query log copies to [" + copyTo + "], which is not under a language's namespace",
+                    Arrays.stream(QueryLanguage.values()).anyMatch(language -> language.owns(copyTo))
                 );
                 continue;
             }

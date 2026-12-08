@@ -397,7 +397,7 @@ public class EsqlQueryLogTests extends ESTestCase {
             context,
             new ActionLoggingFields(new ActionLoggingFieldsContext()) {},
             ToXContent.EMPTY_PARAMS
-        ).orElseThrow();
+        ).orElseThrow().message();
 
         String prefix = EsqlLogProducer.PROFILE_PREFIX;
         assertThat(msg.get(prefix + EsqlQueryProfile.PARSING + ".took"), equalTo(Long.toString(profile.parsing().timeTook().nanos())));
@@ -438,7 +438,8 @@ public class EsqlQueryLogTests extends ESTestCase {
             () -> result
         ).build(ActionResponse.Empty.INSTANCE);
         return new EsqlLogProducer().produce(context, new ActionLoggingFields(new ActionLoggingFieldsContext()) {}, ToXContent.EMPTY_PARAMS)
-            .orElseThrow();
+            .orElseThrow()
+            .message();
     }
 
     /** The datasets, data sources and views a query resolved are logged sorted, each once. */

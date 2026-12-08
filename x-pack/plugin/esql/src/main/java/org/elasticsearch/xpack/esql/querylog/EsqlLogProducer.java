@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.Build;
-import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogging;
@@ -59,7 +58,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
     }
 
     @Override
-    public Optional<ESLogMessage> produce(
+    public Optional<QueryLogMessage> produce(
         EsqlCaptureContext context,
         ActionLoggingFields additionalFields,
         ToXContent.Params formatParams
@@ -142,7 +141,7 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
             context.getCountsByStatus(clusters)
                 .forEach((status, count) -> msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS + status, count));
         }
-        return Optional.of(msg.message());
+        return Optional.of(msg);
     }
 
     /**

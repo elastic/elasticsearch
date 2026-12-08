@@ -125,7 +125,7 @@ Plugins can set `deploymentTarget` in `build.gradle`. That value tells the node 
 - Tests can assert logging via `MockLog` for complex flows.
 
 ## Query Log Fields
-- Every query log field is under `elasticsearch.querylog`, a schema DSL, ES|QL, EQL and SQL share. Each producer logs one language and writes through the `QueryLogMessage` that `produceCommon` returns, which asserts every field is either declared in `QueryLogging.SHARED_FIELDS` (it means the same thing in every language) or under the producer's language namespace, named with `QueryLogging.QueryLanguage` (e.g. `QueryLanguage.ESQL.field("datasets")`). A language's settings are its own fields.
+- Every query log field is under `elasticsearch.querylog`, a schema DSL, ES|QL, EQL and SQL share. Each producer logs one language and writes through the `QueryLogMessage` that `produceCommon` returns, which asserts that every field it writes is either declared in `QueryLogging.SHARED_FIELDS` (it means the same thing in every language) or under the producer's language namespace, named with `QueryLogging.QueryLanguage` (e.g. `QueryLanguage.ESQL.field("datasets")`). A language's settings are its own fields.
 - Read `server/src/main/java/org/elasticsearch/common/logging/activity/AGENTS.md` before adding, moving or mapping a query log field.
 
 ## Javadoc & Comments

@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.sql.logging;
 
-import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogging;
@@ -26,7 +25,11 @@ public class SqlLogProducer implements ActivityLogProducer<SqlCaptureContext> {
     }
 
     @Override
-    public Optional<ESLogMessage> produce(SqlCaptureContext context, ActionLoggingFields additionalFields, ToXContent.Params formatParams) {
+    public Optional<QueryLogMessage> produce(
+        SqlCaptureContext context,
+        ActionLoggingFields additionalFields,
+        ToXContent.Params formatParams
+    ) {
         QueryLogMessage msg = produceCommon(context, additionalFields);
         context.getFilter(formatParams).ifPresent(filter -> msg.field(QueryLogging.QUERY_FIELD_FILTER, filter));
         var params = context.params();
@@ -35,6 +38,6 @@ public class SqlLogProducer implements ActivityLogProducer<SqlCaptureContext> {
         }
         msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery(formatParams))
             .field(QueryLogging.QUERY_FIELD_RESULT_COUNT, context.getResultCount());
-        return Optional.of(msg.message());
+        return Optional.of(msg);
     }
 }

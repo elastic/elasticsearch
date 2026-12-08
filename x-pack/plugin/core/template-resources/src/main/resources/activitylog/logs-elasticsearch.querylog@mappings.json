@@ -191,16 +191,18 @@
                   }
                 },
                 "has_aggregations": {
-                  "type": "alias",
-                  "path": "elasticsearch.querylog.dsl.has_aggregations"
+                  "type": "boolean",
+                  "index": false,
+                  "copy_to": "elasticsearch.querylog.dsl.has_aggregations"
                 },
                 "indices": {
                   "type": "keyword",
                   "ignore_above": 2048
                 },
                 "is_remote": {
-                  "type": "alias",
-                  "path": "elasticsearch.querylog.dsl.is_remote"
+                  "type": "boolean",
+                  "index": false,
+                  "copy_to": "elasticsearch.querylog.dsl.is_remote"
                 },
                 "is_system": {
                   "type": "boolean",

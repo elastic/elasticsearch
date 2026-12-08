@@ -17,7 +17,7 @@ import org.elasticsearch.search.scheduling.SearchLoadMetrics;
  * The query log fields one {@link ActivityLogProducer} writes into its message. A producer logs one query language, so the fields it
  * writes are either shared by every language, at the root and declared in {@link QueryLogging#SHARED_FIELDS}, or its language's own,
  * under that language's namespace. Any other name trips an assertion, so a producer that puts a field at the root without declaring it,
- * or under another language's namespace, fails every test that runs it.
+ * or under another language's namespace, fails every test that reaches that write.
  */
 public final class QueryLogMessage {
     private final ESLogMessage message;
@@ -64,7 +64,8 @@ public final class QueryLogMessage {
     }
 
     /**
-     * The message, to return from {@link ActivityLogProducer#produce}.
+     * The message written so far, for the query logger to write out. Writing a query log field on it directly skips the check
+     * {@link #field} makes.
      */
     public ESLogMessage message() {
         return message;

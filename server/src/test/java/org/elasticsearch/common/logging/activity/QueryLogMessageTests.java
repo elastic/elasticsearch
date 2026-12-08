@@ -46,5 +46,7 @@ public class QueryLogMessageTests extends ESTestCase {
         QueryLogMessage message = new QueryLogMessage(new ESLogMessage(), QueryLanguage.DSL);
         expectThrows(AssertionError.class, () -> message.field(QueryLogging.QUERY_FIELD_RESOURCES, 1));
         expectThrows(AssertionError.class, () -> message.field(QueryLanguage.DSL.field(""), 1));
+        expectThrows(AssertionError.class, () -> message.field(QueryLanguage.DSL.field("group."), 1));
+        expectThrows(AssertionError.class, () -> message.field(QueryLogging.QUERY_FIELD_RESOURCES + "group.", 1));
     }
 }

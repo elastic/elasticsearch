@@ -10,7 +10,6 @@
 package org.elasticsearch.action.search;
 
 import org.apache.lucene.search.TotalHits;
-import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogging;
@@ -38,7 +37,7 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
     }
 
     @Override
-    public Optional<ESLogMessage> produce(
+    public Optional<QueryLogMessage> produce(
         SearchCaptureContext context,
         ActionLoggingFields additionalFields,
         ToXContent.Params formatParams
@@ -80,7 +79,7 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
         if (context.isFromRemote()) {
             msg.field(QUERY_FIELD_IS_REMOTE, true);
         }
-        return Optional.of(msg.message());
+        return Optional.of(msg);
     }
 
 }

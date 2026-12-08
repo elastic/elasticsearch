@@ -23,7 +23,7 @@ import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_TYPE;
 
 /**
- * Generic log producer class.
+ * Produces the query log message of one query language.
  * Each log producer receives a context and decides whether to log, and at which level. Then it extracts logging information
  * from the context and places it into the message. The producer defines which fields are included in the specific log message.
  *
@@ -46,9 +46,10 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     QueryLogging.QueryLanguage language();
 
     /**
-     * Produces a {@link ESLogMessage} if the producer decides to log, or nothing otherwise.
+     * Produces the message, written through the {@link QueryLogMessage} {@link #produceCommon} starts, if the producer decides to log,
+     * or nothing otherwise.
      */
-    Optional<ESLogMessage> produce(Context context, ActionLoggingFields additionalFields, ToXContent.Params formatParams);
+    Optional<QueryLogMessage> produce(Context context, ActionLoggingFields additionalFields, ToXContent.Params formatParams);
 
     /**
      * Since we only have query logging for now, set it as the default logger name for convenience.

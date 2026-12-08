@@ -81,7 +81,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     private static final String CREDENTIALED_PREFIX = WAREHOUSE + "/bwc_credentialed";
     private static final DataSourcesS3HttpFixture s3Fixture = new DataSourcesS3HttpFixture();
     // Use the no-arg factory: serverless BWC overlays an older Clusters that lacks the Path overload.
-    private static final ElasticsearchCluster cluster = Clusters.mixedVersionCluster();
+    private static final ElasticsearchCluster cluster = Clusters.mixedVersionClusterWithStateEncryption();
 
     @ClassRule
     public static TestRule ruleChain = RuleChain.outerRule((base, description) -> new org.junit.runners.model.Statement() {

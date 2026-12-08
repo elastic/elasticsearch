@@ -126,12 +126,27 @@ public class ElementFieldsTests extends ESTestCase {
         assertEquals("qty:integer", ElementFields.describeDifference(a, b));
         assertEquals("color:keyword, qty:long", ElementFields.describeDifference(b, a));
         assertEquals(
-            "no other fields",
+            "",
             ElementFields.describeDifference(
                 a,
                 element(value("sku", DataType.KEYWORD), value("qty", DataType.INTEGER), value("n", DataType.LONG))
             )
         );
+    }
+
+    /** A difference inside a struct or an inner list of structs is named by its own path, not by the whole container. */
+    public void testDescribeDifferenceDescendsIntoSharedContainers() {
+        EsField[] wide = new EsField[25];
+        EsField[] wideInteger = new EsField[25];
+        for (int i = 0; i < wide.length; i++) {
+            wide[i] = value("f" + (char) ('a' + i), DataType.LONG);
+            wideInteger[i] = i == 24 ? value("fy", DataType.INTEGER) : wide[i];
+        }
+        EsField a = element(struct("s", wide), ElementFields.collection("parts", element(wide)));
+        EsField b = element(struct("s", wideInteger), ElementFields.collection("parts", element(wideInteger)));
+
+        assertEquals("parts:nested[fy:long], s.fy:long", ElementFields.describeDifference(a, b));
+        assertEquals("parts:nested[fy:integer], s.fy:integer", ElementFields.describeDifference(b, a));
     }
 
     public void testDescribeIsBounded() {

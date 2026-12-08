@@ -95,17 +95,12 @@ public final class ElementFields {
     }
 
     /**
-     * As {@link #describe}, for only the fields of {@code element} that {@code other} does not hold identically, so a message about
-     * two elements that differ names where they differ however many fields they share.
+     * As {@link #describe}, for only the fields of {@code element} that {@code other} does not hold identically, descending into a
+     * struct or a list of structs that both hold, so a message about two elements names where they differ however many fields they
+     * share. Empty when {@code element} holds nothing {@code other} does not.
      */
     public static String describeDifference(EsField element, EsField other) {
-        Map<String, EsField> differing = new TreeMap<>();
-        for (EsField field : element.getProperties().values()) {
-            if (field.equals(other.getProperties().get(field.getName())) == false) {
-                differing.put(field.getName(), field);
-            }
-        }
-        return differing.isEmpty() ? "no other fields" : describe(struct(element.getName(), differing));
+        return describe(struct(element.getName(), differing(element.getProperties(), other.getProperties())));
     }
 
     /** The fields {@code element} describes, every value and every list of structs, as a schema's width counts them. */
@@ -127,6 +122,34 @@ public final class ElementFields {
             bytes += estimatedBytes(child, perName);
         }
         return bytes;
+    }
+
+    private static Map<String, EsField> differing(Map<String, EsField> fields, Map<String, EsField> others) {
+        Map<String, EsField> differing = new TreeMap<>();
+        for (EsField field : fields.values()) {
+            EsField other = others.get(field.getName());
+            if (field.equals(other)) {
+                continue;
+            }
+            boolean sameShape = other != null
+                && (isCollection(field)
+                    ? isCollection(other)
+                    : field.getDataType() == DataType.OBJECT && other.getDataType() == DataType.OBJECT);
+            if (sameShape) {
+                Map<String, EsField> children = differing(field.getProperties(), other.getProperties());
+                if (children.isEmpty() == false) {
+                    differing.put(
+                        field.getName(),
+                        isCollection(field)
+                            ? new UnsupportedEsField(field.getName(), List.of(COLLECTION), null, freeze(children))
+                            : struct(field.getName(), children)
+                    );
+                }
+            } else {
+                differing.put(field.getName(), field);
+            }
+        }
+        return differing;
     }
 
     private static Map<String, EsField> unionFields(Map<String, EsField> a, Map<String, EsField> b, BinaryOperator<DataType> widen) {

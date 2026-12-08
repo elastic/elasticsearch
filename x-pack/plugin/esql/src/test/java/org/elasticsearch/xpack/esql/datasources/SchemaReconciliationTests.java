@@ -1611,8 +1611,8 @@ public class SchemaReconciliationTests extends ESTestCase {
 
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SchemaReconciliation.reconcileStrict(f1, metadata));
         assertEquals(
-            "[f2.parquet]: column [items] is a list of structs whose element differs in [qty:long], in [f1.parquet] it is a list of "
-                + "structs whose element differs in [qty:integer]; set [schema_resolution] to [union_by_name] to merge schemas",
+            "[f2.parquet]: column [items] is a list of structs with [qty:long], in [f1.parquet] it is a list of structs with "
+                + "[qty:integer]; set [schema_resolution] to [union_by_name] to merge schemas",
             e.getMessage()
         );
     }
@@ -1761,9 +1761,25 @@ public class SchemaReconciliationTests extends ESTestCase {
 
         assertThat(
             e.getMessage(),
-            containsString(
-                "whose element differs in [z:long], in [f1.parquet] it is a list of structs whose element differs in [z:integer]"
-            )
+            containsString("is a list of structs with [z:long], in [f1.parquet] it is a list of structs with [z:integer]")
+        );
+    }
+
+    /** A file whose element lacks a field the reference's has is named by what it lacks. */
+    public void testStrictMismatchNamesAMissingElementField() {
+        StoragePath f1 = path("s3://b/f1.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            f1,
+            meta(List.of(items(ElementFields.value("sku", DataType.KEYWORD), ElementFields.value("n", DataType.LONG)))),
+            path("s3://b/f2.parquet"),
+            meta(List.of(items(ElementFields.value("sku", DataType.KEYWORD))))
+        );
+
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SchemaReconciliation.reconcileStrict(f1, metadata));
+
+        assertThat(
+            e.getMessage(),
+            containsString("column [items] is a list of structs without [n:long], in [f1.parquet] it is a list of structs with [n:long]")
         );
     }
 

@@ -487,7 +487,7 @@ public final class SchemaReconciliation {
         }
     }
 
-    /** {@code element} as a strict mismatch names it: the fields where it differs from {@code other}, or all of them. */
+    /** {@code element} as a strict mismatch names it: the fields where it differs from {@code other}, or all of them when there is none. */
     private static String describeElement(@Nullable EsField element, @Nullable EsField other) {
         if (element == null) {
             return "not a list of structs";
@@ -495,7 +495,11 @@ public final class SchemaReconciliation {
         if (other == null) {
             return "a list of structs of [" + ElementFields.describe(element) + "]";
         }
-        return "a list of structs whose element differs in [" + ElementFields.describeDifference(element, other) + "]";
+        String differing = ElementFields.describeDifference(element, other);
+        // Strict pairs columns by name, so two unequal elements cannot both be a subset of the other.
+        return differing.isEmpty()
+            ? "a list of structs without [" + ElementFields.describeDifference(other, element) + "]"
+            : "a list of structs with [" + differing + "]";
     }
 
     /**
@@ -567,6 +571,8 @@ public final class SchemaReconciliation {
         // it and a charge would add nothing.
         LinkedHashMap<String, ColumnContributions> contributions = new LinkedHashMap<>();
         FileLabels label = new FileLabels(fileMetadata.keySet());
+        // The fields of the merged elements, which count toward the cap as columns do, as they did when each file was read.
+        int elementWidth = 0;
 
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
@@ -580,28 +586,23 @@ public final class SchemaReconciliation {
                 MergeEntry existing = unified.get(name);
                 if (existing == null) {
                     boolean attrNullable = attr.nullable() == Nullability.TRUE;
-                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath, ElementFields.of(attr)));
-                    if (unified.size() > maxFields) {
-                        throw ExternalClientException.schemaTooWide(unionTooWideMessage(maxFields));
-                    }
+                    MergeEntry added = new MergeEntry(attr.dataType(), attrNullable, filePath, ElementFields.of(attr));
+                    unified.put(name, added);
+                    elementWidth += elementWidth(added);
                 } else {
                     if (existing.type != attr.dataType()) {
                         existing.type = widenToCommonOrKeyword(existing.type, attr.dataType());
                     }
+                    elementWidth -= elementWidth(existing);
                     existing.mergeElement(ElementFields.of(attr));
+                    elementWidth += elementWidth(existing);
                     boolean fileIsNullable = attr.nullable() == Nullability.TRUE;
                     existing.nullable = existing.nullable || fileIsNullable;
                 }
+                if (unified.size() + elementWidth > maxFields) {
+                    throw ExternalClientException.schemaTooWide(unionTooWideMessage(maxFields));
+                }
             }
-        }
-
-        // The fields of an element count toward the cap as columns do, as they did when each file was read.
-        int width = unified.size();
-        for (MergeEntry entry : unified.values()) {
-            width += entry.element() == null ? 0 : ElementFields.fieldCount(entry.element());
-        }
-        if (width > maxFields) {
-            throw ExternalClientException.schemaTooWide(unionTooWideMessage(maxFields));
         }
 
         emitKeywordFallbackWarnings(unified, contributions, warningSink, label);
@@ -661,6 +662,10 @@ public final class SchemaReconciliation {
         }
 
         return new Result(new ExternalSchema(unifiedSchema), Map.copyOf(perFileInfo));
+    }
+
+    private static int elementWidth(MergeEntry entry) {
+        return entry.element() == null ? 0 : ElementFields.fieldCount(entry.element());
     }
 
     private static String unionTooWideMessage(int maxFields) {

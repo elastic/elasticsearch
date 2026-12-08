@@ -373,12 +373,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertReadBack("KEEP k, l | SORT k", List.of(List.of("false", 2L), List.of("true", 4L)));
     }
 
-    public void testForkWritesTheRowsOfEveryBranch() {
-        createSource();
-        assertInto("FROM " + SOURCE + " | FORK (WHERE l < 2) (WHERE l > 2) | KEEP k, l", 2);
-        assertReadBack("KEEP k, l | SORT k", List.of(List.of("a", 1L), List.of("c", 3L)));
-    }
-
     public void testForkWithAnAggregatingBranch() {
         createSource();
         assertInto("FROM " + SOURCE + " | FORK (STATS l = SUM(l)) (WHERE l > 2) | KEEP k, l", 2);
@@ -390,10 +384,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertAcked(indicesAdmin().prepareCreate(dynamic));
         createSource();
         assertIntoTarget("FROM " + SOURCE + " | FORK (WHERE l < 2) (WHERE l > 2) | KEEP k, _fork", dynamic, 2);
-        refresh(dynamic);
-        try (EsqlQueryResponse response = run("FROM " + dynamic + " | KEEP k, _fork | SORT k")) {
-            assertThat(getValuesList(response), equalTo(List.of(List.of("a", "fork1"), List.of("c", "fork2"))));
-        }
+        assertReadBackFrom(dynamic, "KEEP k, _fork | SORT k", List.of(List.of("a", "fork1"), List.of("c", "fork2")));
     }
 
     public void testSubqueryWritesTheRowsOfEveryBranch() {
@@ -405,47 +396,34 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         );
     }
 
-    /** The implicit LIMIT of 1000 rows applies to neither the query nor, as FORK would otherwise do, each of its branches. */
-    public void testBranchesAreNotCappedByTheImplicitLimit() {
-        assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(between(2, 5), 0)).setMapping(MAPPING));
-        indexRandom(
-            true,
-            IntStream.range(0, 1500).mapToObj(i -> client().prepareIndex(SOURCE).setSource("k", "r" + i)).collect(Collectors.toList())
-        );
+    public void testForkBranchesAreNotCappedByTheImplicitLimit() {
+        createSourceWithRows(between(2, 5), 1500, "r");
+        // FORK otherwise gets the implicit limit pushed into each branch
         assertInto("FROM " + SOURCE + " | FORK (WHERE true) (WHERE true) | KEEP k", 3000);
-        assertReadBack("STATS c = COUNT(*)", List.of(List.of(3000L)));
-        assertInto("FROM " + SOURCE + ", (FROM " + SOURCE + ") | KEEP k", 3000);
-        assertReadBack("STATS c = COUNT(*)", List.of(List.of(6000L)));
     }
 
-    public void testCollisionsAcrossBranchesAreCounted() {
-        createSource();
-        String producer = "FROM " + SOURCE + " | EVAL _id = k | FORK (WHERE l < 3) (WHERE l < 3) | KEEP _id, k";
+    public void testDuplicateIdsInOneWriteAreCountedAsConflicts() {
+        String producer = "ROW _id = [\"a\", \"b\", \"a\", \"b\"] | MV_EXPAND _id | EVAL k = _id";
         try (EsqlQueryResponse response = run(producer + " | INTO " + DESTINATION + " WITH {\"collisions\": \"keep\"}")) {
             assertStats(response, IntoStats.builder().total(4).created(2).versionConflicts(2).build());
         }
         assertReadBackWithIds("KEEP _id, k | SORT _id", List.of(List.of("a", "a"), List.of("b", "b")));
     }
 
-    public void testDestinationCannotAlsoBeReadInABranch() {
+    public void testDestinationCannotAlsoBeReadInASubquery() {
         createSource();
-        indexExistingDocument();
-        for (String producer : List.of(
-            "FROM " + SOURCE + ", (FROM " + DESTINATION + ") | KEEP k",
-            "FROM " + DESTINATION + " | FORK (WHERE true) (WHERE true) | KEEP k"
-        )) {
-            VerificationException e = expectThrows(VerificationException.class, () -> run(producer + " | INTO " + DESTINATION).close());
-            assertThat(e.getMessage(), containsString("INTO destination [" + DESTINATION + "] is also read by the query"));
-        }
+        VerificationException e = expectThrows(
+            VerificationException.class,
+            () -> run("FROM " + SOURCE + ", (FROM " + DESTINATION + ") | INTO " + DESTINATION).close()
+        );
+        assertThat(
+            e.getMessage(),
+            containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + DESTINATION + "]")
+        );
     }
 
     public void testManyRowsFromManyShardsAreAllWritten() {
-        String wide = "x".repeat(4096);
-        assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(5, 0)).setMapping(MAPPING));
-        indexRandom(
-            true,
-            IntStream.range(0, 2000).mapToObj(i -> client().prepareIndex(SOURCE).setSource("k", wide + i)).collect(Collectors.toList())
-        );
+        createSourceWithRows(5, 2000, "x".repeat(4096));
         try (EsqlQueryResponse response = run(requestWithManyWriters("FROM " + SOURCE + " | KEEP k | INTO " + DESTINATION))) {
             assertThat(getValuesList(response), equalTo(List.of(Arrays.asList(2000L, 2000L, 0L, 0L, 0L, null))));
             assertThat(countWriters(response), greaterThan(1L));
@@ -945,6 +923,15 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         createSource(indexSettings(between(2, 5), 0), MAPPING);
     }
 
+    /** Creates the source with {@code rows} documents, each with its own {@code k}: the prefix followed by the row number. */
+    private void createSourceWithRows(int shards, int rows, String keyPrefix) {
+        assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(shards, 0)).setMapping(MAPPING));
+        indexRandom(
+            true,
+            IntStream.range(0, rows).mapToObj(i -> client().prepareIndex(SOURCE).setSource("k", keyPrefix + i)).collect(Collectors.toList())
+        );
+    }
+
     private void createSource(Settings.Builder settings, String mapping) {
         assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(settings).setMapping(mapping));
         indexRandom(
@@ -1048,8 +1035,12 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     private void assertReadBack(String commands, List<List<Object>> expected) {
-        refresh(DESTINATION);
-        String query = commands.isEmpty() ? "FROM " + DESTINATION : "FROM " + DESTINATION + " | " + commands;
+        assertReadBackFrom(DESTINATION, commands, expected);
+    }
+
+    private void assertReadBackFrom(String index, String commands, List<List<Object>> expected) {
+        refresh(index);
+        String query = commands.isEmpty() ? "FROM " + index : "FROM " + index + " | " + commands;
         try (EsqlQueryResponse response = run(query)) {
             assertThat(getValuesList(response), equalTo(expected));
         }

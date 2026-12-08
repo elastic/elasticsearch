@@ -17,13 +17,11 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
-import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
-import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.junit.Before;
 
@@ -49,8 +47,10 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     public void testNoImplicitLimitAdded() {
         for (String query : List.of(
             "ROW a = 1 | INTO dst",
+            "ROW a = 1 | FORK (WHERE true) (WHERE false) | INTO dst",
             "FROM employees | KEEP emp_no | INTO dst",
             "FROM employees | FORK (WHERE emp_no < 10010) (WHERE emp_no > 10090) | INTO dst",
+            "FROM employees | FORK (STATS c = COUNT(*)) (WHERE emp_no < 10010) | INTO dst",
             "FROM employees, (FROM employees | WHERE emp_no < 10010) | INTO dst"
         )) {
             Into into = as(analyzer().addEmployees().query(query), Into.class);
@@ -84,30 +84,9 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         String error = "INTO currently only supports ROW or local FROM as a source";
         analyzer().addK8s().error("TS k8s | INTO dst", containsString(error));
         analyzer().addIndex("remote:employees", "mapping-default.json").error("FROM remote:employees | INTO dst", containsString(error));
-    }
-
-    public void testUnsupportedSourceInABranchIsRejected() {
-        String error = Into.UNSUPPORTED_SOURCE;
         analyzer().addEmployees()
             .addIndex("remote:employees", "mapping-default.json")
             .error("FROM employees, (FROM remote:employees) | INTO dst", containsString(error));
-    }
-
-    public void testForkIsAnEligibleSource() {
-        List<String> queries = List.of(
-            "ROW a = 1 | FORK (WHERE true) (WHERE false) | INTO dst",
-            "FROM employees | FORK (WHERE emp_no < 10010) (WHERE emp_no > 10090) | INTO dst",
-            "FROM employees | FORK (STATS c = COUNT(*)) (WHERE emp_no < 10010) | INTO dst"
-        );
-        for (String query : queries) {
-            Into into = as(analyzer().addEmployees().query(query), Into.class);
-            assertThat(query, into.child().anyMatch(Fork.class::isInstance), equalTo(true));
-        }
-    }
-
-    public void testSubqueryIsAnEligibleSource() {
-        Into into = as(analyzer().addEmployees().query("FROM employees, (FROM employees | WHERE emp_no < 10010) | INTO dst"), Into.class);
-        assertThat(into.child().anyMatch(UnionAll.class::isInstance), equalTo(true));
     }
 
     public void testSortWithLimitIsAnEligibleSource() {

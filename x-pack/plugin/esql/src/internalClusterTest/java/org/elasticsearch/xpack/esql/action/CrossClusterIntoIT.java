@@ -47,24 +47,17 @@ public class CrossClusterIntoIT extends AbstractCrossClusterTestCase {
         setupClusters(2);
         assertAcked(client(LOCAL_CLUSTER).admin().indices().prepareCreate("dest-into"));
 
-        for (String source : List.of("logs-*," + REMOTE_CLUSTER_1 + ":logs-*", REMOTE_CLUSTER_1 + ":logs-*")) {
+        for (String source : List.of(
+            "logs-*," + REMOTE_CLUSTER_1 + ":logs-*",
+            REMOTE_CLUSTER_1 + ":logs-*",
+            "logs-*, (FROM " + REMOTE_CLUSTER_1 + ":logs-* | KEEP v)"
+        )) {
             VerificationException e = expectThrows(
                 VerificationException.class,
                 () -> runQuery("FROM " + source + " | KEEP v | INTO dest-into", null).close()
             );
             assertThat(e.getMessage(), containsString(Into.UNSUPPORTED_SOURCE));
         }
-    }
-
-    public void testRemoteSourceInASubqueryIsRejected() throws Exception {
-        setupClusters(2);
-        assertAcked(client(LOCAL_CLUSTER).admin().indices().prepareCreate("dest-into"));
-
-        VerificationException e = expectThrows(
-            VerificationException.class,
-            () -> runQuery("FROM logs-*, (FROM " + REMOTE_CLUSTER_1 + ":logs-* | KEEP v) | KEEP v | INTO dest-into", null).close()
-        );
-        assertThat(e.getMessage(), containsString(Into.UNSUPPORTED_SOURCE));
     }
 
     public void testRemoteThatTheQueryExcludesIsNotARemoteSource() throws Exception {

@@ -41,6 +41,7 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * It is a {@link PipelineBreaker} so the mapper ends the data-node fragment at the write and
  * wraps it in a coordinator-side MERGE_STATS node. {@link #output()} is the one-row {@link IntoStats}
  * result returned to the caller. {@link #options()} are the {@code WITH} options, applied by every node that writes or merges.
+ * Below a FORK or a subquery the merge runs on the coordinator, so the write does too.
  */
 public class Into extends UnaryPlan
     implements

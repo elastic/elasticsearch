@@ -18,7 +18,9 @@ import java.time.Instant;
 
 /**
  * Sends every path a {@code file} provider is asked to open, list or stat through
- * {@link LocalFileAccess#ensureAccessible}, and hands the provider the path that was checked. A path-taking method of
+ * {@link LocalFileAccess#ensureAccessible}, and hands the provider the path that was checked. When that differs from the
+ * path a listing was asked for, each listed path is given back under the directory as the caller wrote it: glob expansion
+ * matches listed paths against its own prefix, and opening one of them is checked again. A path-taking method of
  * {@link StorageProvider} that is not overridden here would reach the disk unchecked;
  * {@code AllowlistEnforcingStorageProviderTests} fails if one is added without an override.
  */
@@ -59,22 +61,37 @@ final class AllowlistEnforcingStorageProvider extends DelegatingStorageProvider 
 
     @Override
     public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
-        return delegate.listObjects(localFileAccess.ensureAccessible(prefix), recursive);
+        StoragePath checked = localFileAccess.ensureAccessible(prefix);
+        return asWritten(delegate.listObjects(checked, recursive), prefix, checked);
     }
 
     @Override
     public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
-        return delegate.listObjects(localFileAccess.ensureAccessible(prefix), namePrefix, recursive);
+        StoragePath checked = localFileAccess.ensureAccessible(prefix);
+        return asWritten(delegate.listObjects(checked, namePrefix, recursive), prefix, checked);
     }
 
     @Override
     public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
-        return delegate.listObjectsPage(localFileAccess.ensureAccessible(dir), namePrefix, recursive, token);
+        StoragePath checked = localFileAccess.ensureAccessible(dir);
+        ListingPage page = delegate.listObjectsPage(checked, namePrefix, recursive, token);
+        if (page == null || checked == dir) {
+            return page;
+        }
+        return new ListingPage(page.entries().stream().map(e -> asWritten(e, dir, checked)).toList(), page.nextToken());
     }
 
     @Override
     public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
-        return delegate.listChildren(localFileAccess.ensureAccessible(prefix), limit);
+        StoragePath checked = localFileAccess.ensureAccessible(prefix);
+        StorageChildren children = delegate.listChildren(checked, limit);
+        if (children == null || checked == prefix) {
+            return children;
+        }
+        return new StorageChildren(
+            children.files().stream().map(e -> asWritten(e, prefix, checked)).toList(),
+            children.directories().stream().map(d -> asWritten(d, prefix, checked)).toList()
+        );
     }
 
     @Override
@@ -85,6 +102,43 @@ final class AllowlistEnforcingStorageProvider extends DelegatingStorageProvider 
     @Override
     public StorageEntry objectMetadata(StoragePath path) throws IOException {
         return delegate.objectMetadata(localFileAccess.ensureAccessible(path));
+    }
+
+    private static StorageIterator asWritten(StorageIterator listed, StoragePath written, StoragePath checked) {
+        if (listed == null || checked == written) {
+            return listed;
+        }
+        return new StorageIterator() {
+            @Override
+            public boolean hasNext() {
+                return listed.hasNext();
+            }
+
+            @Override
+            public StorageEntry next() {
+                return asWritten(listed.next(), written, checked);
+            }
+
+            @Override
+            public void close() throws IOException {
+                listed.close();
+            }
+        };
+    }
+
+    private static StorageEntry asWritten(StorageEntry entry, StoragePath written, StoragePath checked) {
+        return new StorageEntry(asWritten(entry.path(), written, checked), entry.length(), entry.lastModified(), entry.version());
+    }
+
+    /** {@code listed}, found under {@code checked}, spelled under {@code written} instead. */
+    private static StoragePath asWritten(StoragePath listed, StoragePath written, StoragePath checked) {
+        String from = withTrailingSlash(checked.toString());
+        String path = listed.toString();
+        return path.startsWith(from) ? StoragePath.of(withTrailingSlash(written.toString()) + path.substring(from.length())) : listed;
+    }
+
+    private static String withTrailingSlash(String path) {
+        return path.endsWith("/") ? path : path + "/";
     }
 
     /** Owns nothing beyond the delegate, which the registry handed it to own. */

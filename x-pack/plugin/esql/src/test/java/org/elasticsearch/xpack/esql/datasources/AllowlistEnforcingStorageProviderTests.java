@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -21,7 +23,9 @@ import java.lang.reflect.Method;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
@@ -108,6 +112,42 @@ public class AllowlistEnforcingStorageProviderTests extends ESTestCase {
         }
     }
 
+    /**
+     * A listing asked for under a directory spelled with {@code ..} lists the checked directory, and each result comes
+     * back under the directory as written, so a caller comparing results with its own prefix still finds them.
+     */
+    public void testListedPathsComeBackUnderTheDirectoryAsWritten() throws IOException {
+        String root = StoragePath.fileUri(allowed);
+        StorageProvider tree = new AllowlistEnforcingStorageProvider(new Tree(root + "/b/p/x.csv"), access());
+        StoragePath written = StoragePath.of(root + "/a/../b/");
+        String expected = root + "/a/../b/p/x.csv";
+
+        try (StorageIterator listed = tree.listObjects(written, true)) {
+            assertThat(listed.next().path().toString(), equalTo(expected));
+        }
+        try (StorageIterator listed = tree.listObjects(written, "", true)) {
+            assertThat(listed.next().path().toString(), equalTo(expected));
+        }
+        StorageChildren children = tree.listChildren(written, 10);
+        assertThat(children.directories().get(0).toString(), equalTo(root + "/a/../b/p"));
+        StorageChildren grandchildren = tree.listChildren(children.directories().get(0), 10);
+        assertThat(grandchildren.files().get(0).path().toString(), equalTo(expected));
+    }
+
+    /** A glob whose fixed part holds {@code ..} matches the files under the directory it resolves to. */
+    public void testGlobWithDotDotInItsPrefixFindsItsFiles() throws IOException {
+        String root = StoragePath.fileUri(allowed);
+        StorageProvider tree = new AllowlistEnforcingStorageProvider(new Tree(root + "/b/p/x.csv", root + "/b/q/x.csv"), access());
+        String pattern = root + "/a/../b/*/x.csv";
+        Map<String, Object> noPartitions = Map.of(PartitionConfig.CONFIG_PARTITIONING_DETECTION, "none");
+        FileList files = GlobExpander.expandAndCompact(pattern, tree, null, noPartitions, StoragePath.of(pattern));
+        assertThat(files.fileCount(), equalTo(2));
+    }
+
+    private LocalFileAccess access() {
+        return LocalFileAccess.create(Settings.builder().putList("esql.external.local_allowed_paths", allowed.toString()).build());
+    }
+
     public void testDisabledAccessRefusesEveryPath() {
         StorageProvider disabled = new AllowlistEnforcingStorageProvider(raw, LocalFileAccess.create(Settings.EMPTY));
         StoragePath inside = StoragePath.ofLocalPath(allowed.resolve("f.csv"));
@@ -138,6 +178,94 @@ public class AllowlistEnforcingStorageProviderTests extends ESTestCase {
     public void testCloseClosesTheDelegate() throws IOException {
         wrapped.close();
         assertTrue(raw.closed);
+    }
+
+    /** A directory tree held as a list of file paths, listed the way a local provider lists a directory. */
+    private static final class Tree implements StorageProvider {
+        private final List<String> files;
+
+        Tree(String... files) {
+            this.files = List.of(files);
+        }
+
+        private static String asDirectory(StoragePath path) {
+            String dir = path.toString();
+            return dir.endsWith("/") ? dir : dir + "/";
+        }
+
+        private static StorageEntry entry(String file) {
+            return new StorageEntry(StoragePath.of(file), 1, Instant.EPOCH);
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+            String dir = asDirectory(prefix);
+            Iterator<StorageEntry> listed = files.stream()
+                .filter(f -> f.startsWith(dir) && (recursive || f.indexOf('/', dir.length()) < 0))
+                .map(Tree::entry)
+                .iterator();
+            return new StorageIterator() {
+                @Override
+                public boolean hasNext() {
+                    return listed.hasNext();
+                }
+
+                @Override
+                public StorageEntry next() {
+                    return listed.next();
+                }
+
+                @Override
+                public void close() {}
+            };
+        }
+
+        @Override
+        public StorageChildren listChildren(StoragePath prefix, int limit) {
+            String dir = asDirectory(prefix);
+            List<StorageEntry> childFiles = new ArrayList<>();
+            List<StoragePath> childDirectories = new ArrayList<>();
+            for (String file : files) {
+                if (file.startsWith(dir) == false) {
+                    continue;
+                }
+                int slash = file.indexOf('/', dir.length());
+                if (slash < 0) {
+                    childFiles.add(entry(file));
+                } else if (childDirectories.contains(StoragePath.of(file.substring(0, slash))) == false) {
+                    childDirectories.add(StoragePath.of(file.substring(0, slash)));
+                }
+            }
+            return new StorageChildren(childFiles, childDirectories);
+        }
+
+        @Override
+        public boolean exists(StoragePath path) {
+            return files.contains(path.toString());
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public List<String> supportedSchemes() {
+            return List.of("file");
+        }
+
+        @Override
+        public void close() {}
     }
 
     /** Records the path each call reached it with; returns nothing useful, since only the path is under test. */

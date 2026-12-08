@@ -2608,9 +2608,10 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
                 public Page next() {
                     if (firstPage && isFirstSplit) {
                         firstPage = false;
-                        // Block the leader before emitting anything until the consumer releases it (which it
-                        // does only after pulling a page — necessarily from a later segment, since the leader
-                        // has enqueued nothing). Later segments are never gated and run at full speed.
+                        // Block the leader before emitting anything until leaderRelease is counted down: by the
+                        // consumer after it pulls a page (necessarily from a later segment, since the leader has
+                        // enqueued nothing), or by a stream close that releases it, as the failing abort does.
+                        // Later segments are never gated and run at full speed.
                         leaderParked.countDown();
                         try {
                             leaderRelease.await(30, TimeUnit.SECONDS);

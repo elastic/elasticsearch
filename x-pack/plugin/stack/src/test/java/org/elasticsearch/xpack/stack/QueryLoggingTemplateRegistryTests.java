@@ -10,8 +10,8 @@ package org.elasticsearch.xpack.stack;
 import org.elasticsearch.cluster.metadata.ComponentTemplate;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.compress.CompressedXContent;
+import org.elasticsearch.common.logging.activity.ActivityLogProducer.Namespace;
 import org.elasticsearch.common.logging.activity.QueryLogging;
-import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.features.FeatureService;
 import org.elasticsearch.test.ClusterServiceUtils;
@@ -26,11 +26,10 @@ import org.elasticsearch.xcontent.XContentType;
 import org.junit.After;
 
 import java.io.IOException;
-import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.not;
@@ -150,59 +149,82 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
     }
 
     /**
-     * The root of the query log holds the {@link QueryLogging#SHARED_FIELDS shared fields} and one namespace per {@link QueryLanguage}.
-     * The only other thing mapped there is a field that moved into its language's namespace after a release wrote it at the root: it
-     * stays mapped, so that release's documents still index, and copies into its new name.
+     * The root of the query log holds exactly the {@link QueryLogging#ROOT_FIELDS}, one object per producer {@link Namespace}, and the
+     * names a release wrote at the root before they moved under a namespace, which stay mapped because readers query them.
      */
-    public void testQueryLogRootHoldsOnlySharedFieldsAndLanguageNamespaces() throws IOException {
-        Map<String, Object> root = castMap(queryLogMapping().get("properties"));
-        Set<String> namespaces = Arrays.stream(QueryLanguage.values()).map(QueryLanguage::namespace).collect(Collectors.toSet());
-        Set<String> sharedRoots = QueryLogging.SHARED_FIELDS.stream()
-            .map(field -> field.substring(QueryLogging.ES_QUERY_FIELDS_PREFIX.length()).split("\\.")[0])
-            .collect(Collectors.toSet());
-        for (Map.Entry<String, Object> entry : root.entrySet()) {
-            String field = entry.getKey();
-            Map<String, Object> mapping = castMap(entry.getValue());
-            if (mapping.get("copy_to") instanceof String copyTo) {
-                assertTrue(
-                    "[" + field + "] at the root of the query log copies to [" + copyTo + "], which is not under a language's namespace",
-                    Arrays.stream(QueryLanguage.values()).anyMatch(language -> language.owns(copyTo))
-                );
-                continue;
+    public void testQueryLogRootHoldsExactlyRootFieldsNamespacesAndShippedNames() throws IOException {
+        Set<String> expected = new HashSet<>(SHIPPED_ROOT_NAMES.keySet());
+        for (var field : QueryLogging.ROOT_FIELDS) {
+            expected.add(field.name().substring(QueryLogging.ES_QUERY_FIELDS_PREFIX.length()));
+        }
+        for (Namespace namespace : Namespace.values()) {
+            if (castMap(queryLogMapping().get("properties")).containsKey(namespace.key())) {
+                expected.add(namespace.key());
             }
-            assertTrue(
-                "["
-                    + QueryLogging.ES_QUERY_FIELDS_PREFIX
-                    + field
-                    + "] is mapped at the root of the query log, which holds only fields that mean the same thing for every query"
-                    + " language. A field for something only one language has goes under that language's namespace: name it with"
-                    + " QueryLogging.QueryLanguage.field and map it there. A field shared by every language is declared in"
-                    + " QueryLogging.SHARED_FIELDS, with the query log schema owners' review.",
-                sharedRoots.contains(field) || namespaces.contains(field)
-            );
+        }
+        assertEquals(
+            "the root of the query log holds the root fields declared in QueryLogging.ROOT_FIELDS, the producer namespaces and the names a"
+                + " release shipped there; a field for something only one producer has goes under its namespace",
+            expected,
+            castMap(queryLogMapping().get("properties")).keySet()
+        );
+    }
+
+    /**
+     * Each name a release wrote at the root keeps the mapping it shipped with, the field it moved to under a namespace is mapped the same
+     * way, and nothing in the query log is mapped with {@code copy_to}: the producer writes both names, so neither depends on the other.
+     */
+    public void testShippedRootNamesKeepTheirMappingAndHaveANamespacedTwin() throws IOException {
+        Map<String, Object> root = castMap(queryLogMapping().get("properties"));
+        for (var shipped : SHIPPED_ROOT_NAMES.entrySet()) {
+            String name = shipped.getKey();
+            String[] moved = shipped.getValue().split("\\.");
+            Map<String, Object> expected = castMap(root.get(name));
+            assertEquals("[" + name + "] changed its mapping", SHIPPED_MAPPINGS.get(name), expected);
+            Map<String, Object> namespaced = castMap(castMap(castMap(root.get(moved[0])).get("properties")).get(moved[1]));
+            assertEquals("[" + shipped.getValue() + "] is not mapped like the root name it moved from", expected, namespaced);
+        }
+        assertNoCopyTo("elasticsearch.querylog", queryLogMapping());
+    }
+
+    private static void assertNoCopyTo(String path, Map<String, Object> mapping) {
+        assertNull("[" + path + "] has copy_to", mapping.get("copy_to"));
+        if (mapping.get("properties") instanceof Map<?, ?> properties) {
+            for (var child : castMap(properties).entrySet()) {
+                assertNoCopyTo(path + "." + child.getKey(), castMap(child.getValue()));
+            }
         }
     }
 
     /**
-     * A producer can write any of the {@link QueryLogging#SHARED_FIELDS} at the root, so each is mapped there: a field, or a group's
-     * object.
+     * The names a release wrote at the root of the query log before they moved under a namespace, with where they moved to. Spelled out
+     * here rather than read from the producers, so that this test does not share their declarations.
      */
-    public void testEverySharedFieldIsMapped() throws IOException {
-        Map<String, Object> querylog = queryLogMapping();
-        for (String shared : QueryLogging.SHARED_FIELDS) {
-            String path = shared.substring(QueryLogging.ES_QUERY_FIELDS_PREFIX.length());
-            if (path.endsWith(".")) {
-                path = path.substring(0, path.length() - 1);
-            }
-            Map<String, Object> mapping = querylog;
-            for (String part : path.split("\\.")) {
-                Object properties = mapping.get("properties");
-                Object next = properties == null ? null : castMap(properties).get(part);
-                assertNotNull("[" + shared + "] is declared in QueryLogging.SHARED_FIELDS but is not mapped", next);
-                mapping = castMap(next);
-            }
-        }
-    }
+    private static final Map<String, String> SHIPPED_ROOT_NAMES = Map.of(
+        "has_aggregations",
+        "dsl.has_aggregations",
+        "is_remote",
+        "dsl.is_remote",
+        "settings",
+        "esql.settings",
+        "view_settings",
+        "esql.view_settings",
+        "time_range_filter",
+        "esql.time_range_filter"
+    );
+
+    private static final Map<String, Object> SHIPPED_MAPPINGS = Map.of(
+        "has_aggregations",
+        Map.of("type", "boolean", "index", false),
+        "is_remote",
+        Map.of("type", "boolean", "index", false),
+        "settings",
+        Map.of("dynamic", true, "type", "object"),
+        "view_settings",
+        Map.of("type", "flattened", "ignore_above", 256),
+        "time_range_filter",
+        Map.of("properties", Map.of("from", Map.of("type", "date"), "to", Map.of("type", "date")))
+    );
 
     private Map<String, Object> queryLogMapping() throws IOException {
         return castMap(castMap(castMap(castMap(loadMappings().get("properties")).get("elasticsearch")).get("properties")).get("querylog"));

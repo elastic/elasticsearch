@@ -39,7 +39,7 @@ public class ActivityLoggerProducerTests extends ESTestCase {
 
     @Before
     public void setup() {
-        producer = new ActivityLogProducer<>() {
+        producer = new ActivityLogProducer<>(ActivityLogProducer.Namespace.DSL) {
             @Override
             public Optional<QueryLogMessage> produce(
                 QueryCaptureContext ctx,
@@ -47,11 +47,6 @@ public class ActivityLoggerProducerTests extends ESTestCase {
                 ToXContent.Params formatParams
             ) {
                 return Optional.of(produceCommon(ctx, additionalFields));
-            }
-
-            @Override
-            public QueryLogging.QueryLanguage language() {
-                return QueryLogging.QueryLanguage.DSL;
             }
 
             @Override
@@ -95,11 +90,12 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         return fields;
     }
 
-    /** The message {@code produceCommon} returns takes the producer's own language's fields and no other language's. */
-    public void testProduceCommonIsScopedToTheProducersLanguage() {
+    /** The message {@code produceCommon} returns writes a plain name under the producer's own namespace. */
+    public void testProduceCommonIsScopedToTheProducersNamespace() {
         QueryLogMessage message = producer.produceCommon(makeSuccessContext(), makeFields());
-        message.field(QueryLogging.QueryLanguage.DSL.field("total_count"), 1);
-        expectThrows(AssertionError.class, () -> message.field(QueryLogging.QueryLanguage.ESQL.field("datasets"), "ds"));
+        message.field("total_count", 1);
+        assertThat(message.message().get("elasticsearch.querylog.dsl.total_count"), equalTo("1"));
+        assertNull(message.message().get("elasticsearch.querylog.total_count"));
     }
 
     public void testSuccess() {

@@ -220,6 +220,8 @@ public class CrossClusterSearchLoggingIT extends AbstractCrossClusterSearchTestC
                     assertNull(message.get(QUERY_FIELD_REMOTE_COUNT));
                     assertNull(message.get(QUERY_FIELD_REMOTES));
                     assertThat(message.get(QUERY_FIELD_IS_REMOTE), equalTo("true"));
+                    // also at the root name a release shipped it under
+                    assertThat(message.get("elasticsearch.querylog.is_remote"), equalTo("true"));
                     assertThat(message.get(QUERY_FIELD_INDICES), equalTo(remoteIndex));
                 }
             }

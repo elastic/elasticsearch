@@ -10,46 +10,48 @@
 package org.elasticsearch.common.logging.activity;
 
 import org.elasticsearch.common.logging.ESLogMessage;
-import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
+import org.elasticsearch.common.logging.activity.ActivityLogProducer.Namespace;
+import org.elasticsearch.common.logging.activity.ActivityLogProducer.RootField;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 
 /**
- * The query log fields one {@link ActivityLogProducer} writes into its message. A producer logs one query language, so the fields it
- * writes are either shared by every language, at the root and declared in {@link QueryLogging#SHARED_FIELDS}, or its language's own,
- * under that language's namespace. Any other name trips an assertion, so a producer that puts a field at the root without declaring it,
- * or under another language's namespace, fails every test that reaches that write.
+ * The query log fields one {@link ActivityLogProducer} writes into its message. A field named by a plain string goes under the
+ * producer's {@link Namespace}; a field at the root needs a {@link RootField}. No method takes a full field name, so a producer cannot
+ * put a field at the root, or under another producer's namespace, by spelling its name.
  */
 public final class QueryLogMessage {
     private final ESLogMessage message;
-    private final QueryLanguage language;
+    private final Namespace namespace;
 
-    /**
-     * A producer gets its message from {@link ActivityLogProducer#produceCommon}, already scoped to its language; this is for tests.
-     */
-    public QueryLogMessage(ESLogMessage message, QueryLanguage language) {
+    QueryLogMessage(ESLogMessage message, Namespace namespace) {
         this.message = message;
-        this.language = language;
+        this.namespace = namespace;
     }
 
     /**
-     * Writes a field, unless {@code value} is null.
-     *
-     * @param name a {@link QueryLogging#SHARED_FIELDS shared field}, or a field this producer's language owns, named with
-     *             {@link QueryLanguage#field}
+     * Writes a field under this producer's namespace, unless {@code value} is null.
      */
     public QueryLogMessage field(String name, Object value) {
-        assert QueryLogging.isSharedField(name) || language.owns(name)
-            : "["
-                + name
-                + "] is neither a shared query log field nor under the ["
-                + language.namespace()
-                + "] namespace this producer logs. A field for something only "
-                + language
-                + " has is named with QueryLanguage."
-                + language
-                + ".field. A field that means the same thing for every query language is declared in QueryLogging.SHARED_FIELDS, with the"
-                + " query log schema owners' review.";
-        message.field(name, value);
+        message.field(namespace.fieldName(name), value);
+        return this;
+    }
+
+    /**
+     * Writes a field at the root of the query log, unless {@code value} is null.
+     */
+    public QueryLogMessage field(RootField field, Object value) {
+        message.field(field.name(), value);
+        return this;
+    }
+
+    /**
+     * Writes a field under this producer's namespace, and also at the root name it had before it moved there. Readers still query the
+     * root name, because a release wrote it there, so it is written for as long as it is mapped. The callers of this method are the
+     * complete list of such fields.
+     */
+    public QueryLogMessage field(String name, RootField shippedRootName, Object value) {
+        field(name, value);
+        field(shippedRootName, value);
         return this;
     }
 
@@ -57,15 +59,14 @@ public final class QueryLogMessage {
      * Writes the resources the query used, the same way for every query language.
      */
     public QueryLogMessage searchLoad(SearchLoadMetrics searchLoad) {
-        field(QueryLogging.QUERY_FIELD_RESOURCES_LOAD, searchLoad.loadNanos());
-        field(QueryLogging.QUERY_FIELD_RESOURCES_CPU, searchLoad.cpuNanos());
-        field(QueryLogging.QUERY_FIELD_RESOURCES_WAIT, searchLoad.waitingNanos());
+        field(QueryLogging.RESOURCES.sub("load_ns"), searchLoad.loadNanos());
+        field(QueryLogging.RESOURCES.sub("cpu_ns"), searchLoad.cpuNanos());
+        field(QueryLogging.RESOURCES.sub("wait_ns"), searchLoad.waitingNanos());
         return this;
     }
 
     /**
-     * The message written so far, for the query logger to write out. Writing a query log field on it directly skips the check
-     * {@link #field} makes.
+     * The message written so far, for the query logger to write out and for tests to read.
      */
     public ESLogMessage message() {
         return message;

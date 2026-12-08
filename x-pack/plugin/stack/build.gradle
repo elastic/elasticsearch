@@ -33,7 +33,7 @@ dependencies {
 
 restResources {
   restApi {
-    include '_common', 'cluster', 'indices', 'index', 'snapshot', 'ilm', 'slm', 'stack', 'indices', 'search', 'field_caps'
+    include '_common', 'cluster', 'indices', 'index', 'snapshot', 'ilm', 'slm', 'stack', 'indices', 'search'
   }
 }
 

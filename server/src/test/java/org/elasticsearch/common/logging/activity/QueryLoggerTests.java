@@ -85,7 +85,7 @@ public class QueryLoggerTests extends ESTestCase {
         ESLogMessage randomMessage = randomMessage();
 
         when(producer.produce(eq(context), eq(loggingFields), any())).thenReturn(
-            Optional.of(new QueryLogMessage(randomMessage, QueryLogging.QueryLanguage.DSL))
+            Optional.of(new QueryLogMessage(randomMessage, ActivityLogProducer.Namespace.DSL))
         );
 
         interceptor.notifySinks(context);
@@ -109,7 +109,7 @@ public class QueryLoggerTests extends ESTestCase {
         ESLogMessage randomMessage = randomMessage();
 
         when(producer.produce(eq(context), eq(loggingFields), any())).thenReturn(
-            Optional.of(new QueryLogMessage(randomMessage, QueryLogging.QueryLanguage.DSL))
+            Optional.of(new QueryLogMessage(randomMessage, ActivityLogProducer.Namespace.DSL))
         );
 
         interceptor.notifySinks(context);
@@ -120,7 +120,7 @@ public class QueryLoggerTests extends ESTestCase {
     public void testVectorFormatSettingIsPassedToProducer() {
         enableLogger();
         when(producer.produce(any(), any(), any())).thenReturn(
-            Optional.of(new QueryLogMessage(randomMessage(), QueryLogging.QueryLanguage.DSL))
+            Optional.of(new QueryLogMessage(randomMessage(), ActivityLogProducer.Namespace.DSL))
         );
 
         // raw is the default

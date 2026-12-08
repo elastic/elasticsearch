@@ -10,18 +10,16 @@ package org.elasticsearch.xpack.sql.logging;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
 import org.elasticsearch.common.logging.activity.QueryLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogging;
-import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
 import org.elasticsearch.index.ActionLoggingFields;
 import org.elasticsearch.xcontent.ToXContent;
 
 import java.util.Map;
 import java.util.Optional;
 
-public class SqlLogProducer implements ActivityLogProducer<SqlCaptureContext> {
+public class SqlLogProducer extends ActivityLogProducer<SqlCaptureContext> {
 
-    @Override
-    public QueryLanguage language() {
-        return QueryLanguage.SQL;
+    public SqlLogProducer() {
+        super(Namespace.SQL);
     }
 
     @Override
@@ -31,13 +29,12 @@ public class SqlLogProducer implements ActivityLogProducer<SqlCaptureContext> {
         ToXContent.Params formatParams
     ) {
         QueryLogMessage msg = produceCommon(context, additionalFields);
-        context.getFilter(formatParams).ifPresent(filter -> msg.field(QueryLogging.QUERY_FIELD_FILTER, filter));
+        context.getFilter(formatParams).ifPresent(filter -> msg.field(QueryLogging.FILTER, filter));
         var params = context.params();
         if (params.isEmpty() == false) {
-            msg.field(QueryLogging.QUERY_FIELD_PARAMS, Map.of(QueryLogging.QUERY_FIELD_PARAM_POSITIONAL, params));
+            msg.field(QueryLogging.PARAMS, Map.of(QueryLogging.QUERY_FIELD_PARAM_POSITIONAL, params));
         }
-        msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery(formatParams))
-            .field(QueryLogging.QUERY_FIELD_RESULT_COUNT, context.getResultCount());
+        msg.field(QueryLogging.QUERY, context.getQuery(formatParams)).field(QueryLogging.RESULT_COUNT, context.getResultCount());
         return Optional.of(msg);
     }
 }

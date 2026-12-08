@@ -94,15 +94,14 @@ teardown:
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.from.type: date }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.to.type: date }
 
-  # Nothing maps the old root names: field_caps is keyed by field, so absence needs no index name.
-  - do:
-      field_caps:
-        index: logs-elasticsearch.querylog-default
-        fields: "elasticsearch.querylog.settings.*,elasticsearch.querylog.time_range_filter.*,elasticsearch.querylog.view_settings"
-  - length: { fields: 0 }
+  # The root names a release wrote them under stay mapped as they shipped.
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.has_aggregations: { type: boolean, index: false } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.is_remote: { type: boolean, index: false } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.view_settings.type: flattened }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.time_range_filter.properties.from.type: date }
 
 ---
-"A document from a release that wrote the DSL fields at the root still indexes, and is read under dsl":
+"A document from a producer that predates the namespaces still indexes, and is found by its root names":
   - do:
       index:
         index: logs-elasticsearch.querylog-default
@@ -112,12 +111,15 @@ teardown:
           "@timestamp": "2026-12-08T00:00:00Z"
           elasticsearch.querylog.has_aggregations: true
           elasticsearch.querylog.is_remote: true
+          elasticsearch.querylog.settings.time_zone: "Z"
+          elasticsearch.querylog.time_range_filter.from: "2026-12-01T00:00:00Z"
 
   - do:
       search:
         index: logs-elasticsearch.querylog-default
         body:
-          docvalue_fields: [ "elasticsearch.querylog.dsl.has_aggregations", "elasticsearch.querylog.dsl.is_remote" ]
+          query: { exists: { field: "elasticsearch.querylog.time_range_filter.from" } }
+          docvalue_fields: [ "elasticsearch.querylog.has_aggregations", "elasticsearch.querylog.is_remote" ]
   - match: { hits.total.value: 1 }
-  - match: { hits.hits.0.fields.elasticsearch\.querylog\.dsl\.has_aggregations: [ true ] }
-  - match: { hits.hits.0.fields.elasticsearch\.querylog\.dsl\.is_remote: [ true ] }
+  - match: { hits.hits.0.fields.elasticsearch\.querylog\.has_aggregations: [ true ] }
+  - match: { hits.hits.0.fields.elasticsearch\.querylog\.is_remote: [ true ] }

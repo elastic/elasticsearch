@@ -169,7 +169,7 @@ public class QueryLogger<Context extends QueryCaptureContext> extends QuerySink<
         }
         Optional<QueryLogMessage> event = producer.produce(context, additionalFields, formatParams);
         if (isSystemSearch) {
-            event.ifPresent(message -> message.field(QueryLogging.QUERY_FIELD_IS_SYSTEM, true));
+            event.ifPresent(message -> message.field(QueryLogging.IS_SYSTEM, true));
         }
         return event.map(QueryLogMessage::message);
     }

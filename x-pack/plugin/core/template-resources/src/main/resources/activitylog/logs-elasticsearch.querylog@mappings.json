@@ -132,6 +132,10 @@
                     }
                   }
                 },
+                "settings": {
+                  "dynamic": true,
+                  "type": "object"
+                },
                 "esql": {
                   "properties": {
                     "profile": {
@@ -192,8 +196,7 @@
                 },
                 "has_aggregations": {
                   "type": "boolean",
-                  "index": false,
-                  "copy_to": "elasticsearch.querylog.dsl.has_aggregations"
+                  "index": false
                 },
                 "indices": {
                   "type": "keyword",
@@ -201,8 +204,7 @@
                 },
                 "is_remote": {
                   "type": "boolean",
-                  "index": false,
-                  "copy_to": "elasticsearch.querylog.dsl.is_remote"
+                  "index": false
                 },
                 "is_system": {
                   "type": "boolean",
@@ -222,6 +224,20 @@
                   "type": "flattened",
                   "preserve_leaf_arrays": "exact",
                   "ignore_above": 32765
+                },
+                "view_settings": {
+                  "type": "flattened",
+                  "ignore_above": 256
+                },
+                "time_range_filter": {
+                  "properties": {
+                    "from": {
+                      "type": "date"
+                    },
+                    "to": {
+                      "type": "date"
+                    }
+                  }
                 },
                 "resources": {
                   "properties": {

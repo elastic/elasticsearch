@@ -17,9 +17,7 @@ import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.logging.MockAppender;
 import org.elasticsearch.common.logging.activity.ActivityLogWriter;
-import org.elasticsearch.common.logging.activity.QueryLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogger;
-import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
@@ -204,17 +202,17 @@ public class EsqlQueryLogTests extends ESTestCase {
 
     /** The activity log follows the same rule as the legacy one: no snapshot-only setting, not even its default, on a release build. */
     public void testActivityLogSnapshotOnlySettingsAreOnlyLoggedOnSnapshotBuilds() {
-        String field = EsqlLogProducer.SETTINGS_PREFIX + QuerySettings.PARAM_ANY_VALUE.name();
+        String setting = QuerySettings.PARAM_ANY_VALUE.name();
 
-        ESLogMessage onSnapshot = new ESLogMessage();
-        EsqlLogProducer.addSettingsFields(new QueryLogMessage(onSnapshot, QueryLanguage.ESQL), RESOLVED_SETTINGS, true);
-        assertThat(onSnapshot.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
+        Map<String, Object> onSnapshot = new HashMap<>();
+        EsqlLogProducer.addSettingsFields(onSnapshot::put, RESOLVED_SETTINGS, true);
+        assertThat(onSnapshot.get(setting), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
 
-        ESLogMessage onRelease = new ESLogMessage();
-        EsqlLogProducer.addSettingsFields(new QueryLogMessage(onRelease, QueryLanguage.ESQL), RESOLVED_SETTINGS, false);
-        assertThat(onRelease.getData(), not(hasKey(field)));
+        Map<String, Object> onRelease = new HashMap<>();
+        EsqlLogProducer.addSettingsFields(onRelease::put, RESOLVED_SETTINGS, false);
+        assertThat(onRelease, not(hasKey(setting)));
         // the settings that exist on every build are still logged
-        assertThat(onRelease.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), is("Europe/Paris"));
+        assertThat(onRelease.get("time_zone"), is("Europe/Paris"));
     }
 
     public void testPrioritiesOnSuccess() {

@@ -10,43 +10,48 @@
 package org.elasticsearch.common.logging.activity;
 
 import org.elasticsearch.common.logging.ESLogMessage;
-import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
+import org.elasticsearch.common.logging.activity.ActivityLogProducer.Namespace;
 import org.elasticsearch.test.ESTestCase;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * A producer can write only the shared fields at the root of the query log, and only its own language's fields under a namespace.
+ * A plain name goes under the producer's namespace, the root is reached only through a root field, and a field that moved under a
+ * namespace is also written at the root name it shipped with.
  */
 public class QueryLogMessageTests extends ESTestCase {
 
-    public void testWritesSharedFieldsAndItsOwnLanguagesFields() {
+    public void testPlainNameGoesUnderTheProducersNamespace() {
         ESLogMessage message = new ESLogMessage();
-        new QueryLogMessage(message, QueryLanguage.ESQL).field(QueryLogging.QUERY_FIELD_QUERY, "FROM idx")
-            .field(QueryLogging.QUERY_FIELD_REMOTE_STATUS + "skipped", 1)
-            .field(QueryLanguage.ESQL.field("datasets"), "ds");
-        assertThat(message.get(QueryLogging.QUERY_FIELD_QUERY), equalTo("FROM idx"));
-        assertThat(message.get(QueryLogging.QUERY_FIELD_REMOTE_STATUS + "skipped"), equalTo("1"));
-        assertThat(message.get(QueryLanguage.ESQL.field("datasets")), equalTo("ds"));
+        new QueryLogMessage(message, Namespace.ESQL).field("datasets", "ds");
+        assertThat(message.get("elasticsearch.querylog.esql.datasets"), equalTo("ds"));
+        assertNull(message.get("elasticsearch.querylog.datasets"));
     }
 
-    public void testRejectsAFieldAtTheRootThatIsNotShared() {
-        QueryLogMessage message = new QueryLogMessage(new ESLogMessage(), QueryLanguage.ESQL);
-        AssertionError e = expectThrows(AssertionError.class, () -> message.field(QueryLogging.ES_QUERY_FIELDS_PREFIX + "datasets", "ds"));
-        assertThat(e.getMessage(), containsString("[elasticsearch.querylog.datasets] is neither a shared query log field"));
+    public void testRootFieldGoesToTheRoot() {
+        ESLogMessage message = new ESLogMessage();
+        new QueryLogMessage(message, Namespace.ESQL).field(QueryLogging.QUERY, "FROM idx");
+        assertThat(message.get("elasticsearch.querylog.query"), equalTo("FROM idx"));
+        assertNull(message.get("elasticsearch.querylog.esql.query"));
     }
 
-    public void testRejectsAnotherLanguagesField() {
-        QueryLogMessage message = new QueryLogMessage(new ESLogMessage(), QueryLanguage.SQL);
-        expectThrows(AssertionError.class, () -> message.field(QueryLanguage.DSL.field("total_count"), 1));
+    public void testSubFieldOfARootField() {
+        ESLogMessage message = new ESLogMessage();
+        new QueryLogMessage(message, Namespace.DSL).field(QueryLogging.SHARDS.sub("failed"), 2);
+        assertThat(message.get("elasticsearch.querylog.shards.failed"), equalTo("2"));
     }
 
-    public void testRejectsAGroupWithoutAField() {
-        QueryLogMessage message = new QueryLogMessage(new ESLogMessage(), QueryLanguage.DSL);
-        expectThrows(AssertionError.class, () -> message.field(QueryLogging.QUERY_FIELD_RESOURCES, 1));
-        expectThrows(AssertionError.class, () -> message.field(QueryLanguage.DSL.field(""), 1));
-        expectThrows(AssertionError.class, () -> message.field(QueryLanguage.DSL.field("group."), 1));
-        expectThrows(AssertionError.class, () -> message.field(QueryLogging.QUERY_FIELD_RESOURCES + "group.", 1));
+    public void testShippedRootNameIsWrittenBesideTheNamespacedOne() {
+        ESLogMessage message = new ESLogMessage();
+        new QueryLogMessage(message, Namespace.DSL).field("is_remote", Namespace.ROOT.field("is_remote"), true);
+        assertThat(message.get("elasticsearch.querylog.dsl.is_remote"), equalTo("true"));
+        assertThat(message.get("elasticsearch.querylog.is_remote"), equalTo("true"));
+    }
+
+    public void testNullIsNotWritten() {
+        ESLogMessage message = new ESLogMessage();
+        new QueryLogMessage(message, Namespace.DSL).field("is_remote", Namespace.ROOT.field("is_remote"), null);
+        assertNull(message.get("elasticsearch.querylog.dsl.is_remote"));
+        assertNull(message.get("elasticsearch.querylog.is_remote"));
     }
 }

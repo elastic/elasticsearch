@@ -64,6 +64,18 @@ public class ColumnarStringTermQueryTests extends ESTestCase {
     private static final String[] TERMS = { "alpha", "alpine", "bravo", "charlie", "delta" };
 
     /** Few distinct values, so the column carries a dictionary and terms match over ordinals. */
+    public void testToStringOfTermsThatAreNotUtf8() {
+        // 0xff never occurs in UTF-8; an ip field's encoded address can hold it.
+        final BytesRef binary = new BytesRef(new byte[] { 0x20, 0x01, (byte) 0xff, (byte) 0xff });
+        for (Query query : List.of(
+            ColumnarStringTermQuery.term(FIELD, binary, false, ScanBudget.UNLIMITED),
+            ColumnarStringTermQuery.prefix(FIELD, binary, false, ScanBudget.UNLIMITED)
+        )) {
+            assertTrue(query.toString(), query.toString().startsWith(FIELD + ":"));
+        }
+        assertEquals(FIELD + ":abc", ColumnarStringTermQuery.term(FIELD, new BytesRef("abc"), false, ScanBudget.UNLIMITED).toString());
+    }
+
     public void testLowCardinality() throws IOException {
         assertQueries(values(between(300, 1500), d -> TERMS[d % TERMS.length]));
     }

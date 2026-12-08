@@ -29,10 +29,17 @@ public class SqlLogProducer extends ActivityLogProducer<SqlCaptureContext> {
         ToXContent.Params formatParams
     ) {
         QueryLogMessage msg = produceCommon(context, additionalFields);
+        msg.field(QueryLogging.INDICES, context.getIndices());
         context.getFilter(formatParams).ifPresent(filter -> msg.field(QueryLogging.FILTER, filter));
         var params = context.params();
         if (params.isEmpty() == false) {
             msg.field(QueryLogging.PARAMS, Map.of(QueryLogging.QUERY_FIELD_PARAM_POSITIONAL, params));
+        }
+        var remotes = context.remoteClusterAliases();
+        if (remotes.isEmpty() == false) {
+            msg.field(QueryLogging.REMOTE_COUNT, remotes.size());
+            msg.field(QueryLogging.REMOTES, remotes);
+            // We do not know statuses & shards for SQL
         }
         msg.field(QueryLogging.QUERY, context.getQuery(formatParams)).field(QueryLogging.RESULT_COUNT, context.getResultCount());
         return Optional.of(msg);

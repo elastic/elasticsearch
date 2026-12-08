@@ -22,10 +22,11 @@ import org.elasticsearch.xpack.core.security.authc.Authentication;
  * a remote cluster connected with certificates, which is trusted the same way. What a node refuses is who sent the plan
  * and in what shape:
  * <ul>
- *   <li>any external node under a cross-cluster-access authentication ({@link #isCrossClusterAccess}): datasets are
- *       local to the cluster that registered them, a remote cluster's plan is built from indices only, and a direct
- *       request over the remote-cluster server port must not be able to read external data with this node's
- *       credentials;</li>
+ *   <li>any external node in a request that arrived on the remote-cluster server port, or under a cross-cluster-access
+ *       authentication ({@link #isCrossClusterAccess}): datasets are local to the cluster that registered them, a remote
+ *       cluster's plan is built from indices only, and a direct request over that port must not be able to read external
+ *       data with this node's credentials. The port is checked as well as the identity because a linked serverless
+ *       project calls in on it as a user, not as a cross-cluster subject;</li>
  *   <li>an external node in a request shape no coordinator sends ({@link #unexpectedShape}).</li>
  * </ul>
  */
@@ -47,7 +48,10 @@ public final class ExternalSourceAuthorizer {
         return authentication != null && authentication.isCrossClusterAccess();
     }
 
-    /** The refusal for an external node under a cross-cluster-access authentication or in a remote-cluster compute. */
+    /**
+     * The refusal for an external node from the remote-cluster server port, under a cross-cluster-access authentication or
+     * in a remote-cluster compute.
+     */
     public static ElasticsearchStatusException notLocal() {
         return new ElasticsearchStatusException(
             "external datasets are local to the cluster that registered them and cannot be read by a cross-cluster request",

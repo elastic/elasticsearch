@@ -69,6 +69,7 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
+import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequestHandler;
@@ -136,7 +137,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * every external request on this node gets the same answer.
      */
     private final boolean federationAvailable;
-    /** Refuses an external read under a cross-cluster-access authentication; see {@link #messageReceived}. */
+    /** Refuses an external read under a cross-cluster-access authentication; see {@link #externalRefusal}. */
     private final ExternalSourceAuthorizer externalSourceAuthorizer;
     /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; see {@link #waitUntilReady}. */
     private final AtomicReference<TimeValue> workerReadyTimeout = new AtomicReference<>();
@@ -1758,12 +1759,28 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
+     * Why a plan with an external node is refused, or {@code null} to run it. A plan with neither shards nor splits has no
+     * legitimate sender. A request that arrived on the remote-cluster server port, or under a cross-cluster API key
+     * authentication, is refused whatever identity it carries: a coordinator sends this action only to nodes of its own
+     * cluster, so no legitimate request for an external read arrives on that port. The port check holds for any caller
+     * there, including a linked serverless project, whose identity is a user rather than a cross-cluster subject.
+     */
+    static Exception externalRefusal(boolean hasShards, boolean hasSplits, String profileName, boolean crossClusterAccess) {
+        if (hasShards == false && hasSplits == false) {
+            return ExternalSourceAuthorizer.unexpectedShape("a data node request with neither shards nor external splits");
+        }
+        if (RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE.equals(profileName) || crossClusterAccess) {
+            return ExternalSourceAuthorizer.notLocal();
+        }
+        return null;
+    }
+
+    /**
      * A plan with an external read is executed as the coordinator planned it: the dataset was
      * authorized and resolved where the query was planned, and this node looks nothing up. The sender is trusted: a node
      * of this cluster, or a remote cluster connected with certificates, can already act as any user here (see
-     * {@link ExternalSourceAuthorizer}). Two refusals stay: a plan with an external node but neither shards nor splits has
-     * no legitimate sender, and any external node under a cross-cluster API key authentication is refused, since datasets
-     * are local to the cluster that registered them.
+     * {@link ExternalSourceAuthorizer}). What is still refused is in {@link #externalRefusal}: a request from the
+     * remote-cluster server port or under a cross-cluster API key, and a request in a shape no coordinator sends.
      * A plan without an external node, the common case, pays nothing.
      * <p>
      * An external-only request (splits, no shards) first waits for this node's first applied cluster state
@@ -1813,14 +1830,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             startCompute(request, channelVersion, cancellableTask, listener);
             return;
         }
-        final Exception refusal;
-        if (request.externalSplits().isEmpty() && request.shards().isEmpty()) {
-            refusal = ExternalSourceAuthorizer.unexpectedShape("a data node request with neither shards nor external splits");
-        } else if (externalSourceAuthorizer.isCrossClusterAccess()) {
-            refusal = ExternalSourceAuthorizer.notLocal();
-        } else {
-            refusal = null;
-        }
+        final Exception refusal = externalRefusal(
+            request.shards().isEmpty() == false,
+            request.externalSplits().isEmpty() == false,
+            channel.getProfileName(),
+            externalSourceAuthorizer.isCrossClusterAccess()
+        );
         if (refusal != null) {
             failWithoutStarting(request, listener, refusal);
             return;

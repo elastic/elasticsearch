@@ -1,0 +1,6 @@
+FROM
+  (FROM employees | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+  (FROM languages)
+| SORT language_code
+| LIMIT 5
+| WHERE MATCH(language_name, "French")

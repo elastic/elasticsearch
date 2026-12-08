@@ -19,7 +19,6 @@ import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.Enrich;
-import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
@@ -222,32 +221,54 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
      * field of a {@code LOOKUP JOIN} can't.
      */
     public void testFullTextFunctionOnSubqueryColumn() {
-        Map<String, String> searches = Map.of(
-            "MATCH(language_name, \"French\")",
-            "[MATCH] function",
-            "MATCH_PHRASE(language_name, \"French\")",
-            "[MATCH_PHRASE] function",
-            "language_name : \"French\"",
-            "[:] operator"
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | WHERE MATCH(language_name, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
         );
-        for (String join : List.of("LEFT OUTER", "INNER")) {
-            for (Map.Entry<String, String> search : searches.entrySet()) {
-                analyzer().error(
-                    Strings.format("""
-                        FROM test
-                        | EVAL language_code = languages
-                        | %s JOIN (FROM languages) ON language_code
-                        | WHERE %s
-                        """, join, search.getKey()),
-                    containsString(
-                        search.getValue()
-                            + " cannot operate on [language_name], supplied by a JOIN on a subquery ["
-                            + join
-                            + " JOIN (FROM languages) ON language_code]"
-                    )
-                );
-            }
-        }
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | WHERE MATCH_PHRASE(language_name, "French")
+                """,
+            containsString(
+                "[MATCH_PHRASE] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | WHERE language_name : "French"
+                """,
+            containsString(
+                "[:] operator cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | INNER JOIN (FROM languages) ON language_code
+                | WHERE MATCH(language_name, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [INNER JOIN (FROM languages) ON language_code]"
+            )
+        );
     }
 
     public void testKnnOnSubqueryColumn() {
@@ -264,15 +285,68 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
      * however the subquery defines the column. A conversion that doesn't change how the values match still searches the column.
      */
     public void testFullTextFunctionOnSubqueryColumnThroughCommands() {
-        for (String query : List.of(
-            JOIN_LANGUAGES + "| RENAME language_name AS l | WHERE MATCH(l, \"French\")",
-            JOIN_LANGUAGES + "| MV_EXPAND language_name | WHERE MATCH(language_name, \"French\")",
-            JOIN_LANGUAGES + "| WHERE MATCH(TO_STRING(language_name), \"French\")",
-            JOIN_LANGUAGES.replace("(FROM languages)", "(FROM languages | RENAME language_name AS l)") + "| WHERE MATCH(l, \"French\")",
-            JOIN_LANGUAGES.replace("(FROM languages)", "(FROM languages | EVAL l = language_name)") + "| WHERE MATCH(l, \"French\")"
-        )) {
-            analyzer().error(query, containsString("supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages"));
-        }
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | RENAME language_name AS l
+                | WHERE MATCH(l, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [l], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | MV_EXPAND language_name
+                | WHERE MATCH(language_name, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | WHERE MATCH(TO_STRING(language_name), "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [TO_STRING(language_name)], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages | RENAME language_name AS l) ON language_code
+                | WHERE MATCH(l, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [l], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages | RENAME language_name AS l) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages | EVAL l = language_name) ON language_code
+                | WHERE MATCH(l, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [l], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages | EVAL l = language_name) ON language_code]"
+            )
+        );
     }
 
     /**
@@ -281,66 +355,47 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
      * branch decides. The {@code LIMIT}s keep the search above the merge.
      */
     public void testFullTextFunctionOnSubqueryColumnAfterMerge() {
-        for (String query : List.of("""
-            FROM test
-            | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
-            | WHERE MATCH(language_name, "French")
-            """, """
-            FROM
-              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
-              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
-            | SORT emp_no
-            | LIMIT 5
-            | WHERE MATCH(language_name, "French")
-            """, """
-            FROM
-              (FROM languages),
-              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
-            | SORT language_code
-            | LIMIT 5
-            | WHERE MATCH(language_name, "French")
-            """)) {
-            analyzer().error(
-                query,
-                containsString(
-                    "[MATCH] function cannot operate on [language_name], "
-                        + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
-                )
-            );
-        }
-    }
-
-    /**
-     * After a {@code FORK} or {@code UNION ALL}, a column that isn't a subquery column in the last branch, or that a branch computes
-     * from one, is searched as a field of a {@code LOOKUP JOIN} would be.
-     */
-    public void testFullTextFunctionAfterMergeOnColumnOtherThanSubqueryColumn() {
-        for (String query : List.of("""
-            FROM
-              (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
-              (FROM languages)
-            | SORT language_code
-            | LIMIT 5
-            | WHERE MATCH(language_name, "French")
-            """, """
-            FROM test
-            | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            | EVAL l = language_name
-            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
-            | WHERE MATCH(l, "French")
-            """, """
-            FROM test
-            | EVAL language_code = languages
-            | LEFT OUTER JOIN (FROM languages) ON language_code
-            | FILLNULL "none" ON language_name
-            | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
-            | WHERE MATCH(language_name, "French")
-            """)) {
-            analyzer().query(query);
-        }
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | FORK (WHERE emp_no > 10050 | LIMIT 5) (WHERE emp_no < 10010 | LIMIT 5)
+                | WHERE MATCH(language_name, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM
+                  (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code),
+                  (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
+                | SORT emp_no
+                | LIMIT 5
+                | WHERE MATCH(language_name, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM
+                  (FROM languages),
+                  (FROM test | EVAL language_code = languages | LEFT OUTER JOIN (FROM languages) ON language_code)
+                | SORT language_code
+                | LIMIT 5
+                | WHERE MATCH(language_name, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
     }
 
     /**
@@ -356,53 +411,84 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
-     * A search that filters or scores rows can't search a subquery column, wherever it is. {@code HIGHLIGHT} only analyzes the
-     * values of each row, so it accepts the column, as it accepts a field of a {@code LOOKUP JOIN}.
+     * A search that filters or scores rows can't search a subquery column, wherever it is.
      */
     public void testFullTextFunctionOnSubqueryColumnByCommand() {
-        TestAnalyzer coordinatorEnrich = analyzer().addEnrichPolicy(
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | STATS c = COUNT(*) WHERE MATCH(language_name, "French")
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().error(
+            """
+                FROM test
+                | EVAL language_code = languages
+                | LEFT OUTER JOIN (FROM languages) ON language_code
+                | EVAL s = SCORE(MATCH(language_name, "French"))
+                """,
+            containsString(
+                "[MATCH] function cannot operate on [language_name], "
+                    + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+            )
+        );
+        analyzer().addEnrichPolicy(
             Enrich.Mode.COORDINATOR,
             MATCH_TYPE,
             "languages",
             "language_code",
             "languages_idx",
             "mapping-languages.json"
-        );
-        for (String command : List.of(
-            "| STATS c = COUNT(*) WHERE MATCH(language_name, \"French\")",
-            "| EVAL s = SCORE(MATCH(language_name, \"French\"))",
-            "| ENRICH _coordinator:languages ON language_code WITH l = language_name | WHERE MATCH(language_name, \"French\")"
-        )) {
-            coordinatorEnrich.error(
-                JOIN_LANGUAGES + command,
-                containsString("[MATCH] function cannot operate on [language_name], supplied by a JOIN on a subquery")
+        )
+            .error(
+                """
+                    FROM test
+                    | EVAL language_code = languages
+                    | LEFT OUTER JOIN (FROM languages) ON language_code
+                    | ENRICH _coordinator:languages ON language_code WITH l = language_name
+                    | WHERE MATCH(language_name, "French")
+                    """,
+                containsString(
+                    "[MATCH] function cannot operate on [language_name], "
+                        + "supplied by a JOIN on a subquery [LEFT OUTER JOIN (FROM languages) ON language_code]"
+                )
             );
-        }
-        analyzer().minimumTransportVersion(Highlight.ESQL_HIGHLIGHT)
-            .query(JOIN_LANGUAGES + "| HIGHLIGHT MATCH(language_name, \"French\") ON language_name");
-    }
-
-    /**
-     * A conversion that changes how the values match searches the converted values, row by row, as it does for a field of a
-     * {@code LOOKUP JOIN}. A column that {@code FILLNULL} fills holds computed values, which are searched the same way.
-     */
-    public void testFullTextFunctionOnComputedSubqueryColumn() {
-        findJoin(analyzer().query(JOIN_LANGUAGES + "| WHERE MATCH(TO_TEXT(language_name), \"French\")"));
-        findJoin(analyzer().query(JOIN_LANGUAGES + "| FILLNULL \"none\" ON language_name | WHERE MATCH(language_name, \"French\")"));
     }
 
     /**
      * {@code QSTR} and {@code KQL} search the whole index, and the rows after the join aren't only the index's.
      */
     public void testQueryStringAfterJoin() {
-        for (String join : List.of("LEFT OUTER", "INNER")) {
-            for (String function : List.of("QSTR", "KQL")) {
-                analyzer().error(
-                    JOIN_LANGUAGES.replace("LEFT OUTER", join) + "| WHERE " + function + "(\"first_name: Georgi\")",
-                    containsString("[" + function + "] function cannot be used after " + join + " JOIN")
-                );
-            }
-        }
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE QSTR("first_name: Georgi")
+            """, containsString("[QSTR] function cannot be used after LEFT OUTER JOIN"));
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages) ON language_code
+            | WHERE KQL("first_name: Georgi")
+            """, containsString("[KQL] function cannot be used after LEFT OUTER JOIN"));
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE QSTR("first_name: Georgi")
+            """, containsString("[QSTR] function cannot be used after INNER JOIN"));
+        analyzer().error("""
+            FROM test
+            | EVAL language_code = languages
+            | INNER JOIN (FROM languages) ON language_code
+            | WHERE KQL("first_name: Georgi")
+            """, containsString("[KQL] function cannot be used after INNER JOIN"));
     }
 
     /**

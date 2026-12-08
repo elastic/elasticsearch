@@ -170,4 +170,16 @@ public interface SystemIndexPlugin extends ActionPlugin {
     default void indicesMigrationComplete(Map<String, Object> preUpgradeMetadata, Client client, ActionListener<Boolean> listener) {
         listener.onResponse(true);
     }
+
+    /**
+     * Called before a snapshot restore that requests this feature's state, and before any of the feature's indices are touched.
+     * Failing the listener rejects the whole restore.
+     *
+     * @param client A client in the context of the user that requested the restore. It does not set an origin, so actions executed with
+     *               it are authorized as that user. This lets a feature require additional privileges for restoring its state.
+     * @param listener A listener to complete once the feature is ready for its state to be restored.
+     */
+    default void prepareForFeatureStateRestore(Client client, ActionListener<Void> listener) {
+        listener.onResponse(null);
+    }
 }

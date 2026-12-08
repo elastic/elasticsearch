@@ -13,16 +13,26 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.master.TransportMasterNodeAction;
+import org.elasticsearch.client.internal.node.NodeClient;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.block.ClusterBlockException;
 import org.elasticsearch.cluster.block.ClusterBlockLevel;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.indices.SystemIndices;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.snapshots.RestoreService;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
+
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Objects;
+
+import static org.elasticsearch.snapshots.SnapshotsService.NO_FEATURE_STATES_VALUE;
 
 /**
  * Transport action for restore snapshot operation
@@ -31,6 +41,8 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
     public static final ActionType<RestoreSnapshotResponse> TYPE = new ActionType<>("cluster:admin/snapshot/restore");
     private final RestoreService restoreService;
     private final ProjectResolver projectResolver;
+    private final SystemIndices systemIndices;
+    private final NodeClient client;
 
     @Inject
     public TransportRestoreSnapshotAction(
@@ -39,7 +51,9 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
         ThreadPool threadPool,
         RestoreService restoreService,
         ActionFilters actionFilters,
-        ProjectResolver projectResolver
+        ProjectResolver projectResolver,
+        SystemIndices systemIndices,
+        NodeClient client
     ) {
         super(
             TYPE.name(),
@@ -53,6 +67,8 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
         );
         this.restoreService = restoreService;
         this.projectResolver = projectResolver;
+        this.systemIndices = systemIndices;
+        this.client = client;
     }
 
     @Override
@@ -75,6 +91,46 @@ public class TransportRestoreSnapshotAction extends TransportMasterNodeAction<Re
         final ClusterState state,
         final ActionListener<RestoreSnapshotResponse> listener
     ) {
+        prepareFeatureStates(requestedFeatureStates(request, systemIndices).iterator(), request, listener);
+    }
+
+    /**
+     * Runs the hooks one at a time and then the restore, each from the previous hook's callback. This keeps response headers that a
+     * hook adds, such as deprecation warnings, in the context the restore response is sent from.
+     */
+    private void prepareFeatureStates(
+        Iterator<SystemIndices.Feature> features,
+        RestoreSnapshotRequest request,
+        ActionListener<RestoreSnapshotResponse> listener
+    ) {
+        if (features.hasNext() == false) {
+            restore(request, listener);
+            return;
+        }
+        final SystemIndices.Feature feature = features.next();
+        ActionListener.run(
+            listener.<Void>delegateFailureAndWrap((l, ignored) -> prepareFeatureStates(features, request, l)),
+            l -> feature.getPreRestoreFunction().prepareForFeatureStateRestore(client, l)
+        );
+    }
+
+    /**
+     * The features whose state the request may restore, decided from the request alone so the decision does not depend on the snapshot's
+     * contents. With {@code include_global_state} and no explicit feature states this is every installed feature, even those absent from
+     * the snapshot, which {@link RestoreService} would skip. Unknown feature names are left for {@link RestoreService} to reject.
+     */
+    static Collection<SystemIndices.Feature> requestedFeatureStates(RestoreSnapshotRequest request, SystemIndices systemIndices) {
+        final String[] featureStates = request.featureStates();
+        if (featureStates == null || featureStates.length == 0) {
+            return request.includeGlobalState() ? systemIndices.getFeatures() : List.of();
+        }
+        if (featureStates.length == 1 && NO_FEATURE_STATES_VALUE.equalsIgnoreCase(featureStates[0])) {
+            return List.of();
+        }
+        return Arrays.stream(featureStates).distinct().map(systemIndices::getFeature).filter(Objects::nonNull).toList();
+    }
+
+    private void restore(RestoreSnapshotRequest request, ActionListener<RestoreSnapshotResponse> listener) {
         restoreService.restoreSnapshot(
             projectResolver.getProjectId(),
             request,

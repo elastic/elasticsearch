@@ -267,6 +267,7 @@ import org.elasticsearch.xpack.security.action.apikey.TransportUpdateApiKeyActio
 import org.elasticsearch.xpack.security.action.apikey.TransportUpdateCrossClusterApiKeyAction;
 import org.elasticsearch.xpack.security.action.enrollment.TransportKibanaEnrollmentAction;
 import org.elasticsearch.xpack.security.action.enrollment.TransportNodeEnrollmentAction;
+import org.elasticsearch.xpack.security.action.featurestate.TransportRestoreSecurityFeatureStateAction;
 import org.elasticsearch.xpack.security.action.filter.SecurityActionFilter;
 import org.elasticsearch.xpack.security.action.oidc.TransportOpenIdConnectAuthenticateAction;
 import org.elasticsearch.xpack.security.action.oidc.TransportOpenIdConnectLogoutAction;
@@ -1794,6 +1795,7 @@ public class Security extends Plugin
         settingsList.add(NativePrivilegeStore.CACHE_MAX_APPLICATIONS_SETTING);
         settingsList.add(NativePrivilegeStore.CACHE_TTL_SETTING);
         settingsList.add(OPERATOR_PRIVILEGES_ENABLED);
+        settingsList.add(TransportRestoreSecurityFeatureStateAction.REQUIRE_MANAGE_SECURITY_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_TTL_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_HASH_ALGO_SETTING);
         settingsList.add(CachingServiceAccountTokenStore.CACHE_MAX_TOKENS_SETTING);
@@ -1970,6 +1972,7 @@ public class Security extends Plugin
             new ActionHandler(GetSecuritySettingsAction.INSTANCE, TransportGetSecuritySettingsAction.class),
             new ActionHandler(UpdateSecuritySettingsAction.INSTANCE, TransportUpdateSecuritySettingsAction.class),
             new ActionHandler(ActionTypes.RELOAD_REMOTE_CLUSTER_CREDENTIALS_ACTION, TransportReloadRemoteClusterCredentialsAction.class),
+            new ActionHandler(TransportRestoreSecurityFeatureStateAction.TYPE, TransportRestoreSecurityFeatureStateAction.class),
             new ActionHandler(UpdateIndexMigrationVersionAction.INSTANCE, UpdateIndexMigrationVersionAction.TransportAction.class),
             new ActionHandler(GetSecurityStatsAction.INSTANCE, TransportSecurityStatsAction.class),
             usageAction,
@@ -2797,6 +2800,19 @@ public class Security extends Plugin
     @Override
     public String getFeatureDescription() {
         return "Manages configuration for Security features, such as users and roles";
+    }
+
+    @Override
+    public void prepareForFeatureStateRestore(Client client, ActionListener<Void> listener) {
+        if (enabled == false) {
+            listener.onResponse(null);
+            return;
+        }
+        TransportRestoreSecurityFeatureStateAction.authorizeRestore(
+            client,
+            TransportRestoreSecurityFeatureStateAction.REQUIRE_MANAGE_SECURITY_SETTING.get(settings),
+            listener
+        );
     }
 
     @Override

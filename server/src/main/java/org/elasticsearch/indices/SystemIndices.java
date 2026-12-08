@@ -808,6 +808,7 @@ public class SystemIndices {
         private final CleanupFunction cleanUpFunction;
         private final MigrationPreparationHandler preMigrationFunction;
         private final MigrationCompletionHandler postMigrationFunction;
+        private final RestorePreparationHandler preRestoreFunction;
 
         /**
          * Construct a Feature with a custom cleanup function
@@ -830,6 +831,34 @@ public class SystemIndices {
             MigrationPreparationHandler preMigrationFunction,
             MigrationCompletionHandler postMigrationFunction
         ) {
+            this(
+                name,
+                description,
+                indexDescriptors,
+                dataStreamDescriptors,
+                associatedIndexDescriptors,
+                cleanUpFunction,
+                preMigrationFunction,
+                postMigrationFunction,
+                Feature::noopPreRestoreFunction
+            );
+        }
+
+        /**
+         * Construct a Feature with custom cleanup, migration and restore functions
+         * @param preRestoreFunction A function that will be called before this feature's state is restored from a snapshot
+         */
+        public Feature(
+            String name,
+            String description,
+            Collection<SystemIndexDescriptor> indexDescriptors,
+            Collection<SystemDataStreamDescriptor> dataStreamDescriptors,
+            Collection<AssociatedIndexDescriptor> associatedIndexDescriptors,
+            CleanupFunction cleanUpFunction,
+            MigrationPreparationHandler preMigrationFunction,
+            MigrationCompletionHandler postMigrationFunction,
+            RestorePreparationHandler preRestoreFunction
+        ) {
             this.name = name;
             this.description = description;
             this.indexDescriptors = indexDescriptors;
@@ -838,6 +867,7 @@ public class SystemIndices {
             this.cleanUpFunction = cleanUpFunction;
             this.preMigrationFunction = preMigrationFunction;
             this.postMigrationFunction = postMigrationFunction;
+            this.preRestoreFunction = preRestoreFunction;
         }
 
         /**
@@ -917,7 +947,8 @@ public class SystemIndices {
                 plugin.getAssociatedIndexDescriptors(),
                 plugin::cleanUpFeature,
                 plugin::prepareForIndicesMigration,
-                plugin::indicesMigrationComplete
+                plugin::indicesMigrationComplete,
+                plugin::prepareForFeatureStateRestore
             );
         }
 
@@ -959,6 +990,10 @@ public class SystemIndices {
 
         public MigrationCompletionHandler getPostMigrationFunction() {
             return postMigrationFunction;
+        }
+
+        public RestorePreparationHandler getPreRestoreFunction() {
+            return preRestoreFunction;
         }
 
         private static void cleanUpFeatureForIndices(
@@ -1064,6 +1099,11 @@ public class SystemIndices {
             listener.onResponse(Collections.emptyMap());
         }
 
+        // No-op pre-restore function to be used as the default in case none are provided.
+        private static void noopPreRestoreFunction(Client client, ActionListener<Void> listener) {
+            listener.onResponse(null);
+        }
+
         // No-op pre-migration function to be used as the default in case none are provided.
         private static void noopPostMigrationFunction(
             Map<String, Object> preUpgradeMetadata,
@@ -1089,6 +1129,15 @@ public class SystemIndices {
         @FunctionalInterface
         public interface MigrationCompletionHandler {
             void indicesMigrationComplete(Map<String, Object> preUpgradeMetadata, Client client, ActionListener<Boolean> listener);
+        }
+
+        /**
+         * Type for the handler that's invoked before a feature's state is restored from a snapshot.
+         * See {@link SystemIndexPlugin#prepareForFeatureStateRestore(Client, ActionListener)}.
+         */
+        @FunctionalInterface
+        public interface RestorePreparationHandler {
+            void prepareForFeatureStateRestore(Client client, ActionListener<Void> listener);
         }
 
         public interface CleanupFunction {

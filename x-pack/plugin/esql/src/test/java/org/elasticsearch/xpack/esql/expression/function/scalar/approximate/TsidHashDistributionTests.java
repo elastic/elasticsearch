@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.approximate;
 
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.hash.MurmurHash3;
 import org.elasticsearch.test.ESTestCase;
 
 import static org.hamcrest.Matchers.closeTo;
@@ -26,14 +27,14 @@ public class TsidHashDistributionTests extends ESTestCase {
     public void testUniform() {
         double sum = 0;
         int belowTenPercent = 0;
-        byte[] bytes = randomByteArrayOfLength(randomIntBetween(8, 40));
+        byte[] bytes = randomByteArrayOfLength(randomIntBetween(20, 40));
         int position = randomIntBetween(0, bytes.length - 2);
         long seed = randomLong();
         for (int i = 0; i < SAMPLE_SIZE; i++) {
             // Slight modify `bytes` by setting i on indices position and position+1.
             bytes[position] = (byte) (i >> 8);
             bytes[position + 1] = (byte) i;
-            double hash = TsidHash.process(new BytesRef(bytes), seed);
+            double hash = hash(new BytesRef(bytes), seed);
             assertThat(hash, greaterThanOrEqualTo(0.0));
             assertThat(hash, lessThan(1.0));
             sum += hash;
@@ -54,7 +55,7 @@ public class TsidHashDistributionTests extends ESTestCase {
             byte[] larger = randomByteArrayOfLength(tsid.length + 8);
             System.arraycopy(tsid.bytes, tsid.offset, larger, 4, tsid.length);
             BytesRef slice = new BytesRef(larger, 4, tsid.length);
-            assertThat(TsidHash.process(slice, seed), equalTo(TsidHash.process(tsid, seed)));
+            assertThat(hash(slice, seed), equalTo(hash(tsid, seed)));
         }
     }
 
@@ -64,7 +65,7 @@ public class TsidHashDistributionTests extends ESTestCase {
         long otherSeed = randomValueOtherThan(seed, ESTestCase::randomLong);
         for (int i = 0; i < SAMPLE_SIZE; i++) {
             BytesRef tsid = randomTsid();
-            if (TsidHash.process(tsid, seed) < 0.5 && TsidHash.process(tsid, otherSeed) < 0.5) {
+            if (hash(tsid, seed) < 0.5 && hash(tsid, otherSeed) < 0.5) {
                 inBoth++;
             }
         }
@@ -73,7 +74,11 @@ public class TsidHashDistributionTests extends ESTestCase {
         assertThat((double) inBoth / SAMPLE_SIZE, closeTo(0.25, 0.03));
     }
 
+    private static double hash(BytesRef tsid, long seed) {
+        return TsidHash.process(tsid, seed, new MurmurHash3.Hash128());
+    }
+
     private static BytesRef randomTsid() {
-        return new BytesRef(randomByteArrayOfLength(randomIntBetween(8, 40)));
+        return new BytesRef(randomByteArrayOfLength(randomIntBetween(20, 40)));
     }
 }

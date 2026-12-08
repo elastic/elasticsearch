@@ -13,6 +13,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.ann.Evaluator;
+import org.elasticsearch.compute.ann.Fixed;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.xpack.esql.approximation.ApproximationPlan;
 import org.elasticsearch.xpack.esql.core.expression.AnyNullIsNull;
@@ -34,6 +35,7 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.List;
 
+import static org.elasticsearch.compute.ann.Fixed.Scope.THREAD_LOCAL;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.FIRST;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.ParamOrdinal.SECOND;
 import static org.elasticsearch.xpack.esql.core.expression.TypeResolutions.isType;
@@ -101,15 +103,20 @@ public class TsidHash extends EsqlScalarFunction implements AnyNullIsNull {
      * the raw layout of old indices), different time series can share them.
      */
     @Evaluator
-    static double process(BytesRef tsid, long seed) {
-        MurmurHash3.Hash128 hash = MurmurHash3.hash128(tsid.bytes, tsid.offset, tsid.length, seed, new MurmurHash3.Hash128());
+    static double process(BytesRef tsid, long seed, @Fixed(includeInToString = false, scope = THREAD_LOCAL) MurmurHash3.Hash128 scratch) {
+        MurmurHash3.Hash128 hash = MurmurHash3.hash128(tsid.bytes, tsid.offset, tsid.length, seed, scratch);
         // Take the top 53 bits as a double between 0 (inclusive) and 1 (exclusive).
         return (hash.h1 >>> 11) * 0x1.0p-53;
     }
 
     @Override
     public ExpressionEvaluator.Factory toEvaluator(ToEvaluator toEvaluator) {
-        return new TsidHashEvaluator.Factory(source(), toEvaluator.apply(tsid), toEvaluator.apply(seed));
+        return new TsidHashEvaluator.Factory(
+            source(),
+            toEvaluator.apply(tsid),
+            toEvaluator.apply(seed),
+            context -> new MurmurHash3.Hash128()
+        );
     }
 
     @Override

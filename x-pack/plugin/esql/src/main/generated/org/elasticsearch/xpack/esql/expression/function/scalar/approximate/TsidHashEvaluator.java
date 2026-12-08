@@ -7,8 +7,10 @@ package org.elasticsearch.xpack.esql.expression.function.scalar.approximate;
 import java.lang.IllegalArgumentException;
 import java.lang.Override;
 import java.lang.String;
+import java.util.function.Function;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.hash.MurmurHash3;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.BytesRefVector;
@@ -36,15 +38,18 @@ public final class TsidHashEvaluator implements ExpressionEvaluator {
 
   private final ExpressionEvaluator seed;
 
+  private final MurmurHash3.Hash128 scratch;
+
   private final DriverContext driverContext;
 
   private Warnings warnings;
 
   public TsidHashEvaluator(Source source, ExpressionEvaluator tsid, ExpressionEvaluator seed,
-      DriverContext driverContext) {
+      MurmurHash3.Hash128 scratch, DriverContext driverContext) {
     this.source = source;
     this.tsid = tsid;
     this.seed = seed;
+    this.scratch = scratch;
     this.driverContext = driverContext;
   }
 
@@ -103,7 +108,7 @@ public final class TsidHashEvaluator implements ExpressionEvaluator {
         }
         BytesRef tsid = tsidBlock.getBytesRef(tsidBlock.getFirstValueIndex(p), tsidScratch);
         long seed = seedBlock.getLong(seedBlock.getFirstValueIndex(p));
-        result.appendDouble(TsidHash.process(tsid, seed));
+        result.appendDouble(TsidHash.process(tsid, seed, this.scratch));
       }
       return result.build();
     }
@@ -115,7 +120,7 @@ public final class TsidHashEvaluator implements ExpressionEvaluator {
       position: for (int p = 0; p < positionCount; p++) {
         BytesRef tsid = tsidVector.getBytesRef(p, tsidScratch);
         long seed = seedVector.getLong(p);
-        result.appendDouble(p, TsidHash.process(tsid, seed));
+        result.appendDouble(p, TsidHash.process(tsid, seed, this.scratch));
       }
       return result.build();
     }
@@ -145,16 +150,19 @@ public final class TsidHashEvaluator implements ExpressionEvaluator {
 
     private final ExpressionEvaluator.Factory seed;
 
+    private final Function<DriverContext, MurmurHash3.Hash128> scratch;
+
     public Factory(Source source, ExpressionEvaluator.Factory tsid,
-        ExpressionEvaluator.Factory seed) {
+        ExpressionEvaluator.Factory seed, Function<DriverContext, MurmurHash3.Hash128> scratch) {
       this.source = source;
       this.tsid = tsid;
       this.seed = seed;
+      this.scratch = scratch;
     }
 
     @Override
     public TsidHashEvaluator get(DriverContext context) {
-      return new TsidHashEvaluator(source, tsid.get(context), seed.get(context), context);
+      return new TsidHashEvaluator(source, tsid.get(context), seed.get(context), scratch.apply(context), context);
     }
 
     @Override

@@ -17,9 +17,6 @@ To give you insight into what deprecated features you’re using, {{es}}:
 % ## Next version [elasticsearch-nextversion-deprecations]
 
 ## 9.6.0 [elasticsearch-9.6.0-deprecations]
-```{applies_to}
-stack: ga 9.6.0
-```
 
 CCS:
 * Mark cross-cluster chaining as deprecated [#155995](https://github.com/elastic/elasticsearch/pull/155995)
@@ -33,11 +30,11 @@ Snapshot/Restore:
 
 
 
-## 9.5.7 [elasticsearch-9.5.7-deprecations]
+## 9.4.10 [elasticsearch-9.4.10-deprecations]
 
 There are no deprecations associated with this release.
 
-## 9.4.10 [elasticsearch-9.4.10-deprecations]
+## 9.5.7 [elasticsearch-9.5.7-deprecations]
 
 There are no deprecations associated with this release.
 

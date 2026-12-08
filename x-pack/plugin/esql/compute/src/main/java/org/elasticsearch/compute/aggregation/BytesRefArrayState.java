@@ -55,10 +55,7 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
     private final CircuitBreaker breaker;
     private final String breakerLabel;
     private final long pagedPartitionThresholdBytes;
-    /**
-     * One exactly-sized {@code byte[]} per group, or {@code null} for a group with no value. Storing the bare array
-     * rather than a builder keeps one heap object per group instead of three.
-     */
+    /** One exactly-sized {@code byte[]} per group, or {@code null} for a group with no value. */
     private ObjectArray<byte[]> values;
     /** Bytes charged to the breaker for the arrays in {@link #values}, released on close. */
     private long reservedValueBytes;
@@ -91,36 +88,23 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
 
         byte[] current = values.get(groupId);
         if (current == null) {
-            current = allocateValue(value.length);
+            reserve(bytesUsedByByteArray(value.length));
+            current = new byte[value.length];
             values.set(groupId, current);
             totalValueCount++;
         } else {
-            totalValueBytes -= current.length;
-            if (current.length != value.length) {
-                releaseValue(current.length);
-                current = allocateValue(value.length);
+            final int oldLength = current.length;
+            if (oldLength != value.length) {
+                // One breaker call for the difference, made before anything changes so that a trip leaves the
+                // existing value, its charge and the totals untouched.
+                reserve(bytesUsedByByteArray(value.length) - bytesUsedByByteArray(oldLength));
+                current = new byte[value.length];
                 values.set(groupId, current);
             }
+            totalValueBytes -= oldLength;
         }
         System.arraycopy(value.bytes, value.offset, current, 0, value.length);
         totalValueBytes += value.length;
-    }
-
-    private byte[] allocateValue(int length) {
-        long bytes = bytesUsedByByteArray(length);
-        breaker.addEstimateBytesAndMaybeBreak(bytes, breakerLabel);
-        reservedValueBytes += bytes;
-        return new byte[length];
-    }
-
-    private void releaseValue(int length) {
-        long bytes = bytesUsedByByteArray(length);
-        breaker.addWithoutBreaking(-bytes);
-        reservedValueBytes -= bytes;
-    }
-
-    private static long bytesUsedByByteArray(int length) {
-        return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 
     Block toValuesBlock(IntVector selected, DriverContext driverContext) {
@@ -581,5 +565,22 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
         for (int i = 0; i < length; i++) {
             set(firstId + i, src.get(i, scratch));
         }
+    }
+
+    /**
+     * Charges {@code bytes} to the breaker, or releases them if negative, in a single breaker call. Same-size
+     * replacements need no call at all.
+     */
+    private void reserve(long bytes) {
+        if (bytes > 0) {
+            breaker.addEstimateBytesAndMaybeBreak(bytes, breakerLabel);
+        } else if (bytes < 0) {
+            breaker.addWithoutBreaking(bytes);
+        }
+        reservedValueBytes += bytes;
+    }
+
+    private static long bytesUsedByByteArray(int length) {
+        return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
 }

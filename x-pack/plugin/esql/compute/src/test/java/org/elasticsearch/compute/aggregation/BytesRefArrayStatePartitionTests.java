@@ -32,6 +32,54 @@ public class BytesRefArrayStatePartitionTests extends ESTestCase {
         runTest(0L);
     }
 
+    /**
+     * The flat layout is used only while the live bytes fit under the threshold. Overwriting values with longer or
+     * shorter ones must leave that total exact, so a threshold equal to the live bytes picks the flat layout and one
+     * byte less picks the paged layout.
+     */
+    public void testLayoutFollowsTheLiveBytesAfterOverwrites() {
+        int numGroups = between(1, 400);
+        int[][] lengths = new int[3][numGroups];
+        long liveBytes = 0;
+        for (int g = 0; g < numGroups; g++) {
+            for (int round = 0; round < 3; round++) {
+                lengths[round][g] = randomIntBetween(0, 64);
+            }
+            lengths[2][g] = Math.max(lengths[2][g], g == 0 ? 1 : 0);
+            liveBytes += lengths[2][g];
+        }
+        assertThat(splitLayoutIsFlat(lengths, liveBytes), equalTo(true));
+        assertThat(splitLayoutIsFlat(lengths, liveBytes - 1), equalTo(false));
+    }
+
+    private boolean splitLayoutIsFlat(int[][] lengthsByRound, long pagedThreshold) {
+        var bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(200)).withCircuitBreaking();
+        var breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        int numGroups = lengthsByRound[0].length;
+        try (var state = new BytesRefArrayState(bigArrays, breaker, "test", pagedThreshold)) {
+            for (int[] round : lengthsByRound) {
+                for (int g = 0; g < numGroups; g++) {
+                    state.set(g, new BytesRef(new byte[round[g]]));
+                }
+            }
+            var splitter = state.createPartitioningSplitter(NoopCircuitBreaker.INSTANCE);
+            int[] batchPartitionCounts = new int[NUM_PARTITIONS];
+            short[] shiftedIds = new short[NUM_PARTITIONS * PARTITION_WRITE_BATCH];
+            for (int i = 0; i < numGroups; i++) {
+                int p = i % NUM_PARTITIONS;
+                shiftedIds[p * PARTITION_WRITE_BATCH + batchPartitionCounts[p]] = (short) i;
+                batchPartitionCounts[p]++;
+            }
+            splitter.split(0, shiftedIds, numGroups, batchPartitionCounts, new int[NUM_PARTITIONS]);
+            PartitionedState partitioned = splitter.finish();
+            boolean flat = state.partitionValues(partitioned, 0) instanceof BytesRefSequence.Flat;
+            for (int p = 0; p < NUM_PARTITIONS; p++) {
+                partitioned.releasePartition(NoopCircuitBreaker.INSTANCE, p);
+            }
+            return flat;
+        }
+    }
+
     private void runTest(long pagedThreshold) {
         var bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(200)).withCircuitBreaking();
         var breaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
@@ -50,6 +98,15 @@ public class BytesRefArrayStatePartitionTests extends ESTestCase {
             for (int g = 0; g < numGroups; g++) {
                 if (withNulls == false || randomBoolean()) {
                     byte[] bytes = randomByteArrayOfLength(randomIntBetween(0, 32));
+                    expected[g] = new BytesRef(Arrays.copyOf(bytes, bytes.length));
+                    state.set(g, expected[g]);
+                }
+            }
+
+            // Overwrite some of the values with ones of a different length, so that the split sees values that grew or shrank.
+            for (int g = 0; g < numGroups; g++) {
+                if (expected[g] != null && randomInt(3) == 0) {
+                    byte[] bytes = randomByteArrayOfLength(randomIntBetween(0, 64));
                     expected[g] = new BytesRef(Arrays.copyOf(bytes, bytes.length));
                     state.set(g, expected[g]);
                 }

@@ -542,7 +542,7 @@ public class DataStreamLifecycleDownsampleIT extends DownsamplingIntegTestCase {
         DataStreamLifecycleErrorStore errorStore = internalCluster().getCurrentMasterNodeInstance(DataStreamLifecycleService.class)
             .getErrorStore();
         assertBusy(() -> {
-            ErrorEntry error = errorStore.getError(project.id(), backingIndex);
+            ErrorEntry error = errorStore.getError(project.id(), backingIndex.getName());
             assertThat(error, notNullValue());
             assertThat(error.error(), containsString("resource_already_exists_exception"));
         }, 30, TimeUnit.SECONDS);

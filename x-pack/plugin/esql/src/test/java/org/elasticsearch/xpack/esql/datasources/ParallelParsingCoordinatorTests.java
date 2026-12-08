@@ -1808,18 +1808,34 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     /**
      * An unpinned file-leading split under an empty projection resolves the file's schema through a reader carrying no
      * schema, so {@code schema_max_fields} bounds it. The reader a read is configured with carries the query's
-     * projection, which {@link CsvFormatReader} would take for a settled schema and bound only by the ceiling.
+     * projection, which {@link CsvFormatReader} would take for a settled schema and bound only by the ceiling. The file
+     * is large enough to be split into segments: the single-threaded read resolves the header itself at the cap, so a
+     * file read whole would be refused whichever reader the resolve went through.
      */
     public void testParallelReadEmptyProjectionUnpinnedResolveIsHeldToTheColumnCap() throws Exception {
-        StorageObject obj = new InMemoryStorageObject("a,b,c\n1,2,3\n".getBytes(StandardCharsets.UTF_8));
-        SegmentableFormatReader capped = new CsvFormatReader(blockFactory()).withSchemaMaxFields(2)
+        String header = "a,b,c\n";
+        String row = "1,2,3\n";
+        StringBuilder sb = new StringBuilder(header);
+        while (sb.length() < 3 * 1024 * 1024) {
+            sb.append(row);
+        }
+        byte[] bytes = sb.toString().getBytes(StandardCharsets.UTF_8);
+        StorageObject obj = new InMemoryStorageObject(bytes);
+        // Plain mode, so the read reaches the segmented path, whose segments take the resolved schema as given and
+        // never check its width themselves.
+        SegmentableFormatReader capped = ((CsvFormatReader) new CsvFormatReader(blockFactory()).withConfig(Map.of("mode", "plain")))
+            .withSchemaMaxFields(2)
             .withSchema(List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER)));
+        assertTrue("payload must exceed 2*minimumSegmentSize to reach the segmented path", bytes.length > 2L * capped.minimumSegmentSize());
         ExecutorService exec = Executors.newFixedThreadPool(2);
         try {
-            ExternalClientException e = expectThrows(
-                ExternalClientException.class,
-                () -> ParallelParsingCoordinator.parallelRead(capped, obj, List.of(), 500, 2, exec)
-            );
+            ExternalClientException e = expectThrows(ExternalClientException.class, () -> {
+                try (CloseableIterator<Page> iter = ParallelParsingCoordinator.parallelRead(capped, obj, List.of(), 500, 2, exec)) {
+                    while (iter.hasNext()) {
+                        iter.next().releaseBlocks();
+                    }
+                }
+            });
             assertThat(e.getMessage(), Matchers.containsString("more than [2] columns"));
         } finally {
             exec.shutdown();

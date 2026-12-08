@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.datasources.DatasetRegistry;
 import org.elasticsearch.xpack.esql.datasources.EsqlDataSourcesCapabilities;
 import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.DataSourcesS3HttpFixture;
+import org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.S3RequestLog;
 import org.elasticsearch.xpack.esql.qa.rest.EsqlDataSourceMixedClusterTestSupport;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
@@ -44,6 +45,7 @@ import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.BUCKET;
 import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.SECRET_KEY;
 import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.WAREHOUSE;
 import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.addBlobToFixture;
+import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.getRequestLogs;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
@@ -65,9 +67,10 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     private static final String CACHE_AGGREGATE_DATASET = "bwc_cache_aggregate";
     private static final String DECLARED_DATASET = "bwc_declared";
     /**
-     * Reads the projection files through a data source holding stored credentials. Those travel encrypted in the plan and
-     * are decrypted by the node that reads, so a node reading for a coordinator on the other version exercises both the
-     * carried secrets and an older node's own rebuild of them.
+     * Reads a copy of the projection files through a data source holding stored credentials. Those travel encrypted in the
+     * plan and are decrypted by the node that reads, so a node reading for a coordinator on the other version exercises both
+     * the carried secrets and an older node's own rebuild of them. The fixture also serves unsigned requests, so the reads
+     * of this copy are asserted to be signed.
      */
     private static final String CREDENTIALED_DATA_SOURCE = "bwc_s3_credentialed";
     private static final String CREDENTIALED_DATASET = "bwc_credentialed";
@@ -75,6 +78,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     private static final String AGGREGATE_PREFIX = WAREHOUSE + "/bwc_aggregate";
     private static final String CACHE_AGGREGATE_PREFIX = WAREHOUSE + "/bwc_cache_aggregate";
     private static final String DECLARED_PREFIX = WAREHOUSE + "/bwc_declared";
+    private static final String CREDENTIALED_PREFIX = WAREHOUSE + "/bwc_credentialed";
     private static final DataSourcesS3HttpFixture s3Fixture = new DataSourcesS3HttpFixture();
     // Use the no-arg factory: serverless BWC overlays an older Clusters that lacks the Path overload.
     private static final ElasticsearchCluster cluster = Clusters.mixedVersionCluster();
@@ -103,7 +107,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
 
     @BeforeClass
     public static void uploadCsvFiles() {
-        for (String prefix : List.of(PROJECTION_PREFIX, DECLARED_PREFIX)) {
+        for (String prefix : List.of(PROJECTION_PREFIX, DECLARED_PREFIX, CREDENTIALED_PREFIX)) {
             for (int i = 1; i <= 4; i++) {
                 String csv = "id:integer,name:keyword,value:integer\n" + i + ",name-" + i + "," + (i * 10) + "\n";
                 addBlobToFixture(s3Fixture.getHandler(), prefix + "/part-" + i + ".csv", csv.getBytes(StandardCharsets.UTF_8));
@@ -196,6 +200,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 assertEquals("distribution modes must return identical columns", projectionResult.columns(), coordinatorOnly.columns());
                 assertEquals("distribution modes must return identical rows", projectionResult.values(), coordinatorOnly.values());
 
+                int logsBefore = getRequestLogs().size();
                 Map<String, Object> credentialed = runQuery(
                     coordinatorClient,
                     "FROM " + CREDENTIALED_DATASET + " | KEEP id, name, value | SORT id | LIMIT 10",
@@ -205,6 +210,15 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 assertEquals("stored credentials must read the same rows", projectionResult.columns(), credentialedResult.columns());
                 assertEquals("stored credentials must read the same rows", projectionResult.values(), credentialedResult.values());
                 assertDistributedCsvProfile(credentialed, oldNodes, currentNodes);
+                List<S3RequestLog> logs = getRequestLogs();
+                List<S3RequestLog> credentialedReads = logs.subList(logsBefore, logs.size())
+                    .stream()
+                    .filter(log -> log.getRequestType().equals("GET_OBJECT") && log.getPath().contains(CREDENTIALED_PREFIX))
+                    .toList();
+                assertFalse("the credentialed query must read its files", credentialedReads.isEmpty());
+                for (S3RequestLog read : credentialedReads) {
+                    assertTrue("read without the stored credentials: " + read, read.isSigned());
+                }
 
                 String distributedAggregateQuery = "FROM "
                     + DISTRIBUTED_AGGREGATE_DATASET
@@ -351,7 +365,7 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
             "s3",
             Map.of("endpoint", s3Fixture.getAddress(), "access_key", ACCESS_KEY, "secret_key", SECRET_KEY)
         );
-        DatasetRegistry.ensureDataset(client(), CREDENTIALED_DATASET, CREDENTIALED_DATA_SOURCE, s3Glob(PROJECTION_PREFIX), null);
+        DatasetRegistry.ensureDataset(client(), CREDENTIALED_DATASET, CREDENTIALED_DATA_SOURCE, s3Glob(CREDENTIALED_PREFIX), null);
         DatasetRegistry.ensureDataset(client(), DISTRIBUTED_AGGREGATE_DATASET, DATA_SOURCE, s3Glob(AGGREGATE_PREFIX), null);
         DatasetRegistry.ensureDataset(
             client(),

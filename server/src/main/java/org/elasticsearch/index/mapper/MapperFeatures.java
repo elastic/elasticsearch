@@ -222,6 +222,9 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE = new NodeFeature(
         "mapper.exclude_source_vectors_from_ignored_source"
     );
+    public static final NodeFeature DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS = new NodeFeature(
+        "mapper.dense_vector.encoded_vector_requires_dims"
+    );
     public static final NodeFeature COLUMNAR_IGNORED_FIELDS_PEER_RECOVERY = new NodeFeature("mapper.columnar.ignored_fields_peer_recovery");
 
     @Override
@@ -354,6 +357,7 @@ public class MapperFeatures implements FeatureSpecification {
             TEXT_FIELD_DOC_VALUES_WITHOUT_FEATURE_FLAG,
             OVERSIZED_ARRAY_OFFSETS_IGNORED_SOURCE_FALLBACK,
             EXCLUDE_SOURCE_VECTORS_FROM_IGNORED_SOURCE,
+            DENSE_VECTOR_ENCODED_VECTOR_REQUIRES_DIMS,
             COLUMNAR_IGNORED_FIELDS_PEER_RECOVERY
         );
     }

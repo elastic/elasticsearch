@@ -67,6 +67,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnresolvedRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ViewSubquery;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
+import org.elasticsearch.xpack.esql.rule.Rule;
 import org.elasticsearch.xpack.esql.session.Configuration;
 import org.elasticsearch.xpack.esql.view.ViewBoundaryPreservation;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
@@ -79,6 +80,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -915,6 +917,23 @@ public class TestAnalyzer {
         return this;
     }
 
+    /** Sees the plan before and after every analyzer rule application that changes it. */
+    @FunctionalInterface
+    public interface RuleObserver {
+        void applied(Rule<?, LogicalPlan> rule, LogicalPlan before, LogicalPlan after);
+    }
+
+    private RuleObserver ruleObserver;
+
+    /**
+     * Calls {@code observer} on every analyzer rule application that changes the plan, for harnesses that check what a rule
+     * rewrote (see GoldenTestCase).
+     */
+    public TestAnalyzer observeRules(RuleObserver observer) {
+        this.ruleObserver = observer;
+        return this;
+    }
+
     /**
      * Build the analyzer, parse the query, and analyze it.
      */
@@ -1127,11 +1146,27 @@ public class TestAnalyzer {
      * {@link Analyzer} and call {@link Analyzer#analyze} directly, possibly against several different queries.
      */
     public Analyzer buildAnalyzer(Verifier verifier) {
+        RuleObserver observer = ruleObserver;
         lastAnalyzer = new Analyzer(buildContext(), verifier) {
             @Override
             public LogicalPlan analyze(LogicalPlan plan) {
                 resolveEnrichResolution(plan);
                 return super.analyze(plan);
+            }
+
+            @Override
+            protected Function<LogicalPlan, LogicalPlan> transform(Rule<?, LogicalPlan> rule) {
+                Function<LogicalPlan, LogicalPlan> transform = super.transform(rule);
+                if (observer == null) {
+                    return transform;
+                }
+                return before -> {
+                    LogicalPlan after = transform.apply(before);
+                    if (after.equals(before) == false) {
+                        observer.applied(rule, before, after);
+                    }
+                    return after;
+                };
             }
         };
         return lastAnalyzer;

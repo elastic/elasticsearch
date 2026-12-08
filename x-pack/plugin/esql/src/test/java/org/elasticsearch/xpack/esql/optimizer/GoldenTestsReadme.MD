@@ -159,6 +159,27 @@ range, at a random released version inside it. The two names mute independently:
   code path it gated is gone. Remove the declaration; for a label, also delete its
   `before_<label>` directory (its files described planning that no longer exists).
 
+## Rewrites the declared signatures don't predict
+
+Some analyzer rules make a call valid that no signature declared on the function accepts, for
+example reading a field mapped as `aggregate_metric_double` in some indices and as a numeric in the
+others as one type under `AVG`. Declare the rule on the test with the simple name of its class:
+
+```java
+builder("FROM k8s,k8s-downsampled | STATS r = avg(network.eth0.tx)")
+    .stages(EnumSet.of(Stage.ANALYSIS))
+    .expectRewriteRule("ImplicitCastAggregateMetricDoubles")
+    .run();
+```
+
+The test then analyzes the query once more at the current version, watching the rule. It fails if
+the rule leaves the plan unchanged. Every call the rule rewrote, matched by its `Source` across the
+plan before and after the rule, becomes a signature with a `when` condition saying where in the
+query it was. After the class runs, these are written for Kibana to
+`docs/reference/query-languages/esql/kibana/generated/x-pack-esql/definition/implicit/`, one file
+per function, so the signatures of a function must come from one test class. See
+`ImplicitSignatures`.
+
 ## How do I run **all** the golden tests?
 ```sh
 ./gradlew :x-pack:plugin:esql:test --tests "*GoldenTests"

@@ -93,6 +93,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -3831,6 +3832,198 @@ public class BatchBulkIT extends ESIntegTestCase {
                 assertThat("name mismatch at doc " + i, hits[i].getSourceAsMap().get("name"), equalTo("name-" + i));
             }
         });
+    }
+
+    /**
+     * <b>This test pins down the current behavior, which is not necessarily the desired behavior.</b> Rejecting the second
+     * batch's items is a defined failure rather than a crash or silent data loss, but those items are valid documents. No
+     * production producer of pre-built batches sends more than one batch per bulk today, so the rejection cannot be reached
+     * outside of tests. Delete or rewrite this test once the work to "handle index abstractions resolving to the same
+     * concrete index" is done, for example by concatenating the batches or sending the colliding rows down the row path.
+     *
+     * <p>A bulk carrying two pre-built batches, one keyed by an alias and one by the index the alias points to, so both write to
+     * the same concrete index. Batches are not concatenated: the batch whose item is routed first owns the index, and every item
+     * of the other batch fails with a 400 while the owner's items are indexed. The rejected batch's rows, held by no routed
+     * item, are dropped without leaking pages.
+     */
+    public void testPreBuiltBatchesForAliasAndItsIndexInOneBulk() throws Exception {
+        String index = "test-prebuilt-alias-and-index";
+        String alias = "test-prebuilt-alias-and-index-alias";
+        createBatchIndex(index, 3, 0);
+        assertAcked(
+            indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+                .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(index).alias(alias).writeIndex(true))
+        );
+        String coordinatingNode = findCoordinatingNode();
+        // Build the batches from the coordinating node's recycler, whose pages count against its request breaker, so that a
+        // page of the rejected batch that is never released keeps the breaker above zero and fails the test.
+        CircuitBreaker requestBreaker = awaitRequestBreakerIdle(coordinatingNode);
+        Recycler<BytesRef> recycler = internalCluster().getInstance(BigArrays.class, coordinatingNode).bytesRefRecycler();
+
+        List<String> keys = List.of(alias, index);
+        Map<String, Integer> numDocsByKey = Map.of(alias, randomIntBetween(5, 20), index, randomIntBetween(5, 20));
+        Map<String, SourceBatch> batches = new LinkedHashMap<>();
+        for (String key : keys) {
+            try (EscfEncoder encoder = new EscfEncoder(recycler)) {
+                for (int i = 0; i < numDocsByKey.get(key); i++) {
+                    XContentBuilder doc = JsonXContent.contentBuilder();
+                    doc.startObject();
+                    doc.field("name", key);
+                    doc.field("value", (long) i);
+                    doc.endObject();
+                    encoder.parseToScratch(BytesReference.bytes(doc), XContentType.JSON);
+                    encoder.commitScratchTo(0);
+                }
+                batches.put(key, encoder.buildPartition(0));
+            }
+        }
+
+        // The items of the two batches, interleaved in random order; each batch's rows are held in order.
+        List<String> itemKeys = new ArrayList<>();
+        for (String key : keys) {
+            for (int i = 0; i < numDocsByKey.get(key); i++) {
+                itemKeys.add(key);
+            }
+        }
+        Collections.shuffle(itemKeys, random());
+        String owner = itemKeys.get(0);
+        String rejected = owner.equals(alias) ? index : alias;
+
+        BulkRequest bulkRequest = new BulkRequest();
+        Map<String, Integer> nextRow = new TreeMap<>();
+        for (String key : itemKeys) {
+            int row = nextRow.merge(key, 1, Integer::sum) - 1;
+            String id = key + "-" + row;
+            IndexRequest ir = new IndexRequest(key).id(id).opType(DocWriteRequest.OpType.INDEX);
+            ir.indexSource().setSourceRow(batches.get(key), row, XContentType.JSON);
+            bulkRequest.add(ir);
+        }
+        bulkRequest.setPreBuiltBatches(batches);
+        assertThat(requestBreaker.getUsed(), greaterThan(0L));
+
+        BulkResponse bulkResponse = client(coordinatingNode).bulk(bulkRequest).actionGet();
+        assertBusy(() -> assertThat(requestBreaker.getUsed(), equalTo(0L)));
+
+        assertTrue(bulkResponse.hasFailures());
+        for (int i = 0; i < itemKeys.size(); i++) {
+            BulkItemResponse item = bulkResponse.getItems()[i];
+            if (itemKeys.get(i).equals(owner)) {
+                assertFalse("item " + i + " of the owning batch must succeed: " + item.getFailureMessage(), item.isFailed());
+                assertThat(item.getIndex(), equalTo(index));
+            } else {
+                assertTrue("item " + i + " of the rejected batch must fail", item.isFailed());
+                assertThat(item.getFailure().getStatus(), equalTo(RestStatus.BAD_REQUEST));
+                assertThat(item.getFailureMessage(), containsString("a bulk must carry a single batch for each index it writes to"));
+                assertThat(item.getFailureMessage(), containsString("the pre-built batch for [" + owner + "]"));
+            }
+        }
+
+        refresh(index);
+        int ownerDocs = numDocsByKey.get(owner);
+        assertResponse(prepareSearch(index).setTrackTotalHits(true).setSize(ownerDocs).addSort("value", SortOrder.ASC), response -> {
+            assertNoFailures(response);
+            assertThat(response.getHits().getTotalHits().value(), equalTo((long) ownerDocs));
+            SearchHit[] hits = response.getHits().getHits();
+            for (int i = 0; i < ownerDocs; i++) {
+                assertThat("id of hit " + i, hits[i].getId(), equalTo(owner + "-" + i));
+                Map<String, Object> source = hits[i].getSourceAsMap();
+                assertThat("name of hit " + i, source.get("name"), equalTo(owner));
+                assertThat("value of hit " + i, source.get("value"), equalTo(i));
+            }
+        });
+        assertHitCount(prepareSearch(index).setSize(0).setQuery(QueryBuilders.termQuery("name", rejected)), 0);
+    }
+
+    /**
+     * An x-content bulk whose items target two aliases and the index they both point to, interleaved, all resolving to the
+     * same concrete index. The batch encoders are keyed by concrete index, so the three index abstractions share one batch
+     * per shard: every shard request must carry a batch whose rows line up with its items, and every document must be
+     * indexed with its own source, retrievable by id (so it was routed to the shard the row path would have chosen).
+     */
+    public void testXContentBulkWithSeveralAbstractionsOfOneIndex() throws Exception {
+        String index = "test-batch-two-aliases";
+        String aliasA = "test-batch-two-aliases-a";
+        String aliasB = "test-batch-two-aliases-b";
+        createBatchIndex(index, 3, 1);
+        assertAcked(
+            indicesAdmin().prepareAliases(TEST_REQUEST_TIMEOUT, TEST_REQUEST_TIMEOUT)
+                .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(index).alias(aliasA))
+                .addAliasAction(IndicesAliasesRequest.AliasActions.add().index(index).alias(aliasB))
+        );
+        String coordinatingNode = findCoordinatingNode();
+
+        Set<String> shardRequestsWithoutBatch = ConcurrentCollections.newConcurrentSet();
+        Set<String> shardRequestsMisaligned = ConcurrentCollections.newConcurrentSet();
+        Set<String> indicesWithBatch = ConcurrentCollections.newConcurrentSet();
+        for (String node : internalCluster().getNodeNames()) {
+            MockTransportService.getInstance(node)
+                .addRequestHandlingBehavior(TransportShardBulkAction.ACTION_NAME + "[p]", (handler, request, channel, task) -> {
+                    // the primary action receives the request wrapped for its target allocation id
+                    BulkShardRequest shardRequest = (BulkShardRequest) ((TransportReplicationAction.ConcreteShardRequest<?>) request)
+                        .getRequest();
+                    BulkShardBatch shardBatch = shardRequest.getBulkShardBatch();
+                    if (shardBatch == null) {
+                        shardRequestsWithoutBatch.add(shardRequest.shardId().toString());
+                    } else {
+                        indicesWithBatch.add(shardRequest.shardId().getIndexName());
+                        int rows = shardBatch.getBatch().docCount();
+                        if (rows != shardRequest.items().length) {
+                            shardRequestsMisaligned.add(shardRequest.shardId() + ": " + rows + " rows for " + shardRequest.items().length);
+                        }
+                    }
+                    handler.messageReceived(request, channel, task);
+                });
+        }
+
+        List<String> targets = List.of(aliasA, aliasB, index);
+        Map<String, String> targetById = new LinkedHashMap<>();
+        int numDocs = randomIntBetween(20, 60);
+        try {
+            BulkRequestBuilder bulk = client(coordinatingNode).prepareBulk();
+            for (int i = 0; i < numDocs; i++) {
+                String id = "doc-" + i;
+                // the first three items cover every target, the rest pick one at random
+                String target = i < targets.size() ? targets.get(i) : randomFrom(targets);
+                targetById.put(id, target);
+                bulk.add(
+                    new IndexRequest(target).id(id)
+                        .opType(DocWriteRequest.OpType.CREATE)
+                        .source(Map.of("name", target, "value", i, "message", "hello world " + i))
+                );
+            }
+            BulkResponse response = bulk.get();
+            assertNoFailures(response);
+            for (BulkItemResponse item : response.getItems()) {
+                assertThat(item.getIndex(), equalTo(index));
+            }
+        } finally {
+            for (String node : internalCluster().getNodeNames()) {
+                MockTransportService.getInstance(node).clearAllRules();
+            }
+        }
+
+        assertThat("shard requests indexed from inline source", shardRequestsWithoutBatch, equalTo(Set.of()));
+        assertThat("shard requests whose batch does not line up with their items", shardRequestsMisaligned, equalTo(Set.of()));
+        assertThat(indicesWithBatch, equalTo(Set.of(index)));
+
+        refresh(index);
+        assertHitCount(prepareSearch(index).setSize(0).setTrackTotalHits(true), numDocs);
+        MultiGetRequest multiGet = new MultiGetRequest();
+        for (String id : targetById.keySet()) {
+            multiGet.add(index, id);
+        }
+        MultiGetItemResponse[] gets = client().multiGet(multiGet).actionGet().getResponses();
+        int i = 0;
+        for (Map.Entry<String, String> entry : targetById.entrySet()) {
+            MultiGetItemResponse get = gets[i];
+            assertFalse("get of [" + entry.getKey() + "] failed", get.isFailed());
+            assertTrue("[" + entry.getKey() + "] not found on the shard its id routes to", get.getResponse().isExists());
+            Map<String, Object> source = get.getResponse().getSourceAsMap();
+            assertThat("name of [" + entry.getKey() + "]", source.get("name"), equalTo(entry.getValue()));
+            assertThat("value of [" + entry.getKey() + "]", source.get("value"), equalTo(i));
+            assertThat("message of [" + entry.getKey() + "]", source.get("message"), equalTo("hello world " + i));
+            i++;
+        }
     }
 
     /**

@@ -53,7 +53,20 @@ import java.util.Map;
  * body over all elements of the row group in one page and ORs the answers per row.
  */
 final class ParquetNestedMaskBuilder implements Releasable {
-    private record ListLayout(int slotDefinition, ColumnDescriptor structure, List<ColumnDescriptor> leaves) {}
+    private record ListLayout(int slotDefinition, ColumnDescriptor structure, List<ColumnDescriptor> leaves) {
+        /**
+         * The leaf to take the list's structure from. Every leaf that repeats only with the list holds the same repetition levels, and
+         * tells whether a slot exists by the same definition level, so a leaf the body reads anyway saves reading another one.
+         */
+        ColumnDescriptor structureSource() {
+            for (ColumnDescriptor leaf : leaves) {
+                if (leaf != null) {
+                    return leaf;
+                }
+            }
+            return structure;
+        }
+    }
 
     private final List<ParquetNestedFilter.Conjunct> conjuncts;
     private final BlockFactory blockFactory;
@@ -88,7 +101,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
             ListLayout layout = resolve(fileSchema, predicate);
             layouts.add(layout);
             if (layout != null) {
-                needed.add(layout.structure().getPath());
+                needed.add(layout.structureSource().getPath());
                 for (ColumnDescriptor leaf : layout.leaves()) {
                     if (leaf != null) {
                         needed.add(leaf.getPath());
@@ -121,9 +134,10 @@ final class ParquetNestedMaskBuilder implements Releasable {
                 continue;
             }
             NestedPredicate predicate = conjuncts.get(c).predicate();
-            String structureKey = String.join(".", layout.structure().getPath());
+            ColumnDescriptor source = layout.structureSource();
+            String structureKey = String.join(".", source.getPath());
             types.putIfAbsent(structureKey, null);
-            columns.put(structureKey, layout.structure());
+            columns.put(structureKey, source);
             slots.put(structureKey, layout.slotDefinition());
             for (int i = 0; i < layout.leaves().size(); i++) {
                 ColumnDescriptor leaf = layout.leaves().get(i);
@@ -178,7 +192,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
         if (layout == null) {
             return matched;
         }
-        LeafRead structure = reads.get(String.join(".", layout.structure().getPath()));
+        LeafRead structure = reads.get(String.join(".", layout.structureSource().getPath()));
         int elements = structure.first()[rows];
         if (elements == 0) {
             return matched;

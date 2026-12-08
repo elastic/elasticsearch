@@ -458,6 +458,7 @@ public class SearchCommitPrefetcher {
                 writeBuffer::get,
                 prefetchedBytes::addAndGet,
                 executor,
+                StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE,
                 forcePrefetch,
                 timestampMillis,
                 true,

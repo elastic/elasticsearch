@@ -486,31 +486,29 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
         }
 
         @Override
-        protected void warmCacheAndTimeIt(
-            Type type,
+        protected void warmSearchCacheAndTimeIt(
             IndexShard indexShard,
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory directory,
             WarmingRatioProvider warmingRatioProvider,
             @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
-            boolean preWarmForIdLookup,
-            ActionListener<Void> listener
+            Runnable onShardOpenReady,
+            ActionListener<Void> fullWarmingListener
         ) {
             final var currentHold = hold.get();
             // endTargetsToWarm is only set for offline warming, the warming recovery can wait for
-            final boolean held = currentHold != null && type == Type.SEARCH && endTargetsToWarm != null;
+            final boolean held = currentHold != null && endTargetsToWarm != null;
             if (held) {
                 searchRecoveryWarmingStarted.countDown();
             }
-            super.warmCacheAndTimeIt(
-                type,
+            super.warmSearchCacheAndTimeIt(
                 indexShard,
                 commit,
                 directory,
                 warmingRatioProvider,
                 endTargetsToWarm,
-                preWarmForIdLookup,
-                held ? listener.delegateFailure((l, ignored) -> currentHold.addListener(l)) : listener
+                onShardOpenReady,
+                held ? fullWarmingListener.delegateFailure((l, ignored) -> currentHold.addListener(l)) : fullWarmingListener
             );
         }
     }

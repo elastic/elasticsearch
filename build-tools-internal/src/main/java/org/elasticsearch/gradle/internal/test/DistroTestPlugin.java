@@ -34,6 +34,8 @@ import org.gradle.api.artifacts.type.ArtifactTypeDefinition;
 import org.gradle.api.file.FileCollection;
 import org.gradle.api.plugins.JavaPluginExtension;
 import org.gradle.api.provider.Provider;
+import org.gradle.api.services.BuildService;
+import org.gradle.api.services.BuildServiceParameters;
 import org.gradle.api.specs.Specs;
 import org.gradle.api.tasks.SourceSet;
 import org.gradle.api.tasks.TaskProvider;
@@ -182,7 +184,12 @@ public class DistroTestPlugin implements Plugin<Project> {
         Action<? super Test> configure,
         Object... deps
     ) {
+        Provider<PackagingHostLock> hostLock = project.getGradle()
+            .getSharedServices()
+            .registerIfAbsent("packagingHostLock", PackagingHostLock.class, spec -> spec.getMaxParallelUsages().set(1));
         return project.getTasks().register(taskname, Test.class, t -> {
+            // Configuration cache allows tasks in the same project to run concurrently, but these tests share host state.
+            t.usesService(hostLock);
             // Only run tests for the current architecture
             t.onlyIf(t3 -> distribution.getArchitecture() == Architecture.current());
             t.getOutputs().doNotCacheIf("Build cache is disabled for packaging tests", Specs.satisfyAll());
@@ -195,6 +202,9 @@ public class DistroTestPlugin implements Plugin<Project> {
             configure.execute(t);
         });
     }
+
+    /** Serializes destructive installation and upgrade tests that share package managers, users, paths, and ports. */
+    public abstract static class PackagingHostLock implements BuildService<BuildServiceParameters.None> {}
 
     private List<ElasticsearchDistribution> configureDistributions(Project project) {
         NamedDomainObjectContainer<ElasticsearchDistribution> distributions = DistributionDownloadPlugin.getContainer(project);

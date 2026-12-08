@@ -498,6 +498,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
         this.unifiedReadSchema = unifiedReadSchema;
         this.sliceQueue = sliceQueue;
+        if (this.sliceQueue != null) {
+            this.sliceQueue.setThresholdSkip(split -> {
+                DynamicThreshold live = dynamicThreshold();
+                return live != null && SplitThresholdSkip.dominated(split, live, thresholdColumnName);
+            });
+            this.sliceQueue.setSkipPlan(this::noFurtherCandidates);
+        }
         this.errorPolicy = errorPolicy != null ? errorPolicy : formatReader.defaultErrorPolicy();
         this.parsingParallelism = Math.max(1, parsingParallelism);
         this.statsStripeSize = statsStripeSize;
@@ -3779,6 +3786,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     private void releaseOperator() {
         if (operatorRefCount.decrementAndGet() == 0) {
+            if (sliceQueue != null) {
+                sliceQueue.dropPrefetch();
+            }
             closeDynamicThreshold();
             FormatReaders.closeDistinctFrom(formatReader, registryPrototype);
             if (onClose != null) {
@@ -4175,6 +4185,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         } else {
             asyncMode = "sync-wrapper";
         }
+        String skipped = sliceQueue != null && sliceQueue.skippedByThreshold() > 0
+            ? ", splits_skipped_by_threshold=" + sliceQueue.skippedByThreshold()
+            : "";
         return "ExternalDataSourceOperator["
             + "storage="
             + storageProvider.getClass().getSimpleName()
@@ -4188,6 +4201,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             + batchSize
             + ", maxBufferBytes="
             + ((long) maxBufferSize * Operator.TARGET_PAGE_SIZE)
+            + skipped
             + "]";
     }
 

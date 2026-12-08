@@ -916,8 +916,8 @@ public class IpFieldMapper extends FieldMapper {
 
     @Override
     public void recordEmptyArrayInOrder(LuceneDocument doc) {
-        // As for a numeric payload, an empty array records nothing: the payload keeps neither null slots nor empty arrays.
-        if (fieldType().binaryFormat() != BinaryDocValuesFormat.COLUMNAR_PAYLOAD) {
+        // Like a dropped null element, an empty array leaves nothing for the field; see ColumnarNullPolicy.
+        if (ColumnarNullPolicy.dropsNulls(indexSettings) == false) {
             super.recordEmptyArrayInOrder(doc);
         }
     }
@@ -1209,10 +1209,8 @@ public class IpFieldMapper extends FieldMapper {
             // In-order path: non-null values are recorded in indexValue (in document order); here we record null slots so their position
             // is preserved. Non-null values record no slot here as they are already recorded above. A null that is not an element of
             // the field's own array has no position to preserve and is the field being absent; see ColumnarNullPolicy.
-            // A columnar payload keeps no null slots, as for a numeric payload.
-            if (address == null
-                && fieldType().binaryFormat() != BinaryDocValuesFormat.COLUMNAR_PAYLOAD
-                && ColumnarNullPolicy.keepsNullSlot(context)) {
+            if (address == null && ColumnarNullPolicy.keepsNullSlot(context)) {
+                assert fieldType().binaryFormat() != BinaryDocValuesFormat.COLUMNAR_PAYLOAD : "a columnar payload keeps no null slots";
                 MultiValuedBinaryDocValuesField.ArrayOrderInlineNull.recordNull(context.doc(), fieldType().name());
             }
         } else if (FieldArrayContext.shouldRecordOffsets(context, offsetsFieldName, docValuesParameters.multiValue())) {

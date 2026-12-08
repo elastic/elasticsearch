@@ -73,7 +73,7 @@ public abstract class TransportVersionResourcesService implements BuildService<T
         @Optional
         Property<Integer> getDiffChunkSize();
 
-        /** The branches still under development, from branches.json. */
+        /** The development branches, from branches.json. */
         SetProperty<String> getDevelopmentBranches();
     }
 

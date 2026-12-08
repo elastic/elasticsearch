@@ -275,7 +275,7 @@ final class ClusterComputeHandler implements TransportRequestHandler<ClusterComp
         // indices only, so a plan reaching here with an external node was not built by any coordinator for this cluster.
         // Refused before planning, whatever the credential; the querying cluster opened the sink before sending.
         if (ReceivedExternalPlans.readsExternalData(plan)) {
-            Exception refusal = ReceivedExternalPlans.notLocal();
+            Exception refusal = ReceivedExternalPlans.remoteClusterRefusal();
             exchangeService.finishSinkHandler(request.sessionId(), refusal);
             listener.onFailure(refusal);
             return;

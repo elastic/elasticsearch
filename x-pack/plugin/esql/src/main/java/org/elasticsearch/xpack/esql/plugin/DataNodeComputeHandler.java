@@ -28,6 +28,7 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.TaskLoadAttribution;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.lucene.EmptyIndexedByShardId;
@@ -69,12 +70,15 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
+import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequestHandler;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.core.security.SecurityContext;
+import org.elasticsearch.xpack.core.security.authc.Authentication;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
@@ -1753,9 +1757,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * A plan that reads external data is first checked by {@link ReceivedExternalPlans}: one from outside this cluster,
-     * or in a shape no coordinator sends, is refused before anything else. A plan without an external node, the common
-     * case, pays nothing for it.
+     * A plan that reads external data is refused when it comes in through the remote-cluster port ({@link #viaRemoteClusterPort}) or in a
+     * shape no coordinator sends; see {@link ReceivedExternalPlans} for why any other sender is trusted. A plan without an
+     * external node, the common case, pays nothing for it.
      * <p>
      * An external-only request (splits, no shards) then waits for this node's first applied cluster state
      * ({@link #awaitFirstClusterState}): unlike a shard, routed only once its node reported it started, external splits are
@@ -1777,9 +1781,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         if (ReceivedExternalPlans.readsExternalData(request.plan())) {
             final Exception refusal;
             if (request.externalSplits().isEmpty() && request.shards().isEmpty()) {
-                refusal = ReceivedExternalPlans.unexpectedShape("a data node request with neither shards nor external splits");
-            } else if (ReceivedExternalPlans.fromOutsideCluster(channel.getProfileName(), threadPool.getThreadContext())) {
-                refusal = ReceivedExternalPlans.notLocal();
+                refusal = ReceivedExternalPlans.unexpectedShapeRefusal("a data node request with neither shards nor external splits");
+            } else if (viaRemoteClusterPort(channel.getProfileName(), threadPool.getThreadContext())) {
+                refusal = ReceivedExternalPlans.remoteClusterRefusal();
             } else {
                 refusal = null;
             }
@@ -1799,6 +1803,25 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             }
         }
         start.run();
+    }
+
+    /**
+     * Whether a data node request came in through the remote-cluster server port: it arrived on that port, whoever the
+     * caller claims to be (a linked serverless project calls in there as a user, not as a cross-cluster subject), or it
+     * carries a cross-cluster-access authentication, which only that port's authenticator creates, so the request came in
+     * there and was relayed. A coordinator sends this request only over this cluster's own connections, so either one
+     * means the plan was not built here. A remote cluster connected with certificates uses the ordinary transport port and
+     * is trusted like a node of this cluster, so it is not caught here.
+     *
+     * @param profileName   the transport profile the request arrived on
+     * @param threadContext the request's thread context, read for its authentication; none is there with security off
+     */
+    static boolean viaRemoteClusterPort(String profileName, ThreadContext threadContext) {
+        if (RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE.equals(profileName)) {
+            return true;
+        }
+        Authentication authentication = new SecurityContext(Settings.EMPTY, threadContext).getAuthentication();
+        return authentication != null && authentication.isCrossClusterAccess();
     }
 
     /**

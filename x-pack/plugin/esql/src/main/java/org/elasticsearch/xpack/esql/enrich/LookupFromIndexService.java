@@ -675,7 +675,7 @@ public class LookupFromIndexService extends AbstractLookupService<LookupFromInde
     @Override
     protected void doLookup(LookupRequest request, CancellableTask task, ActionListener<AbstractLookupService.LookupResponse> listener) {
         if (ReceivedExternalPlans.readsExternalData(request.rightPreJoinPlan)) {
-            listener.onFailure(ReceivedExternalPlans.unexpectedShape("a lookup join"));
+            listener.onFailure(ReceivedExternalPlans.unexpectedShapeRefusal("a lookup join"));
             return;
         }
         if (request.getClientToServerId() != null) {

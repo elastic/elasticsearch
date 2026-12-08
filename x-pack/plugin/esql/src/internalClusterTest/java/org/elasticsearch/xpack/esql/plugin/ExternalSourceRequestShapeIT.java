@@ -169,7 +169,7 @@ public class ExternalSourceRequestShapeIT extends AbstractExternalDataSourceIT {
         assertThat(cause.getMessage(), containsString("local to the cluster that registered them"));
     }
 
-    private static ExternalSourceExec exec(String dataset, Path file) throws Exception {
+    static ExternalSourceExec exec(String dataset, Path file) throws Exception {
         List<Attribute> output = List.of(
             new FieldAttribute(Source.EMPTY, "a", new EsField("a", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
         );

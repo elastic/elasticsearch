@@ -7,6 +7,10 @@
   "schedule": [
     "after 1pm on tuesday"
   ],
+  "dependencyDashboard": true,
+  "prConcurrentLimit": 10,
+  "branchConcurrentLimit": 10,
+  "prHourlyLimit": 2,
   "labels": [
     ">non-issue",
     ":Delivery/Packaging",

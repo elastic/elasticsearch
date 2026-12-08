@@ -10,11 +10,14 @@
 package org.elasticsearch.index.reindex;
 
 import org.elasticsearch.action.search.SearchRequest;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
+import org.elasticsearch.reindex.ReindexSettings;
 import org.elasticsearch.reindex.TransportReindexAction;
 import org.elasticsearch.rest.root.MainRestPlugin;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
@@ -67,6 +70,26 @@ public class ReindexFromRemoteCircuitBreakerReleaseIT extends ESSingleNodeTestCa
     }
 
     public void testReindexOfCorpusLargerThanBreakerLimitSucceedsViaPerBatchRelease() throws Exception {
+        reindexLargeCorpusFromRemote();
+    }
+
+    /**
+     * Assert a remote reindex of large docs succeeds, and returns the REQUEST breaker to zero, when each page is split into bulks of
+     * about 256 KiB by {@code cluster.reindex.bulk_max_size}.
+     */
+    public void testReindexFromRemoteWithPagesSplitIntoSmallBulksSucceedsAndReleasesTheBreaker() throws Exception {
+        updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), "256kb").build());
+        try {
+            reindexLargeCorpusFromRemote();
+        } finally {
+            updateClusterSettings(Settings.builder().putNull(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey()).build());
+        }
+        assertBusy(
+            () -> assertThat(getInstanceFromNode(CircuitBreakerService.class).getBreaker(CircuitBreaker.REQUEST).getUsed(), equalTo(0L))
+        );
+    }
+
+    private void reindexLargeCorpusFromRemote() throws Exception {
         // 400 × 50 KiB ≈ 20 MiB total source = 4× the 5 MiB REQUEST limit configured in nodeSettings().
         // Batches of 25 (≈ 1.25 MiB source per batch) exceed cluster.reindex.memory_accounting_threshold
         // (1 MiB default) so per-hit accountHit() flushes mid-batch and buildBulk() flushes mid-loop.

@@ -29,6 +29,7 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.reindex.ReindexPlugin;
+import org.elasticsearch.reindex.ReindexSettings;
 import org.elasticsearch.reindex.RethrottleRequestBuilder;
 import org.elasticsearch.reindex.TransportReindexAction;
 import org.elasticsearch.reindex.management.ReindexManagementPlugin;
@@ -212,6 +213,78 @@ public class ReindexRelocationOnShutdownIT extends ESIntegTestCase {
             flushAndRefresh(DEST);
             assertHitCount(prepareSearch(DEST).setSize(0).setTrackTotalHits(true), numDocs);
         }, 30, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Assert a reindex whose pages are split into one-doc bulks by {@code cluster.reindex.bulk_max_size} relocates on shutdown with no
+     * doc lost and none written twice, since the relocation waits for the last bulk of the page.
+     */
+    public void testReindexTaskWithPagesSplitIntoBulksRelocatesWithoutLosingOrRepeatingDocs() throws Exception {
+
+        internalCluster().startMasterOnlyNode();
+        internalCluster().startDataOnlyNode();
+        final Settings coordSettings = Settings.builder()
+            .put(MAXIMUM_REINDEXING_TIMEOUT_SETTING.getKey(), TimeValue.timeValueSeconds(30))
+            .build();
+        final String coordNodeName = internalCluster().startCoordinatingOnlyNode(coordSettings);
+        ensureStableCluster(3);
+
+        updateClusterSettings(Settings.builder().put(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey(), "1b"));
+
+        final int numDocs = randomIntBetween(120, 200);
+        createIndex(SOURCE);
+        indexRandom(true, SOURCE, numDocs);
+        assertHitCount(prepareSearch(SOURCE).setSize(0).setTrackTotalHits(true), numDocs);
+
+        final ReindexRequest request = configureIndexingBatchSizeAndRate(
+            new ReindexRequest().setSourceIndices(SOURCE)
+                .setDestIndex(DEST)
+                .setRefresh(true)
+                .setShouldStoreResult(true)
+                .setEligibleForRelocationOnShutdown(true),
+            numDocs
+        );
+        // Several docs per page, and a budget of one byte, so every page is sent as several bulks
+        request.getSearchRequest().source().size(between(4, 10));
+
+        final CountDownLatch listenerDone = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<>();
+        internalCluster().client(coordNodeName).execute(ReindexAction.INSTANCE, request, new ActionListener<>() {
+            @Override
+            public void onResponse(BulkByPaginatedSearchResponse response) {
+                listenerDone.countDown();
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failure.set(e);
+                listenerDone.countDown();
+            }
+        });
+
+        waitForRootReindexTask(coordNodeName);
+        internalCluster().getInstance(ShutdownPrepareService.class, coordNodeName).prepareForShutdown();
+        rethrottleRunningRootReindex(numDocs);
+        internalCluster().stopNode(coordNodeName);
+
+        assertTrue("reindex listener should complete", listenerDone.await(30, TimeUnit.SECONDS));
+        final var relocated = asInstanceOf(TaskRelocatedException.class, ExceptionsHelper.unwrapCause(failure.get()));
+        final GetTaskResponse relocatedTaskFinished = clusterAdmin().prepareGetTask(
+            new TaskId(relocated.getRelocatedTaskId().orElseThrow())
+        ).setWaitForCompletion(true).setTimeout(TimeValue.timeValueSeconds(60)).get();
+        assertTrue("relocated reindex should complete", relocatedTaskFinished.getTask().isCompleted());
+        assertNull("relocated reindex should not have errored", relocatedTaskFinished.getTask().getError());
+
+        final Map<String, Object> responseMap = relocatedTaskFinished.getTask().getResponseAsMap();
+        assertEquals("no doc is written twice", 0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.UPDATED_FIELD)).intValue());
+        assertEquals(0, ((Number) responseMap.get(BulkByPaginatedSearchTask.Status.VERSION_CONFLICTS_FIELD)).intValue());
+        assertBusy(() -> {
+            assertTrue(indexExists(DEST));
+            flushAndRefresh(DEST);
+            assertHitCount(prepareSearch(DEST).setSize(0).setTrackTotalHits(true), numDocs);
+        }, 30, TimeUnit.SECONDS);
+
+        updateClusterSettings(Settings.builder().putNull(ReindexSettings.REINDEX_BULK_MAX_SIZE_SETTING.getKey()));
     }
 
     /**

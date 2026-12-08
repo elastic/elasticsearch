@@ -3,6 +3,7 @@
     ".context-engine-session-memory*"
   ],
   "data_stream": {
+    "hidden": true,
     "allow_custom_routing": false
   },
   "template": {

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -70,6 +71,16 @@ public abstract class DelegatingStorageProvider implements StorageProvider {
     @Override
     public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
         return delegate().listObjects(prefix, namePrefix, recursive);
+    }
+
+    /**
+     * Forwarded, because {@link StorageProvider}'s default returns {@code null} and forces the
+     * caller onto the eager iterator. A wrapper that inherited that default would silently disable
+     * paged listing for every provider that actually implements it.
+     */
+    @Override
+    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        return delegate().listObjectsPage(dir, namePrefix, recursive, token);
     }
 
     @Override

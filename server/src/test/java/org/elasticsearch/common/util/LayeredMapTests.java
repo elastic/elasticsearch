@@ -93,6 +93,10 @@ public class LayeredMapTests extends ESTestCase {
         assertThat(LayeredMap.of(map), sameInstance(map));
     }
 
+    public void testBaseMustNotBeNull() {
+        expectThrows(NullPointerException.class, () -> LayeredMap.of(null));
+    }
+
     public void testAddingAnEntryItAlreadyHasReturnsTheSameMap() {
         final var map = LayeredMap.of(Map.of("a", 1L)).with("b", 2L);
         assertThat(map.with("a", 1L), sameInstance(map));

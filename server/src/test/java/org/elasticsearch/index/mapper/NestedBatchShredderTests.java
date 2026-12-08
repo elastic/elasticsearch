@@ -234,7 +234,7 @@ public class NestedBatchShredderTests extends AbstractShardBatchMapperResolveTes
     }
 
     public void testDuplicateKeyInAnElementFallsBack() throws IOException {
-        assertFallsBack("duplicate key", "{\"n\":[{\"k\":\"a\",\"k\":\"b\"}]}");
+        assertFallsBack("Duplicate field [k]", "{\"n\":[{\"k\":\"a\",\"k\":\"b\"}]}");
     }
 
     public void testMoreChildrenThanTheLimitFallBack() throws IOException {

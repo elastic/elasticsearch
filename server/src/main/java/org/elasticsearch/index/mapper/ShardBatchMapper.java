@@ -139,6 +139,63 @@ public final class ShardBatchMapper {
         boolean test(FieldMapper mapper, int leaf);
     }
 
+    /** The checks of the mapping and the metadata mappers, which the elements of a nested field do not repeat. */
+    private static boolean mappingSupportsBatch(MappingLookup lookup, IndexSettings indexSettings) {
+        // Runtime fields or index-time scripts anywhere in the mapping would require the normal
+        // parsing flow; the batch path does not support them.
+        if (lookup.getMapping().getRoot().runtimeFields().isEmpty() == false) {
+            logger.debug("batch indexing disabled: mapping defines runtime fields");
+            return false;
+        }
+        if (lookup.indexTimeScriptMappers().isEmpty() == false) {
+            logger.debug("batch indexing disabled: mapping defines index-time scripts");
+            return false;
+        }
+        // TODO: Implement
+        if (lookup.getMapping().getMetadataMapperByName(IdFieldMapper.NAME) instanceof SliceIdFieldMapper) {
+            logger.debug("batch indexing disabled: slice-enabled index");
+            return false;
+        }
+        // Nested values become child documents, which is the only nested layout that strict columnar modes support: they nest one level
+        // deep and reject copy_to, include_in_parent and include_in_root. A nested mapper in any other mode needs the sequential path,
+        // and so does one in an index created before include_in_parent and include_in_root were rejected, which can still have them.
+        if (lookup.nestedLookup().getNestedMappers().isEmpty() == false) {
+            if (indexSettings.getMode().isStrictColumnar() == false) {
+                logger.debug("batch indexing disabled: nested objects need a strict columnar index mode");
+                return false;
+            }
+            if (indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_REJECTS_NESTED_INCLUDE_IN_PARENT)) {
+                logger.debug("batch indexing disabled: nested objects need an index created on or after the include_in_parent rejection");
+                return false;
+            }
+            // Only the provided id is on the nested documents; the other id mappers derive the id from the document, which the
+            // elements have none of. A strict columnar index has the provided id, as the time-series id is for time series only and a
+            // slice-enabled index is refused above.
+            assert lookup.getMapping().getMetadataMapperByName(IdFieldMapper.NAME) instanceof ProvidedIdFieldMapper
+                : "nested objects in a strict columnar index need the provided _id";
+        }
+
+        final MetadataFieldMapper[] metadataMappers = lookup.getMapping().getSortedMetadataMappers();
+        // An empty metadata mapper array means the index has not yet received its first mapping — the
+        // initial cluster-state mapping was null, so MapperService.mappingLookup() returned EMPTY. We
+        // cannot determine columnar eligibility without metadata mappers (e.g. SourceFieldMapper governs
+        // whether stored _source is compatible), so fall back to the sequential path.
+        if (metadataMappers.length == 0) {
+            logger.debug("batch indexing disabled: mapping not yet established (no metadata mappers)");
+            return false;
+        }
+        for (MetadataFieldMapper mapper : metadataMappers) {
+            if (mapper.supportsColumnarMetadataParse(indexSettings) == false) {
+                logger.debug(
+                    "columnar batch mapping disabled: metadata mapper of type [{}] does not support columnar parsing",
+                    mapper.typeName()
+                );
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static BatchMapperResolution resolveMappers(
         SourceSchema schema,
         MappingLookup lookup,
@@ -151,64 +208,10 @@ public final class ShardBatchMapper {
         // The elements of a nested field are resolved against the mapping with the nested path as a prefix of their key, after the
         // mapping and the metadata mappers have been checked for the documents of the batch.
         final boolean nestedElements = keyPrefix.isEmpty() == false;
-        // Runtime fields or index-time scripts anywhere in the mapping would require the normal
-        // parsing flow; the batch path does not support them.
-        if (nestedElements == false && lookup.getMapping().getRoot().runtimeFields().isEmpty() == false) {
-            logger.debug("batch indexing disabled: mapping defines runtime fields");
+        if (nestedElements == false && mappingSupportsBatch(lookup, indexSettings) == false) {
             return null;
         }
-        if (nestedElements == false && lookup.indexTimeScriptMappers().isEmpty() == false) {
-            logger.debug("batch indexing disabled: mapping defines index-time scripts");
-            return null;
-        }
-        // TODO: Implement
-        if (nestedElements == false && lookup.getMapping().getMetadataMapperByName(IdFieldMapper.NAME) instanceof SliceIdFieldMapper) {
-            logger.debug("batch indexing disabled: slice-enabled index");
-            return null;
-        }
-        // Nested values become child documents, which is the only nested layout that strict columnar modes support: they nest one level
-        // deep and reject copy_to, include_in_parent and include_in_root. A nested mapper in any other mode needs the sequential path,
-        // and so does one in an index created before include_in_parent and include_in_root were rejected, which can still have them.
         final Map<String, NestedObjectMapper> nestedMappers = nestedElements ? Map.of() : lookup.nestedLookup().getNestedMappers();
-        if (nestedMappers.isEmpty() == false) {
-            // Only the provided id is on the nested documents; the other id mappers derive the id from the document, which the
-            // elements have none of.
-            if (lookup.getMapping().getMetadataMapperByName(IdFieldMapper.NAME) instanceof ProvidedIdFieldMapper == false) {
-                logger.debug("batch indexing disabled: nested objects need a provided _id");
-                return null;
-            }
-            if (indexSettings.getMode().isStrictColumnar() == false) {
-                logger.debug("batch indexing disabled: nested objects need a strict columnar index mode");
-                return null;
-            }
-            if (indexSettings.getIndexVersionCreated().before(IndexVersions.COLUMNAR_REJECTS_NESTED_INCLUDE_IN_PARENT)) {
-                logger.debug("batch indexing disabled: nested objects need an index created on or after the include_in_parent rejection");
-                return null;
-            }
-        }
-
-        final MetadataFieldMapper[] metadataMappers = nestedElements
-            ? new MetadataFieldMapper[0]
-            : lookup.getMapping().getSortedMetadataMappers();
-
-        // An empty metadata mapper array means the index has not yet received its first mapping — the
-        // initial cluster-state mapping was null, so MapperService.mappingLookup() returned EMPTY. We
-        // cannot determine columnar eligibility without metadata mappers (e.g. SourceFieldMapper governs
-        // whether stored _source is compatible), so fall back to the sequential path.
-        if (nestedElements == false && metadataMappers.length == 0) {
-            logger.debug("batch indexing disabled: mapping not yet established (no metadata mappers)");
-            return null;
-        }
-
-        for (MetadataFieldMapper mapper : metadataMappers) {
-            if (mapper.supportsColumnarMetadataParse(indexSettings) == false) {
-                logger.debug(
-                    "columnar batch mapping disabled: metadata mapper of type [{}] does not support columnar parsing",
-                    mapper.typeName()
-                );
-                return null;
-            }
-        }
 
         // Most mappings have no keep: all object, and then no leaf needs the walk up its parents.
         final boolean anyKeepAllObject = hasKeepAllObject(lookup, indexSettings);
@@ -842,6 +845,8 @@ public final class ShardBatchMapper {
             // The columns of the elements alias the buffers of their batch, which lives as long as the columns do.
             context.addResource(children.batch());
             final String nestedPath = group.mapper().fullPath();
+            // TODO: this resolves the mappers for each chunk and nested path, and a fallback that depends on the data shows only after
+            // the chunk is shredded. Cache the resolution and look for the cheap fallbacks first, when the engine writes the children.
             final BatchMapperResolution elementResolution = resolveNestedElementMappers(
                 children,
                 nestedPath,

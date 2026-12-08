@@ -90,7 +90,6 @@ public class NestedPathFieldMapper extends MetadataFieldMapper {
     }
 
     @Override
-
     public void postColumnarParseNested(BatchMappingContext nestedChildren) {
         // The row path adds the path in DocumentParserContext#createNestedContext, as the first field of the nested document.
         final BytesRef[] paths = new BytesRef[nestedChildren.docCount()];

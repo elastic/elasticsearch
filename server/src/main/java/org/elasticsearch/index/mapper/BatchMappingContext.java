@@ -123,6 +123,8 @@ public final class BatchMappingContext implements Releasable {
         this.childToRow = childToRow;
         // The children take the sequence number and version of their parent from the engine, see MappedColumns#setSeqNo. They have no
         // primary term of their own: the row path does not add one to a nested document either.
+        // These arrays are plain heap arrays, not pooled like the buffers of the root: they have a few bytes for each child, and the
+        // children of a chunk are bounded by index.mapping.nested_objects.limit for each document.
         this.seqNos = new BytesRef(new byte[docCount * Long.BYTES]);
         this.primaryTerms = new BytesRef();
         this.versions = new BytesRef(new byte[docCount * Long.BYTES]);
@@ -169,7 +171,7 @@ public final class BatchMappingContext implements Releasable {
         return children.isEmpty() == false;
     }
 
-    private void assertRoot(String what) {
+    private void ensureRoot(String what) {
         if (root != null) {
             throw new IllegalStateException(what + " is only available for the documents of the batch, not for nested children");
         }
@@ -189,7 +191,7 @@ public final class BatchMappingContext implements Releasable {
      * @throws IllegalArgumentException if called more than once
      */
     public void setTimestamps(EscfLongColumn timestamps) {
-        assertRoot("the timestamp");
+        ensureRoot("the timestamp");
         if (this.timestamps != null) {
             throw new IllegalArgumentException(
                 "data stream timestamp field [" + DataStreamTimestampFieldMapper.DEFAULT_PATH + "] encountered multiple values"
@@ -206,7 +208,7 @@ public final class BatchMappingContext implements Releasable {
      *     {@link DataStreamTimestampFieldMapper#extractTimestampValue})
      */
     public EscfLongColumn timestamps() {
-        assertRoot("the timestamp");
+        ensureRoot("the timestamp");
         if (timestamps == null) {
             throw new IllegalArgumentException(
                 "data stream timestamp field [" + DataStreamTimestampFieldMapper.DEFAULT_PATH + "] is missing"
@@ -271,7 +273,7 @@ public final class BatchMappingContext implements Releasable {
 
     /**
      * Like {@link #rowCursor}, and the cursor also yields the nested children of each document, before the document itself. Use it
-     * when the documents have children, or {@link #hasNestedChildren()} is {@code false}, and the rows are enough.
+     * when the documents have children; when {@link #hasNestedChildren()} is {@code false}, the row cursor is enough.
      */
     public MappedColumns.BlockCursor blockCursor(Predicate<? super LuceneColumn> include) {
         return mappedColumns().blockCursor(include);
@@ -314,7 +316,7 @@ public final class BatchMappingContext implements Releasable {
      * {@link IndexOperationBatch#primaryTermBytes()}.
      */
     public BytesRef primaryTerms() {
-        assertRoot("the primary term");
+        ensureRoot("the primary term");
         return primaryTerms;
     }
 
@@ -332,13 +334,13 @@ public final class BatchMappingContext implements Releasable {
      * documents without routing.
      */
     public BytesRef[] routings() {
-        assertRoot("the routing");
+        ensureRoot("the routing");
         return batch.routings();
     }
 
     /** Returns the per-document content-type array; entries default to {@link XContentType#JSON} when the request had none. */
     public XContentType[] contentTypes() {
-        assertRoot("the content type");
+        ensureRoot("the content type");
         return batch.contentTypes();
     }
 
@@ -347,7 +349,7 @@ public final class BatchMappingContext implements Releasable {
      * that carry no source.
      */
     public BytesReference[] sources() {
-        assertRoot("the source");
+        ensureRoot("the source");
         return batch.sources();
     }
 
@@ -361,7 +363,7 @@ public final class BatchMappingContext implements Releasable {
      * with neither has size {@code 0}.
      */
     public int[] sourceSizesInBytes() {
-        assertRoot("the source size");
+        ensureRoot("the source size");
         final int docCount = batch.docCount();
         final BytesReference[] sources = batch.sources();
         final int[] sizes = new int[docCount];
@@ -408,7 +410,7 @@ public final class BatchMappingContext implements Releasable {
      * {@link LuceneDocument} to add to on this path.
      */
     public long normalizedSize(int doc) {
-        assertRoot("the metered size");
+        ensureRoot("the metered size");
         return batch.normalizedSize(doc);
     }
 
@@ -417,7 +419,7 @@ public final class BatchMappingContext implements Releasable {
      * columnar {@code _id} mapper during {@code postColumnarParse}.
      */
     public void setSyntheticId(int doc, String id, BytesRef uid) {
-        assertRoot("the synthetic id");
+        ensureRoot("the synthetic id");
         assert frozen == false;
         batch.setSyntheticId(doc, id, uid);
     }
@@ -427,7 +429,7 @@ public final class BatchMappingContext implements Releasable {
      * carries a tsid (the common case for non-time-series indices).
      */
     public BytesRef[] tsids() {
-        assertRoot("the time series id");
+        ensureRoot("the time series id");
         return batch.tsids();
     }
 

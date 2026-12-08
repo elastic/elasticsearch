@@ -202,7 +202,6 @@ public class FieldNamesFieldMapper extends MetadataFieldMapper {
     }
 
     @Override
-
     public void postColumnarParseNested(BatchMappingContext nestedChildren) {
         postColumnarParse(nestedChildren);
     }

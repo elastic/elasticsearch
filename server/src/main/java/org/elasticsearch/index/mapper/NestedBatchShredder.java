@@ -92,6 +92,8 @@ final class NestedBatchShredder {
         try (EscfBatchBuilder builder = new EscfBatchBuilder(recycler)) {
             for (int row = 0; row < rows; row++) {
                 parentOffsets[row] = childCount;
+                // 1. Find how this row spells the nested field: as an array (or object) value, or as the leaves of an object. A row
+                // that mixes spellings is left to the sequential path.
                 int valueSource = -1;
                 for (int i = 0; i < valueColumns.length; i++) {
                     if (valueColumns[i].getTypeByte(row) != SourceValueType.ABSENT) {
@@ -113,6 +115,7 @@ final class NestedBatchShredder {
                 if (valueSource != -1 && objectParent != -1) {
                     throw new Fallback("a row spells nested field [" + group.mapper().fullPath() + "] as an array and as an object");
                 }
+                // 2. Write one row for each element, in source order.
                 final int children;
                 try {
                     if (valueSource != -1) {
@@ -125,8 +128,11 @@ final class NestedBatchShredder {
                     }
                 } catch (IllegalArgumentException e) {
                     // EscfRowBuffer rejects a key that an element has twice; the sequential path decides what that means
-                    throw new Fallback("nested field [" + group.mapper().fullPath() + "] has an element with a duplicate key");
+                    throw new Fallback(
+                        "nested field [" + group.mapper().fullPath() + "] has an element that cannot be written as a row: " + e.getMessage()
+                    );
                 }
+                // 3. Enforce the limit over all nested paths of the row, and record which parent owns the new children.
                 childrenPerRow[row] += children;
                 if (childrenPerRow[row] > maxChildrenPerRow) {
                     throw new Fallback("a row has more than [" + maxChildrenPerRow + "] nested documents");
@@ -192,7 +198,11 @@ final class NestedBatchShredder {
         }
     }
 
-    /** Writes one element, an object of a blob, as a row. */
+    /**
+     * Writes one element, an object of a blob, as a row.
+     *
+     * <p>TODO: this allocates a {@code String} for each key of each element, and copies each array through {@code valueBytes()}.
+     */
     private static void shredElement(EscfBatchBuilder builder, KeyValueReader element, Set<String> floatingKeys) {
         final EscfRowBuffer row = builder.beginRow();
         while (element.next()) {

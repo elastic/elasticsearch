@@ -15,6 +15,7 @@ import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
 import org.elasticsearch.client.Response;
 import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.xcontent.XContentType;
@@ -30,8 +31,11 @@ import static org.hamcrest.CoreMatchers.not;
 public class HttpCompressionIT extends AbstractHttpSmokeTestIT {
 
     private static final String GZIP_ENCODING = "gzip";
-    // The HTTP transport sends a body smaller than 1kb uncompressed, so the document must be larger than that.
-    private static final String PADDING = "x".repeat(1024);
+    // The node sends a body smaller than http.compression_min_size uncompressed, so the padding alone has the default size of that
+    // setting.
+    private static final String PADDING = "x".repeat(
+        Math.toIntExact(HttpTransportSettings.SETTING_HTTP_COMPRESSION_MIN_SIZE.getDefault(Settings.EMPTY).getBytes())
+    );
     private static final String SAMPLE_DOCUMENT = Strings.format("""
         {
            "name": {

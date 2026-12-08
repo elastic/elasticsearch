@@ -407,6 +407,11 @@ public class PerFieldFormatSupplier {
         StringColumnOptions stringOptionsOf(final String field) {
             final MappingLookup lookup = mapperService.mappingLookup();
             final Mapper mapper = lookup.getMapper(field);
+            if (IdFieldMapper.NAME.equals(field)
+                && mapperService.getIndexSettings().getIndexVersionCreated().before(IndexVersions.COLUMNAR_ID_FIELD)) {
+                // Older indices keep the layout their _id doc values were written in.
+                return null;
+            }
             if (mapper != null) {
                 return mapper instanceof FieldMapper fieldMapper ? fieldMapper.columnarStringOptions() : null;
             }

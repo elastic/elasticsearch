@@ -685,3 +685,8 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/169144
+- class: org.elasticsearch.packaging.test.ArchiveGenerateInitialCredentialsTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-linux-archive
+  method: test30NoAutogenerationWhenDaemonized
+  issue: https://github.com/elastic/elasticsearch/issues/169153

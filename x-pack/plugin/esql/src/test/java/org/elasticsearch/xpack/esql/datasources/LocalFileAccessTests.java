@@ -335,15 +335,17 @@ public class LocalFileAccessTests extends ESTestCase {
 
     /**
      * On POSIX a backslash is part of a file name, but converting a path back to a {@link StoragePath} makes it a
-     * separator, so a rewritten path holding one could open somewhere other than where it was checked.
+     * separator, so a rewritten path holding one could open somewhere other than where it was checked. Only a scheme not
+     * spelled exactly {@code file} keeps the backslash in the parsed path.
      */
     public void testEnsureAccessibleRefusesABackslashThatWouldBecomeATraversal() {
         assumeFalse("a backslash is a separator on Windows", Constants.WINDOWS);
         Path allowed = createTempDir();
         LocalFileAccess access = allowing(allowed);
-        StoragePath literal = StoragePath.of(StoragePath.fileUri(allowed) + "/./..\\secret.csv");
+        String upperCaseRoot = "FILE" + StoragePath.fileUri(allowed).substring("file".length());
+        StoragePath literal = StoragePath.of(upperCaseRoot + "/./..\\secret.csv");
         assertThat(access.ensureAccessible(literal), sameInstance(literal));
-        StoragePath rewritten = StoragePath.of(StoragePath.fileUri(allowed) + "/a/../..\\secret.csv");
+        StoragePath rewritten = StoragePath.of(upperCaseRoot + "/a/../..\\secret.csv");
         expectThrows(IllegalArgumentException.class, () -> access.ensureAccessible(rewritten));
     }
 
@@ -367,32 +369,22 @@ public class LocalFileAccessTests extends ESTestCase {
     }
 
     /**
-     * Whatever {@code ensureAccessible} accepts, the path it returns lands under the root when opened the way the
-     * {@code file} provider opens it: parsed as a local path and resolved against the process directory. A path with
-     * no leading separator after the scheme, such as {@code file:///C:/outside.csv} on Linux, is relative; checking it
-     * against the root while the provider opened it against the process directory would read outside the root.
+     * A symbolic link inside the root followed by {@code ..} must not reach outside it: the provider is handed the path
+     * with {@code ..} resolved, so it opens the file under the root rather than the one beside the link's target.
      */
-    public void testThePathReturnedOpensUnderTheRoot() {
+    public void testSymbolicLinkFollowedByDotDotOpensUnderTheRoot() throws IOException {
+        assumeFalse("creating symbolic links needs privileges on Windows", Constants.WINDOWS);
         Path allowed = createTempDir();
-        LocalFileAccess access = allowing(allowed);
-        String root = StoragePath.fileUri(allowed);
-        for (String location : List.of(
-            "file:///C:/outside.csv",
-            "file:///D:/x/../outside.csv",
-            root + "/a/../b.csv",
-            root + "/./c.csv",
-            root + "//d.csv",
-            root + "/e.csv"
-        )) {
-            StoragePath returned;
-            try {
-                returned = access.ensureAccessible(StoragePath.of(location));
-            } catch (IllegalArgumentException e) {
-                continue;
-            }
-            Path opened = PathUtils.get(returned.localPath()).toAbsolutePath().normalize();
-            assertTrue(location + " opens " + opened, opened.startsWith(allowed));
-        }
+        Path outside = createTempDir();
+        Files.createDirectory(outside.resolve("target"));
+        Files.writeString(outside.resolve("secret.csv"), "outside");
+        Files.createSymbolicLink(allowed.resolve("link"), outside.resolve("target"));
+        Files.writeString(allowed.resolve("secret.csv"), "inside");
+
+        StoragePath viaLink = StoragePath.of(StoragePath.fileUri(allowed) + "/link/../secret.csv");
+        assertThat("the unchecked path reads outside", Files.readString(PathUtils.get(viaLink.localPath())), equalTo("outside"));
+        StoragePath returned = allowing(allowed).ensureAccessible(viaLink);
+        assertThat(Files.readString(PathUtils.get(returned.localPath())), equalTo("inside"));
     }
 
     public void testRootOfTheFilesystemAllowsEveryAbsolutePath() {

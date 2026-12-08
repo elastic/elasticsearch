@@ -98,15 +98,14 @@ public class LocalFileAccess {
      * <ul>
      *   <li>If disabled (empty allowlist): throws {@link IllegalArgumentException} with
      *       {@link #LOCAL_DISK_DISABLED_MESSAGE}.</li>
-     *   <li>If enabled: resolves the path against the allowed roots via
-     *       {@link PathUtils#get(Path[], String)} (lexical normalize + {@code startsWith} — same as
-     *       {@code FsRepository} / {@code Environment.resolveRepoDir}). A {@code null} result means the path falls
-     *       outside every allowed root (including {@code ..}-escapes); throws with the object name appended to
-     *       {@link #PATH_OUTSIDE_ALLOWLIST_PREFIX}. Only the object name: query users may not know the location.</li>
+     *   <li>If enabled: resolves the path the way {@link #ensureAccessible} does, as the local provider opens it,
+     *       and throws with the object name appended to {@link #PATH_OUTSIDE_ALLOWLIST_PREFIX} if that is outside every
+     *       allowed root (including {@code ..}-escapes). Only the object name: query users may not know the location.</li>
      * </ul>
      *
      * @throws IllegalArgumentException if the path is rejected
      */
+    @SuppressForbidden(reason = "resolves a file:// path to the Path the local storage provider opens")
     public void check(StoragePath path) {
         // A comma-separated multi-file listing (e.g. file:///a.csv,file:///b.csv) is not one filesystem path: parsing
         // the whole string as a single Path fails on filesystems that reject when a separator carries an embedded segment,
@@ -128,10 +127,7 @@ public class LocalFileAccess {
         // longest non-glob prefix directory instead. A ".." after the first glob character is not seen here; each path
         // the glob expands to is checked when it is opened (ensureAccessible).
         String localPath = path.isPattern() ? path.patternPrefix().localPath() : path.localPath();
-        Path resolved = PathUtils.get(allowedRoots, localPath);
-        if (resolved == null) {
-            throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
-        }
+        resolveUnderARoot(PathUtils.get(localPath), path);
     }
 
     /**
@@ -143,10 +139,10 @@ public class LocalFileAccess {
      * are resolved without consulting the filesystem, so a symbolic link inside a root is followed when the file is
      * opened. Non-{@code file} schemes are returned unchanged.
      *
-     * <p>An absolute path without {@code ..} opens where it was checked, so it is returned as is; that keeps the
-     * {@code .} and {@code //} segments glob matching compares against. Any other path is replaced by the checked one,
-     * and refused if that does not convert back to the same file (on POSIX a {@code \\} is part of a file name, but
-     * {@link StoragePath#ofLocalPath} turns it into a separator).
+     * <p>An absolute path without {@code ..} opens where it was checked, so it is returned as is. Any other path is
+     * replaced by the checked one, and refused if that does not convert back to the same file: a scheme spelled other
+     * than lowercase {@code file} (say {@code FILE://}) keeps a {@code \\} in the path, which on POSIX is part of a file
+     * name, but {@link StoragePath#ofLocalPath} turns it into a separator.
      *
      * @throws IllegalArgumentException if local-disk access is disabled or the path is outside every allowed root
      */
@@ -158,19 +154,8 @@ public class LocalFileAccess {
         if (enabled == false) {
             throw new IllegalArgumentException(LOCAL_DISK_DISABLED_MESSAGE);
         }
-        // Resolve the way LocalStorageProvider opens it: against the process directory, then normalized.
         Path opened = PathUtils.get(path.localPath());
-        Path resolved = opened.toAbsolutePath().normalize();
-        boolean underARoot = false;
-        for (Path root : allowedRoots) {
-            if (resolved.startsWith(root)) {
-                underARoot = true;
-                break;
-            }
-        }
-        if (underARoot == false) {
-            throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
-        }
+        Path resolved = resolveUnderARoot(opened, path);
         if (opened.isAbsolute() && hasParentSegment(opened) == false) {
             return path;
         }
@@ -179,6 +164,23 @@ public class LocalFileAccess {
             throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
         }
         return checked;
+    }
+
+    /**
+     * Resolves {@code opened} the way the local provider opens it, against the process directory and then normalized,
+     * and returns it if that is under an allowed root. An empty path is refused, as the provider refuses it.
+     */
+    private Path resolveUnderARoot(Path opened, StoragePath path) {
+        if (opened.toString().isEmpty()) {
+            throw new IllegalArgumentException("Path cannot be empty for the [file] scheme");
+        }
+        Path resolved = opened.toAbsolutePath().normalize();
+        for (Path root : allowedRoots) {
+            if (resolved.startsWith(root)) {
+                return resolved;
+            }
+        }
+        throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
     }
 
     private static boolean hasParentSegment(Path path) {

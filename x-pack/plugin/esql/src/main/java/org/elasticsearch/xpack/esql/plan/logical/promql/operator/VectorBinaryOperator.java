@@ -45,6 +45,8 @@ import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.Inter
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext.IntermediateResult.Kind;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LiteralSelector;
+import org.elasticsearch.xpack.esql.plan.logical.promql.selector.Selector;
 import org.elasticsearch.xpack.esql.session.Configuration;
 
 import java.io.IOException;
@@ -369,7 +371,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     @Override
     public IntermediateResult translate(TranslationContext context) {
         if (canFoldIntoAggregate()) {
-            return translateAggregate(context);
+            return requiresIndependentPipelines() ? joinOnTimeSeriesMetadata(context) : translateAggregate(context);
         }
         return matchesOnTimeSeriesMetadata() ? joinOnTimeSeriesMetadata(context) : translateJoin(context);
     }
@@ -390,6 +392,33 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     /** Operands that keep labels in their time series metadata have no concrete columns to key on. */
     private boolean matchesOnTimeSeriesMetadata() {
         return enableTsMetaFunctions && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()));
+    }
+
+    /**
+     * One aggregate pairs its operands per series, but nothing tells whether two metrics share a series: a source may keep
+     * each metric, or each set of metrics written together, in series of its own. Different metrics match as two pipelines
+     * instead, on their labels without the metric name.
+     */
+    private boolean requiresIndependentPipelines() {
+        return enableTsMetaFunctions
+            && readsDifferentMetrics()
+            && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()));
+    }
+
+    private boolean readsDifferentMetrics() {
+        Set<String> leftNames = metricNames(left());
+        Set<String> rightNames = metricNames(right());
+        return leftNames.isEmpty() == false && rightNames.isEmpty() == false && leftNames.equals(rightNames) == false;
+    }
+
+    private static Set<String> metricNames(LogicalPlan plan) {
+        Set<String> names = new HashSet<>();
+        for (Selector selector : plan.collect(Selector.class)) {
+            if (selector instanceof LiteralSelector == false && selector.series() instanceof Attribute series) {
+                names.add(series.name());
+            }
+        }
+        return names;
     }
 
     /** Composes a binary operator as an expression over the operands' shared aggregate. */
@@ -416,6 +445,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             if (isEmptyVector(right(), right)) {
                 return right;
             }
+            // Whether one aggregate computes both operands shows only once they are translated. Where it cannot, the
+            // operands join on their time series metadata instead of failing on the mismatched groupings.
+            if (enableTsMetaFunctions && returnsScalarOperand() == false && groupsAlike(left, right) == false) {
+                return joinOnTimeSeriesMetadata(context);
+            }
             plan = emitBinaryOperatorAggregateExpression(left, right);
             filter = null;
         } else {
@@ -428,6 +462,25 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             : Kind.BEFORE_INITIAL_AGGREGATE;
         IntermediateResult result = frame.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
         return dropMetricName ? frame.withoutMetricName(result) : result;
+    }
+
+    private boolean returnsScalarOperand() {
+        return PromqlPlan.returnsScalar(left()) || PromqlPlan.returnsScalar(right());
+    }
+
+    /**
+     * Whether the operands' aggregates group by the same labels. An operand grouped by its time series metadata groups by
+     * its own series, which never line up with the other operand's.
+     */
+    private static boolean groupsAlike(IntermediateResult left, IntermediateResult right) {
+        if (left.schema().isOpen() || right.schema().isOpen()) {
+            return false;
+        }
+        List<Aggregate> leftAggregates = left.plan().collect(Aggregate.class);
+        List<Aggregate> rightAggregates = right.plan().collect(Aggregate.class);
+        return leftAggregates.isEmpty()
+            || rightAggregates.isEmpty()
+            || sameGroupings(leftAggregates.getFirst(), rightAggregates.getFirst());
     }
 
     private static boolean sameGroupings(Aggregate left, Aggregate right) {

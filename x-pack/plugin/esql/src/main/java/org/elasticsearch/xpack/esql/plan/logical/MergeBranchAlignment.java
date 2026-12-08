@@ -116,14 +116,12 @@ public final class MergeBranchAlignment {
     }
 
     /**
-     * The type of the nulls filling {@code column} in a branch that lacks it: {@link #alignmentDataType} of the column, except for
-     * types that an {@code EVAL} cannot return. {@code UNSUPPORTED} is filled as {@code KEYWORD} and a counter type as its
-     * non-counter counterpart.
+     * The type of the nulls filling {@code column} in a branch that lacks it: {@link #alignmentDataType} of the column, except
+     * {@code UNSUPPORTED}, which is filled as {@code KEYWORD} because an {@code EVAL} cannot produce an {@code UNSUPPORTED} value.
      */
     private static DataType nullFillType(Attribute column) {
         DataType type = alignmentDataType(column);
-        type = type == UNSUPPORTED ? KEYWORD : type;
-        return type.isCounter() ? type.noCounter() : type;
+        return type == UNSUPPORTED ? KEYWORD : type;
     }
 
     /**

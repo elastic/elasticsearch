@@ -5370,6 +5370,11 @@ public class EsqlCapabilities {
          */
         LOOKUP_JOIN_KEYWORD_KEY_WITHOUT_EXACT_TERMS,
 
+        /**
+         * Merge branch null-fills preserve counter types so {@code FORK} branches lacking a counter column align with the merge output.
+         */
+        FORK_COUNTER_NULL_FILL,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;

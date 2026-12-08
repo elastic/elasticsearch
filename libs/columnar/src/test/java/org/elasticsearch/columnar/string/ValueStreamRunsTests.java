@@ -19,6 +19,7 @@ import org.elasticsearch.test.ESTestCase;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.IntSupplier;
 
 import static org.hamcrest.Matchers.lessThan;
 
@@ -92,6 +93,31 @@ public class ValueStreamRunsTests extends ESTestCase {
         assertRoundTrip(values);
     }
 
+    public void testRunsOfLargeValues() throws IOException {
+        final List<BytesRef> large = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            large.add(new BytesRef(randomAlphaOfLength(between(40_000, 120_000))));
+        }
+        final List<BytesRef> values = new ArrayList<>();
+        for (BytesRef value : large) {
+            for (int r = 0, repeat = between(2, 50); r < repeat; r++) {
+                values.add(value);
+            }
+        }
+        assertRoundTrip(values, () -> randomFrom(4096, 65536));
+    }
+
+    public void testRunsOfLargeValuesBesideSmallOnes() throws IOException {
+        final BytesRef large = new BytesRef(randomAlphaOfLength(between(40_000, 120_000)));
+        final List<BytesRef> values = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            for (int r = 0, repeat = between(1, 30); r < repeat; r++) {
+                values.add(i % 2 == 0 ? large : new BytesRef("small-" + i));
+            }
+        }
+        assertRoundTrip(values, () -> randomFrom(4096, 65536));
+    }
+
     /**
      * The run form is chosen, not merely tolerated. Uncompressed, so what is measured is the layout rather
      * than what a compressor would have found anyway: a column of runs stores each value once, so it is a
@@ -136,13 +162,17 @@ public class ValueStreamRunsTests extends ESTestCase {
     }
 
     private void assertRoundTrip(List<BytesRef> values) throws IOException {
+        assertRoundTrip(values, () -> randomFrom(64, 4096, 65536));
+    }
+
+    private void assertRoundTrip(List<BytesRef> values, IntSupplier chunkBytes) throws IOException {
         for (int perBlock : new int[] { 8, 128, 512 }) {
             try (Directory dir = newDirectory()) {
                 final ValueStream.Metadata metadata;
                 try (ColumnTestFiles.Outputs out = ColumnTestFiles.create(dir, FILE, SEGMENT_ID)) {
                     final ValueStream.Writer writer = new ValueStream.Writer(
                         randomFrom(ChunkCodec.IDENTITY, ChunkCodec.ZSTD),
-                        ChunkBounds.ofBytes(randomFrom(64, 4096, 65536)),
+                        ChunkBounds.ofBytes(chunkBytes.getAsInt()),
                         perBlock,
                         out.outputs()
                     );

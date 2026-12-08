@@ -261,4 +261,78 @@ public class LanceScanTests extends ESTestCase {
             default -> throw new AssertionError(row);
         };
     }
+
+    /** PyLance 15 default writer encodes low-cardinality int64/double as LZ4 dictionaries and constant strings externally. */
+    public void testNumericDictionariesExternalConstantStringsAndLiteralStarColumn() throws Exception {
+        String root = "dict22.lance/";
+        var manifest = LanceManifest.open(resource(root + "_versions/18446744073709551614.manifest"));
+        for (int batchSize : List.of(1, 257, 1024, 2048)) {
+            int seen = 0;
+            try (
+                var scan = new LanceScan(
+                    manifest,
+                    file -> resource(root + "data/" + file),
+                    List.of("*", "i64_dict", "f64_dict", "const_str", "const_empty"),
+                    batchSize,
+                    -1
+                )
+            ) {
+                while (scan.hasNext()) {
+                    var batch = scan.next();
+                    for (int row = 0; row < batch.rows(); row++, seen++) {
+                        assertEquals(seen, batch.columns()[0][row]);
+                        if (seen % 3 == 2) {
+                            assertNull(batch.columns()[1][row]);
+                            assertNull(batch.columns()[2][row]);
+                        } else {
+                            assertEquals(seen % 3 == 0 ? 1_000_000_000_000_000L : -1_000_000_000_000_000L, batch.columns()[1][row]);
+                            assertEquals(seen % 3 == 0 ? 3.14 : -2.71, (double) batch.columns()[2][row], 0.0);
+                        }
+                        assertArrayEquals("prod-中文".getBytes(StandardCharsets.UTF_8), (byte[]) batch.columns()[3][row]);
+                        assertArrayEquals(new byte[0], (byte[]) batch.columns()[4][row]);
+                    }
+                }
+            }
+            assertEquals(1200, seen);
+        }
+    }
+
+    /** Opening a fragment within the 64 KiB tail window must coalesce footer and column metadata into one read. */
+    public void testDataFileTailPrefetchCoalescesMetadataAndFallsBackCleanly() throws Exception {
+        var manifest = LanceManifest.open(resource("dict22.lance/_versions/18446744073709551614.manifest"));
+        var fragment = manifest.fragments().getFirst();
+        LanceInput delegate = resource("dict22.lance/data/" + fragment.file());
+        var reads = new AtomicInteger();
+        LanceInput counting = new LanceInput() {
+            @Override
+            public long length() throws IOException {
+                return delegate.length();
+            }
+
+            @Override
+            public void read(long offset, ByteBuffer destination) throws IOException {
+                reads.incrementAndGet();
+                delegate.read(offset, destination);
+            }
+        };
+
+        var coalesced = new LanceDataFile(counting, fragment.minor(), fragment.rows());
+        var starCol = coalesced.column(0, 0, "int32");
+        var dictCol = coalesced.column(1, 1, "int64");
+        assertEquals("64 KiB tail window covers the entire small file metadata in 1 read", 1, reads.get());
+        assertEquals(0, starCol.read(0, 1)[0]);
+        assertEquals(1_000_000_000_000_000L, dictCol.read(0, 1)[0]);
+
+        reads.set(0);
+        var tinyWindow = new LanceDataFile(
+            counting,
+            fragment.minor(),
+            fragment.rows(),
+            org.elasticsearch.common.breaker.NoopCircuitBreaker.INSTANCE,
+            40
+        );
+        var fallbackCol = tinyWindow.column(1, 1, "int64");
+        assertTrue("40-byte tail window must fall back to range reads for descriptors outside the tail", reads.get() > 1);
+        assertEquals(-1_000_000_000_000_000L, fallbackCol.read(1, 1)[0]);
+    }
 }

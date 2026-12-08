@@ -195,4 +195,32 @@ public class LanceEncodingTests extends ESTestCase {
         }
         assertEquals(14, Short.toUnsignedInt(tail.buffer(1).getShort(last + 2)));
     }
+
+    /** Numeric dictionaries and external constant strings from PyLance 15 must validate sizes, widths and framing. */
+    public void testFixedWidthDictionaryAndExternalConstantRejectCorruption() throws Exception {
+        var i64Dict = fixture("dict22.lance", 1);
+        var encoding = i64Dict.layout.message(4);
+        ByteBuffer raw = i64Dict.buffer(2);
+        ByteBuffer decoded = LanceDictionary.readFixed(encoding, raw, 64, 3);
+        assertEquals(24, decoded.limit());
+        assertEquals(1_000_000_000_000_000L, decoded.getLong(0));
+        assertEquals(-1_000_000_000_000_000L, decoded.getLong(8));
+        assertThrows(IOException.class, () -> LanceDictionary.readFixed(encoding, raw, 32, 3));
+        assertThrows(IOException.class, () -> LanceDictionary.readFixed(encoding, raw, 64, 2));
+        assertThrows(IOException.class, () -> LanceDictionary.readFixed(encoding, raw, 64, 0));
+
+        // Corrupt the external constant variable-width framing on column 3 ("const_str").
+        var manifest = LanceManifest.open(LanceScanTests.resource("dict22.lance/_versions/18446744073709551614.manifest"));
+        var fragment = manifest.fragments().getFirst();
+        var input = LanceScanTests.resource("dict22.lance/data/" + fragment.file());
+        byte[] bytes = input.bytes(0, Math.toIntExact(input.length())).array().clone();
+        long colTable = input.bytes(input.length() - 32, 8).getLong();
+        ByteBuffer pointer = input.bytes(colTable + 3 * 16L, 16);
+        long metaOffset = pointer.getLong();
+        LanceProto meta = LanceProto.parse(input.bytes(metaOffset, Math.toIntExact(pointer.getLong())));
+        long constOffset = meta.messages(2).getFirst().numbers(1).getFirst();
+        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).putInt(Math.toIntExact(constOffset + 16), 999);
+        var corruptFile = new LanceDataFile(LanceScanTests.memory(bytes), 2, Math.toIntExact(fragment.rows()));
+        assertThrows(IOException.class, () -> corruptFile.column(3, 3, "string").read(0, 2));
+    }
 }

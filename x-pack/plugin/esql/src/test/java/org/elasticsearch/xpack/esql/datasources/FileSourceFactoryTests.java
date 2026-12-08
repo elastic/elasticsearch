@@ -27,6 +27,7 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSettings;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalSourceMetrics;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
@@ -34,6 +35,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.RelatedFileReader;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -47,6 +49,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProviderFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.StripeColumnScope;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -54,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.hasItem;
@@ -374,6 +378,150 @@ public class FileSourceFactoryTests extends ESTestCase {
         return captured.get();
     }
 
+    public void testRelatedFileReaderEnforcesDatasetConfinementKnownLengthAndMetrics() throws Exception {
+        AtomicLong observedKnownLength = new AtomicLong(Long.MIN_VALUE);
+        AtomicReference<String> attachedScheme = new AtomicReference<>();
+        AtomicReference<RelatedFileReader.ObjectResolver> boundResolver = new AtomicReference<>();
+
+        StorageProvider provider = new StubStorageProvider() {
+            @Override
+            public StorageObject newObject(StoragePath path) {
+                observedKnownLength.set(-1L);
+                return metricTrackingObject(path, attachedScheme);
+            }
+
+            @Override
+            public StorageObject newObject(StoragePath path, long length) {
+                observedKnownLength.set(length);
+                return metricTrackingObject(path, attachedScheme);
+            }
+        };
+        StorageProviderRegistry storageRegistry = new StorageProviderRegistry(Settings.EMPTY);
+        storageRegistry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> provider));
+
+        RelatedFileReader relatedReader = new RelatedStubFormatReader(boundResolver);
+        FormatReaderRegistry formatRegistry = new FormatReaderRegistry(new DecompressionCodecRegistry());
+        formatRegistry.registerLazy("test-related", (s, bf) -> relatedReader, Settings.EMPTY, null);
+
+        FileSourceFactory factory = new FileSourceFactory(
+            storageRegistry,
+            formatRegistry,
+            new DecompressionCodecRegistry(),
+            Settings.EMPTY
+        );
+        SourceOperatorContext context = SourceOperatorContext.builder()
+            .sourceType("file")
+            .path(StoragePath.of("s3://bucket/table.lance/"))
+            .config(Map.of(FileSourceFactory.CONFIG_FORMAT, "test-related"))
+            .attributes(List.of(field("value", DataType.INTEGER)))
+            .executor(Runnable::run)
+            .build();
+        factory.operatorFactory().create(context);
+
+        RelatedFileReader.ObjectResolver resolver = boundResolver.get();
+        assertNotNull(resolver);
+
+        StorageObject child = resolver.open(StoragePath.of("s3://bucket/table.lance/data/f1.lance"), 4096L);
+        assertEquals("s3://bucket/table.lance/data/f1.lance", child.path().toString());
+        assertEquals(4096L, observedKnownLength.get());
+        assertEquals("s3", attachedScheme.get());
+
+        attachedScheme.set(null);
+        resolver.open(StoragePath.of("s3://bucket/table.lance/data/f2.lance"));
+        assertEquals(-1L, observedKnownLength.get());
+        assertEquals("s3", attachedScheme.get());
+
+        for (String escaped : List.of(
+            "s3://bucket/other_table/data/f1.lance",
+            "s3://other-bucket/table.lance/data/f1.lance",
+            "s3://bucket/table.lance/../other_table/f1.lance"
+        )) {
+            expectThrows(IOException.class, () -> resolver.open(StoragePath.of(escaped), 128L));
+        }
+    }
+
+    private static StorageObject metricTrackingObject(StoragePath path, AtomicReference<String> attachedScheme) {
+        return new AbstractTestStorageObject() {
+            @Override
+            public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {
+                assertNotNull(metrics);
+                attachedScheme.set(scheme);
+            }
+
+            @Override
+            public InputStream newStream() {
+                return InputStream.nullInputStream();
+            }
+
+            @Override
+            public InputStream newStream(long position, long length) {
+                return InputStream.nullInputStream();
+            }
+
+            @Override
+            public long length() {
+                return 0;
+            }
+
+            @Override
+            public Instant lastModified() {
+                return Instant.EPOCH;
+            }
+
+            @Override
+            public boolean exists() {
+                return true;
+            }
+
+            @Override
+            public StoragePath path() {
+                return path;
+            }
+        };
+    }
+
+    private static final class RelatedStubFormatReader implements NoConfigFormatReader, RelatedFileReader {
+        private final AtomicReference<ObjectResolver> captured;
+
+        RelatedStubFormatReader(AtomicReference<ObjectResolver> captured) {
+            this.captured = captured;
+        }
+
+        @Override
+        public FormatReader withRelatedObjects(ObjectResolver resolver) {
+            captured.set(resolver);
+            return this;
+        }
+
+        @Override
+        public RowPositionStrategy rowPositionStrategy() {
+            return PassThroughRowPositionStrategy.INSTANCE;
+        }
+
+        @Override
+        public SourceMetadata metadata(StorageObject object) {
+            return null;
+        }
+
+        @Override
+        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public String formatName() {
+            return "test-related";
+        }
+
+        @Override
+        public List<String> fileExtensions() {
+            return List.of();
+        }
+
+        @Override
+        public void close() {}
+    }
+
     private static Attribute field(String name, DataType type) {
         return new FieldAttribute(Source.EMPTY, name, new EsField(name, type, Map.of(), false, EsField.TimeSeriesFieldType.NONE));
     }
@@ -462,7 +610,7 @@ public class FileSourceFactoryTests extends ESTestCase {
     }
 
     /** Minimal storage provider: hands back a stub object for any path. Never actually read. */
-    private static final class StubStorageProvider implements StorageProvider {
+    private static class StubStorageProvider implements StorageProvider {
         @Override
         public StorageChildren listChildren(StoragePath prefix, int limit) {
             return null; // directory-aware listing is irrelevant to this test double

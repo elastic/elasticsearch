@@ -14,6 +14,8 @@ import java.nio.ByteOrder;
 
 /** Range access to one immutable object; byte offsets in the Lance footer are absolute. */
 interface LanceInput extends Closeable {
+    int MAX_PAGE_READ_BYTES = 16 * 1024 * 1024;
+
     long length() throws IOException;
 
     void read(long offset, ByteBuffer destination) throws IOException;
@@ -22,8 +24,12 @@ interface LanceInput extends Closeable {
     default void close() throws IOException {}
 
     default ByteBuffer bytes(long offset, int size) throws IOException {
+        return bytes(offset, size, MAX_PAGE_READ_BYTES);
+    }
+
+    default ByteBuffer bytes(long offset, int size, int maxBytes) throws IOException {
         long length = length();
-        if (offset < 0 || size < 0 || offset > length - size || size > 16 * 1024 * 1024) {
+        if (offset < 0 || size < 0 || offset > length - size || size > maxBytes) {
             throw new IOException("Invalid or oversized Lance read at offset [" + offset + "] of [" + size + "] bytes");
         }
         ByteBuffer result = ByteBuffer.allocate(size).order(ByteOrder.LITTLE_ENDIAN);

@@ -157,4 +157,28 @@ public class LanceReadOnlyIT extends ESRestTestCase {
             );
         }
     }
+
+    /** Exercise PyLance 15 numeric dictionaries, external constant strings, and a column literally named "*". */
+    public void testNumericDictionariesConstantStringsAndLiteralStarColumn() throws Exception {
+        DatasetRegistry.ensureDataSource(client(), "lance_local", "local", Map.of());
+        DatasetRegistry.ensureDataset(
+            client(),
+            "lance_dict",
+            "lance_local",
+            FIXTURES.resolve("dict22.lance").toUri().toString(),
+            "{\"format\":\"lance\"}"
+        );
+        assertEquals(
+            List.of(
+                List.of(1197, 1_000_000_000_000_000L, 3.14, "prod-中文", ""),
+                List.of(1198, -1_000_000_000_000_000L, -2.71, "prod-中文", ""),
+                Arrays.asList(1199, null, null, "prod-中文", "")
+            ),
+            rows("FROM lance_dict | WHERE `*` >= 1197 | KEEP `*`, i64_dict, f64_dict, const_str, const_empty | SORT `*`")
+        );
+        assertEquals(
+            List.of(Arrays.asList(null, 400), List.of(-1_000_000_000_000_000L, 400), List.of(1_000_000_000_000_000L, 400)),
+            rows("FROM lance_dict | STATS n = COUNT(*) BY i64_dict | KEEP i64_dict, n | SORT i64_dict ASC NULLS FIRST")
+        );
+    }
 }

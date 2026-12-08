@@ -7,16 +7,43 @@
 
 package org.elasticsearch.xpack.esql.datasource.lance;
 
+import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.compute.data.Block;
+import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.DoubleBlock;
+import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.IntBlock;
+import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.core.Nullable;
+import org.elasticsearch.xpack.esql.datasources.spi.NodeByteBudget;
+
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.LongAdder;
 
 /** Range reader for the supported Lance column page layouts. */
 final class LanceDataFile {
+    static final int TAIL_PREFETCH_BYTES = 64 * 1024;
+
     private final LanceInput input;
+    private final CircuitBreaker breaker;
+    @Nullable
+    private final NodeByteBudget pageCacheBudget;
+    @Nullable
+    private final LongAdder transientFallbacks;
+    private final long length;
+    private final long tailStart;
+    private final ByteBuffer tail;
     private final long columnTable;
     private final long metadataStart;
     private final int columnCount;
@@ -25,9 +52,52 @@ final class LanceDataFile {
     private final Map<Integer, String> physicalTypes = new HashMap<>();
 
     LanceDataFile(LanceInput input, int minor, long expectedRows) throws IOException {
+        this(input, minor, expectedRows, NoopCircuitBreaker.INSTANCE, TAIL_PREFETCH_BYTES, null, null);
+    }
+
+    LanceDataFile(LanceInput input, int minor, long expectedRows, CircuitBreaker breaker) throws IOException {
+        this(input, minor, expectedRows, breaker, TAIL_PREFETCH_BYTES, null, null);
+    }
+
+    LanceDataFile(LanceInput input, int minor, long expectedRows, CircuitBreaker breaker, int tailPrefetchBytes) throws IOException {
+        this(input, minor, expectedRows, breaker, tailPrefetchBytes, null, null);
+    }
+
+    LanceDataFile(
+        LanceInput input,
+        int minor,
+        long expectedRows,
+        CircuitBreaker breaker,
+        @Nullable NodeByteBudget pageCacheBudget,
+        @Nullable LongAdder transientFallbacks
+    ) throws IOException {
+        this(input, minor, expectedRows, breaker, TAIL_PREFETCH_BYTES, pageCacheBudget, transientFallbacks);
+    }
+
+    LanceDataFile(
+        LanceInput input,
+        int minor,
+        long expectedRows,
+        CircuitBreaker breaker,
+        int tailPrefetchBytes,
+        @Nullable NodeByteBudget pageCacheBudget,
+        @Nullable LongAdder transientFallbacks
+    ) throws IOException {
+        if (tailPrefetchBytes < 40) {
+            throw new IllegalArgumentException("tailPrefetchBytes must be >= 40");
+        }
         this.input = input;
-        long length = input.length();
-        ByteBuffer footer = input.bytes(length - 40, 40);
+        this.breaker = breaker;
+        this.pageCacheBudget = pageCacheBudget;
+        this.transientFallbacks = transientFallbacks;
+        this.length = input.length();
+        if (length < 40) {
+            throw new IOException("Invalid Lance data file size");
+        }
+        int tailSize = (int) Math.min(length, tailPrefetchBytes);
+        this.tailStart = length - tailSize;
+        this.tail = input.bytes(tailStart, tailSize);
+        ByteBuffer footer = tailBytes(length - 40, 40);
         LanceInput.magic(footer);
         structural = minor != 0;
         if (footer.getShort(32) != (structural ? 2 : 0) || footer.getShort(34) != (structural ? minor : 3)) {
@@ -60,14 +130,24 @@ final class LanceDataFile {
         }
     }
 
+    private ByteBuffer tailBytes(long offset, int size) throws IOException {
+        if (offset >= tailStart && size >= 0 && offset <= tailStart + tail.limit() - size) {
+            return tail.slice(Math.toIntExact(offset - tailStart), size).order(ByteOrder.LITTLE_ENDIAN);
+        }
+        return input.bytes(offset, size);
+    }
+
     private LanceProto metadata(long entry, long lower, long upper) throws IOException {
-        ByteBuffer pointer = input.bytes(entry, 16);
+        if (entry < 0 || entry > length - 16) {
+            throw new IOException("Invalid Lance metadata pointer");
+        }
+        ByteBuffer pointer = tailBytes(entry, 16);
         long offset = pointer.getLong();
         int size = LanceInput.count(pointer.getLong(), "metadata size");
-        if (offset < lower || offset > upper - size) {
+        if (offset < lower || offset > upper - size || size > 16 * 1024 * 1024) {
             throw new IOException("Invalid Lance metadata range");
         }
-        return LanceProto.parse(input.bytes(offset, size));
+        return LanceProto.parse(tailBytes(offset, size));
     }
 
     Column column(int index, int fieldId, String type) throws IOException {
@@ -99,7 +179,21 @@ final class LanceDataFile {
                 }
             }
             var encoding = page.message(4).encoding(structural ? "lance.encodings21.PageLayout" : "lance.encodings.ArrayEncoding");
-            pages.add(new ColumnPage(written, n, offsets, sizes, encoding));
+            pages.add(
+                new ColumnPage(
+                    input,
+                    this::tailBytes,
+                    structural,
+                    breaker,
+                    pageCacheBudget,
+                    transientFallbacks,
+                    written,
+                    n,
+                    offsets,
+                    sizes,
+                    encoding
+                )
+            );
             written += n;
         }
         if (written != rows) {
@@ -109,7 +203,7 @@ final class LanceDataFile {
     }
 
     /** Columns advance only forwards and independently because page boundaries can differ across columns. */
-    final class Column {
+    static final class Column implements Closeable {
         private final String type;
         private final List<ColumnPage> pages;
         private int currentPage;
@@ -121,26 +215,173 @@ final class LanceDataFile {
 
         Object[] read(long first, int count) throws IOException {
             Object[] values = new Object[count];
+            read(first, count, LanceColumnSink.objects(values));
+            return values;
+        }
+
+        void read(long first, int count, LanceColumnSink sink) throws IOException {
             int out = 0;
             while (out < count) {
-                while (currentPage < pages.size() && first >= pages.get(currentPage).end()) {
-                    // Drop decoded dictionaries and mini-blocks as soon as their page is consumed.
-                    pages.set(currentPage++, null);
-                }
+                advancePastConsumed(first);
                 if (currentPage >= pages.size()) {
                     throw new IOException("Read past Lance column end");
                 }
                 ColumnPage page = pages.get(currentPage);
                 int take = (int) Math.min(count - out, page.end() - first);
-                page.decode(type, first - page.start, take, values, out);
+                page.decode(type, first - page.start, take, sink);
                 out += take;
                 first += take;
+                if (first == page.end()) {
+                    evictCurrentPage();
+                }
             }
-            return values;
+        }
+
+        Block readBlock(long first, int count, BlockFactory blocks) throws IOException {
+            if (count == 0) {
+                return blocks.newConstantNullBlock(0);
+            }
+            advancePastConsumed(first);
+            if (currentPage >= pages.size()) {
+                throw new IOException("Read past Lance column end");
+            }
+            ColumnPage page = pages.get(currentPage);
+            if (first + count <= page.end()) {
+                if (page.structuralPage != null) {
+                    Block block = page.structuralPage.readBlock(type, first - page.start, count, blocks);
+                    if (first + count == page.end()) {
+                        evictCurrentPage();
+                    }
+                    return block;
+                }
+                if (page.isAllNull20()) {
+                    if (first + count == page.end()) {
+                        evictCurrentPage();
+                    }
+                    return blocks.newConstantNullBlock(count);
+                }
+            }
+            ElementType element = elementType(type);
+            try (Block.Builder builder = element.newBlockBuilder(count, blocks)) {
+                read(first, count, blockSink(element, builder));
+                return builder.build();
+            }
+        }
+
+        private void advancePastConsumed(long first) {
+            while (currentPage < pages.size() && first >= pages.get(currentPage).end()) {
+                // Drop decoded dictionaries and mini-blocks (and release breaker/budget bytes) as soon as their page is consumed.
+                evictCurrentPage();
+            }
+        }
+
+        private void evictCurrentPage() {
+            ColumnPage finished = pages.set(currentPage++, null);
+            if (finished != null) {
+                finished.close();
+            }
+        }
+
+        @Override
+        public void close() {
+            for (int i = currentPage; i < pages.size(); i++) {
+                ColumnPage page = pages.set(i, null);
+                if (page != null) {
+                    page.close();
+                }
+            }
+            currentPage = pages.size();
         }
     }
 
-    private final class ColumnPage {
+    static ElementType elementType(String type) {
+        return switch (type) {
+            case "bool" -> ElementType.BOOLEAN;
+            case "int32" -> ElementType.INT;
+            case "int64" -> ElementType.LONG;
+            case "float", "double" -> ElementType.DOUBLE;
+            case "string" -> ElementType.BYTES_REF;
+            default -> throw new IllegalArgumentException("Unsupported Lance scalar [" + type + "]");
+        };
+    }
+
+    static LanceColumnSink blockSink(ElementType element, Block.Builder builder) {
+        return switch (element) {
+            case BOOLEAN -> new LanceColumnSink() {
+                private final BooleanBlock.Builder target = (BooleanBlock.Builder) builder;
+
+                @Override
+                public void appendNull() {
+                    target.appendNull();
+                }
+
+                @Override
+                public void appendBoolean(boolean value) {
+                    target.appendBoolean(value);
+                }
+            };
+            case INT -> new LanceColumnSink() {
+                private final IntBlock.Builder target = (IntBlock.Builder) builder;
+
+                @Override
+                public void appendNull() {
+                    target.appendNull();
+                }
+
+                @Override
+                public void appendInt(int value) {
+                    target.appendInt(value);
+                }
+            };
+            case LONG -> new LanceColumnSink() {
+                private final LongBlock.Builder target = (LongBlock.Builder) builder;
+
+                @Override
+                public void appendNull() {
+                    target.appendNull();
+                }
+
+                @Override
+                public void appendLong(long value) {
+                    target.appendLong(value);
+                }
+            };
+            case DOUBLE -> new LanceColumnSink() {
+                private final DoubleBlock.Builder target = (DoubleBlock.Builder) builder;
+
+                @Override
+                public void appendNull() {
+                    target.appendNull();
+                }
+
+                @Override
+                public void appendDouble(double value) {
+                    target.appendDouble(value);
+                }
+            };
+            case BYTES_REF -> new LanceColumnSink() {
+                private final BytesRefBlock.Builder target = (BytesRefBlock.Builder) builder;
+                private final BytesRef scratch = new BytesRef();
+
+                @Override
+                public void appendNull() {
+                    target.appendNull();
+                }
+
+                @Override
+                public void appendBytes(byte[] bytes, int offset, int length) {
+                    scratch.bytes = bytes;
+                    scratch.offset = offset;
+                    scratch.length = length;
+                    target.appendBytesRef(scratch);
+                }
+            };
+            default -> throw new IllegalArgumentException("Unsupported Lance element [" + element + "]");
+        };
+    }
+
+    private static final class ColumnPage implements Closeable {
+        private final LanceInput input;
         private final long start;
         private final long length;
         private final List<Long> offsets;
@@ -148,17 +389,43 @@ final class LanceDataFile {
         private final LanceProto encoding;
         private final LanceStructuralPage structuralPage;
 
-        ColumnPage(long start, long length, List<Long> offsets, List<Long> sizes, LanceProto encoding) throws IOException {
+        ColumnPage(
+            LanceInput input,
+            LanceStructuralPage.SliceReader initReader,
+            boolean structural,
+            CircuitBreaker breaker,
+            @Nullable NodeByteBudget pageCacheBudget,
+            @Nullable LongAdder transientFallbacks,
+            long start,
+            long length,
+            List<Long> offsets,
+            List<Long> sizes,
+            LanceProto encoding
+        ) throws IOException {
+            this.input = input;
             this.start = start;
             this.length = length;
             this.offsets = offsets;
             this.sizes = sizes;
             this.encoding = encoding;
-            structuralPage = structural ? new LanceStructuralPage(input, length, offsets, sizes, encoding) : null;
+            this.structuralPage = structural
+                ? new LanceStructuralPage(input, initReader, length, offsets, sizes, encoding, breaker, pageCacheBudget, transientFallbacks)
+                : null;
         }
 
         long end() {
             return start + length;
+        }
+
+        boolean isAllNull20() throws IOException {
+            return structuralPage == null && encoding.variant("array") == 2 && encoding.message(2).variant("nullability") == 3;
+        }
+
+        @Override
+        public void close() {
+            if (structuralPage != null) {
+                structuralPage.close();
+            }
         }
 
         private record FlatBuffer(int index, int bits) {}
@@ -199,14 +466,14 @@ final class LanceDataFile {
             return slice(buffer, first >>> 3, ((first & 7) + count + 7L) >>> 3);
         }
 
-        private boolean bit(ByteBuffer data, long first, int index) {
+        private static boolean bit(ByteBuffer data, long first, int index) {
             int bit = (int) (first & 7) + index;
             return (data.get(bit >>> 3) & (1 << (bit & 7))) != 0;
         }
 
-        void decode(String type, long first, int count, Object[] out, int dest) throws IOException {
+        void decode(String type, long first, int count, LanceColumnSink sink) throws IOException {
             if (structuralPage != null) {
-                structuralPage.read(type, first, count, out, dest);
+                structuralPage.read(type, first, count, sink);
                 return;
             }
             LanceProto values = encoding;
@@ -221,13 +488,16 @@ final class LanceDataFile {
                         values = some.message(2);
                     }
                     case 3 -> {
+                        for (int i = 0; i < count; i++) {
+                            sink.appendNull();
+                        }
                         return;
                     }
                     default -> throw new IOException("Unsupported Lance nullability");
                 }
             }
             if ("string".equals(type)) {
-                binary(values, first, count, out, dest);
+                binary(values, valid, first, count, sink);
             } else {
                 FlatBuffer buffer = flat(values);
                 int expected = switch (type) {
@@ -241,20 +511,49 @@ final class LanceDataFile {
                 }
                 ByteBuffer data = expected == 1 ? bits(buffer, first, count) : fixed(buffer, first, count);
                 for (int i = 0; i < count; i++) {
-                    out[dest + i] = switch (type) {
-                        case "bool" -> bit(data, first, i);
-                        case "int32" -> data.getInt();
-                        case "int64" -> data.getLong();
-                        case "float" -> (double) data.getFloat();
-                        case "double" -> data.getDouble();
+                    boolean isNull = valid != null && bit(valid, first, i) == false;
+                    switch (type) {
+                        case "bool" -> {
+                            boolean v = bit(data, first, i);
+                            if (isNull) {
+                                sink.appendNull();
+                            } else {
+                                sink.appendBoolean(v);
+                            }
+                        }
+                        case "int32" -> {
+                            int v = data.getInt();
+                            if (isNull) {
+                                sink.appendNull();
+                            } else {
+                                sink.appendInt(v);
+                            }
+                        }
+                        case "int64" -> {
+                            long v = data.getLong();
+                            if (isNull) {
+                                sink.appendNull();
+                            } else {
+                                sink.appendLong(v);
+                            }
+                        }
+                        case "float" -> {
+                            double v = data.getFloat();
+                            if (isNull) {
+                                sink.appendNull();
+                            } else {
+                                sink.appendDouble(v);
+                            }
+                        }
+                        case "double" -> {
+                            double v = data.getDouble();
+                            if (isNull) {
+                                sink.appendNull();
+                            } else {
+                                sink.appendDouble(v);
+                            }
+                        }
                         default -> throw new IOException("Unsupported Lance scalar [" + type + "]");
-                    };
-                }
-            }
-            if (valid != null) {
-                for (int i = 0; i < count; i++) {
-                    if (bit(valid, first, i) == false) {
-                        out[dest + i] = null;
                     }
                 }
             }
@@ -268,7 +567,7 @@ final class LanceDataFile {
             return slice(buffer, first * width, (long) count * width);
         }
 
-        private void binary(LanceProto values, long first, int count, Object[] out, int dest) throws IOException {
+        private void binary(LanceProto values, ByteBuffer valid, long first, int count, LanceColumnSink sink) throws IOException {
             if (values.variant("string") != 6) {
                 throw new IOException("Unsupported Lance string encoding [" + values.variant("string") + "]");
             }
@@ -294,19 +593,26 @@ final class LanceDataFile {
             }
             ByteBuffer data = slice(bytes, base, previous - base);
             for (int i = 0; i < count; i++) {
-                if (lengths[i] >= 0) {
-                    byte[] value = new byte[lengths[i]];
-                    data.get(value);
-                    out[dest + i] = value;
+                int len = lengths[i];
+                if (len < 0) {
+                    sink.appendNull();
+                } else {
+                    int pos = data.position();
+                    data.position(pos + len);
+                    if (valid != null && bit(valid, first, i) == false) {
+                        sink.appendNull();
+                    } else {
+                        sink.appendBytes(data.array(), data.arrayOffset() + pos, len);
+                    }
                 }
             }
         }
 
-        private long offset(ByteBuffer index, int bits) {
+        private static long offset(ByteBuffer index, int bits) {
             return bits == 64 ? index.getLong() : Integer.toUnsignedLong(index.getInt());
         }
 
-        private long unadjust(long raw, long adjustment) throws IOException {
+        private static long unadjust(long raw, long adjustment) throws IOException {
             if (raw < 0) {
                 throw new IOException("Invalid Lance string offset");
             }

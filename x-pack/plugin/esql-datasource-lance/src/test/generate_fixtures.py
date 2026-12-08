@@ -136,16 +136,37 @@ def generate_packed_current(directory, tail):
         copy_snapshot(sample, directory)
 
 
+def generate_dict_current(directory):
+    rows = 1200
+    table = pa.table({
+        "*": pa.array(range(rows), pa.int32()),
+        "i64_dict": pa.array([None if i % 3 == 2 else (10**15 if i % 3 == 0 else -(10**15)) for i in range(rows)], pa.int64()),
+        "f64_dict": pa.array([None if i % 3 == 2 else (3.14 if i % 3 == 0 else -2.71) for i in range(rows)], pa.float64()),
+        "const_str": pa.array(["prod-中文"] * rows, pa.string()),
+        "const_empty": pa.array([""] * rows, pa.string()),
+    })
+    with TemporaryDirectory() as staging:
+        sample = Path(staging) / "dict.lance"
+        dataset = lance.write_dataset(table, sample)
+        assert dataset.to_table().equals(table)
+        copy_snapshot(sample, directory)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--current", action="store_true")
     parser.add_argument("--encodings", action="store_true", help="Generate only the PyLance 15 bitpacking/dictionary edge cases")
     parser.add_argument("--fragments", action="store_true", help="Repartition large22 into six fragments, then append two")
     parser.add_argument("--multipage-current", action="store_true", help="Generate a three-page PyLance 15 dictionary file")
+    parser.add_argument("--dict-current", action="store_true", help="Generate PyLance 15 numeric dictionaries, constant strings and '*' column")
     parser.add_argument("--output", type=Path, default=resources)
     options = parser.parse_args()
     resources = options.output
     resources.mkdir(parents=True, exist_ok=True)
+    if options.dict_current:
+        assert lance.__version__ == "15.0.0", lance.__version__
+        generate_dict_current(resources / "dict22.lance")
+        raise SystemExit(0)
     if options.multipage_current:
         assert lance.__version__ == "15.0.0", lance.__version__
         generate_multipage_current(resources / "multipage22.lance")

@@ -198,6 +198,28 @@ public class SplitThresholdSkipTests extends ESTestCase {
         }
     }
 
+    public void testLogicalSortColumnLookupIgnoresPhysicalThresholdName() {
+        try (DynamicThreshold physical = namedThreshold("file_col", 10L, true)) {
+            SplitStats.Builder builder = new SplitStats.Builder().rowCount(10);
+            builder.addColumn("query_col", 0L, 20L, 30L, 8L);
+            builder.addColumn("file_col", 0L, 1L, 5L, 8L);
+            SplitStats stats = builder.build();
+            ExternalSplit split = FileSplit.withSplitStats(
+                "test",
+                StoragePath.of("s3://b/swap.parquet"),
+                0,
+                1024,
+                "parquet",
+                Map.of(),
+                Map.of(),
+                null,
+                stats
+            );
+            assertFalse("physical name is the other column", SplitThresholdSkip.dominated(split, physical));
+            assertTrue("logical stats name is the sort column", SplitThresholdSkip.dominated(split, physical, "query_col"));
+        }
+    }
+
     public void testPartitionValueIsAPointBound() {
         try (DynamicThreshold threshold = yearThreshold(2020, true)) {
             FileSplit oldYear = new FileSplit(
@@ -230,6 +252,13 @@ public class SplitThresholdSkipTests extends ESTestCase {
             channel.offer(bound);
         }
         return new DynamicThreshold("value", ElementType.LONG, ascending, nullsFirst, channel);
+    }
+
+    private static DynamicThreshold namedThreshold(String column, long bound, boolean ascending) {
+        SharedNumericThreshold.Supplier supplier = new SharedNumericThreshold.Supplier(ascending, false);
+        SharedNumericThreshold channel = supplier.get();
+        channel.offer(bound);
+        return new DynamicThreshold(column, ElementType.LONG, ascending, false, channel);
     }
 
     private static DynamicThreshold yearThreshold(long bound, boolean descending) {

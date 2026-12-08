@@ -312,7 +312,7 @@ public final class ExternalSliceQueue {
             consumePrefetch(ready, cont, isCancelled, listener, planner);
             return listener;
         }
-        if (waitingPrefetch != null && waitingPrefetch.isDone() == false) {
+        if (waitingPrefetch != null) {
             waitingPrefetch.addListener(ActionListener.wrap(v -> onPrefetchSlotDone(isCancelled, listener, loader), e -> {
                 if (abandonPrefetch(listener)) {
                     listener.onResponse(null);

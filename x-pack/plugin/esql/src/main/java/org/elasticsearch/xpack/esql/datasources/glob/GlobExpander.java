@@ -374,19 +374,7 @@ public final class GlobExpander {
                 kept.add(entry);
             }
         }
-        List<String> warnings = List.of();
-        if (drain.excludedCount > 0 && kept.isEmpty() && drain.excludedExample != null && drain.excludedExampleEntry != null) {
-            warnings = List.of(
-                exclusionNotice(
-                    drain.excludedCount,
-                    drain.globKeptCount,
-                    prefix.toString(),
-                    drain.excludedExample,
-                    drain.excludedExampleEntry
-                )
-            );
-        }
-        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken(), warnings);
+        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken(), List.of());
     }
 
     /** Compresses a raw file list into a compact representation (dictionary or Hive-partitioned). */

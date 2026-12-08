@@ -569,12 +569,13 @@ public class ComputeService {
      * majority of queries carry no external source that needs coalescing at all.
      */
     static PhysicalPlan coalesceSplits(PhysicalPlan plan, IntSupplier minGroupCount) {
-        if (keepListingOrder(plan)) {
-            return plan;
-        }
+        boolean limitOnly = hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
         // externalCoalesceFloor never returns less than one, so zero is a safe "not yet resolved" marker.
         int[] resolvedFloor = new int[1];
         return plan.transformUp(ExternalSourceExec.class, exec -> {
+            if (limitOnly && exec.listingContinuation() != null) {
+                return exec;
+            }
             List<ExternalSplit> splits = exec.splits();
             if (SplitCoalescer.shouldCoalesce(splits.size()) == false) {
                 return exec;
@@ -695,7 +696,9 @@ public class ComputeService {
     /**
      * Paged LIMIT keeps provider listing order. {@link SplitCoalescer} otherwise sorts
      * largest-first, so a dense filter on the first listed file opened 21–25 files.
-     * Eager LIMIT (including implicit 1000) still coalesces.
+     * Eager LIMIT (including implicit 1000) still coalesces. {@link #coalesceSplits}
+     * applies this per {@link ExternalSourceExec}: a continuation on one source does
+     * not skip coalescing another.
      */
     static boolean keepListingOrder(PhysicalPlan plan) {
         return hasListingContinuation(plan) && hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;

@@ -501,7 +501,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         if (this.sliceQueue != null) {
             this.sliceQueue.setThresholdSkip(split -> {
                 DynamicThreshold live = dynamicThreshold();
-                return live != null && SplitThresholdSkip.dominated(split, live);
+                return live != null && SplitThresholdSkip.dominated(split, live, thresholdColumnName);
             });
             this.sliceQueue.setSkipPlan(this::noFurtherCandidates);
         }

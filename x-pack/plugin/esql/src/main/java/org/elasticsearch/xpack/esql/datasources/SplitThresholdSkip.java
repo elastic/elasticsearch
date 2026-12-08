@@ -29,7 +29,16 @@ final class SplitThresholdSkip {
     private SplitThresholdSkip() {}
 
     static boolean dominated(ExternalSplit split, @Nullable DynamicThreshold threshold) {
-        if (split == null || threshold == null || threshold.hasBound() == false) {
+        return dominated(split, threshold, threshold == null ? null : threshold.columnName());
+    }
+
+    /**
+     * {@code column} is the name stats and partition maps use. Readers see a physicalized
+     * {@link DynamicThreshold#columnName()}; split stats stay logical, so a {@code path} rename
+     * must look up the logical name.
+     */
+    static boolean dominated(ExternalSplit split, @Nullable DynamicThreshold threshold, @Nullable String column) {
+        if (split == null || threshold == null || threshold.hasBound() == false || column == null) {
             return false;
         }
         if (split instanceof CoalescedSplit coalesced) {
@@ -37,23 +46,22 @@ final class SplitThresholdSkip {
                 return false;
             }
             for (ExternalSplit child : coalesced.children()) {
-                if (dominated(child, threshold) == false) {
+                if (dominated(child, threshold, column) == false) {
                     return false;
                 }
             }
             return true;
         }
-        if (split instanceof FileSplit file && partitionDominated(file, threshold)) {
+        if (split instanceof FileSplit file && partitionDominated(file, threshold, column)) {
             return true;
         }
-        return statsDominated(split.splitStats(), threshold);
+        return statsDominated(split.splitStats(), threshold, column);
     }
 
-    private static boolean statsDominated(@Nullable SplitStats stats, DynamicThreshold threshold) {
-        if (stats == null || stats.hasColumn(threshold.columnName()) == false) {
+    private static boolean statsDominated(@Nullable SplitStats stats, DynamicThreshold threshold, String column) {
+        if (stats == null || stats.hasColumn(column) == false) {
             return false;
         }
-        String column = threshold.columnName();
         long nullCount = stats.columnNullCount(column);
         if (nullCount < 0) {
             return false;
@@ -70,8 +78,8 @@ final class SplitThresholdSkip {
         return rangeDominated(min, max, nullCount, threshold);
     }
 
-    private static boolean partitionDominated(FileSplit split, DynamicThreshold threshold) {
-        Object value = split.partitionValues().get(threshold.columnName());
+    private static boolean partitionDominated(FileSplit split, DynamicThreshold threshold, String column) {
+        Object value = split.partitionValues().get(column);
         if (value == null) {
             return false;
         }

@@ -978,6 +978,35 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
     }
 
     /**
+     * Records the populated ranges of every cached region whose key matches the predicate. Ranges that are still being downloaded are
+     * not recorded, so callers that need an exact record must stop reads and fills first. The result is a copy: later changes to the
+     * cache do not alter it.
+     *
+     * @return the manifest, which holds metadata only
+     */
+    public CacheManifest<KeyType> captureManifest(Predicate<KeyType> cacheKeyPredicate) {
+        if (cache instanceof LFUCache lfuCache) {
+            return lfuCache.captureManifest(cacheKeyPredicate);
+        }
+        throw new UnsupportedOperationException("capturing a manifest needs the LFU cache");
+    }
+
+    /**
+     * Evicts every region that holds data the manifest does not describe: regions that are missing from the manifest, regions that
+     * hold populated ranges beyond the manifest's ranges, and regions with a different data timestamp, because fetching into an existing
+     * region does not change its timestamp. Regions that hold the same or less than the manifest are kept, so the caller only has to
+     * fetch what is missing. Like the other forced evictions it bypasses the {@link EvictionPolicy}.
+     *
+     * @return the number of regions evicted
+     */
+    public int evictNotCoveredBy(CacheManifest<KeyType> manifest) {
+        if (cache instanceof LFUCache lfuCache) {
+            return lfuCache.evictNotCoveredBy(manifest);
+        }
+        throw new UnsupportedOperationException("evicting by manifest needs the LFU cache");
+    }
+
+    /**
      * Evict entries from the cache that match the given predicate asynchronously
      *
      * @param cacheKeyPredicate
@@ -2578,6 +2607,30 @@ public class SharedBlobCacheService<KeyType extends SharedBlobCacheService.KeyBa
                     entry.chunk.backfillTimestampFromBackfillInProgress(timestampMillis);
                 }
             });
+        }
+
+        CacheManifest<KeyType> captureManifest(Predicate<KeyType> cacheKeyPredicate) {
+            final CacheManifest.Builder<KeyType> builder = CacheManifest.builder();
+            keyMapping.forEach((regionKey, entry) -> {
+                final CacheFileRegion<KeyType> region = entry.chunk;
+                if (cacheKeyPredicate.test(regionKey.file) && region.isEvicted() == false && region.volatileIO() != null) {
+                    builder.add(regionKey.file, regionKey.region, region.timestampMillis(), region.tracker.getCompletedRanges());
+                }
+            });
+            return builder.build();
+        }
+
+        int evictNotCoveredBy(CacheManifest<KeyType> manifest) {
+            final List<LFUCacheEntry> matchingEntries = new ArrayList<>();
+            keyMapping.forEach((regionKey, entry) -> {
+                final CacheManifest.RegionPopulationMetadata wanted = manifest.get(regionKey.file, regionKey.region);
+                if (wanted == null
+                    || wanted.covers(entry.chunk.tracker.getCompletedRanges()) == false
+                    || wanted.timestampMillis() != entry.chunk.timestampMillis()) {
+                    matchingEntries.add(entry);
+                }
+            });
+            return forceEvictEntries(null, matchingEntries);
         }
 
         private int forceEvictEntries(@Nullable final ShardId shardId, final List<LFUCacheEntry> matchingEntries) {

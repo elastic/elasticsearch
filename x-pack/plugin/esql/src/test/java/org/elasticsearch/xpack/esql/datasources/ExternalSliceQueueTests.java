@@ -162,9 +162,28 @@ public class ExternalSliceQueueTests extends ESTestCase {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first), continuation("tok-1"));
         assertTrue(queue.hasContinuation());
         assertEquals(1, queue.totalSlices());
+        ExternalSliceQueue.ListingState before = queue.listingState();
+        assertEquals(1, before.remaining());
+        assertFalse(before.needsRefill());
         assertSame(first, queue.nextSplit());
+        ExternalSliceQueue.ListingState after = queue.listingState();
+        assertEquals(0, after.remaining());
+        assertTrue(after.needsRefill());
         assertTrue(queue.needsRefill());
         assertNull(queue.nextSplit());
+    }
+
+    public void testListingStateAgreesAfterRefill() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), continuation("tok-1"));
+        assertEquals(0, queue.listingState().remaining());
+        assertTrue(queue.listingState().needsRefill());
+        queue.setRefill((cont, cancelled, listener) -> listener.onResponse(pageOf("s3://bucket/b.csv", null)));
+        assertTrue(queue.refill(() -> false).isDone());
+        ExternalSliceQueue.ListingState listed = queue.listingState();
+        assertEquals(1, listed.remaining());
+        assertFalse(listed.needsRefill());
+        assertEquals(listed.remaining(), queue.remaining());
+        assertEquals(listed.needsRefill(), queue.needsRefill());
     }
 
     public void testRefillIsSingleFlight() throws Exception {
@@ -282,6 +301,36 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertFalse(queue.hasContinuation());
         assertNotNull(queue.nextSplit());
         assertNull(queue.nextSplit());
+    }
+
+    public void testClaimedTracksNextSplitUntilRelease() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/a.csv")), continuation("tok-1"));
+        assertEquals(0, queue.claimed());
+        assertNotNull(queue.nextSplit());
+        assertEquals(1, queue.claimed());
+        assertTrue(queue.needsRefill());
+        SubscribableListener<Void> wait = queue.waitForNoClaimed();
+        assertFalse(wait.isDone());
+        queue.releaseClaim();
+        assertEquals(0, queue.claimed());
+        assertTrue(wait.isDone());
+        assertTrue(queue.waitForNoClaimed().isDone());
+    }
+
+    public void testReleaseClaimsWakesWaiter() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv"), fileSplit("s3://bucket/b.csv")),
+            continuation("tok-1")
+        );
+        assertEquals(2, queue.nextSplits(2).size());
+        assertEquals(2, queue.claimed());
+        SubscribableListener<Void> wait = queue.waitForNoClaimed();
+        assertFalse(wait.isDone());
+        queue.releaseClaims(1);
+        assertFalse(wait.isDone());
+        queue.releaseClaims(1);
+        assertTrue(wait.isDone());
+        assertEquals(0, queue.claimed());
     }
 
     private static ListingContinuation continuation(String token) {

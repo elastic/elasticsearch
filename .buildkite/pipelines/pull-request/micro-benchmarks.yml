@@ -1,8 +1,11 @@
-# Runs every nightly micro-benchmark once, quickly, so a change that breaks the periodic-micro-benchmarks job is caught
-# in the PR. Results are never indexed.
+# Runs every nightly micro-benchmark that stays in :benchmarks once, quickly, so a change that breaks the periodic-esql-micro-benchmarks
+# job is caught in the PR. The nightly benchmarks of the esql module run in esql-micro-benchmarks. Results are never indexed.
 
 config:
   auto-retry: false
+  skip-labels:
+    - ">test-mute"
+    - "skip-micro-benchmarks"
   any-included-regions:
     - ^benchmarks/src/main/java/org/elasticsearch/benchmark/_nightly/.*
 steps:

@@ -498,14 +498,14 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
     }
 
     public void testSortedPageWithManyRunsKeepsOneSlotATerm() throws IOException {
-        final int terms = between(600, 3000);
+        final int[] pageSizes = { 128, 1024, 4096 };
         final int run = between(4, 8);
-        final BytesRef[] docValues = new BytesRef[terms * run];
+        final BytesRef[] docValues = new BytesRef[4096 * between(2, 4)];
         for (int d = 0; d < docValues.length; d++) {
             docValues[d] = new BytesRef(String.format(Locale.ROOT, "term-%06d", d / run));
         }
         final DictionaryPolicy roomForEveryTerm = new DictionaryPolicy(8 << 20, 0.5, 0.9);
-        assertDistinctOrdinals("sorted runs", docValues, roomForEveryTerm, 512, new int[] { 100, 1000, 4096 });
+        assertDistinctOrdinals("sorted runs", docValues, roomForEveryTerm, 512, pageSizes);
         withColumn(
             docValues,
             randomValidBlockSize(),

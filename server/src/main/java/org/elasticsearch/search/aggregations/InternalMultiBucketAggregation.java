@@ -18,6 +18,7 @@ import org.elasticsearch.search.aggregations.pipeline.PipelineAggregator.Pipelin
 import java.io.IOException;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -208,16 +209,29 @@ public abstract class InternalMultiBucketAggregation<
     }
 
     private List<B> reducePipelineBuckets(AggregationReduceContext reduceContext, PipelineTree pipelineTree) {
+        Map<InternalAggregations, InternalAggregations> reducedSubAggs = new IdentityHashMap<>();
         List<B> reducedBuckets = new ArrayList<>();
         for (B bucket : getBuckets()) {
-            List<InternalAggregation> aggs = new ArrayList<>();
-            for (InternalAggregation agg : bucket.getAggregations()) {
-                PipelineTree subTree = pipelineTree.subTree(agg.getName());
-                aggs.add(agg.reducePipelines(agg, reduceContext, subTree));
-            }
-            reducedBuckets.add(createBucket(InternalAggregations.from(aggs), bucket));
+            InternalAggregations subAggs = reducedSubAggs.computeIfAbsent(
+                bucket.getAggregations(),
+                aggs -> reduceSubAggPipelines(aggs, reduceContext, pipelineTree)
+            );
+            reducedBuckets.add(createBucket(subAggs, bucket));
         }
         return reducedBuckets;
+    }
+
+    private static InternalAggregations reduceSubAggPipelines(
+        InternalAggregations subAggs,
+        AggregationReduceContext reduceContext,
+        PipelineTree pipelineTree
+    ) {
+        List<InternalAggregation> aggs = new ArrayList<>();
+        for (InternalAggregation agg : subAggs) {
+            PipelineTree subTree = pipelineTree.subTree(agg.getName());
+            aggs.add(agg.reducePipelines(agg, reduceContext, subTree));
+        }
+        return InternalAggregations.from(aggs);
     }
 
     public abstract static class InternalBucket implements Bucket {

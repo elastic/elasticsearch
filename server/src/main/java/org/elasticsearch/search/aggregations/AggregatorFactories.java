@@ -54,7 +54,6 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static java.util.stream.Collectors.toList;
-import static java.util.stream.Collectors.toMap;
 
 /**
  * An immutable collection of {@link AggregatorFactories}.
@@ -732,11 +731,16 @@ public class AggregatorFactories {
          * aggregation results after the final reduction.
          */
         public PipelineTree buildPipelineTree() {
-            if (aggregationBuilders.isEmpty() && pipelineAggregatorBuilders.isEmpty()) {
+            Map<String, PipelineTree> subTrees = new HashMap<>();
+            for (AggregationBuilder builder : aggregationBuilders) {
+                PipelineTree subTree = builder.buildPipelineTree();
+                if (subTree != PipelineTree.EMPTY) {
+                    subTrees.put(builder.getName(), subTree);
+                }
+            }
+            if (subTrees.isEmpty() && pipelineAggregatorBuilders.isEmpty()) {
                 return PipelineTree.EMPTY;
             }
-            Map<String, PipelineTree> subTrees = aggregationBuilders.stream()
-                .collect(toMap(AggregationBuilder::getName, AggregationBuilder::buildPipelineTree));
             List<PipelineAggregator> aggregators = resolvePipelineAggregatorOrder(pipelineAggregatorBuilders, aggregationBuilders).stream()
                 .map(PipelineAggregationBuilder::create)
                 .collect(toList());

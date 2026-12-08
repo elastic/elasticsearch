@@ -532,6 +532,26 @@ public class AggregatorFactoriesTests extends ESTestCase {
         assertThat(tree.aggregators().stream().map(PipelineAggregator::name).collect(toList()), equalTo(List.of("foo", "bar")));
     }
 
+    public void testBuildPipelineTreeOmitsSubTreesWithoutPipelines() {
+        AggregatorFactories.Builder builder = new AggregatorFactories.Builder();
+        builder.addAggregator(
+            AggregationBuilders.histogram("plain")
+                .subAggregation(AggregationBuilders.histogram("plain_inner").subAggregation(AggregationBuilders.avg("avg")))
+        );
+        assertSame(PipelineTree.EMPTY, builder.buildPipelineTree());
+
+        builder.addAggregator(
+            AggregationBuilders.histogram("with_pipeline")
+                .subAggregation(AggregationBuilders.histogram("plain_inner"))
+                .subAggregation(PipelineAggregatorBuilders.maxBucket("max", "plain_inner>_count"))
+        );
+        PipelineTree tree = builder.buildPipelineTree();
+        assertSame(PipelineTree.EMPTY, tree.subTree("plain"));
+        PipelineTree withPipeline = tree.subTree("with_pipeline");
+        assertThat(withPipeline.aggregators().stream().map(PipelineAggregator::name).collect(toList()), equalTo(List.of("max")));
+        assertFalse(withPipeline.hasSubTrees());
+    }
+
     public void testSupportsParallelCollection() {
         ToLongFunction<String> randomCardinality = name -> randomLongBetween(1, 200);
         {

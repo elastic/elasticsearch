@@ -186,7 +186,13 @@ public class StringDictionaryPruningTests extends ESTestCase {
             .named("list")
             .named("tags")
             .named("s");
-        assertThat(StringDictionaryPruning.columns(pushed(contains("tags", "a")), list, block), empty());
+        // The chunk is the list leaf. An empty column set here is the repeated path, not a missing column.
+        BlockMetaData tags = block(ColumnPath.get("tags", "list", "element"));
+        RecordingStore tagStore = store("tags.list.element", strings("nope"));
+        ParquetPushedExpressions tagFilter = pushed(contains("tags", "a"));
+        assertThat(StringDictionaryPruning.columns(tagFilter, list, tags), empty());
+        assertFalse(StringDictionaryPruning.canDrop(tagFilter, list, tags, tagStore, null));
+        assertThat(tagStore.reads, empty());
 
         MessageType decimal = Types.buildMessage().required(BINARY).as(LogicalTypeAnnotation.decimalType(2, 10)).named("amount").named("s");
         BlockMetaData amount = block("amount");
@@ -270,6 +276,13 @@ public class StringDictionaryPruningTests extends ESTestCase {
         return block(PURE, names);
     }
 
+    private static BlockMetaData block(ColumnPath path) {
+        BlockMetaData block = new BlockMetaData();
+        block.setRowCount(10);
+        block.addColumn(chunk(path, PURE));
+        return block;
+    }
+
     private static BlockMetaData block(String name, EncodingStats stats) {
         return block(stats, name);
     }
@@ -284,10 +297,16 @@ public class StringDictionaryPruningTests extends ESTestCase {
     }
 
     private static ColumnChunkMetaData chunk(String name, EncodingStats encodingStats) {
-        PrimitiveType type = Types.required(BINARY).named(name);
+        return chunk(ColumnPath.get(name), encodingStats);
+    }
+
+    private static ColumnChunkMetaData chunk(ColumnPath path, EncodingStats encodingStats) {
+        String[] parts = path.toArray();
+        PrimitiveType type = Types.required(BINARY).named(parts[parts.length - 1]);
+        // A repeated leaf (list element) is still BINARY here. The schema, not this type, rejects it.
         Statistics<?> stats = Statistics.createStats(type);
         return ColumnChunkMetaData.get(
-            ColumnPath.get(name),
+            path,
             type,
             CompressionCodecName.UNCOMPRESSED,
             encodingStats,

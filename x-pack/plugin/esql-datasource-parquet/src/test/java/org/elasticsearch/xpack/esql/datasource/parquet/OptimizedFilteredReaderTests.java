@@ -10,7 +10,6 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.lucene.util.BytesRef;
 import org.apache.parquet.ParquetReadOptions;
 import org.apache.parquet.column.ParquetProperties;
-import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
@@ -43,6 +42,7 @@ import org.elasticsearch.compute.data.IntBlock;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -76,6 +76,7 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -86,8 +87,11 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.DOUBLE;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.not;
 
 /**
  * Integration tests verifying that the optimized reader produces correct results when
@@ -956,21 +960,34 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
             .required(BINARY)
             .named("pad")
             .named("dict_drop");
-        byte[] pad = new byte[32];
-        byte[] parquetData = writeRowGroups(schema, 1024 * 1024L, 8, groupFactory -> {
+        byte[] smallPad = new byte[32];
+        // Repeated values keep dictionary encoding (a single use falls back). The dictionary is
+        // longer than one read window, and the pad is longer than a coalesced gap, so neither the
+        // dictionary window nor a later index read covers the url data pages.
+        int window = ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE;
+        int urlLen = window / 8 + 1024;
+        int reps = 2;
+        byte[] pad = new byte[1024 * 1024 + 64 * 1024];
+        byte[] parquetData = writeRowGroups(schema, 64L * 1024 * 1024, 8 * reps, window + 256 * 1024, groupFactory -> {
             List<Group> groups = new ArrayList<>();
+            char[] url = new char[urlLen];
+            Arrays.fill(url, 'x');
             for (int i = 0; i < 8; i++) {
-                groups.add(
-                    groupFactory.newGroup().append("url", "https://example.com/" + (i % 3)).append("pad", Binary.fromConstantByteArray(pad))
-                );
+                url[url.length - 1] = (char) ('a' + i);
+                String value = new String(url);
+                for (int r = 0; r < reps; r++) {
+                    groups.add(groupFactory.newGroup().append("url", value).append("pad", Binary.fromConstantByteArray(pad)));
+                }
             }
             for (int i = 0; i < 4; i++) {
                 groups.add(
-                    groupFactory.newGroup().append("url", "https://google.com/" + i).append("pad", Binary.fromConstantByteArray(pad))
+                    groupFactory.newGroup().append("url", "https://google.com/" + i).append("pad", Binary.fromConstantByteArray(smallPad))
                 );
             }
             return groups;
         });
+        assertThat(parquetData.length, greaterThan(ParquetStorageObjectAdapter.DEFAULT_WINDOW_SIZE));
+        List<long[]> reads = new ArrayList<>();
 
         ParquetPushedExpressions pushed = new ParquetPushedExpressions(
             List.of(
@@ -986,7 +1003,7 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
         int rows;
         try (
             CloseableIterator<Page> iter = reader.read(
-                createStorageObject(parquetData),
+                createStorageObject(parquetData, reads),
                 FormatReadContext.builder().batchSize(1024).readCounters(counters).build()
             )
         ) {
@@ -1021,20 +1038,25 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
                     }
                 }
                 assertNotNull(url);
+                // Values are longer than the statistics limit, so min/max are absent. A fully
+                // dictionary-encoded chunk is the miss group; the hit group is not.
                 if (url.hasDictionaryPage() == false
                     || (url.getEncodingStats() != null && url.getEncodingStats().hasNonDictionaryEncodedPages())) {
                     continue;
                 }
-                Statistics<?> stats = url.getStatistics();
-                if (stats == null || stats.hasNonNullValue() == false) {
-                    continue;
-                }
-                String min = ((Binary) stats.genericGetMin()).toStringUsingUTF8();
-                String max = ((Binary) stats.genericGetMax()).toStringUsingUTF8();
-                if (min.contains("google") || max.contains("google")) {
-                    continue;
-                }
                 missed++;
+                long dataStart = url.getFirstDataPageOffset();
+                long dataEnd = url.getStartingPos() + url.getTotalSize();
+                assertThat(dataStart - url.getDictionaryPageOffset(), greaterThanOrEqualTo((long) window));
+                assertThat(reads, not(empty()));
+                for (long[] read : reads) {
+                    long start = read[0];
+                    long end = start + read[1];
+                    assertFalse(
+                        "data pages of a dictionary miss were read [" + start + ", " + end + ") vs [" + dataStart + ", " + dataEnd + ")",
+                        start < dataEnd && end > dataStart
+                    );
+                }
             }
             assertThat("expected a dictionary-encoded row group with no google value", missed, greaterThan(0));
             ParquetReaderStatus status = counters.snapshot();
@@ -1168,12 +1190,23 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
 
     private byte[] writeRowGroups(MessageType schema, long rowGroupSize, int rowGroupRowCountLimit, GroupCreator groupCreator)
         throws IOException {
+        return writeRowGroups(schema, rowGroupSize, rowGroupRowCountLimit, 64 * 1024, groupCreator);
+    }
+
+    private byte[] writeRowGroups(
+        MessageType schema,
+        long rowGroupSize,
+        int rowGroupRowCountLimit,
+        int dictionaryPageSize,
+        GroupCreator groupCreator
+    ) throws IOException {
         ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
         OutputFile outputFile = createOutputFile(outputStream);
         SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
         List<Group> groups = groupCreator.create(groupFactory);
         PlainParquetConfiguration conf = new PlainParquetConfiguration();
         conf.set("parquet.enable.dictionary", "true");
+        conf.set("parquet.dictionary.page.size", Integer.toString(dictionaryPageSize));
         try (
             ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile)
                 .withConf(conf)
@@ -1183,7 +1216,7 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
                 .withRowGroupSize(rowGroupSize)
                 .withRowGroupRowCountLimit(rowGroupRowCountLimit)
                 .withPageSize(8 * 1024)
-                .withDictionaryPageSize(64 * 1024)
+                .withDictionaryPageSize(dictionaryPageSize)
                 .withDictionaryEncoding(true)
                 .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
                 .build()
@@ -1411,6 +1444,10 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
     }
 
     private StorageObject createStorageObject(byte[] data) {
+        return createStorageObject(data, null);
+    }
+
+    private StorageObject createStorageObject(byte[] data, @Nullable List<long[]> reads) {
         return new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
@@ -1427,11 +1464,17 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
 
             @Override
             public InputStream newStream() {
+                if (reads != null) {
+                    reads.add(new long[] { 0, data.length });
+                }
                 return new ByteArrayInputStream(data);
             }
 
             @Override
             public InputStream newStream(long position, long length) {
+                if (reads != null) {
+                    reads.add(new long[] { position, length });
+                }
                 int pos = (int) position;
                 int len = (int) Math.min(length, data.length - position);
                 return new ByteArrayInputStream(data, pos, len);

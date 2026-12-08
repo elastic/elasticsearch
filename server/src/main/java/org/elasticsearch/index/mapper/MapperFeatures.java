@@ -179,6 +179,7 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature COLUMNAR_IP_INLINE_ARRAY_ORDER_BINARY_DOC_VALUES = new NodeFeature(
         "mapper.columnar.ip_inline_array_order_binary_doc_values"
     );
+    public static final NodeFeature COLUMNAR_IP_PAYLOAD_DOC_VALUES = new NodeFeature("mapper.columnar.ip_payload_doc_values");
     public static final NodeFeature COLUMNAR_DROPS_DYNAMIC_FALSE_FIELDS = new NodeFeature("mapper.columnar.drops_dynamic_false_fields");
     public static final NodeFeature COLUMNAR_IGNORES_DYNAMIC_FALSE = new NodeFeature("mapper.columnar.ignores_dynamic_false");
     public static final NodeFeature COLUMNAR_SUPPORTS_SHAPE_FIELDS = new NodeFeature("mapper.columnar.supports_shape_fields");
@@ -325,6 +326,7 @@ public class MapperFeatures implements FeatureSpecification {
             COLUMNAR_MAINTAIN_ARRAY_ORDER_IP_TEXT,
             COLUMNAR_INLINE_ARRAY_ORDER_BINARY_DOC_VALUES,
             COLUMNAR_IP_INLINE_ARRAY_ORDER_BINARY_DOC_VALUES,
+            COLUMNAR_IP_PAYLOAD_DOC_VALUES,
             COLUMNAR_DROPS_DYNAMIC_FALSE_FIELDS,
             COLUMNAR_IGNORES_DYNAMIC_FALSE,
             COLUMNAR_SUPPORTS_SHAPE_FIELDS,

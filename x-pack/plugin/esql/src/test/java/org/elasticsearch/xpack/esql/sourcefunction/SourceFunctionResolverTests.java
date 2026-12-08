@@ -14,7 +14,9 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.View;
 import org.elasticsearch.cluster.metadata.ViewMetadata;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.LongBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.index.IndexMode;
@@ -47,6 +49,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -220,7 +223,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
         Deferred right = new Deferred("right");
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(left, right)),
-            EsExecutors.DIRECT_EXECUTOR_SERVICE
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY)
         );
         LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("left"), named("right")), List.of());
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
@@ -262,7 +266,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
             }
             SourceFunctionResolver resolver = new SourceFunctionResolver(
                 new SourceFunctionRegistry(new ArrayList<SourceFunction>(functions)),
-                EsExecutors.DIRECT_EXECUTOR_SERVICE
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new ThreadContext(Settings.EMPTY)
             );
             PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
@@ -289,7 +294,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
         Deferred failing = new Deferred("left");
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(failing)),
-            EsExecutors.DIRECT_EXECUTOR_SERVICE
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY)
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
@@ -315,7 +321,11 @@ public class SourceFunctionResolverTests extends ESTestCase {
             command.run();
         };
         Deferred function = new Deferred("left");
-        SourceFunctionResolver resolver = new SourceFunctionResolver(new SourceFunctionRegistry(List.of(function)), recording);
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(function)),
+            recording,
+            new ThreadContext(Settings.EMPTY)
+        );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
         resolver.resolveSourceFunctions(named("left"), null, future);
@@ -328,6 +338,37 @@ public class SourceFunctionResolverTests extends ESTestCase {
         assertThat(forks.get(), equalTo(1));
     }
 
+    /**
+     * A function completing on a thread that never had the request's context, as a storage client's I/O thread would,
+     * still hands planning back under the caller's context, so authentication and headers reach what runs next.
+     */
+    public void testPlanIsHandedBackUnderTheCallersContext() throws Exception {
+        ThreadContext threadContext = new ThreadContext(Settings.EMPTY);
+        Deferred function = new Deferred("left");
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of(function)),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            threadContext
+        );
+        AtomicReference<String> seen = new AtomicReference<>();
+        PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
+
+        try (var ignored = threadContext.stashContext()) {
+            threadContext.putHeader("caller", "the-callers-value");
+            resolver.resolveSourceFunctions(
+                named("left"),
+                null,
+                ActionListener.runBefore(future, () -> seen.set(threadContext.getHeader("caller")))
+            );
+        }
+        Thread elsewhere = new Thread(function::release);
+        elsewhere.start();
+        elsewhere.join();
+
+        assertThat(future.actionGet(10, TimeUnit.SECONDS), instanceOf(LocalRelation.class));
+        assertThat(seen.get(), equalTo("the-callers-value"));
+    }
+
     /** And a query naming no function never leaves the caller's thread, so it pays nothing for that fork. */
     public void testNoFunctionMeansNoFork() {
         AtomicInteger forks = new AtomicInteger();
@@ -335,7 +376,11 @@ public class SourceFunctionResolverTests extends ESTestCase {
             forks.incrementAndGet();
             command.run();
         };
-        SourceFunctionResolver resolver = new SourceFunctionResolver(new SourceFunctionRegistry(List.of()), recording);
+        SourceFunctionResolver resolver = new SourceFunctionResolver(
+            new SourceFunctionRegistry(List.of()),
+            recording,
+            new ThreadContext(Settings.EMPTY)
+        );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
         LogicalPlan plan = new UnresolvedRelation(
@@ -533,7 +578,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
     public void testFunctionThrowingInsteadOfCompletingFailsTheQuery() {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(new Throwing())),
-            EsExecutors.DIRECT_EXECUTOR_SERVICE
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY)
         );
         Source source = Source.EMPTY;
         UnresolvedSourceFunctionRelation leaf = new UnresolvedSourceFunctionRelation(
@@ -962,7 +1008,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
     private static LogicalPlan resolve(SourceFunction function, LogicalPlan plan) {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(function)),
-            EsExecutors.DIRECT_EXECUTOR_SERVICE
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY)
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
         resolver.resolveSourceFunctions(plan, null, future);
@@ -973,7 +1020,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
     private static LogicalPlan resolve(SourceFunction function, LogicalPlan plan, ProjectMetadata projectMetadata) {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(function)),
-            EsExecutors.DIRECT_EXECUTOR_SERVICE
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new ThreadContext(Settings.EMPTY)
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
         resolver.resolveSourceFunctions(plan, projectMetadata, future);

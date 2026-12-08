@@ -612,7 +612,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         // registry acquiring one on every function's behalf.
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(sourceFunctions(), snapshotSourceFunctions()),
-            services.threadPool().executor(ThreadPool.Names.SEARCH)
+            services.threadPool().executor(ThreadPool.Names.SEARCH),
+            services.threadPool().getThreadContext()
         );
         EsqlParser parser = new EsqlParser(new EsqlConfig(functionRegistry));
         capabilities.set(EsqlCapabilities.capabilities(functionRegistry, false));

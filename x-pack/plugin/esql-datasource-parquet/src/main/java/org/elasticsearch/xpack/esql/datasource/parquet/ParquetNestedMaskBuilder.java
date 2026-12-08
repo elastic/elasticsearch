@@ -12,6 +12,7 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.ColumnReader;
 import org.apache.parquet.column.impl.ColumnReadStoreImpl;
 import org.apache.parquet.column.page.PageReadStore;
+import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -39,6 +40,7 @@ import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.planner.Layout;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -210,9 +212,13 @@ final class ParquetNestedMaskBuilder implements Releasable {
             page = new Page(elements, blocks);
             result = evaluator.eval(page);
             int[] first = structure.first();
+            BooleanBlock booleans = result instanceof BooleanBlock b ? b : null;
             for (int r = 0; r < rows; r++) {
                 for (int e = first[r]; e < first[r + 1]; e++) {
-                    if (result.getValueCount(e) == 1 && Boolean.TRUE.equals(BlockUtils.toJavaObject(result, e))) {
+                    boolean satisfied = booleans != null
+                        ? booleans.getValueCount(e) == 1 && booleans.getBoolean(booleans.getFirstValueIndex(e))
+                        : result.getValueCount(e) == 1 && Boolean.TRUE.equals(BlockUtils.toJavaObject(result, e));
+                    if (satisfied) {
                         matched[r] = true;
                         break;
                     }
@@ -235,12 +241,13 @@ final class ParquetNestedMaskBuilder implements Releasable {
 
     private LeafRead read(ColumnReadStoreImpl store, ColumnDescriptor leaf, int slotDefinition, int rows, DataType type, String path) {
         PrimitiveTypeName physical = leaf.getPrimitiveType().getPrimitiveTypeName();
-        Block.Builder builder = type == null ? null : builder(type, physical, leaf, path);
+        ColumnReader reader = store.getColumnReader(leaf);
+        long total = reader.getTotalValueCount();
+        Block.Builder builder = type == null ? null : builder(type, physical, leaf, path, (int) Math.min(total, Integer.MAX_VALUE));
         int[] first = new int[rows + 1];
+        BytesRef scratch = new BytesRef();
         boolean done = false;
         try {
-            ColumnReader reader = store.getColumnReader(leaf);
-            long total = reader.getTotalValueCount();
             int row = -1;
             int elements = 0;
             for (long i = 0; i < total; i++) {
@@ -254,7 +261,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
                     elements++;
                     if (builder != null) {
                         if (definition == leaf.getMaxDefinitionLevel()) {
-                            append(builder, reader, physical, type);
+                            append(builder, reader, physical, type, scratch);
                         } else {
                             builder.appendNull();
                         }
@@ -281,7 +288,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
         }
     }
 
-    private Block.Builder builder(DataType type, PrimitiveTypeName physical, ColumnDescriptor leaf, String path) {
+    private Block.Builder builder(DataType type, PrimitiveTypeName physical, ColumnDescriptor leaf, String path, int expected) {
         boolean fits = switch (type) {
             case KEYWORD -> physical == PrimitiveTypeName.BINARY;
             case LONG -> physical == PrimitiveTypeName.INT32 || physical == PrimitiveTypeName.INT64;
@@ -304,18 +311,18 @@ final class ParquetNestedMaskBuilder implements Releasable {
             );
         }
         return switch (type) {
-            case KEYWORD -> blockFactory.newBytesRefBlockBuilder(16);
-            case LONG -> blockFactory.newLongBlockBuilder(16);
-            case INTEGER -> blockFactory.newIntBlockBuilder(16);
-            case DOUBLE -> blockFactory.newDoubleBlockBuilder(16);
-            case BOOLEAN -> blockFactory.newBooleanBlockBuilder(16);
+            case KEYWORD -> blockFactory.newBytesRefBlockBuilder(expected);
+            case LONG -> blockFactory.newLongBlockBuilder(expected);
+            case INTEGER -> blockFactory.newIntBlockBuilder(expected);
+            case DOUBLE -> blockFactory.newDoubleBlockBuilder(expected);
+            case BOOLEAN -> blockFactory.newBooleanBlockBuilder(expected);
             default -> throw new IllegalArgumentException("unsupported nested leaf type [" + type + "]");
         };
     }
 
-    private static void append(Block.Builder builder, ColumnReader reader, PrimitiveTypeName physical, DataType type) {
+    private static void append(Block.Builder builder, ColumnReader reader, PrimitiveTypeName physical, DataType type, BytesRef scratch) {
         switch (type) {
-            case KEYWORD -> ((BytesRefBlock.Builder) builder).appendBytesRef(new BytesRef(reader.getBinary().getBytes()));
+            case KEYWORD -> appendKeyword((BytesRefBlock.Builder) builder, reader.getBinary(), scratch);
             case LONG -> ((LongBlock.Builder) builder).appendLong(
                 physical == PrimitiveTypeName.INT32 ? reader.getInteger() : reader.getLong()
             );
@@ -326,6 +333,22 @@ final class ParquetNestedMaskBuilder implements Releasable {
             case BOOLEAN -> ((BooleanBlock.Builder) builder).appendBoolean(reader.getBoolean());
             default -> throw new IllegalArgumentException("unsupported nested leaf type [" + type + "]");
         }
+    }
+
+    /** The builder copies the bytes, so {@code scratch} can point at the value's own array and be reused for the next one. */
+    private static void appendKeyword(BytesRefBlock.Builder builder, Binary value, BytesRef scratch) {
+        ByteBuffer buffer = value.toByteBuffer();
+        if (buffer.hasArray()) {
+            scratch.bytes = buffer.array();
+            scratch.offset = buffer.arrayOffset() + buffer.position();
+            scratch.length = buffer.remaining();
+        } else {
+            byte[] copy = value.getBytes();
+            scratch.bytes = copy;
+            scratch.offset = 0;
+            scratch.length = copy.length;
+        }
+        builder.appendBytesRef(scratch);
     }
 
     private static void discard(ColumnReader reader, PrimitiveTypeName physical) {

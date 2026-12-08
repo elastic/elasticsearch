@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 165769
-summary: Keep Parquet ±0 and NaN in float filters
-type: bug

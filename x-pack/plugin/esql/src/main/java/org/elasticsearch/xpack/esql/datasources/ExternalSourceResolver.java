@@ -3923,13 +3923,65 @@ public class ExternalSourceResolver {
         boolean implicitNullsForAbsentColumn,
         boolean unconvertibleColumnReadsNull
     ) {
-        if (harvest == null
-            || harvest.isEmpty()
-            || fileTypes == null
-            || fileTypes.isEmpty()
-            || plannerTypes == null
-            || plannerTypes.isEmpty()) {
+        if (harvest == null || harvest.isEmpty()) {
             return harvest;
+        }
+        AnchorAlignment alignment = classifyAnchorAlignment(
+            fileTypes,
+            plannerTypes,
+            implicitNullsForAbsentColumn,
+            unconvertibleColumnReadsNull
+        );
+        if (alignment == null) {
+            return harvest;
+        }
+        if (alignment.rewriteColumns != null) {
+            harvest = SourceStatisticsSerializer.rewriteColumnsAsAllNull(harvest, alignment.rewriteColumns);
+        }
+        if (alignment.encodeColumns != null) {
+            // An extremum that cannot move into the planner domain also invalidates this file's
+            // counts: the scan nulls those cells, so summing the harvest would over-count.
+            Set<String> failedEncodes = new HashSet<>();
+            harvest = SourceStatisticsSerializer.encodeColumnExtremaAsUnsignedLong(harvest, alignment.encodeColumns, failedEncodes);
+            harvest = SourceStatisticsSerializer.removeColumnCounts(harvest, failedEncodes);
+        }
+        if (alignment.poisonColumns != null || alignment.invalidCountColumns != null) {
+            // One copy however many of the two branches fire: both can name columns of the same file.
+            harvest = new HashMap<>(harvest);
+            if (alignment.poisonColumns != null) {
+                for (String column : alignment.poisonColumns) {
+                    SourceStatisticsSerializer.poisonColumnExtrema(harvest, column);
+                }
+            }
+            if (alignment.invalidCountColumns != null) {
+                dropColumnCounts(harvest, alignment.invalidCountColumns, true);
+            }
+        }
+        return harvest;
+    }
+
+    /**
+     * True when {@link #alignHarvestWithAnchorTypes} would rewrite, encode, poison, or drop the counts of some column.
+     * Independent of the harvest: a flagged column is written even when the harvest lacks it.
+     */
+    static boolean anchorAlignmentRequired(
+        @Nullable Map<String, DataType> fileTypes,
+        @Nullable Map<String, DataType> plannerTypes,
+        boolean implicitNullsForAbsentColumn,
+        boolean unconvertibleColumnReadsNull
+    ) {
+        return classifyAnchorAlignment(fileTypes, plannerTypes, implicitNullsForAbsentColumn, unconvertibleColumnReadsNull) != null;
+    }
+
+    @Nullable
+    private static AnchorAlignment classifyAnchorAlignment(
+        @Nullable Map<String, DataType> fileTypes,
+        @Nullable Map<String, DataType> plannerTypes,
+        boolean implicitNullsForAbsentColumn,
+        boolean unconvertibleColumnReadsNull
+    ) {
+        if (fileTypes == null || fileTypes.isEmpty() || plannerTypes == null || plannerTypes.isEmpty()) {
+            return null;
         }
         List<String> rewriteColumns = null;
         List<String> encodeColumns = null;
@@ -3974,30 +4026,18 @@ public class ExternalSourceResolver {
                 poisonColumns.add(entry.getKey());
             }
         }
-        if (rewriteColumns != null) {
-            harvest = SourceStatisticsSerializer.rewriteColumnsAsAllNull(harvest, rewriteColumns);
+        if (rewriteColumns == null && encodeColumns == null && poisonColumns == null && invalidCountColumns == null) {
+            return null;
         }
-        if (encodeColumns != null) {
-            // An extremum that cannot move into the planner domain also invalidates this file's
-            // counts: the scan nulls those cells, so summing the harvest would over-count.
-            Set<String> failedEncodes = new HashSet<>();
-            harvest = SourceStatisticsSerializer.encodeColumnExtremaAsUnsignedLong(harvest, encodeColumns, failedEncodes);
-            harvest = SourceStatisticsSerializer.removeColumnCounts(harvest, failedEncodes);
-        }
-        if (poisonColumns != null || invalidCountColumns != null) {
-            // One copy however many of the two branches fire: both can name columns of the same file.
-            harvest = new HashMap<>(harvest);
-            if (poisonColumns != null) {
-                for (String column : poisonColumns) {
-                    SourceStatisticsSerializer.poisonColumnExtrema(harvest, column);
-                }
-            }
-            if (invalidCountColumns != null) {
-                dropColumnCounts(harvest, invalidCountColumns, true);
-            }
-        }
-        return harvest;
+        return new AnchorAlignment(rewriteColumns, encodeColumns, poisonColumns, invalidCountColumns);
     }
+
+    private record AnchorAlignment(
+        @Nullable List<String> rewriteColumns,
+        @Nullable List<String> encodeColumns,
+        @Nullable List<String> poisonColumns,
+        @Nullable Set<String> invalidCountColumns
+    ) {}
 
     /**
      * Whether a footer or text read of {@code fileType} under planner type {@code anchorType} discards

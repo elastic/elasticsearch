@@ -757,3 +757,8 @@ tests:
   - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
   method: test {yaml=esql/40_tsdb/load a document}
   issue: https://github.com/elastic/elasticsearch/issues/169194
+- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
+  tasks:
+  - :qa:mixed-cluster:v9.6.1#yamlRestTest
+  method: test {yaml=search/340_flattened/Prefix and case-insensitive queries on keyed flattened fields in columnar}
+  issue: https://github.com/elastic/elasticsearch/issues/169198

@@ -63,7 +63,7 @@ public class DataNodeRequestBoundReadIT extends AbstractExternalDataSourceIT {
         return List.of(CsvDataSourcePlugin.class);
     }
 
-    /** A dataset read with no registered dataset behind it, as an inline definition plans one, runs on the node. */
+    /** A dataset read with no registered dataset behind it runs on the node as carried. */
     public void testExternalRequestExecutesTheCarriedReadWithNoRegisteredDataset() throws Exception {
         Path csv = createTempDir().resolve("rows.csv");
         Files.writeString(csv, "a\n1\n2\n", StandardCharsets.UTF_8);
@@ -158,8 +158,8 @@ public class DataNodeRequestBoundReadIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A dataset read of {@code resource} with no registered dataset name, as the coordinator binds an inline definition,
-     * and one split over {@code file}.
+     * A dataset read of {@code resource} under a name this cluster has never registered, and one split over {@code file}.
+     * A node that rebuilt the read from its own registry refused every such request, whatever the build.
      */
     private static ExternalSourceExec datasetRead(String resource, Path file) throws Exception {
         Map<String, Object> config = Map.of(
@@ -171,7 +171,9 @@ public class DataNodeRequestBoundReadIT extends AbstractExternalDataSourceIT {
         List<Attribute> output = List.of(
             new FieldAttribute(Source.EMPTY, "a", new EsField("a", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
         );
-        ExternalSourceExec exec = new ExternalSourceExec(Source.EMPTY, resource, "csv", output, config, Map.of(), null, 10);
+        ExternalSourceExec exec = new ExternalSourceExec(Source.EMPTY, resource, "csv", output, config, Map.of(), null, 10).withDatasetName(
+            "not_registered"
+        );
         List<ExternalSplit> splits = List.of(
             new FileSplit("csv", StoragePath.ofLocalPath(file), 0, Files.size(file), "csv", Map.of(), Map.of())
         );

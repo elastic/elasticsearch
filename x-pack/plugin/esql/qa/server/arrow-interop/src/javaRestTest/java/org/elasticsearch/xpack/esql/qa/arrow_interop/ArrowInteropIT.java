@@ -32,6 +32,7 @@ import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
 import org.elasticsearch.xcontent.json.JsonXContent;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.ClassRule;
@@ -58,6 +59,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -554,46 +556,14 @@ public class ArrowInteropIT extends ESRestTestCase {
     }
 
     /**
-     * The {@code elastic:type} of the columns that Elasticsearch can output as Arrow: the types that
-     * {@code ArrowResponse#formatterForType} gives a formatter, as it is named in the metadata of the fields. The server checks that a
-     * new type is given a formatter, or declared as not output, but a formatter does not tell us if there is a test for it: add the new
-     * type here, and a scenario that has it.
+     * The {@code elastic:type} of the columns that Elasticsearch can output as Arrow: the name on the response of the types that are
+     * {@link DataType#isRepresentableInOutput representable in output}, which is also what {@code ArrowResponse} gives a formatter to.
+     * It is derived from {@link DataType} so that a new type is reported as missing here until a scenario has it.
      */
-    private static final Set<String> ARROW_OUTPUT_TYPES = Set.of(
-        "_source",
-        "_tsid",
-        "aggregate_metric_double",
-        "boolean",
-        "cartesian_point",
-        "cartesian_shape",
-        "counter_double",
-        "counter_integer",
-        "counter_long",
-        "date",
-        "date_nanos",
-        "date_range",
-        "dense_vector",
-        "double",
-        "double_range",
-        "exponential_histogram",
-        "flattened",
-        "geo_point",
-        "geo_shape",
-        "geohash",
-        "geohex",
-        "geotile",
-        "histogram",
-        "integer",
-        "ip",
-        "keyword",
-        "long",
-        "null",
-        "tdigest",
-        "text",
-        "unsigned_long",
-        "unsupported",
-        "version"
-    );
+    private static final Set<String> ARROW_OUTPUT_TYPES = Arrays.stream(DataType.values())
+        .filter(DataType::isRepresentableInOutput)
+        .map(DataType::outputType)
+        .collect(Collectors.toUnmodifiableSet());
 
     /** Every type that can be output is in the expectations of at least one scenario, which the clients must then decode. */
     public void testAllOutputTypesAreCovered() throws Exception {

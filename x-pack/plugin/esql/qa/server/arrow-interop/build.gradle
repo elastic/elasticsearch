@@ -18,6 +18,9 @@ dependencies {
   // Runs the Arrow clients in Docker containers
   javaRestTestImplementation project(':test:fixtures:arrow-interop-fixture')
   javaRestTestImplementation project(':test:fixtures:testcontainer-utils')
+  // DataType, to know which types can be output
+  javaRestTestImplementation project(xpackModule('esql'))
+  javaRestTestImplementation project(xpackModule('esql-core'))
   javaRestTestRuntimeOnly "org.slf4j:slf4j-simple:${versions.slf4j}"
 
   // Modules that provide ES|QL and the field types under test, on top of the minimal distribution

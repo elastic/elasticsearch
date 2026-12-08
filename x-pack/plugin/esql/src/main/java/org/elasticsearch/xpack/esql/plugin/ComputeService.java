@@ -340,8 +340,7 @@ public class ComputeService {
             searchService,
             transportService,
             exchangeService,
-            searchExecutor,
-            client
+            searchExecutor
         );
         this.clusterComputeHandler = new ClusterComputeHandler(
             this,
@@ -2387,8 +2386,8 @@ public class ComputeService {
                 }
             } else {
                 // No reduce plan carries an external source today (reductionPlan replaces the breaker's children with
-                // an exchange source); the containment check is free on a plan without one, so apply it rather than
-                // rely on that.
+                // an exchange source), and the external request handler checks containment in its own localPlan before
+                // it gets here; the check is free on a plan without external sources, so apply it rather than rely on that.
                 plan.forEachUp(ExternalSourceExec.class, exec -> exec.boundRead().requireCovers(exec.splits()));
                 localPlan = plan;
                 logicalPlanString = null;

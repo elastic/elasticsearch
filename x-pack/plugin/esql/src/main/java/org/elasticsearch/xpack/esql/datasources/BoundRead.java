@@ -35,7 +35,8 @@ import java.util.function.Predicate;
  * @param resource    what is read, and the scope the splits are checked against
  * @param config      the dataset's settings, its data source's settings under
  *                    {@link ExternalSourceResolver#DATASOURCE_CONFIG_KEY}, the dataset context and the
- *                    {@link DefinitionVersion}, as {@link DatasetRewriter#datasetConfig} builds them
+ *                    {@link DefinitionVersion}, as {@link DatasetRewriter#datasetConfig} builds them; the planned
+ *                    exec carries this config further merged by the resolver
  * @param datasetName the registered dataset's name, or {@code null} for a dataset defined in the query
  */
 public record BoundRead(String resource, Map<String, Object> config, @Nullable String datasetName) {
@@ -55,7 +56,8 @@ public record BoundRead(String resource, Map<String, Object> config, @Nullable S
     /**
      * Refuses, with a {@code 400}, any split that does not lie within {@link #resource}. Only a dataset read is checked,
      * recognised by its {@link ExternalSourceResolver#DATASET_CONTEXT_KEY}; a source planned straight from a path
-     * reads whatever its splits name. {@code ExternalSplit} itself exposes no path, so only the file-backed shapes
+     * reads whatever its splits name, as does a read planned by a coordinator older than the dataset context (9.5),
+     * which never writes the key. {@code ExternalSplit} itself exposes no path, so only the file-backed shapes
      * pass: a {@link FileSplit}, or a {@link CoalescedSplit} whose children all pass. See {@link #isWithin} for what
      * "within" admits.
      */

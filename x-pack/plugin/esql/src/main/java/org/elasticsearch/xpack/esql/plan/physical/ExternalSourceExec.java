@@ -1292,9 +1292,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // whole purpose. Preserved through with* methods which carry it explicitly.
         // datasetName: INCLUDED — it is a plain String (attribute rewriting cannot prune it); a 9.5
         // data node reads it to compose _index during a rolling upgrade, and an older data node
-        // rebinds config and sourcePath from the definition it names. Excluding it would drop the slot whenever a generic rule reconstructs
-        // this node via
-        // node reflection. _name itself is folded on the logical relation by
+        // rebinds config and sourcePath from the definition it names. Excluding it would drop the slot
+        // whenever a generic rule reconstructs this node via node reflection. _name itself is folded on the logical relation by
         // MaterializeRelationClassAndName, and _index is a null constant here.
         // Mirrors ExternalRelation#info.
         // declaredReadSpec: INCLUDED for the same reason — it carries no Attributes (attribute

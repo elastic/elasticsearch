@@ -17,7 +17,6 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.support.ChannelActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.RefCountingRunnable;
-import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.ClusterStateObserver;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -151,8 +150,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         SearchService searchService,
         TransportService transportService,
         ExchangeService exchangeService,
-        Executor searchExecutor,
-        Client client
+        Executor searchExecutor
     ) {
         this.computeService = computeService;
         this.clusterService = clusterService;
@@ -402,8 +400,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 );
             }
 
-            // The version the splits were planned under: a worker that has applied a lower version and cannot bind a dataset
-            // of the plan is behind rather than missing it, and waits for the state (see DataNodeRequest).
+            // The version the splits were planned under. A current worker executes the carried read without it; an older
+            // worker still rebinds the dataset from its own state and uses it to tell lag from a missing dataset.
             final long requiredClusterStateVersion = clusterService.state().version();
             final List<ExternalDispatchResolution.ResolvedExternalNode> workers = resolution.resolved();
             for (int i = 0; i < workers.size(); i++) {
@@ -1828,7 +1826,12 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         }
         // A throw out of startCompute lands in failWithoutStarting; the channel must not be answered a second time if
         // the compute had already been started and answered it.
-        startCompute(request, channelVersion, cancellableTask, ActionListener.notifyOnce(listener));
+        final ActionListener<DataNodeComputeResponse> once = ActionListener.notifyOnce(listener);
+        try {
+            startCompute(request, channelVersion, cancellableTask, once);
+        } catch (Exception e) {
+            failWithoutStarting(request, once, e);
+        }
     }
 
     private void startCompute(
@@ -1984,16 +1987,14 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * This node cannot serve the request's external splits yet: it has not applied the cluster state they were planned
-     * from, so the datasets, credentials or settings the plan relies on are not here. It waits for the state, bounded
+     * This node cannot serve the request's external splits yet: it has not applied its first cluster state, so the
+     * settings and the project encryption key the read relies on are not here. It waits for the state, bounded
      * ({@link #waitUntilReady}), the way a primary parks a write on the cluster state.
      *
      * @param observed the state the decision was made on; the wait observes from it, so a state applied in between is
      *                 not missed
      * @param ready    satisfied by a state this node can serve the request from
-     * @param deadline the request's wait budget so far, {@code null} if it has not waited yet; one budget covers every
-     *                 wait of a request, since a node that has just applied its first state can find itself behind a
-     *                 dataset change right after, and the bound promised to the operator is one, not one per step
+     * @param deadline the request's wait budget so far, {@code null} if it has not waited yet
      * @param retry    re-runs the step that found this node not ready, on the search pool, once {@code ready} holds,
      *                 handing it the budget to carry on
      */

@@ -57,6 +57,7 @@ import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 
@@ -117,7 +118,15 @@ public class ParquetNestedAnyReaderPrototypeTests extends ESTestCase {
     public void testDocExampleKeepsOnlyTheCnameWithShortTtl() throws IOException {
         byte[] file = write(rows().subList(0, 4), QUESTIONS.subList(0, 4), 1024);
         assertThat(questions(file, anyOf(cnameShort()), true, List.of("question"), 1024), contains("www.example.com"));
-        assertThat(questions(file, anyOf(cnameShort()), false, List.of("question"), 1024), contains("www.example.com"));
+    }
+
+    public void testTheBaselineReaderRefusesAPushedNestedPredicate() throws IOException {
+        byte[] file = write(rows().subList(0, 4), QUESTIONS.subList(0, 4), 1024);
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> open(file, anyOf(cnameShort()), false, List.of("question"), 1024)
+        );
+        assertThat(e.getMessage(), containsString("optimized Parquet reader"));
     }
 
     public void testEdgeRows() throws IOException {
@@ -171,7 +180,7 @@ public class ParquetNestedAnyReaderPrototypeTests extends ESTestCase {
                 questions(file, anyOf(cnameShort()), true, List.of("question"), batch),
                 contains("www.example.com", "mixed.example.com")
             );
-            assertThat(questions(file, new Not(Source.EMPTY, anyOf(cnameShort())), false, List.of("question"), batch).size(), equalTo(6));
+            assertThat(questions(file, new Not(Source.EMPTY, anyOf(cnameShort())), true, List.of("question"), batch).size(), equalTo(6));
         }
     }
 
@@ -466,7 +475,7 @@ public class ParquetNestedAnyReaderPrototypeTests extends ESTestCase {
         };
     }
 
-    private static OutputFile outputFile(ByteArrayOutputStream out) {
+    static OutputFile outputFile(ByteArrayOutputStream out) {
         return new OutputFile() {
             @Override
             public PositionOutputStream create(long blockSizeHint) {

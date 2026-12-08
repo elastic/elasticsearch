@@ -8,6 +8,14 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.conf.PlainParquetConfiguration;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.CompressionCodecName;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.DataSourceReference;
@@ -47,6 +55,7 @@ import org.elasticsearch.xpack.esql.planner.mapper.LocalMapper;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.junit.Before;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -58,6 +67,7 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecured;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
@@ -97,9 +107,9 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
         );
         SourceMetadata metadata = new ParquetFormatReader(blockFactory).metadata(ParquetNestedAnyReaderPrototypeTests.storage(file));
         assertThat(Expressions.names(metadata.schema()), contains("question"));
-        assertThat(metadata.nestedCollections().keySet(), contains("answers"));
+        assertThat(metadata.nestedSchemas().keySet(), contains("answers"));
         assertThat(
-            metadata.nestedCollections().get("answers"),
+            metadata.nestedSchemas().get("answers"),
             equalTo(Map.of("name", DataType.KEYWORD, "type", DataType.KEYWORD, "ttl", DataType.LONG, "data", DataType.KEYWORD))
         );
     }
@@ -250,12 +260,141 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
         }
     }
 
+    public void testTheReaderReportsEveryListOfStructsAsItsOwnCollection() throws IOException {
+        byte[] file = twoCollections(1024);
+        SourceMetadata metadata = new ParquetFormatReader(blockFactory).metadata(ParquetNestedAnyReaderPrototypeTests.storage(file));
+        assertThat(Expressions.names(metadata.schema()), contains("question"));
+        assertThat(metadata.nestedSchemas().keySet(), containsInAnyOrder("answers", "tags"));
+        assertThat(metadata.nestedSchemas().get("answers"), equalTo(Map.of("type", DataType.KEYWORD, "ttl", DataType.LONG)));
+        assertThat(metadata.nestedSchemas().get("tags"), equalTo(Map.of("key", DataType.KEYWORD, "value", DataType.KEYWORD)));
+    }
+
+    public void testWhereOnEachCollection() throws IOException {
+        assertThat(run("FROM dns | WHERE " + SHORT_CNAME + " | KEEP question", twoCollections(1024)).questions(), contains("www"));
+        assertThat(run("FROM dns | WHERE " + PROD_ENV + " | KEEP question", twoCollections(1024)).questions(), contains("www", "nx"));
+    }
+
+    public void testWhereOnBothCollectionsInOneReaderFilter() throws IOException {
+        Run run = run("FROM dns | WHERE " + SHORT_CNAME + " AND " + PROD_ENV + " | KEEP question", twoCollections(2));
+        assertThat(run.questions(), contains("www"));
+        assertThat(run.pushedFilter(), instanceOf(ParquetNestedFilter.class));
+        assertThat(run.filtersAboveSource(), equalTo(0));
+    }
+
+    public void testNegatedWhereOnTheCollectionAFileRowLacks() throws IOException {
+        Run run = run("FROM dns | WHERE NOT " + PROD_ENV + " | KEEP question", twoCollections(2));
+        assertThat(run.questions(), contains("api", "cdn", "mix"));
+    }
+
+    public void testEvalColumnForEachCollection() throws IOException {
+        Run run = run("FROM dns | EVAL a = " + SHORT_CNAME + ", t = " + PROD_ENV + " | KEEP question, a, t", twoCollections(2));
+        assertThat(run.questions(), contains("www", "api", "nx", "cdn", "mix"));
+        assertThat(run.columns(), contains(List.of(true, false, false, false, false), List.of(true, false, true, false, false)));
+    }
+
+    public void testWhereOnOneCollectionAndEvalOnTheOther() throws IOException {
+        Run run = run("FROM dns | WHERE " + PROD_ENV + " | EVAL hit = " + SHORT_CNAME + " | KEEP question, hit", twoCollections(2));
+        assertThat(run.questions(), contains("www", "nx"));
+        assertThat(run.columns(), contains(List.of(true, false)));
+    }
+
+    public void testEvalOnBothCollectionsAfterASortAndLimit() throws IOException {
+        Run run = run(
+            "FROM dns | SORT question | LIMIT 3 | EVAL a = " + SHORT_CNAME + ", t = " + PROD_ENV + " | KEEP question, a, t",
+            twoCollections(2)
+        );
+        assertThat(run.sourceOutput().stream().filter(name -> name.startsWith("$$nested_any$")).count(), equalTo(2L));
+        assertThat(run.columns(), contains(List.of(true, false, false, false, false), List.of(true, false, true, false, false)));
+    }
+
+    private record Answer(String type, long ttl) {}
+
+    private record Tag(String key, String value) {}
+
+    private static final String SHORT_CNAME = "NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60)";
+    private static final String PROD_ENV = "NESTED_ANY(tags, tags.key == \"env\" AND tags.value == \"prod\")";
+
+    private static final String TWO_COLLECTIONS_SCHEMA = """
+        message dns {
+          required binary question (STRING);
+          optional group answers (LIST) {
+            repeated group list {
+              optional group element {
+                optional binary type (STRING);
+                optional int64 ttl;
+              }
+            }
+          }
+          optional group tags (LIST) {
+            repeated group list {
+              optional group element {
+                optional binary key (STRING);
+                optional binary value (STRING);
+              }
+            }
+          }
+        }
+        """;
+
+    /** Five rows with two lists of structs: a CNAME with a short TTL and the prod tag, a row without tags, an empty list and so on. */
+    private static byte[] twoCollections(int rowGroupRows) throws IOException {
+        List<String> questions = List.of("www", "api", "nx", "cdn", "mix");
+        List<List<Answer>> answers = List.of(
+            List.of(new Answer("CNAME", 30L)),
+            List.of(new Answer("A", 300L)),
+            List.of(),
+            List.of(new Answer("CNAME", 300L)),
+            List.of(new Answer("A", 10L))
+        );
+        List<List<Tag>> tags = new ArrayList<>();
+        tags.add(List.of(new Tag("env", "prod"), new Tag("tier", "web")));
+        tags.add(List.of(new Tag("env", "dev")));
+        tags.add(List.of(new Tag("env", "prod")));
+        tags.add(null);
+        tags.add(List.of(new Tag("tier", "db")));
+
+        MessageType schema = MessageTypeParser.parseMessageType(TWO_COLLECTIONS_SCHEMA);
+        SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(ParquetNestedAnyReaderPrototypeTests.outputFile(out))
+                .withConf(new PlainParquetConfiguration())
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withRowGroupRowCountLimit(rowGroupRows)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (int r = 0; r < questions.size(); r++) {
+                Group group = factory.newGroup();
+                group.add("question", questions.get(r));
+                Group answerList = group.addGroup("answers");
+                for (Answer answer : answers.get(r)) {
+                    Group element = answerList.addGroup("list").addGroup("element");
+                    element.append("type", answer.type());
+                    element.append("ttl", answer.ttl());
+                }
+                if (tags.get(r) != null) {
+                    Group tagList = group.addGroup("tags");
+                    for (Tag tag : tags.get(r)) {
+                        Group element = tagList.addGroup("list").addGroup("element");
+                        element.append("key", tag.key());
+                        element.append("value", tag.value());
+                    }
+                }
+                writer.write(group);
+            }
+        }
+        return out.toByteArray();
+    }
+
     private record Run(
         List<String> questions,
         List<String> sourceOutput,
         Object pushedFilter,
         int filtersAboveSource,
-        List<Boolean> column
+        List<Boolean> column,
+        List<List<Boolean>> columns
     ) {}
 
     private static byte[] docRows() throws IOException {
@@ -278,7 +417,7 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
         ParquetFormatReader reader = new ParquetFormatReader(blockFactory);
         SourceMetadata metadata = reader.metadata(ParquetNestedAnyReaderPrototypeTests.storage(file));
         ProjectMetadata project = datasetProject();
-        var testAnalyzer = analyzer().externalSourceUnresolved(project, PATH, metadata.schema(), metadata.nestedCollections())
+        var testAnalyzer = analyzer().externalSourceUnresolved(project, PATH, metadata.schema(), metadata.nestedSchemas())
             .minimumTransportVersion(NestedPredicate.VERSION);
         LogicalPlan rewritten = rewriteDatasetsUnsecured(
             TEST_PARSER.parseQuery(query),
@@ -314,9 +453,13 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
         List<Boolean> column = new ArrayList<>();
         int questionIndex = output.indexOf("question");
         int columnIndex = -1;
+        List<Integer> columnIndexes = new ArrayList<>();
+        List<List<Boolean>> columns = new ArrayList<>();
         for (int i = 0; i < output.size(); i++) {
             if (output.get(i).startsWith("$$nested_any$")) {
                 columnIndex = i;
+                columnIndexes.add(i);
+                columns.add(new ArrayList<>());
             }
         }
         int limit = source.pushedLimit();
@@ -339,13 +482,17 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
                             BooleanBlock block = page.getBlock(columnIndex);
                             column.add(block.getBoolean(block.getFirstValueIndex(p)));
                         }
+                        for (int c = 0; c < columnIndexes.size(); c++) {
+                            BooleanBlock block = page.getBlock(columnIndexes.get(c));
+                            columns.get(c).add(block.getBoolean(block.getFirstValueIndex(p)));
+                        }
                     }
                 } finally {
                     page.releaseBlocks();
                 }
             }
         }
-        return new Run(questions, output, source.pushedFilter(), filters[0], column);
+        return new Run(questions, output, source.pushedFilter(), filters[0], column, columns);
     }
 
     private static ProjectMetadata datasetProject() {

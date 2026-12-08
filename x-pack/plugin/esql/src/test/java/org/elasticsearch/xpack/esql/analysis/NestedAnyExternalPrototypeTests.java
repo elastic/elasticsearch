@@ -38,7 +38,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 /**
  * PROTOTYPE, THROWAWAY. Stage 1 of the top-down NESTED_ANY over Parquet prototype: does a query with {@code NESTED_ANY} over a
  * dataset whose source holds a collection of structures analyze, lower to a {@link NestedPredicate}, and keep the collection out of
- * the output? The source declares {@code dns.answers} through {@code SourceMetadata#nestedCollections}.
+ * the output? The source declares {@code dns.answers} through {@code SourceMetadata#nestedSchemas}.
  */
 public class NestedAnyExternalPrototypeTests extends ESTestCase {
     private static final String S3_PATH = "s3://bucket/dns.parquet";

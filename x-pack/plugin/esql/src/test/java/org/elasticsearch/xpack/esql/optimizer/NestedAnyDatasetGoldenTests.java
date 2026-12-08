@@ -165,8 +165,8 @@ public class NestedAnyDatasetGoldenTests extends GoldenTestCase {
         answers.put("ttl", DataType.LONG);
         answers.put("data", DataType.KEYWORD);
         Map<String, Object> stamp = Map.of(
-            SourceMetadata.NESTED_COLLECTIONS_KEY,
-            SourceMetadata.stampNestedCollections(Map.of("answers", answers))
+            SourceMetadata.NESTED_SCHEMAS_KEY,
+            SourceMetadata.stampNestedSchemas(Map.of("answers", answers))
         );
         return new ExternalSourceMetadata() {
             @Override

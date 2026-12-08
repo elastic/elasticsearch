@@ -593,12 +593,12 @@ public class TestAnalyzer {
         ProjectMetadata projectMetadata,
         String resource,
         List<Attribute> schema,
-        Map<String, Map<String, DataType>> nestedCollections
+        Map<String, Map<String, DataType>> nestedSchemas
     ) {
         return externalSourceResolution(
             EsqlTestUtils.externalResolutionFor(
                 projectMetadata,
-                Map.of(resource, source(resource, schema, FileList.UNRESOLVED, nestedCollections))
+                Map.of(resource, source(resource, schema, FileList.UNRESOLVED, nestedSchemas))
             )
         );
     }
@@ -612,12 +612,12 @@ public class TestAnalyzer {
         String path,
         List<Attribute> schema,
         FileList fileSet,
-        Map<String, Map<String, DataType>> nestedCollections
+        Map<String, Map<String, DataType>> nestedSchemas
     ) {
         var metadata = new ExternalSourceMetadata() {
             @Override
-            public Map<String, Map<String, DataType>> nestedCollections() {
-                return nestedCollections;
+            public Map<String, Map<String, DataType>> nestedSchemas() {
+                return nestedSchemas;
             }
 
             @Override

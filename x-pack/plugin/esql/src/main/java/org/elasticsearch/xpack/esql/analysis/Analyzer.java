@@ -1100,7 +1100,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 plan.source(),
                 tablePath,
                 metadata,
-                withNestedScope(plan.source(), bindResult.schema(), metadata.nestedCollections()),
+                withNestedScope(plan.source(), bindResult.schema(), metadata.nestedSchemas()),
                 resolvedSource.fileList(),
                 resolvedSource.schemaMap(),
                 plan.datasetName(),

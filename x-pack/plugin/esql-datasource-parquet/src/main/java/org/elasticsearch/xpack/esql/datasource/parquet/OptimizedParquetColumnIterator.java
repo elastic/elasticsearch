@@ -383,6 +383,22 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private final boolean[] isPredicateColumn;
     private final ParquetPushedExpressions pushedExpressions;
     /**
+     * Decides, for each row group, which rows hold a list element that satisfies a pushed {@code NESTED_ANY}. {@code null} when the
+     * read pushes none. It reads the nested leaves from the same prefetched chunks as the projection, so the read opens one
+     * stream and one set of ranges per row group.
+     */
+    @Nullable
+    private final ParquetNestedMaskBuilder nestedMasks;
+    /** The nested leaves {@link #nestedMasks} reads: a view of the file schema, so {@link #projectedSchema} does not hold them. */
+    @Nullable
+    private final MessageType nestedSchema;
+    private final Set<String> nestedLeafPaths;
+    /** Per attribute, the index of its computed column in the nested filter, or {@code -1}. */
+    private final int[] nestedColumnSlots;
+    /** The masks of the open row group; row {@code i} of the group is {@code i} in every array. */
+    @Nullable
+    private ParquetNestedMaskBuilder.Masks currentNestedMasks;
+    /**
      * The parquet-mr {@link FilterPredicate} resolved by {@code ParquetFormatReader} for this scan,
      * passed through unchanged so the trivially-passes check sees the same predicate that drove
      * row-group pruning and ColumnIndex {@link RowRanges} computation. Translating again here
@@ -520,6 +536,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         long[] rowGroupFirstRowGlobalOverride,
         CompressionCodecFactory codecFactory,
         ParquetPushedExpressions pushedExpressions,
+        @Nullable ParquetNestedMaskBuilder nestedMasks,
         FilterPredicate triviallyPassesPredicate,
         ParquetFormatReader formatReader,
         ParquetMetadata fullFooter,
@@ -580,7 +597,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         this.counters = counters;
         this.pushedExpressions = pushedExpressions;
         this.isPredicateColumn = classifyPredicateColumns(attributes, columnInfos, pushedExpressions);
-        this.lateMaterialization = pushedExpressions != null;
+        this.nestedMasks = nestedMasks;
+        this.nestedSchema = nestedMasks == null ? null : nestedMasks.requestedSchema();
+        this.nestedColumnSlots = nestedColumnSlots(attributes, columnInfos, nestedMasks);
+        // Rows the nested mask rejects drop out through the same survivor path as rows a flat filter rejects.
+        this.lateMaterialization = pushedExpressions != null || nestedMasks != null;
         // Built before unfilteredLimit below, which has to know whether this read can drop rows.
         this.rowDropHelper = sharedErrorBudget != null
             ? ColumnarRowDropHelper.forSharedBudget(sharedErrorBudget)
@@ -599,7 +620,18 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         // the trivially-passes check is gated by a single condition below.
         this.triviallyPassesPredicate = lateMaterialization ? triviallyPassesPredicate : null;
 
-        this.projectedColumnPaths = buildProjectedColumnPaths(columnInfos);
+        Set<String> projectedPaths = buildProjectedColumnPaths(columnInfos);
+        Set<String> leafPaths = new HashSet<>();
+        if (nestedSchema != null) {
+            for (ColumnDescriptor leaf : nestedSchema.getColumns()) {
+                leafPaths.add(String.join(".", leaf.getPath()));
+            }
+        }
+        // The nested leaves are fetched with the projection, in the same ranges. They have no ColumnInfo, so nothing decodes them as a
+        // column: the mask builder reads them from its own view of the row group.
+        projectedPaths.addAll(leafPaths);
+        this.nestedLeafPaths = leafPaths;
+        this.projectedColumnPaths = projectedPaths;
         this.listColumnPaths = buildListColumnPaths(columnInfos);
         this.predicateColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, true);
         this.projectionOnlyColumnPaths = buildColumnPaths(columnInfos, isPredicateColumn, false);
@@ -1724,17 +1756,36 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // The synthetic row-position slot has no Parquet descriptor — skip it: column-path
             // sets feed the prefetcher and column-reader-store wiring, both of which only deal
             // with real on-disk columns. {@link #buildRowPositionBlock} fills its slot directly.
-            if (info != null && info.isRowPosition() == false) {
+            if (info != null && info.isSynthetic() == false) {
                 paths.add(String.join(".", info.descriptor().getPath()));
             }
         }
         return paths;
     }
 
+    private static int[] nestedColumnSlots(List<Attribute> attributes, ColumnInfo[] columnInfos, @Nullable ParquetNestedMaskBuilder masks) {
+        int[] slots = new int[columnInfos.length];
+        Arrays.fill(slots, -1);
+        for (int i = 0; i < columnInfos.length; i++) {
+            if (columnInfos[i] != null && columnInfos[i].isNestedComputed()) {
+                if (masks == null) {
+                    throw new IllegalStateException(
+                        "column [" + attributes.get(i).name() + "] is computed from a nested filter the read lacks"
+                    );
+                }
+                slots[i] = masks.columns().indexOf(attributes.get(i).name());
+                if (slots[i] < 0) {
+                    throw new IllegalStateException("column [" + attributes.get(i).name() + "] is not computed by the nested filter");
+                }
+            }
+        }
+        return slots;
+    }
+
     private static Set<String> buildListColumnPaths(ColumnInfo[] columnInfos) {
         Set<String> paths = new HashSet<>();
         for (ColumnInfo info : columnInfos) {
-            if (info != null && info.isRowPosition() == false && info.maxRepLevel() > 0) {
+            if (info != null && info.isSynthetic() == false && info.maxRepLevel() > 0) {
                 paths.add(String.join(".", info.descriptor().getPath()));
             }
         }
@@ -1750,7 +1801,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private static Set<String> buildColumnPaths(ColumnInfo[] columnInfos, boolean[] isPredicateColumn, boolean wantPredicate) {
         Set<String> paths = new HashSet<>();
         for (int i = 0; i < columnInfos.length; i++) {
-            if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && isPredicateColumn[i] == wantPredicate) {
+            if (columnInfos[i] != null && columnInfos[i].isSynthetic() == false && isPredicateColumn[i] == wantPredicate) {
                 paths.add(String.join(".", columnInfos[i].descriptor().getPath()));
             }
         }
@@ -2006,6 +2057,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private boolean advanceRowGroup() throws IOException {
         consumeGrantedIo();
         closeTwoPhaseState();
+        currentNestedMasks = null;
         if (rowGroup != null) {
             rowsBeforeCurrentGroup += currentGroupRowsForBudget;
             currentGroupRowsForBudget = 0;
@@ -2252,6 +2304,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 );
                 rowsRemainingInGroup = buildRowRanges != null ? buildRowRanges.selectedRowCount() : rowGroup.getRowCount();
                 currentGroupRowsForBudget = rowsRemainingInGroup;
+                if (nestedMasks != null) {
+                    currentNestedMasks = computeNestedMasks(block, chunks);
+                }
                 triggerNextRowGroupPrefetch();
                 initColumnReaders(buildRowRanges);
                 if (rowsRemainingInGroup == 0 && validateListExhaustion) {
@@ -2265,6 +2320,32 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 releaseHeldGroup();
                 throw e;
             }
+        }
+    }
+
+    /**
+     * Decides every row of the row group at once, from the nested leaves of the chunks the group's projection was fetched with. The
+     * view over the leaves is closed before this returns, so it never outlives the chunks it aliases.
+     */
+    private ParquetNestedMaskBuilder.Masks computeNestedMasks(
+        BlockMetaData block,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks
+    ) {
+        try (
+            PrefetchedPageReadStore leaves = PrefetchedRowGroupBuilder.build(
+                block,
+                rowGroupOrdinal,
+                nestedSchema,
+                nestedLeafPaths,
+                null,
+                preloadedMetadata,
+                chunks,
+                codecFactory,
+                breaker,
+                decodeBudgetOrNoop()
+            )
+        ) {
+            return nestedMasks.mask(leaves, createdBy);
         }
     }
 
@@ -3191,7 +3272,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         validateListExhaustion = false;
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null
-                && columnInfos[i].isRowPosition() == false
+                && columnInfos[i].isSynthetic() == false
                 && isPredicateColumn[i]
                 && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
@@ -3220,7 +3301,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         validateListExhaustion = false;
         for (int i = 0; i < columnInfos.length; i++) {
             if (columnInfos[i] != null
-                && columnInfos[i].isRowPosition() == false
+                && columnInfos[i].isSynthetic() == false
                 && isPredicateColumn[i] == false
                 && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
@@ -3275,7 +3356,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         listColumnReaders = null;
         validateListExhaustion = currentRowRanges == null || currentRowRanges.isAll();
         for (int i = 0; i < columnInfos.length; i++) {
-            if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() == 0) {
+            if (columnInfos[i] != null && columnInfos[i].isSynthetic() == false && columnInfos[i].maxRepLevel() == 0) {
                 ColumnDescriptor desc = columnInfos[i].descriptor();
                 PageReader pr = rowGroup.getPageReader(desc);
                 pageColumnReaders[i] = new PageColumnReader(pr, desc, columnInfos[i], currentRowRanges, coercionWarnings(), warningSink);
@@ -3288,7 +3369,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         applyDropHelperSinks(!lateMaterialization || currentRowGroupTriviallyPasses);
         boolean hasListColumns = false;
         for (int i = 0; i < columnInfos.length; i++) {
-            if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() > 0) {
+            if (columnInfos[i] != null && columnInfos[i].isSynthetic() == false && columnInfos[i].maxRepLevel() > 0) {
                 hasListColumns = true;
                 break;
             }
@@ -3303,7 +3384,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             columnReaders = new ColumnReader[columnInfos.length];
             listColumnReaders = new ParquetColumnDecoding.ListColumnReader[columnInfos.length];
             for (int i = 0; i < columnInfos.length; i++) {
-                if (columnInfos[i] != null && columnInfos[i].isRowPosition() == false && columnInfos[i].maxRepLevel() > 0) {
+                if (columnInfos[i] != null && columnInfos[i].isSynthetic() == false && columnInfos[i].maxRepLevel() > 0) {
                     columnReaders[i] = store.getColumnReader(columnInfos[i].descriptor());
                     listColumnReaders[i] = ParquetColumnDecoding.ListColumnReader.bind(
                         columnReaders[i],
@@ -4203,6 +4284,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     }
                     continue;
                 }
+                if (info.isNestedComputed()) {
+                    throw new IllegalStateException("a computed nested column is only emitted by the late-materialization path");
+                }
                 try {
                     blocks[col] = readColumnBlock(col, info, rowsToRead);
                     if (producedRows < 0) {
@@ -4278,12 +4362,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             // is already known and the values can be filled in survivor order.
 
             // Phase 2: evaluate filter
-            WordMask mask = pushedExpressions.evaluateFilter(
-                predicateBlockMap,
-                rowsToRead,
-                survivorMask,
-                dictionaryBitmapsForCurrentRowGroup()
-            );
+            WordMask mask = nestedMasks != null
+                ? nestedBatchMask(firstRowOfBatchInRG, rowsToRead)
+                : pushedExpressions.evaluateFilter(predicateBlockMap, rowsToRead, survivorMask, dictionaryBitmapsForCurrentRowGroup());
 
             int survivorCount = rowsToRead;
             int[] positions = null;
@@ -4312,6 +4393,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     // contiguous run; otherwise it's the compacted survivor index list and the
                     // injector emits in survivor order (matching the other projection blocks).
                     blocks[col] = buildRowPositionBlock(firstRowOfBatchInRG, survivorCount, positions);
+                    continue;
+                }
+                if (info != null && info.isNestedComputed()) {
+                    blocks[col] = nestedComputedBlock(nestedColumnSlots[col], firstRowOfBatchInRG, survivorCount, positions);
                     continue;
                 }
                 if (info == null) {
@@ -4365,6 +4450,35 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     + "]"
             );
         }
+    }
+
+    /**
+     * The survivors of one batch, read off the row group's nested masks, or {@code null} when every row of the batch survives.
+     */
+    private WordMask nestedBatchMask(int firstRowOfBatchInRG, int rowsToRead) {
+        boolean[] survivors = currentNestedMasks.survivors();
+        survivorMask.reset(rowsToRead);
+        int count = 0;
+        for (int row = 0; row < rowsToRead; row++) {
+            if (survivors[firstRowOfBatchInRG + row]) {
+                survivorMask.set(row);
+                count++;
+            }
+        }
+        return count == rowsToRead ? null : survivorMask;
+    }
+
+    /**
+     * A computed nested column for a batch about to be emitted: the answer of the row group's mask for each surviving row, in survivor
+     * order. {@code positions} is {@code null} when every source row of the batch survives.
+     */
+    private Block nestedComputedBlock(int slot, int firstRowOfBatchInRG, int count, int[] positions) {
+        boolean[] answers = currentNestedMasks.columns().get(slot);
+        boolean[] values = new boolean[count];
+        for (int i = 0; i < count; i++) {
+            values[i] = answers[firstRowOfBatchInRG + (positions == null ? i : positions[i])];
+        }
+        return blockFactory.newBooleanArrayVector(values, count).asBlock();
     }
 
     /**
@@ -4579,7 +4693,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             } finally {
                 dropCurrentGroupHold();
                 finishRemainingLeases();
-                reader.close();
+                try {
+                    reader.close();
+                } finally {
+                    Releasables.close(nestedMasks);
+                }
             }
         }
     }

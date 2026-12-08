@@ -60,10 +60,23 @@ final class ParquetNestedMaskBuilder implements Releasable {
     private final List<ListLayout> layouts = new ArrayList<>();
     private MessageType requestedSchema;
 
+    private final List<String> columns;
+
     ParquetNestedMaskBuilder(ParquetNestedFilter filter, BlockFactory blockFactory) {
         this.conjuncts = filter.conjuncts();
+        this.columns = filter.columns();
         this.blockFactory = blockFactory;
         this.driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, blockFactory, null);
+    }
+
+    /** The names of the computed columns, in the order of {@link Masks#columns()}. */
+    List<String> columns() {
+        return columns;
+    }
+
+    /** The leaves {@link #bind} found in the file, as a schema; only valid after {@link #bind}. */
+    MessageType requestedSchema() {
+        return requestedSchema;
     }
 
     MessageType bind(MessageType fileSchema) {

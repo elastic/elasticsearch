@@ -741,7 +741,7 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
                         }
 
                         @Override
-                        public long cost() {
+                        public long cost() throws IOException {
                             return supplier.cost();
                         }
                     };

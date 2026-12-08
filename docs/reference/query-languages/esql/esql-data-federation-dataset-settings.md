@@ -546,7 +546,11 @@ $$$csv-schema-max-fields$$$
     - **Default:** `1000`, or the value of the `esql.external.schema_max_fields` [cluster setting](esql-data-federation-cluster-settings.md)
     - **Valid values:** An integer from `1` through `100000`
 
-    If the header (or the widest sampled row, when `header_row` is `false`) names more columns, the query fails with an HTTP 400 error before the schema is built. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file. With `dynamic: true`, the file's inferred schema is held to the limit as well.
+    If the header (or the widest sampled row, when `header_row` is `false`) names more columns, the query fails with an HTTP 400 error before the schema is built. With `dynamic: true`, the file's inferred schema is held to the limit. For how the limit applies across files, refer to [Schema width limits](esql-data-federation-schema.md#schema-width-limits).
+
+    {applies_to}`stack: preview =9.6` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file.
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file, but a file with more than 100,000 columns can still fail the query. Under `first_file_wins`, only the first file is checked against the limit, and later files are read with the first file's schema even if they're wider.
 
 ## NDJSON settings
 
@@ -600,7 +604,11 @@ $$$ndjson-schema-max-fields$$$
     - **Default:** `1000`, or the value of the `esql.external.schema_max_fields` [cluster setting](esql-data-federation-cluster-settings.md)
     - **Valid values:** An integer from `1` through `100000`
 
-    Objects count as fields, as well as leaf fields, and each segment of a dotted key counts as a field. If a file's inferred schema exceeds the limit, the query fails with an HTTP 400 error. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file. With `dynamic: true`, the file's inferred schema is held to the limit as well.
+    Objects count as fields, as well as leaf fields, and each segment of a dotted key counts as a field. If a file's inferred schema exceeds the limit, the query fails with an HTTP 400 error. With `dynamic: true`, the file's inferred schema is held to the limit. For how the limit applies across files, refer to [Schema width limits](esql-data-federation-schema.md#schema-width-limits).
+
+    {applies_to}`stack: preview =9.6` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file.
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file, but a compressed file with more than 100,000 fields can still fail the query. Under `first_file_wins`, only the first file is checked against the limit, and later files are read with the first file's schema even if they're wider.
 
 ## Parquet settings
 
@@ -614,4 +622,6 @@ $$$parquet-schema-max-fields$$$
     - **Default:** `1000`, or the value of the `esql.external.schema_max_fields` [cluster setting](esql-data-federation-cluster-settings.md)
     - **Valid values:** An integer from `1` through `100000`
 
-    If the file has more columns, the query fails with an HTTP 400 error. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file, although a file wider than 100,000 columns can still be refused because the planner reads its footer at that limit to check the declared types. With `dynamic: true`, the file's inferred schema is held to the limit as well.
+    If the file has more columns, the query fails with an HTTP 400 error. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file, although a file wider than 100,000 columns can still be refused because the planner reads its footer at that limit to check the declared types. With `dynamic: true`, the file's inferred schema is held to the limit as well. For how the limit applies across files, refer to [Schema width limits](esql-data-federation-schema.md#schema-width-limits).
+
+    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Under `first_file_wins`, only the first file is checked against the limit, and later files are read with the first file's schema even if they're wider.

@@ -2810,14 +2810,49 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * A declared dataset names the columns it reads, so a file wider than the cap is not refused, the same as for the
-     * text formats. The flattened schema is bounded by the breaker instead
-     * ({@link #testFlattenedSchemaIsChargedAndReleased}).
+     * A read that materialises no column is not held to the column cap. The cap bounds the schema a read resolves,
+     * and this read resolves none: a bare {@code COUNT(*)} over the source projects zero data columns and answers
+     * from row-group metadata, so the footer is never flattened into attributes. The second arm pins the other side:
+     * a read that does project a column out of a footer it has to flatten is still held to the cap.
      */
-    public void testDeclaredProvenanceLiftsTheWidthCap() throws Exception {
+    public void testACountOnlyReadIsNotHeldToTheColumnCap() throws Exception {
+        byte[] data = wideOptionalLongFile(6);
+        FormatReader capped = new ParquetFormatReader(blockFactory).withSchemaMaxFields(5);
+        FormatReadContext ctx = FormatReadContext.builder().readSchema(List.of()).projectedColumns(List.of()).batchSize(100).build();
+        long rows = 0;
+        try (var it = capped.read(createStorageObject(data), ctx)) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertEquals(1, rows); // the fixture writes one row
+
+        // A read that does materialise a column is still bounded, which is what the cap is for.
+        FormatReadContext projecting = FormatReadContext.builder()
+            .readSchema(List.of())
+            .projectedColumns(List.of("col_0"))
+            .batchSize(100)
+            .build();
+        expectThrows(ExternalClientException.class, () -> {
+            try (var ignored = capped.read(createStorageObject(data), projecting)) {
+                // the flatten throws before any page is produced
+            }
+        });
+    }
+
+    /**
+     * The width cap bounds a read whose types the dataset declared exactly as it bounds an inferred one: one file, one
+     * outcome, decided by the file's width rather than by how the dataset was written down. Raising the cap is the way
+     * to read a wide file, and it works the same either way.
+     */
+    public void testTheWidthCapBoundsADeclaredReadToo() throws Exception {
         byte[] data = wideOptionalLongFile(6);
         FormatReader declared = new ParquetFormatReader(blockFactory).withSchemaMaxFields(5).withDeclaredProvenanceBinding(true);
-        assertEquals(6, declared.metadata(createStorageObject(data)).schema().size());
+        expectThrows(Exception.class, () -> declared.metadata(createStorageObject(data)));
+        FormatReader raised = new ParquetFormatReader(blockFactory).withSchemaMaxFields(6);
+        assertEquals(6, raised.metadata(createStorageObject(data)).schema().size());
     }
 
     /**
@@ -2837,8 +2872,11 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
             }
         };
-        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(roomy, blockFactory.bigArrays()))
-            .withDeclaredProvenanceBinding(true);
+        // Raise the width cap directly. This exercises the schema budget, not the binding mode, and a declared read
+        // does not lift the cap.
+        ParquetFormatReader reader = new ParquetFormatReader(new BlockFactory(roomy, blockFactory.bigArrays())).withSchemaMaxFields(
+            Integer.MAX_VALUE
+        );
         reader.clearFooterCachesForTests();
         assertEquals(1_000, reader.metadata(createStorageObject(data)).schema().size());
         assertTrue("the flattened schema must be charged", charged.get());
@@ -2853,8 +2891,9 @@ public class ParquetFormatReaderTests extends ESTestCase {
                 super.addEstimateBytesAndMaybeBreak(bytes, label);
             }
         };
-        ParquetFormatReader tight = new ParquetFormatReader(new BlockFactory(refusing, blockFactory.bigArrays()))
-            .withDeclaredProvenanceBinding(true);
+        ParquetFormatReader tight = new ParquetFormatReader(new BlockFactory(refusing, blockFactory.bigArrays())).withSchemaMaxFields(
+            Integer.MAX_VALUE
+        );
         tight.clearFooterCachesForTests();
         CircuitBreakingException e = expectThrows(CircuitBreakingException.class, () -> tight.metadata(createStorageObject(data)));
         assertEquals(RestStatus.TOO_MANY_REQUESTS, e.status());

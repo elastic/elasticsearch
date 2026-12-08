@@ -3421,9 +3421,6 @@ public class FileSplitProvider implements SplitProvider {
                 return;
             }
             FormatReader configuredReader = resolveConfiguredReader(task.filePath(), task.config());
-            if (configuredReader != null && task.declaredReadSpec().provenance() == SchemaProvenance.DECLARED) {
-                configuredReader = configuredReader.withDeclaredProvenanceBinding(true);
-            }
             if (requiresSequentialWholeFileRead(configuredReader, task.minTransportVersion())) {
                 listener.onResponse(
                     new PlanResult.Splits(
@@ -3494,13 +3491,9 @@ public class FileSplitProvider implements SplitProvider {
         List<ExternalSplit> fileSplits = new ArrayList<>();
 
         // Resolve the config-aware reader once and reuse it for both the sequential-whole-file gate and the
-        // newline-aligned macro-split attempt below, which would otherwise each resolve it independently. The
-        // declared-name binding bit rides the typed DeclaredReadSpec (NOT the config map), so it is applied here too,
-        // keeping the split-side reader configured exactly as the read-side one is.
+        // newline-aligned macro-split attempt below, which would otherwise each resolve it independently. How a text
+        // file's columns bind to the schema is decided only when the file is read, so nothing here depends on it.
         FormatReader configuredReader = resolveConfiguredReader(task.filePath(), task.config());
-        if (configuredReader != null && task.declaredReadSpec().provenance() == SchemaProvenance.DECLARED) {
-            configuredReader = configuredReader.withDeclaredProvenanceBinding(true);
-        }
 
         // Quoted or escaped CSV/TSV cannot be probed at arbitrary offsets (an in-quote newline, or a
         // backslash-escaped raw newline, would be misread as a record terminator), so no start-anywhere

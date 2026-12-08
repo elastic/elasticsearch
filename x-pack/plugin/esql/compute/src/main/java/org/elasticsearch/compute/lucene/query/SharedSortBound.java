@@ -88,7 +88,23 @@ public final class SharedSortBound implements Releasable {
         if (disabled || offered == false || sameKey(field, ascending, resolution) == false) {
             return false;
         }
-        return ascending ? min > value : max < value;
+        return canSkip(ascending, min, max, value);
+    }
+
+    /** Checks a value range against a bound that has already been read. */
+    static boolean canSkip(boolean ascending, long min, long max, long bound) {
+        return ascending ? min > bound : max < bound;
+    }
+
+    /**
+     * The bound on {@code field}, or {@code null} if there is none. Values equal to it can still be part of the top N.
+     */
+    @Nullable
+    public synchronized Long bound(String field, boolean ascending, DateFieldMapper.Resolution resolution) {
+        if (disabled || offered == false || sameKey(field, ascending, resolution) == false) {
+            return null;
+        }
+        return value;
     }
 
     private boolean sameKey(String field, boolean ascending, DateFieldMapper.Resolution resolution) {

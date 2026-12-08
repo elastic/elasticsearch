@@ -356,12 +356,18 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         assertEquals("Validation Failed: 1: bulkMaxSize must be greater than 0 if it is set but it was [-1b];", e.getMessage());
     }
 
+    /**
+     * Assert validation passes when bulk_max_size isn't set.
+     */
     public void testValidateAcceptsAbsentBulkMaxSize() {
         ReindexRequest reindex = newRequest();
         reindex.setBulkMaxSize(null);
         assertNull(reindex.validate());
     }
 
+    /**
+     * Assert validation passes when bulk_max_size is greater than zero.
+     */
     public void testValidateAcceptsPositiveBulkMaxSize() {
         ReindexRequest reindex = newRequest();
         reindex.setBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize());

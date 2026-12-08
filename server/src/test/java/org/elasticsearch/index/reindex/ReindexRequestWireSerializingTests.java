@@ -139,20 +139,16 @@ public class ReindexRequestWireSerializingTests extends AbstractWireSerializingT
     }
 
     /**
-     * Assert bulk_max_size reads back as null and every other field is unchanged when the request is sent to a node older than
-     * the field.
+     * Assert bulk_max_size reads back as null and every other field is unchanged when the request is sent to a node older than the
+     * transport version that added it.
      */
     public void testBulkMaxSizeIsDroppedBeforeTransportVersion() throws IOException {
-        Wrapper original = createTestInstance();
-        original.request.setBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize());
-        TransportVersion version = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("reindex_bulk_max_size"));
-
-        Wrapper tripped = copyInstance(original, version);
-
-        assertNull(tripped.request.getBulkMaxSize());
-        Wrapper expected = copyInstance(original);
-        expected.request.setBulkMaxSize(null);
-        assertEquals(expected, tripped);
+        BulkByPaginatedSearchWireSerializingTestUtils.assertBulkMaxSizeIsDroppedBeforeTransportVersion(
+            createTestInstance(),
+            wrapper -> wrapper.request,
+            this::copyInstance,
+            this::copyInstance
+        );
     }
 
     static final class Wrapper implements Writeable {

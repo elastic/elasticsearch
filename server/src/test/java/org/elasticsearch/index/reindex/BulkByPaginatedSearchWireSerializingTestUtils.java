@@ -9,20 +9,25 @@
 
 package org.elasticsearch.index.reindex;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.support.ActiveShardCount;
 import org.elasticsearch.cluster.ClusterModule;
+import org.elasticsearch.common.CheckedBiFunction;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -31,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
 import static org.elasticsearch.index.reindex.resumeinfo.PitWorkerResumeInfoWireSerializingTests.randomPitWorkerResumeInfo;
@@ -377,6 +383,27 @@ public final class BulkByPaginatedSearchWireSerializingTestUtils {
             );
             default -> throw new AssertionError();
         }
+    }
+
+    /**
+     * Assert bulk_max_size reads back as null and every other field is unchanged when a request holding a value is sent to a node older
+     * than the transport version that added it. The wrapper stands for the request type's wire test instance.
+     */
+    public static <W> void assertBulkMaxSizeIsDroppedBeforeTransportVersion(
+        W original,
+        Function<W, AbstractBulkByPaginatedSearchRequest<?>> requestOf,
+        CheckedBiFunction<W, TransportVersion, W, IOException> copyAtVersion,
+        CheckedFunction<W, W, IOException> copy
+    ) throws IOException {
+        requestOf.apply(original).setBulkMaxSize(randomBulkMaxSize());
+        TransportVersion version = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("reindex_bulk_max_size"));
+
+        W tripped = copyAtVersion.apply(original, version);
+
+        ESTestCase.assertNull(requestOf.apply(tripped).getBulkMaxSize());
+        W expected = copy.apply(original);
+        requestOf.apply(expected).setBulkMaxSize(null);
+        ESTestCase.assertEquals(expected, tripped);
     }
 
     /**

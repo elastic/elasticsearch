@@ -119,18 +119,11 @@ public abstract class AbstractBulkByPaginatedSearchRequestTestCase<R extends Abs
     }
 
     /**
-     * Assert every slice of a five way split gets the parent's full bulk_max_size rather than a share of it.
+     * Assert every slice of a five way split gets the parent's full bulk_max_size rather than a share of it. The absent case is
+     * covered by testForSlice.
      */
     public void testForSliceCopiesBulkMaxSizeUndivided() {
-        ByteSizeValue bulkMaxSize = BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize();
-        assertEverySliceHasBulkMaxSize(bulkMaxSize);
-    }
-
-    /**
-     * Assert slices leave bulk_max_size unset when the parent has none.
-     */
-    public void testForSliceKeepsAbsentBulkMaxSizeAbsent() {
-        assertEverySliceHasBulkMaxSize(null);
+        assertEverySliceHasBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize());
     }
 
     private void assertEverySliceHasBulkMaxSize(ByteSizeValue bulkMaxSize) {

@@ -65,6 +65,8 @@ public final class EsqlStreamResultsIndexDescriptor {
     public static final String PAGE_TRANSPORT_VERSION_FIELD = "transport_version";
     public static final String PAGE_FIELD = "page";
 
+    public static final int METADATA_SEQ = -1;
+
     private static final int MAPPINGS_VERSION = 1;
 
     /**
@@ -201,6 +203,14 @@ public final class EsqlStreamResultsIndexDescriptor {
             .setOrigin(ESQL_ORIGIN)
             .setNetNew()
             .build();
+    }
+
+    /**
+     * The id of the document of one page: the stream id followed by the sequence number of the page. The metadata document of a
+     * stream has the stream id itself as its id. Whatever stores, reads or deletes a page names it with this.
+     */
+    public static String pageId(String streamId, long seq) {
+        return streamId + "_" + seq;
     }
 
     public static Client createSystemIndexClient(Client client, ProjectId projectId) {

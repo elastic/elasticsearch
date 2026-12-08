@@ -36,6 +36,7 @@ import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.MatchNoDocsQuery;
+import org.apache.lucene.search.MultiTermQuery;
 import org.apache.lucene.search.PrefixQuery;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.QueryVisitor;
@@ -251,8 +252,9 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         // The real trip path (child breaker -> parent real-heap sampling) cannot be triggered deterministically from a unit test, so we
         // substitute a breaker that trips on the confirmation query's doc-values checkpoint to verify it consults the request breaker
-        // and passes 0 bytes. Non-zero calls (e.g. the guarded wildcard automaton build) are let through: they are covered elsewhere and
-        // would otherwise trip before the checkpoint under test ever runs.
+        // and reserves the decode buffer size. Calls under other labels (e.g. the guarded wildcard automaton build) are let through: they
+        // are
+        // covered elsewhere and would otherwise trip before the charge under test ever runs.
         AtomicLong checkpointedBytes = new AtomicLong(-1);
         CircuitBreaker breaker = new NoopCircuitBreaker("test") {
             @Override
@@ -275,8 +277,8 @@ public class WildcardFieldMapperTests extends MapperTestCase {
 
         Query wildcardFieldQuery = wildcardFieldType.fieldType().wildcardQuery("*a*", null, null);
         expectThrows(CircuitBreakingException.class, () -> searcher.count(wildcardFieldQuery));
-        // Checkpointed with 0 bytes so the child breaker never accumulates and nothing needs releasing.
-        assertThat(checkpointedBytes.get(), equalTo(0L));
+        // The decode buffer is reserved up front, before any buffer is allocated.
+        assertThat(checkpointedBytes.get(), greaterThan(0L));
 
         // With no breaker configured the confirmation query runs normally.
         searcher.setCircuitBreaker(null);
@@ -822,6 +824,54 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 for (Query[] queries : caseInsensitiveQueries(wc, query)) {
                     assertSameHits(searcher, queries[0], queries[1]);
                 }
+            }
+        });
+    }
+
+    /**
+     * A transposition changes two adjacent characters, so it can break two of the disjoint ngrams that the approximation of a
+     * fuzzy query requires, when the characters are the last of one ngram and the first of the next.
+     */
+    public void testFuzzyTranspositionAcrossNgramBoundary() throws IOException {
+        withIndex(List.of("acgeik", "acegik", "xxxxxx"), randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            assertSameHits(
+                searcher,
+                kw.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT),
+                wc.fuzzyQuery("acegik", Fuzziness.ONE, 0, 50, true, MOCK_CONTEXT)
+            );
+        });
+    }
+
+    /**
+     * Queries are an indexed value with two adjacent characters swapped, so the value is within one edit when transpositions are
+     * allowed. A wide alphabet keeps the ngrams that a swap breaks from matching by chance elsewhere in the value, which would
+     * hide a swap that breaks two of the ngrams the approximation requires.
+     */
+    public void testFuzzyTranspositionsVersusKeywordField() throws IOException {
+        List<Integer> alphabet = "abcdefghijkl".codePoints().boxed().toList();
+        List<String> values = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            values.add(randomString(alphabet, between(4, 12)));
+        }
+        withIndex(values, randomBoolean(), (searcher, wc) -> {
+            MappedFieldType kw = keywordFieldType.fieldType();
+            for (int i = 0; i < 100; i++) {
+                String value = randomFrom(values);
+                int prefixLength = between(0, 2);
+                int swapAt = between(prefixLength, value.length() - 2);
+                char[] chars = value.toCharArray();
+                char swapped = chars[swapAt];
+                chars[swapAt] = chars[swapAt + 1];
+                chars[swapAt + 1] = swapped;
+                String query = new String(chars);
+                // Keep the keyword field from stopping at its maximum number of expansions, which the wildcard field does not have
+                MultiTermQuery.RewriteMethod rewrite = MultiTermQuery.CONSTANT_SCORE_REWRITE;
+                assertSameHits(
+                    searcher,
+                    kw.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite),
+                    wc.fuzzyQuery(query, Fuzziness.ONE, prefixLength, 50, true, MOCK_CONTEXT, rewrite)
+                );
             }
         });
     }
@@ -1453,6 +1503,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         String pattern;
         int prefixLength;
         Fuzziness fuzziness;
+        boolean transpositions;
         String expectedPrefixQuery;
         int expectedMinShouldMatch;
         String ngrams;
@@ -1461,6 +1512,7 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             String pattern,
             int prefixLength,
             Fuzziness fuzziness,
+            boolean transpositions,
             String expectedPrefixQuery,
             int expectedMinShouldMatch,
             String ngrams
@@ -1469,13 +1521,14 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             this.pattern = pattern;
             this.prefixLength = prefixLength;
             this.fuzziness = fuzziness;
+            this.transpositions = transpositions;
             this.expectedPrefixQuery = expectedPrefixQuery;
             this.expectedMinShouldMatch = expectedMinShouldMatch;
             this.ngrams = ngrams;
         }
 
         Query getFuzzyQuery() {
-            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, true, MOCK_CONTEXT);
+            return wildcardFieldType.fieldType().fuzzyQuery(pattern, fuzziness, prefixLength, 50, transpositions, MOCK_CONTEXT);
         }
 
         Query getExpectedApproxQuery() throws ParseException {
@@ -1516,17 +1569,25 @@ public class WildcardFieldMapperTests extends MapperTestCase {
                 nq.setMinimumNumberShouldMatch(expectedMinShouldMatch);
                 bq.add(nq.build(), Occur.MUST);
             }
+            if (expectedPrefixQuery == null && ngrams == null) {
+                return Queries.ALL_DOCS_INSTANCE;
+            }
             return bq.build();
         }
     }
 
     public void testFuzzyAcceleration() throws IOException, ParseException {
 
+        // With transpositions the ngrams are every 4th, not every 3rd, as a transposition could change two ngrams that follow each other
         FuzzyTest[] tests = {
-            new FuzzyTest("123456", 0, Fuzziness.ONE, null, 1, "113 355"),
-            new FuzzyTest("1234567890", 2, Fuzziness.ONE, "_11", 1, "335 577"),
-            new FuzzyTest("12345678901", 2, Fuzziness.ONE, "_11", 2, "335 577 901"),
-            new FuzzyTest("12345678", 4, Fuzziness.ONE, "_11 113 133", 0, null) };
+            new FuzzyTest("123456", 0, Fuzziness.ONE, false, null, 1, "113 355"),
+            new FuzzyTest("123456", 0, Fuzziness.ONE, true, null, 0, null),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, false, "_11", 1, "335 577"),
+            new FuzzyTest("1234567890", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, false, "_11", 2, "335 577 901"),
+            new FuzzyTest("12345678901", 2, Fuzziness.ONE, true, "_11", 1, "335 779"),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, false, "_11 113 133", 0, null),
+            new FuzzyTest("12345678", 4, Fuzziness.ONE, true, "_11 113 133", 0, null) };
         for (FuzzyTest test : tests) {
             Query wildcardFieldQuery = test.getFuzzyQuery();
             testExpectedAccelerationQuery(test.pattern, wildcardFieldQuery, getSimplifiedApproximationQuery(test.getExpectedApproxQuery()));
@@ -1663,7 +1724,18 @@ public class WildcardFieldMapperTests extends MapperTestCase {
             return randomValue;
         }
 
-        if (randomValue.length() > prefixLength) {
+        // A transposition of two adjacent characters is one edit, but it changes two ngrams when they are on the boundary of two
+        if (randomValue.length() - prefixLength >= 2 && randomBoolean()) {
+            int swapAt = randomIntBetween(prefixLength, randomValue.length() - 2);
+            char[] chars = randomValue.toCharArray();
+            char swapped = chars[swapAt];
+            chars[swapAt] = chars[swapAt + 1];
+            chars[swapAt + 1] = swapped;
+            randomValue = new String(chars);
+            edits--;
+        }
+
+        if (edits > 0 && randomValue.length() > prefixLength) {
             randomValue = randomValue.substring(0, prefixLength) + "C" + randomValue.substring(prefixLength);
             edits--;
         }

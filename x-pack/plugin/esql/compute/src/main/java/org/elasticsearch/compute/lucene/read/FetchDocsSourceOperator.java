@@ -12,27 +12,34 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.DocVector;
 import org.elasticsearch.compute.data.IntVector;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
+import org.elasticsearch.compute.lucene.ShardContext;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.ProfileSchema;
 import org.elasticsearch.compute.operator.SourceOperator;
-import org.elasticsearch.core.RefCounted;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
 /**
- * Emits the documents a fetch asks its shards for, as {@code _doc} pages for {@link ValuesSourceReaderOperator}. Each
- * page holds the documents of one segment of one shard: a constant shard, a constant segment and strictly increasing
- * docs. That is the shape the reader loads fastest, with one reader per page and no sorting or copying. A segment is
- * one page however many documents it holds, because the request already bounds them.
+ * Emits the slices a fetch driver takes from a {@link FetchSliceQueue}, as {@code _doc} pages for
+ * {@link ValuesSourceReaderOperator}. Each page holds the documents of one slice: a constant shard, a constant segment and
+ * strictly increasing docs. That is the shape the reader loads fastest, with one reader per page and no sorting or
+ * copying. The second block of a page is the {@link FetchSliceQueue.Slice#position} of its slice, constant over the
+ * page, so the rows of the slices that several drivers load can go back to request order.
+ * <p>
+ * It reports the rows it emitted from each shard, so its driver charges its time to the search load of the shards in
+ * proportion, like the sources of the query phase do.
  */
 public final class FetchDocsSourceOperator extends SourceOperator {
     /**
@@ -41,7 +48,7 @@ public final class FetchDocsSourceOperator extends SourceOperator {
      * of failing, so the constructor checks it. The arrays belong to this object once it is built, and nobody may
      * change them.
      *
-     * @param shard the slot of the shard in the shard references the operator takes its pages' references from
+     * @param shard the slot of the shard in the shard contexts the operator takes its pages' references from
      */
     public record ShardDocs(int shard, int[] segments, int[] docs) {
         public ShardDocs {
@@ -92,41 +99,43 @@ public final class FetchDocsSourceOperator extends SourceOperator {
     }
 
     private final BlockFactory blockFactory;
-    private final IndexedByShardId<? extends RefCounted> refCounteds;
-    private final List<ShardDocs> shards;
+    private final IndexedByShardId<? extends ShardContext> shardContexts;
+    private final FetchSliceQueue slices;
 
     /**
-     * The position in {@link #shards} of the shard the next page comes from.
+     * The slice of the last page. The next page follows it, unless another driver took the slice after it.
      */
-    private int shardIndex;
-    private int cursor;
+    @Nullable
+    private FetchSliceQueue.Slice last;
+    /**
+     * The slice this source took last while the queue doesn't know it as finished. The queue finishes it when the source
+     * asks for the next one, and {@link #close} otherwise.
+     */
+    @Nullable
+    private FetchSliceQueue.Slice unfinished;
     private boolean finished;
+    /**
+     * The rows emitted from each shard since the last {@link #shardLoadDelta}, by {@link FetchSliceQueue.Slice#shard}.
+     */
+    private final long[] rowsByShard;
 
     private int pagesEmitted;
     private long docsEmitted;
     private int segmentRuns;
 
     /**
-     * Emits the documents of several shards, one shard after the other, so one driver loads them all.
-     *
-     * @param shards the documents to emit, in the order their rows come out
+     * @param shardContexts the shards of the request. The pages take their references, and the search load goes to them.
+     * @param slices        the slices of a request, which the sources of all its drivers share
      */
-    public FetchDocsSourceOperator(BlockFactory blockFactory, IndexedByShardId<? extends RefCounted> refCounteds, List<ShardDocs> shards) {
+    public FetchDocsSourceOperator(
+        BlockFactory blockFactory,
+        IndexedByShardId<? extends ShardContext> shardContexts,
+        FetchSliceQueue slices
+    ) {
         this.blockFactory = blockFactory;
-        this.refCounteds = refCounteds;
-        this.shards = List.copyOf(shards);
-        skipEmittedShards();
-    }
-
-    /**
-     * Moves past the shards whose documents all went out, so {@link #shardIndex} names a shard with documents left, or the
-     * end.
-     */
-    private void skipEmittedShards() {
-        while (shardIndex < shards.size() && cursor >= shards.get(shardIndex).docCount()) {
-            shardIndex++;
-            cursor = 0;
-        }
+        this.shardContexts = shardContexts;
+        this.slices = slices;
+        this.rowsByShard = new long[shardContexts.size()];
     }
 
     @Override
@@ -136,55 +145,71 @@ public final class FetchDocsSourceOperator extends SourceOperator {
 
     @Override
     public boolean isFinished() {
-        return finished || shardIndex >= shards.size();
+        return finished;
     }
 
     @Override
     public Page getOutput() {
-        if (isFinished()) {
+        if (finished) {
             return null;
         }
-        ShardDocs shardDocs = shards.get(shardIndex);
-        int[] segments = shardDocs.segments();
-        int segment = segments[cursor];
-        int end = cursor;
-        while (end < segments.length && segments[end] == segment) {
-            end++;
+        // finishes the slice of the last page
+        FetchSliceQueue.Slice slice = slices.nextSlice(last);
+        unfinished = slice;
+        if (slice == null) {
+            finished = true;
+            return null;
         }
-        int positions = end - cursor;
-        IntVector shard = null;
-        IntVector segmentVector = null;
-        IntVector docs = null;
-        Page page = null;
-        try {
-            shard = blockFactory.newConstantIntVector(shardDocs.shard(), positions);
-            segmentVector = blockFactory.newConstantIntVector(segment, positions);
-            try (IntVector.FixedBuilder builder = blockFactory.newIntVectorFixedBuilder(positions)) {
-                for (int p = cursor; p < end; p++) {
-                    builder.appendInt(shardDocs.docs()[p]);
-                }
-                docs = builder.build();
-            }
-            // the vector takes one reference on its shard and returns it when the page is released
-            DocVector vector = new DocVector(refCounteds, shard, segmentVector, docs, DocVector.config().singleSegmentNonDecreasing(true));
-            page = new Page(positions, vector.asBlock());
-        } finally {
-            if (page == null) {
-                Releasables.closeExpectNoException(shard, segmentVector, docs);
-            }
-        }
-        if (cursor == 0 || segments[cursor - 1] != segment) {
+        if (last == null || last.shard() != slice.shard() || last.segment() != slice.segment()) {
             segmentRuns++;
         }
-        cursor = end;
-        skipEmittedShards();
+        last = slice;
+        int positions = slice.docs().length;
+        IntVector shard = null;
+        IntVector segment = null;
+        IntVector docs = null;
+        Block position = null;
+        Page page = null;
+        try {
+            shard = blockFactory.newConstantIntVector(slice.shard(), positions);
+            segment = blockFactory.newConstantIntVector(slice.segment(), positions);
+            docs = blockFactory.newIntArrayVector(slice.docs(), positions);
+            position = blockFactory.newConstantIntBlockWith(slice.position(), positions);
+            // the vector takes one reference on its shard and returns it when the page is released
+            DocVector vector = new DocVector(shardContexts, shard, segment, docs, DocVector.config().singleSegmentNonDecreasing(true));
+            page = new Page(positions, vector.asBlock(), position);
+        } finally {
+            if (page == null) {
+                Releasables.closeExpectNoException(shard, segment, docs, position);
+            }
+        }
+        rowsByShard[slice.shard()] += positions;
         pagesEmitted++;
         docsEmitted += positions;
         return page;
     }
 
     @Override
-    public void close() {}
+    protected List<ShardLoad> shardLoadDelta(long now) {
+        List<ShardLoad> delta = new ArrayList<>(1);
+        for (int shard = 0; shard < rowsByShard.length; shard++) {
+            if (rowsByShard[shard] > 0) {
+                // emitting a page costs next to nothing, so the driver's time goes to the shards by their rows
+                delta.add(new ShardLoad(shardContexts.get(shard), 0, rowsByShard[shard]));
+                rowsByShard[shard] = 0;
+            }
+        }
+        return delta;
+    }
+
+    @Override
+    public void close() {
+        if (unfinished != null) {
+            // a driver that stops early, for example when it is cancelled, never asks for the slice after its last
+            slices.finished(unfinished);
+            unfinished = null;
+        }
+    }
 
     @Override
     public Status status() {
@@ -197,8 +222,9 @@ public final class FetchDocsSourceOperator extends SourceOperator {
     }
 
     /**
-     * Pages, documents and segment runs a fetch driver emitted. The query phase already counted these documents, so the
-     * totals of a profile don't count them again.
+     * Pages, documents and segment runs a fetch driver emitted. A segment run starts with every page from another shard or
+     * segment than the page before, so it counts how often the driver moved. The query phase already counted these
+     * documents, so the totals of a profile don't count them again.
      */
     public static final class Status implements Operator.Status {
         public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(

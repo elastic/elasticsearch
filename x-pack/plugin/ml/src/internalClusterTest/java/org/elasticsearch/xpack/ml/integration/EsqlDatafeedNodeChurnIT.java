@@ -18,6 +18,7 @@ import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.disruption.NetworkDisruption;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.xpack.core.ml.action.GetJobsStatsAction;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
 import org.elasticsearch.xpack.core.ml.action.PutDatafeedAction;
 import org.elasticsearch.xpack.core.ml.action.PutJobAction;
@@ -38,6 +39,7 @@ import org.elasticsearch.xpack.ml.datafeed.DatafeedManager;
 import org.elasticsearch.xpack.ml.datafeed.DatafeedRunner;
 import org.elasticsearch.xpack.ml.datafeed.extractor.esql.EsqlDataExtractor;
 import org.elasticsearch.xpack.ml.support.BaseMlIntegTestCase;
+import org.junit.BeforeClass;
 
 import java.util.Arrays;
 import java.util.Collection;
@@ -51,6 +53,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.elasticsearch.test.NodeRoles.onlyRoles;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * Proves that the ES|QL datafeed node-failure retry (see {@code EsqlQueryRunner#isRetryableNodeFailure})
@@ -81,6 +85,11 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
     private static final long INITIAL_DOCS = 500;
 
     private static final long DOCS_AFTER_HEAL = 50;
+
+    @BeforeClass
+    public static void checkFeatureFlagEnabled() {
+        assumeTrue("ES|QL datafeeds feature flag must be enabled", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
+    }
 
     @Override
     protected Settings nodeSettings(int nodeOrdinal, Settings otherSettings) {
@@ -215,7 +224,7 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
                 if (disruptRealtime) {
                     lookbackFinished.awaitMatched(TimeValue.timeValueSeconds(30).millis());
                     assertBusy(
-                        () -> assertThat(getDataCounts(jobId).getProcessedRecordCount(), equalTo(INITIAL_DOCS)),
+                        () -> assertThat(processedRecordCount(scenario.masterNode(), jobId), equalTo(INITIAL_DOCS)),
                         30,
                         TimeUnit.SECONDS
                     );
@@ -244,7 +253,7 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
                 // Heal only after the failed cycle has completed; healing right after the DEBUG line would let the retry succeed.
                 failedCycleLoggedAtWarn.awaitMatched(TimeValue.timeValueSeconds(30).millis());
                 // Nothing may have been processed while the only shard copy was unreachable.
-                assertThat(getDataCounts(jobId).getProcessedRecordCount(), equalTo(processedBeforeChurn));
+                assertThat(processedRecordCount(scenario.masterNode(), jobId), equalTo(processedBeforeChurn));
 
                 releaseRequest.countDown();
                 networkDisruption.removeAndEnsureHealthy(internalCluster());
@@ -267,7 +276,7 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
                 safeAwait(resumedQueryReachedVictim, TimeValue.timeValueSeconds(60));
 
                 long expected = expectedProcessed;
-                assertBusy(() -> assertThat(getDataCounts(jobId).getProcessedRecordCount(), equalTo(expected)), 30, TimeUnit.SECONDS);
+                assertBusy(() -> assertThat(processedRecordCount(scenario.masterNode(), jobId), equalTo(expected)), 30, TimeUnit.SECONDS);
                 assertBusy(() -> assertThat(getDatafeedState(datafeedId), equalTo(DatafeedState.STARTED)), 30, TimeUnit.SECONDS);
 
                 // Only now -- after the retry, its resolution, and the datafeed settling back to STARTED --
@@ -285,11 +294,37 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
     }
 
     /**
+     * Reads the job's processed record count through the master-only node. That node is never on the isolated side of the
+     * partition, so it always reaches the node running the job. Through the isolated node the stats call falls back to
+     * persisted data counts, which can still be 0. The node name is passed in because looking up the master can itself
+     * go through the isolated node, which has no master while the partition is up.
+     */
+    private static long processedRecordCount(String masterNode, String jobId) {
+        GetJobsStatsAction.Response response = client(masterNode).execute(
+            GetJobsStatsAction.INSTANCE,
+            new GetJobsStatsAction.Request(jobId)
+        ).actionGet();
+        assertThat(response.getResponse().results(), hasSize(1));
+        GetJobsStatsAction.Response.JobStats jobStats = response.getResponse().results().get(0);
+        // Live stats name the node running the job. Persisted fallback stats have no node. A node failure on the
+        // isolated victim does not matter here, because the job does not run there.
+        assertThat(jobStats.getNode(), notNullValue());
+        return jobStats.getDataCounts().getProcessedRecordCount();
+    }
+
+    /**
      * Result of {@link #setUpChurnScenario}: a 3-node cluster with an open job/datafeed pair and a
      * single-shard, zero-replica source index pinned to the "victim" node, distinct from the node
      * running the job's persistent task.
      */
-    private record ChurnScenario(String jobId, String datafeedId, String indexName, String victimNode, long windowStart) {}
+    private record ChurnScenario(
+        String jobId,
+        String datafeedId,
+        String indexName,
+        String victimNode,
+        String masterNode,
+        long windowStart
+    ) {}
 
     /**
      * Starts a 3-node cluster (1 master-only, 2 data+ml), opens a job, pins a zero-replica source
@@ -297,9 +332,8 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
      * (but does not start) an ES|QL datafeed for the job.
      */
     private ChurnScenario setUpChurnScenario() throws Exception {
-        assumeTrue("ES|QL datafeeds feature flag must be enabled", MachineLearning.ESQL_DATAFEEDS_FEATURE_FLAG.isEnabled());
         internalCluster().ensureAtMostNumDataNodes(0);
-        internalCluster().startMasterOnlyNode();
+        String masterNode = internalCluster().startMasterOnlyNode();
         String nodeA = internalCluster().startNode(onlyRoles(Set.of(DiscoveryNodeRole.DATA_ROLE, DiscoveryNodeRole.ML_ROLE)));
         String nodeB = internalCluster().startNode(onlyRoles(Set.of(DiscoveryNodeRole.DATA_ROLE, DiscoveryNodeRole.ML_ROLE)));
         ensureStableCluster(3);
@@ -334,7 +368,7 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
 
         setMlIndicesDelayedNodeLeftTimeoutToZero();
 
-        return new ChurnScenario(jobId, datafeedId, indexName, victimNode, windowStart);
+        return new ChurnScenario(jobId, datafeedId, indexName, victimNode, masterNode, windowStart);
     }
 
     private static Job.Builder buildEsqlJobBuilder(String jobId) {
@@ -343,16 +377,14 @@ public class EsqlDatafeedNodeChurnIT extends BaseMlIntegTestCase {
         AnalysisConfig.Builder analysisConfig = new AnalysisConfig.Builder(Collections.singletonList(detector.build()));
         analysisConfig.setBucketSpan(TimeValue.timeValueSeconds(1));
         builder.setAnalysisConfig(analysisConfig);
-        builder.setDataDescription(new DataDescription.Builder().setTimeField("time").setTimeFormat(DataDescription.EPOCH_MS));
+        builder.setDataDescription(new DataDescription.Builder().setTimeField("@timestamp").setTimeFormat(DataDescription.EPOCH_MS));
         return builder;
     }
 
-    private static DatafeedConfig buildEsqlDatafeed(String datafeedId, String jobId, String indexName, TimeValue groupingInterval) {
-        return new DatafeedConfig.Builder(datafeedId, jobId).setEsqlQuery("FROM " + indexName + " | KEEP time")
-            .setSourceTimeField("@timestamp")
-            .setGroupingInterval(groupingInterval)
-            .setFrequency(groupingInterval)
-            .setQueryDelay(groupingInterval)
+    private static DatafeedConfig buildEsqlDatafeed(String datafeedId, String jobId, String indexName, TimeValue timeBucket) {
+        return new DatafeedConfig.Builder(datafeedId, jobId).setEsqlQuery("FROM " + indexName + " | KEEP @timestamp")
+            .setFrequency(timeBucket)
+            .setQueryDelay(timeBucket)
             .setDelayedDataCheckConfig(DelayedDataCheckConfig.disabledDelayedDataCheckConfig())
             .build();
     }

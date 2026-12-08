@@ -64,6 +64,7 @@ import org.elasticsearch.xpack.esql.datasources.cache.ReadConfigFingerprint;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheEntry;
 import org.elasticsearch.xpack.esql.datasources.cache.SchemaCacheKey;
 import org.elasticsearch.xpack.esql.datasources.cache.TestDatasetIdentities;
+import org.elasticsearch.xpack.esql.datasources.glob.ExclusionConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.FileOrderConfig;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractMeteredStorageObject;
@@ -148,6 +149,7 @@ import java.util.function.IntPredicate;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
+import java.util.stream.IntStream;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.allOf;
@@ -162,6 +164,7 @@ import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 /**
  * Tests for {@link ExternalSourceResolver} multi-file schema resolution behavior.
@@ -362,6 +365,181 @@ public class ExternalSourceResolverTests extends ESTestCase {
         Exception e = ex;
         assertThat(e.getMessage(), containsString("cannot be read from the file's type [boolean]"));
         assertThat("the type check fires first, not the format check", e.getMessage(), not(containsString("[format] on column")));
+    }
+
+    /**
+     * Declared {@code @timestamp <- start, epoch_second} rescales footer extrema into millis on the
+     * logical name and keeps counts. Assert the stats map — a cold scan can mask a dead overlay.
+     */
+    public void testDeclaredEpochSecondOverlayRescalesStatsMap() throws Exception {
+        long rawMin = 1_763_596_800L;
+        long rawMax = 1_763_597_100L;
+        Map<String, Object> meta = resolveDeclaredEpochStats(
+            DataType.LONG,
+            DatasetFieldMapping.withFormat("date", "start", "epoch_second"),
+            rawMin,
+            rawMax,
+            Map.of()
+        );
+        assertEquals(rawMin * 1_000L, meta.get(SourceStatisticsSerializer.columnMinKey("@timestamp")));
+        assertEquals(rawMax * 1_000L, meta.get(SourceStatisticsSerializer.columnMaxKey("@timestamp")));
+        assertEquals(12L, meta.get(SourceStatisticsSerializer.columnValueCountKey("@timestamp")));
+        assertEquals(0L, meta.get(SourceStatisticsSerializer.columnNullCountKey("@timestamp")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnMinKey("start")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnMinUnservableKey("@timestamp")));
+    }
+
+    /** Calendar formats stay poisoned: no served min/max, counts dropped. */
+    public void testDeclaredYyyyMMddOverlayStillPoisonsStatsMap() throws Exception {
+        Map<String, Object> meta = resolveDeclaredEpochStats(
+            DataType.LONG,
+            DatasetFieldMapping.withFormat("date", "start", "yyyyMMdd"),
+            20251120L,
+            20251120L,
+            Map.of()
+        );
+        assertNull(meta.get(SourceStatisticsSerializer.columnMinKey("@timestamp")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnMaxKey("@timestamp")));
+        assertEquals(Boolean.TRUE, meta.get(SourceStatisticsSerializer.columnMinUnservableKey("@timestamp")));
+        assertEquals(Boolean.TRUE, meta.get(SourceStatisticsSerializer.columnMaxUnservableKey("@timestamp")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnValueCountKey("@timestamp")));
+    }
+
+    /**
+     * Footer rescale is parquet/orc only. Text harvests, first_file_wins files without a native-type
+     * snapshot, and non-integral inferred types stay poisoned. A string epoch sibling does not block
+     * a LONG epoch column.
+     */
+    public void testRescaleableEpochScalesGates() {
+        DeclaredReadSpec spec = DeclaredReadSpec.of(
+            Map.of("@timestamp", "start"),
+            Map.of("@timestamp", "epoch_second"),
+            Set.of("@timestamp")
+        );
+        SourceStatisticsSerializer.EpochScale millis = new SourceStatisticsSerializer.EpochScale(DataType.DATETIME, 1_000L);
+        Map<String, SourceStatisticsSerializer.EpochScale> scales = Map.of("@timestamp", millis);
+        StoragePath a = StoragePath.of("s3://b/a.parquet");
+        StoragePath b = StoragePath.of("s3://b/b.parquet");
+        ExternalSchema schema = new ExternalSchema(List.of(attr("start", DataType.LONG)));
+        SchemaReconciliation.FileSchemaInfo longInfo = new SchemaReconciliation.FileSchemaInfo(
+            schema,
+            null,
+            null,
+            Map.of("start", DataType.LONG)
+        );
+        SchemaReconciliation.FileSchemaInfo boolInfo = new SchemaReconciliation.FileSchemaInfo(
+            schema,
+            null,
+            null,
+            Map.of("start", DataType.BOOLEAN)
+        );
+        SchemaReconciliation.FileSchemaInfo unknown = new SchemaReconciliation.FileSchemaInfo(schema, null, null, null);
+        assertEquals(
+            Set.of("@timestamp"),
+            ExternalSourceResolver.rescaleableEpochScales(true, false, Map.of(a, longInfo), spec, scales).keySet()
+        );
+        assertTrue(
+            "csv harvest is already in the declared unit",
+            ExternalSourceResolver.rescaleableEpochScales(false, false, Map.of(a, longInfo), spec, scales).isEmpty()
+        );
+        assertTrue(
+            "first_file_wins sibling without a native-type snapshot",
+            ExternalSourceResolver.rescaleableEpochScales(true, true, Map.of(a, longInfo, b, unknown), spec, scales).isEmpty()
+        );
+        assertTrue(
+            "BOOLEAN sibling is not a linear epoch map",
+            ExternalSourceResolver.rescaleableEpochScales(true, false, Map.of(a, longInfo, b, boolInfo), spec, scales).isEmpty()
+        );
+
+        DeclaredReadSpec mixedSpec = DeclaredReadSpec.of(
+            Map.of("@timestamp", "start", "event", "day"),
+            Map.of("@timestamp", "epoch_second", "event", "epoch_second"),
+            Set.of("@timestamp", "event")
+        );
+        Map<String, SourceStatisticsSerializer.EpochScale> mixedScales = Map.of("@timestamp", millis, "event", millis);
+        SchemaReconciliation.FileSchemaInfo mixedInfo = new SchemaReconciliation.FileSchemaInfo(
+            schema,
+            null,
+            null,
+            Map.of("start", DataType.LONG, "day", DataType.KEYWORD)
+        );
+        assertEquals(
+            Set.of("@timestamp"),
+            ExternalSourceResolver.rescaleableEpochScales(true, false, Map.of(a, mixedInfo), mixedSpec, mixedScales).keySet()
+        );
+    }
+
+    /**
+     * Out-of-range extrema stay poisoned even under {@code error_mode: null_field} — a valid superset of
+     * the scan, but one rule is cheaper than two. The stats map must not serve a truncated min.
+     */
+    public void testDeclaredEpochOutOfRangeStaysPoisonedUnderNullField() throws Exception {
+        Map<String, Object> meta = resolveDeclaredEpochStats(
+            DataType.LONG,
+            DatasetFieldMapping.withFormat("date", "start", "epoch_second"),
+            Long.MAX_VALUE / 1_000L + 1,
+            Long.MAX_VALUE / 1_000L + 1,
+            Map.of("error_mode", "null_field")
+        );
+        assertNull(meta.get(SourceStatisticsSerializer.columnMinKey("@timestamp")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnMaxKey("@timestamp")));
+        assertEquals(Boolean.TRUE, meta.get(SourceStatisticsSerializer.columnMinUnservableKey("@timestamp")));
+        assertEquals(Boolean.TRUE, meta.get(SourceStatisticsSerializer.columnMaxUnservableKey("@timestamp")));
+        assertNull(meta.get(SourceStatisticsSerializer.columnValueCountKey("@timestamp")));
+    }
+
+    private Map<String, Object> resolveDeclaredEpochStats(
+        DataType physicalType,
+        DatasetFieldMapping mapping,
+        long min,
+        long max,
+        Map<String, Object> extraConfig
+    ) throws Exception {
+        String file = "s3://bucket/data/file1.parquet";
+        Map<String, List<Attribute>> schemasByPath = Map.of(file, List.of(attr("start", physicalType)));
+        Map<String, List<StorageEntry>> listingsByPrefix = Map.of(
+            StoragePath.of(DECLARED_GLOB).patternPrefix().toString(),
+            List.of(entry(file, 100))
+        );
+        StubFormatReaderWithStats reader = new StubFormatReaderWithStats(schemasByPath, Map.of(file, 12L)) {
+            @Override
+            Optional<Map<String, SourceStatistics.ColumnStatistics>> columnsFor(String path) {
+                return Optional.of(Map.of("start", new SourceStatistics.ColumnStatistics() {
+                    @Override
+                    public OptionalLong nullCount() {
+                        return OptionalLong.of(0L);
+                    }
+
+                    @Override
+                    public OptionalLong valueCount() {
+                        return OptionalLong.of(12L);
+                    }
+
+                    @Override
+                    public OptionalLong distinctCount() {
+                        return OptionalLong.empty();
+                    }
+
+                    @Override
+                    public Optional<Object> minValue() {
+                        return Optional.of(min);
+                    }
+
+                    @Override
+                    public Optional<Object> maxValue() {
+                        return Optional.of(max);
+                    }
+                }));
+            }
+        };
+        ExternalSourceResolver resolver = createResolverWithReader(new StubStorageProvider(listingsByPrefix, schemasByPath), reader, null);
+        Map<String, DatasetFieldMapping> props = new LinkedHashMap<>();
+        props.put("@timestamp", mapping);
+        DatasetMapping declared = new DatasetMapping(new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, props));
+        Map<String, Object> config = new HashMap<>(extraConfig);
+        PlainActionFuture<ExternalSourceResolution> future = new PlainActionFuture<>();
+        resolvePaths(resolver, List.of(DECLARED_GLOB), Map.of(DECLARED_GLOB, config), null, Map.of(DECLARED_GLOB, declared), null, future);
+        return soleResolvedSource(future.actionGet(), DECLARED_GLOB).metadata().sourceMetadata();
     }
 
     /**
@@ -919,6 +1097,118 @@ public class ExternalSourceResolverTests extends ESTestCase {
     }
 
     // ===== FIRST_FILE_WINS tests (current behavior) =====
+
+    private static final String FOLDER = "s3://bucket/data/";
+
+    private static Map<String, List<Attribute>> parquetSchemas(String... paths) {
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        for (String path : paths) {
+            schemas.put(path, List.of(attr("emp_no", DataType.INTEGER)));
+        }
+        return schemas;
+    }
+
+    /**
+     * A folder under a declared format lists recursively and keeps only the names that format implies, whatever their
+     * case, and the resolver stamps the suffixes it derived. The derivation is pinned here, not just its effect: the
+     * reader's extension bare and followed by each registered compression extension, lower-cased, in a stable order.
+     */
+    public void testFolderUnderADeclaredFormatKeepsOnlyThatFormatAndStampsTheSuffixes() throws Exception {
+        Map<String, List<Attribute>> schemas = parquetSchemas("s3://bucket/data/file1.parquet", "s3://bucket/data/sub/file2.PARQUET");
+        List<StorageEntry> listing = List.of(
+            entry("s3://bucket/data/file1.parquet", 100),
+            entry("s3://bucket/data/file1.parquet.sha256", 64),
+            entry("s3://bucket/data/_SUCCESS", 0),
+            entry("s3://bucket/data/sub/file2.PARQUET", 200)
+        );
+
+        ExternalSourceResolution resolution = resolveResourceWithConfig(
+            FOLDER,
+            schemas,
+            Map.of(FOLDER, listing),
+            Map.of("format", "parquet")
+        );
+
+        ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(resolution, FOLDER);
+        assertEquals(
+            List.of("s3://bucket/data/file1.parquet", "s3://bucket/data/sub/file2.PARQUET"),
+            IntStream.range(0, resolved.fileList().fileCount()).mapToObj(i -> resolved.fileList().path(i).toString()).toList()
+        );
+        assertEquals(
+            "the reader's extension, bare and with the gzip codec's, lower-cased and sorted",
+            List.of(".parquet", ".parquet.gz"),
+            resolved.metadata().config().get(ExclusionConfig.FOLDER_FORMAT_SUFFIXES_KEY)
+        );
+    }
+
+    /**
+     * A trailing slash is a folder only under a declared file format. With none, or with one no reader is registered
+     * for, the path stays an object reference, so the folder is never listed. Both cases fail either way (nothing
+     * implies a format), which is why the assertion is on the listing and not on the failure: the control lists, and
+     * these must not.
+     */
+    public void testATrailingSlashWithoutAFileFormatIsNeverListed() throws Exception {
+        Map<String, List<Attribute>> schemas = parquetSchemas("s3://bucket/data/file1.parquet");
+        List<StorageEntry> listing = List.of(entry("s3://bucket/data/file1.parquet", 100));
+        AtomicInteger listings = new AtomicInteger();
+        Map<String, List<StorageEntry>> listingsByPrefix = new HashMap<>() {
+            @Override
+            public List<StorageEntry> getOrDefault(Object key, List<StorageEntry> defaultValue) {
+                listings.incrementAndGet();
+                return super.getOrDefault(key, defaultValue);
+            }
+        };
+        listingsByPrefix.put(FOLDER, listing);
+
+        assertEquals(
+            "control: under a declared format the folder resolves",
+            1,
+            soleResolvedSource(resolveResourceWithConfig(FOLDER, schemas, listingsByPrefix, Map.of("format", "parquet")), FOLDER).fileList()
+                .fileCount()
+        );
+        assertThat("and is listed", listings.get(), greaterThan(0));
+
+        listings.set(0);
+        expectThrows(Exception.class, () -> resolveResourceWithConfig(FOLDER, schemas, listingsByPrefix, Map.of()));
+        expectThrows(Exception.class, () -> resolveResourceWithConfig(FOLDER, schemas, listingsByPrefix, Map.of("format", "iceberg")));
+        assertEquals("with no file format the folder is never listed", 0, listings.get());
+    }
+
+    /**
+     * The suffixes a folder keeps follow what the reader can open: every extension bare, and with a compression extension
+     * only for a reader that reads a whole-file compressed object. A footer-based format cannot, so its compressed
+     * variant is skipped instead of failing the query.
+     */
+    public void testFolderFormatSuffixesFollowWholeFileCompressionSupport() {
+        Set<String> codecs = Set.of(".gz", ".zst");
+        FormatReader sequential = mock(FormatReader.class);
+        when(sequential.fileExtensions()).thenReturn(List.of(".NDJSON", "jsonl"));
+        when(sequential.supportsWholeFileCompression()).thenReturn(true);
+        FormatReader footerBased = mock(FormatReader.class);
+        when(footerBased.fileExtensions()).thenReturn(List.of(".parquet"));
+        when(footerBased.supportsWholeFileCompression()).thenReturn(false);
+
+        assertEquals(
+            "extensions lower-cased and dot-prefixed, each bare and with every codec, sorted",
+            List.of(".jsonl", ".jsonl.gz", ".jsonl.zst", ".ndjson", ".ndjson.gz", ".ndjson.zst"),
+            ExternalSourceResolver.folderFormatSuffixes(sequential, codecs)
+        );
+        assertEquals(List.of(".parquet"), ExternalSourceResolver.folderFormatSuffixes(footerBased, codecs));
+        assertEquals(List.of(".jsonl", ".ndjson"), ExternalSourceResolver.folderFormatSuffixes(sequential, Set.of()));
+    }
+
+    /** The resolver refuses what registration refuses, for a source that skipped registration. */
+    public void testAListMixingAFolderWithAnObjectIsRefusedUnderADeclaredFormat() throws Exception {
+        String mixed = FOLDER + ",s3://bucket/other/file3.parquet";
+        Map<String, List<Attribute>> schemas = parquetSchemas("s3://bucket/data/file1.parquet", "s3://bucket/other/file3.parquet");
+        Map<String, List<StorageEntry>> listings = Map.of(FOLDER, List.of(entry("s3://bucket/data/file1.parquet", 100)));
+
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> resolveResourceWithConfig(mixed, schemas, listings, Map.of("format", "parquet"))
+        );
+        assertThat(e.getMessage(), containsString("cannot mix a folder"));
+    }
 
     /**
      * Multi-file glob with three files whose schemas widen across files: the anchor (file1) has

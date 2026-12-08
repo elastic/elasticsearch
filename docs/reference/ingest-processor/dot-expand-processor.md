@@ -1,5 +1,8 @@
 ---
 navigation_title: "Dot expander"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/dot-expand-processor.html
 ---

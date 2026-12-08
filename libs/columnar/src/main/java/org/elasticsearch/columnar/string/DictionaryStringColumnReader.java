@@ -875,9 +875,9 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             appendToPage(slot, scratch);
         }
         startPageSlots(escapedInPage);
-        // As when the terms were found, a value equal to the one before it takes that one's slot without a lookup.
-        // An escaped value is found by its bytes and leaves the term before it as the one to compare with, so a term
-        // that returns after an escape still takes its own slot.
+        // Equal ordinals next to each other share a slot, so only the first of each run needs a lookup.
+        // An escaped value gets its slot from its bytes. It does not change previousOrdinal or previousSlot,
+        // so a term that returns after an escaped value still reuses its own slot.
         int previousOrdinal = -1;
         int previousSlot = -1;
         for (int i = 0; i < values; i++) {

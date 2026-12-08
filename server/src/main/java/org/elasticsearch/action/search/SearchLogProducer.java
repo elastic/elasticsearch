@@ -19,14 +19,33 @@ import org.elasticsearch.xcontent.ToXContent;
 import java.util.Arrays;
 import java.util.Optional;
 
-import static org.elasticsearch.common.logging.activity.QueryLogging.ES_QUERY_FIELDS_PREFIX;
-
 public class SearchLogProducer implements ActivityLogProducer<SearchCaptureContext> {
 
     public static final String[] NEVER_MATCH = new String[] { "*", "-*" };
-    public static final String QUERY_FIELD_HAS_AGGREGATIONS = ES_QUERY_FIELDS_PREFIX + "has_aggregations";
-    public static final String QUERY_FIELD_SEARCH_HITS = ES_QUERY_FIELDS_PREFIX + "dsl.total_count";
-    public static final String QUERY_FIELD_SEARCH_HITS_GTE = ES_QUERY_FIELDS_PREFIX + "dsl.total_count_partial";
+
+    private static final Namespace NAMESPACE = Namespace.DSL;
+
+    public static final String QUERY_FIELD_HAS_AGGREGATIONS = NAMESPACE.field("has_aggregations");
+    public static final String QUERY_FIELD_SEARCH_HITS = NAMESPACE.field("total_count");
+    public static final String QUERY_FIELD_SEARCH_HITS_GTE = NAMESPACE.field("total_count_partial");
+    /**
+     * Whether the search came from another cluster, as one cluster's part of a cross-cluster search.
+     */
+    public static final String QUERY_FIELD_IS_REMOTE = NAMESPACE.field("is_remote");
+
+    /**
+     * The root names these fields were written under before they moved under {@code dsl}. Readers query them there, so they are
+     * still written.
+     */
+    static final class Legacy {
+        static final String QUERY_FIELD_HAS_AGGREGATIONS = Namespace.ROOT.field("has_aggregations");
+        static final String QUERY_FIELD_IS_REMOTE = Namespace.ROOT.field("is_remote");
+    }
+
+    @Override
+    public Namespace namespace() {
+        return NAMESPACE;
+    }
 
     @Override
     public Optional<ESLogMessage> produce(
@@ -38,12 +57,13 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
             // Exclude no-match pattern searches, there's not much use in them
             return Optional.empty();
         }
-        ESLogMessage msg = produceCommon(context, ES_QUERY_FIELDS_PREFIX, additionalFields);
+        ESLogMessage msg = produceCommon(context, additionalFields);
         msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery(formatParams));
         msg.field(QueryLogging.QUERY_FIELD_INDICES, context.getIndices());
         msg.field(QueryLogging.QUERY_FIELD_RESULT_COUNT, context.getResultCount());
         if (context.hasAggregations()) {
             msg.field(QUERY_FIELD_HAS_AGGREGATIONS, true);
+            msg.field(Legacy.QUERY_FIELD_HAS_AGGREGATIONS, true);
         }
         var totalHits = context.getTotalHits();
         if (totalHits != null) {
@@ -64,12 +84,13 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
             msg.field(QueryLogging.QUERY_FIELD_REMOTES, remotes);
             msg.field(QueryLogging.QUERY_FIELD_REMOTE_COUNT, remotes.size());
             // Count statuses
-            msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS + "total", clusters.size());
+            msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS_TOTAL, clusters.size());
             context.getCountsByStatus(clusters)
                 .forEach((status, count) -> msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS + status, count));
         }
         if (context.isFromRemote()) {
-            msg.field(QueryLogging.QUERY_FIELD_IS_REMOTE, true);
+            msg.field(QUERY_FIELD_IS_REMOTE, true);
+            msg.field(Legacy.QUERY_FIELD_IS_REMOTE, true);
         }
         return Optional.of(msg);
     }

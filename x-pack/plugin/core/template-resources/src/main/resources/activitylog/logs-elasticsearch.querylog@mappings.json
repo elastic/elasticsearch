@@ -153,6 +153,24 @@
                     "views": {
                       "type": "keyword",
                       "ignore_above": 2048
+                    },
+                    "settings": {
+                      "dynamic": true,
+                      "type": "object"
+                    },
+                    "view_settings": {
+                      "type": "flattened",
+                      "ignore_above": 256
+                    },
+                    "time_range_filter": {
+                      "properties": {
+                        "from": {
+                          "type": "date"
+                        },
+                        "to": {
+                          "type": "date"
+                        }
+                      }
                     }
                   }
                 },
@@ -163,6 +181,14 @@
                       "index": false
                     },
                     "total_count_partial": {
+                      "type": "boolean",
+                      "index": false
+                    },
+                    "has_aggregations": {
+                      "type": "boolean",
+                      "index": false
+                    },
+                    "is_remote": {
                       "type": "boolean",
                       "index": false
                     }

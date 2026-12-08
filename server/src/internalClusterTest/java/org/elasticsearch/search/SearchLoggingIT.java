@@ -452,6 +452,8 @@ public class SearchLoggingIT extends AbstractSearchCancellationTestCase {
         assertThat(messageWithAgg.get(QUERY_FIELD_SEARCH_HITS), equalTo("3"));
         assertNull(messageWithAgg.get(QUERY_FIELD_SEARCH_HITS_GTE));
         assertThat(messageWithAgg.get(SearchLogProducer.QUERY_FIELD_HAS_AGGREGATIONS), equalTo("true"));
+        // also at the root name a release shipped it under
+        assertThat(messageWithAgg.get("elasticsearch.querylog.has_aggregations"), equalTo("true"));
     }
 
     public void testSearchTimedOutLog() {

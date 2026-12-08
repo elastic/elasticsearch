@@ -18,8 +18,13 @@ import java.util.Optional;
 public class EqlLogProducer implements ActivityLogProducer<EqlCaptureContext> {
 
     @Override
+    public Namespace namespace() {
+        return Namespace.EQL;
+    }
+
+    @Override
     public Optional<ESLogMessage> produce(EqlCaptureContext context, ActionLoggingFields additionalFields, ToXContent.Params formatParams) {
-        ESLogMessage msg = produceCommon(context, QueryLogging.ES_QUERY_FIELDS_PREFIX, additionalFields);
+        ESLogMessage msg = produceCommon(context, additionalFields);
         msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery(formatParams));
         msg.field(QueryLogging.QUERY_FIELD_INDICES, context.getIndices());
         msg.field(QueryLogging.QUERY_FIELD_RESULT_COUNT, context.getResultCount());

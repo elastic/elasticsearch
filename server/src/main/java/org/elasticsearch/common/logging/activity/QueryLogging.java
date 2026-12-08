@@ -10,6 +10,7 @@
 package org.elasticsearch.common.logging.activity;
 
 import org.elasticsearch.common.logging.ESLogMessage;
+import org.elasticsearch.common.logging.activity.ActivityLogProducer.Namespace;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 
 /**
@@ -26,40 +27,59 @@ public interface QueryLogging {
      */
     String ES_QUERY_FIELDS_PREFIX = "elasticsearch.querylog.";
     /**
+     * The query language: {@code dsl}, {@code esql}, {@code promql}, {@code eql} or {@code sql}.
+     */
+    String QUERY_FIELD_TYPE = Namespace.ROOT.field("type");
+    /**
+     * How long the query took, in nanoseconds.
+     */
+    String QUERY_FIELD_TOOK = Namespace.ROOT.field("took");
+    /**
+     * How long the query took, in milliseconds.
+     */
+    String QUERY_FIELD_TOOK_MILLIS = Namespace.ROOT.field("took_millis");
+    /**
+     * Whether the query timed out.
+     */
+    String QUERY_FIELD_TIMED_OUT = Namespace.ROOT.field("timed_out");
+    /**
      * Query text.
      */
-    String QUERY_FIELD_QUERY = ES_QUERY_FIELDS_PREFIX + "query";
+    String QUERY_FIELD_QUERY = Namespace.ROOT.field("query");
     /**
      * How many results the search or query actually returned.
      */
-    String QUERY_FIELD_RESULT_COUNT = ES_QUERY_FIELDS_PREFIX + "result_count";
+    String QUERY_FIELD_RESULT_COUNT = Namespace.ROOT.field("result_count");
     /**
      * Which indices were queried. May not apply to some modules like ESQL or SQL.
      */
-    String QUERY_FIELD_INDICES = ES_QUERY_FIELDS_PREFIX + "indices";
+    String QUERY_FIELD_INDICES = Namespace.ROOT.field("indices");
     /**
      * Shard stats information - successful, skipped, failed.
      */
-    String QUERY_FIELD_SHARDS = ES_QUERY_FIELDS_PREFIX + "shards.";
+    String QUERY_FIELD_SHARDS = Namespace.ROOT.field("shards.");
+    String QUERY_FIELD_SHARDS_SUCCESSFUL = Namespace.ROOT.field("shards.successful");
+    String QUERY_FIELD_SHARDS_SKIPPED = Namespace.ROOT.field("shards.skipped");
+    String QUERY_FIELD_SHARDS_FAILED = Namespace.ROOT.field("shards.failed");
     /**
      * Is this search only targeting system indices?
      */
-    String QUERY_FIELD_IS_SYSTEM = ES_QUERY_FIELDS_PREFIX + "is_system";
+    String QUERY_FIELD_IS_SYSTEM = Namespace.ROOT.field("is_system");
     /** Query filter */
-    String QUERY_FIELD_FILTER = ES_QUERY_FIELDS_PREFIX + "filter";
+    String QUERY_FIELD_FILTER = Namespace.ROOT.field("filter");
     /** Params for parametrized queries */
-    String QUERY_FIELD_PARAMS = ES_QUERY_FIELDS_PREFIX + "params";
+    String QUERY_FIELD_PARAMS = Namespace.ROOT.field("params");
     /** Element name under which positional parameters are stored */
     String QUERY_FIELD_PARAM_POSITIONAL = "?";
 
     /**
-     * Did this query come from another cluster?
-     */
-    String QUERY_FIELD_IS_REMOTE = ES_QUERY_FIELDS_PREFIX + "is_remote";
-    /**
      * Counts of the statuses of the clusters - successful, skipped, failed, etc.
      */
-    String QUERY_FIELD_REMOTE_STATUS = ES_QUERY_FIELDS_PREFIX + "clusters.";
+    String QUERY_FIELD_REMOTE_STATUS = Namespace.ROOT.field("clusters.");
+    /**
+     * How many clusters were involved in this query, the local one included.
+     */
+    String QUERY_FIELD_REMOTE_STATUS_TOTAL = Namespace.ROOT.field("clusters.total");
     /**
      * How many remote clusters were involved in this query?
      */
@@ -71,7 +91,7 @@ public interface QueryLogging {
     /**
      * The resources the query used on the nodes it ran on, under the same names whatever its language.
      */
-    String QUERY_FIELD_RESOURCES = ES_QUERY_FIELDS_PREFIX + "resources.";
+    String QUERY_FIELD_RESOURCES = Namespace.ROOT.field("resources.");
     /**
      * The search load of the query, in nanoseconds, see {@link SearchLoadMetrics}.
      */

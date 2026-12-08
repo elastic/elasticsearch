@@ -46,7 +46,12 @@ public class ActivityLoggerProducerTests extends ESTestCase {
                 ActionLoggingFields additionalFields,
                 ToXContent.Params formatParams
             ) {
-                return Optional.of(produceCommon(ctx, QueryLogging.ES_QUERY_FIELDS_PREFIX, additionalFields));
+                return Optional.of(produceCommon(ctx, additionalFields));
+            }
+
+            @Override
+            public Namespace namespace() {
+                return Namespace.DSL;
             }
 
             @Override

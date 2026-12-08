@@ -115,6 +115,7 @@ import org.elasticsearch.search.profile.SearchProfileQueryPhaseResult;
 import org.elasticsearch.search.profile.SearchProfileResults;
 import org.elasticsearch.search.profile.SearchProfileShardResult;
 import org.elasticsearch.search.profile.aggregation.AggregationProfileShardResult;
+import org.elasticsearch.search.scheduling.QueryScheduler;
 import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.search.suggest.SuggestBuilder;
 import org.elasticsearch.search.suggest.term.TermSuggestionBuilder;
@@ -177,6 +178,7 @@ import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
@@ -1366,6 +1368,7 @@ public class TransportSearchActionTests extends ESTestCase {
                 0,
                 0,
                 List.of(),
+                List.of(),
                 SearchResponse.Clusters.EMPTY,
                 null,
                 null,
@@ -1552,6 +1555,7 @@ public class TransportSearchActionTests extends ESTestCase {
                 1,
                 0,
                 100,
+                List.of(),
                 List.of(),
                 SearchResponse.Clusters.EMPTY,
                 null,
@@ -2561,6 +2565,12 @@ public class TransportSearchActionTests extends ESTestCase {
                         .nodes(DiscoveryNodes.builder().add(localNode).localNodeId(localNode.getId()))
                         .build()
                 );
+            // coordinate() opens the part whose breaker the search charges. This search fails the compatibility check before using it.
+            QueryScheduler queryScheduler = new QueryScheduler(System::nanoTime);
+            when(searchService.coordinate(any())).thenAnswer(invocation -> {
+                SearchTask searchTask = invocation.getArgument(0);
+                return queryScheduler.part(new TaskId(localNode.getId(), searchTask.getId()), searchTask.getId());
+            });
 
             TransportSearchAction action = new TransportSearchAction(
                 threadPool,
@@ -2612,7 +2622,7 @@ public class TransportSearchActionTests extends ESTestCase {
         }
     }
 
-    public void testValidateAndResolveSearchSliceRoutingDefaultsToAllWhenEnabled() {
+    public void testValidateAndResolveSearchSliceRoutingRequiresSliceWhenEnabled() {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index");
         IndexMetadata metadata = IndexMetadata.builder("slice-enabled-index")
@@ -2623,8 +2633,16 @@ public class TransportSearchActionTests extends ESTestCase {
                     .put("index.slice.enabled", true)
             )
             .build();
-        TransportSearchAction.validateAndResolveSearchSliceRouting(request, Map.of(metadata.getIndex(), metadata), request.indices());
-        assertNull("omitting _slice on a slice-enabled index should default to _all (null routing)", request.routing());
+        SearchSliceMissingException e = expectThrows(
+            SearchSliceMissingException.class,
+            () -> TransportSearchAction.validateAndResolveSearchSliceRouting(
+                request,
+                Map.of(metadata.getIndex(), metadata),
+                request.indices()
+            )
+        );
+        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
+        assertThat(e.getMessage(), not(containsString("slice-enabled-index")));
     }
 
     public void testValidateAndResolveSearchSliceRoutingRejectsRoutingWhenSliceEnabled() {
@@ -2701,27 +2719,6 @@ public class TransportSearchActionTests extends ESTestCase {
         assertEquals("s1,s2", request.routing());
     }
 
-    public void testValidateAndResolveSearchSliceRoutingNormalizesAllToNullRouting() {
-        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
-        SearchRequest request = new SearchRequest("slice-enabled-index");
-        request.searchSlice(SliceIndexing.SLICE_ALL);
-        IndexMetadata enabled = IndexMetadata.builder("slice-enabled-index")
-            .settings(
-                settings(IndexVersion.current()).put(IndexMetadata.SETTING_INDEX_UUID, "slice-enabled-uuid")
-                    .put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, 1)
-                    .put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
-                    .put("index.slice.enabled", true)
-            )
-            .build();
-        String requestedSlice = TransportSearchAction.validateAndResolveSearchSliceRouting(
-            request,
-            Map.of(enabled.getIndex(), enabled),
-            request.indices()
-        );
-        assertEquals(SliceIndexing.SLICE_ALL, requestedSlice);
-        assertNull(request.routing());
-    }
-
     public void testValidateAndResolveSearchSliceRoutingAllowsSliceForRemoteResolution() {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("remote:idx");
@@ -2732,7 +2729,7 @@ public class TransportSearchActionTests extends ESTestCase {
         assertEquals("s1", request.routing());
     }
 
-    public void testValidateAndResolveSearchSliceRoutingAllowsPitWhenSliceEnabled() {
+    public void testValidateAndResolveSearchSliceRoutingRequiresSliceForPitWhenSliceEnabled() {
         assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
         SearchRequest request = new SearchRequest("slice-enabled-index").source(
             new SearchSourceBuilder().pointInTimeBuilder(new PointInTimeBuilder(BytesArray.EMPTY))
@@ -2745,13 +2742,15 @@ public class TransportSearchActionTests extends ESTestCase {
                     .put("index.slice.enabled", true)
             )
             .build();
-        String requestedSlice = TransportSearchAction.validateAndResolveSearchSliceRouting(
-            request,
-            Map.of(enabled.getIndex(), enabled),
-            request.indices()
+        SearchSliceMissingException e = expectThrows(
+            SearchSliceMissingException.class,
+            () -> TransportSearchAction.validateAndResolveSearchSliceRouting(
+                request,
+                Map.of(enabled.getIndex(), enabled),
+                request.indices()
+            )
         );
-        assertNull(requestedSlice);
-        assertNull(request.routing());
+        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
     }
 
     public void testValidateAndResolveSearchSliceRoutingKeepsSliceRoutingForPit() {
@@ -2959,12 +2958,8 @@ public class TransportSearchActionTests extends ESTestCase {
         final SearchRequest named = new SearchRequest(indices).searchSlice(randomFrom("s1", "s1,s2"));
         assertThat(TransportSearchAction.ignoreIndicesWithoutSlices(projectState, named, indices), arrayContaining("sliced"));
 
-        // every slice, no slice or a routing value searches every index
-        for (SearchRequest request : List.of(
-            new SearchRequest(indices).searchSlice(SliceIndexing.SLICE_ALL),
-            new SearchRequest(indices),
-            new SearchRequest(indices).routing("s1")
-        )) {
+        // no slice or a routing value searches every index
+        for (SearchRequest request : List.of(new SearchRequest(indices), new SearchRequest(indices).routing("s1"))) {
             assertThat(TransportSearchAction.ignoreIndicesWithoutSlices(projectState, request, indices), arrayContaining(indices));
         }
     }

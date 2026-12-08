@@ -19,6 +19,7 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.cluster.service.MasterService;
 import org.elasticsearch.cluster.service.MasterServiceTaskQueue;
 import org.elasticsearch.common.Priority;
 import org.elasticsearch.common.component.AbstractLifecycleComponent;
@@ -33,7 +34,6 @@ import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.IOException;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
@@ -69,7 +69,12 @@ public class UpdateTimeSeriesRangeService extends AbstractLifecycleComponent imp
             LOGGER.debug("starting tsdb update task");
             var task = new UpdateTimeSeriesTask(e -> {
                 if (e != null) {
-                    LOGGER.warn("failed to update tsdb data stream end times", e);
+                    if (MasterService.isPublishFailureException(e)) {
+                        // Expected when mastership changes. The new master runs its own update right after being elected.
+                        LOGGER.info("tsdb data stream end time update did not complete because the master changed");
+                    } else {
+                        LOGGER.warn("failed to update tsdb data stream end times", e);
+                    }
                 }
                 running.set(false);
                 onComplete.run();
@@ -131,9 +136,7 @@ public class UpdateTimeSeriesRangeService extends AbstractLifecycleComponent imp
                 IndexMetadata im = project.getIndexSafe(head);
                 Instant currentEnd = IndexSettings.TIME_SERIES_END_TIME.get(im.getSettings());
                 TimeValue lookAheadTime = DataStreamsPlugin.getLookAheadTime(im.getSettings());
-                Instant newEnd = DataStream.getCanonicalTimestampBound(
-                    now.plus(lookAheadTime.getMillis(), ChronoUnit.MILLIS).plus(pollInterval.getMillis(), ChronoUnit.MILLIS)
-                );
+                Instant newEnd = DataStreamsPlugin.calculateTimeSeriesEndTime(now, lookAheadTime, pollInterval);
                 if (newEnd.isAfter(currentEnd)) {
                     Settings settings = Settings.builder()
                         .put(IndexSettings.TIME_SERIES_END_TIME.getKey(), DEFAULT_DATE_TIME_FORMATTER.format(newEnd))
@@ -202,6 +205,14 @@ public class UpdateTimeSeriesRangeService extends AbstractLifecycleComponent imp
 
     @Override
     public void onMaster() {
+        // Update right away instead of waiting for the first poll interval. Otherwise, back-to-back master elections, each of which
+        // restarts the countdown, could starve the update and let end_time expire. The update is idempotent and cheap.
+        try {
+            perform(() -> LOGGER.debug("completed tsdb update task after becoming master"));
+        } catch (Exception e) {
+            // Never let a failure here prevent the periodic job from being scheduled.
+            LOGGER.warn("failed to start tsdb update task after becoming master", e);
+        }
         scheduleTask();
     }
 

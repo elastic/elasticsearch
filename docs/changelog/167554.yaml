@@ -1,0 +1,6 @@
+area: Codec
+issues:
+ - 167480
+pr: 167554
+summary: Add `bloom_filter` mapping parameter to the `_id` field
+type: enhancement

@@ -53,15 +53,32 @@ public class EsqlFlags {
 
     /**
      * Builds that carry the fetch phase. It is on in snapshot builds and off in release builds unless the
-     * {@code es.esql_fetch_phase_feature_flag_enabled} system property turns it on. It decides nothing else than whether
-     * the {@code fetch_phase} pragma can take effect.
+     * {@code es.esql_fetch_phase_feature_flag_enabled} system property turns it on. It decides whether
+     * {@link #ESQL_FETCH_PHASE} and the {@code fetch_phase} pragma can take effect, and the default of the setting.
      */
     public static final FeatureFlag FETCH_PHASE_FEATURE_FLAG = new FeatureFlag("esql_fetch_phase");
 
     /**
+     * Lets the coordinator load the columns a query only needs after a {@code TopN} for the rows that survive it, instead
+     * of loading them on every data node for every candidate row, when that is likely faster. See
+     * {@link FetchPhaseMode#AUTO}. Read on the coordinator when it plans a query, the plan carries the decision to the
+     * data nodes. The {@code fetch_phase} pragma overrides it for one query.
+     * <p>
+     * The default follows {@link #FETCH_PHASE_FEATURE_FLAG}, so builds with the fetch phase, such as the snapshot builds of
+     * the nightly benchmarks, run it without any configuration. A release build without the flag reports {@code false},
+     * which matches what it does.
+     */
+    public static final Setting<Boolean> ESQL_FETCH_PHASE = Setting.boolSetting(
+        "esql.query.fetch_phase.enabled",
+        FETCH_PHASE_FEATURE_FLAG.isEnabled(),
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
      * Whether the coordinator may plan the fetch phase: load the columns a query only needs after a {@code TopN} for the
-     * rows that survive it, instead of on every data node for every candidate row. The build decides the mode of the
-     * cluster. The {@code fetch_phase} pragma of a query overrides it, except {@link #UNAVAILABLE}.
+     * rows that survive it, instead of on every data node for every candidate row. The build and the cluster setting
+     * decide the mode of the cluster. The {@code fetch_phase} pragma of a query overrides it, except {@link #UNAVAILABLE}.
      */
     public enum FetchPhaseMode {
         /** The build does not carry the fetch phase. Nothing turns it on, not even the {@code fetch_phase} pragma. */
@@ -133,36 +150,46 @@ public class EsqlFlags {
      * subquery runs as a query of its own with its own cap. Each filled column is an operator copying the page's block array, a cost no
      * breaker tracks that grows with columns times page width, and consecutive FILLNULLs chain into one pipeline, so they add up.
      */
-    // Operator-only where operator privileges are enabled (Cloud, Serverless) while FILLNULL is snapshot-only; make it Dynamic once
-    // FILLNULL ships.
+    // Dynamic, like every other esql.query.* guard. The untracked page-array cost noted above is real, but esql-planning#2419
+    // measured headroom at the default of 1,000 (no OOM, within benchmark noise, flat to 8 concurrent queries). The hard maximum is
+    // 10,000, one order of magnitude above the default: HeapAttackFillNullSweepIT lost both nodes of a small test cluster at 8,000
+    // columns with a SORT, so raising the cap that far is at the cluster admin's own risk. Raise the maximum only once
+    // esql-planning#2725 removes the per-column page-array copies and wider widths have been measured. The sharper parenthesis and
+    // binary-operator caps that guard untracked ANTLR heap are Dynamic too, so there is no safety case for operator-only here;
+    // Serverless gates cluster-settings changes anyway.
     public static final Setting<Integer> ESQL_MAX_FILLNULL_FIELDS = Setting.intSetting(
         "esql.query.max_fillnull_fields",
         // the default of index.mapping.total_fields.limit; HeapAttackFillNullSweepIT measures the cost
         1000,
         1,
-        100_000,
+        10_000,
         Setting.Property.NodeScope,
-        Setting.Property.OperatorDynamic
+        Setting.Property.Dynamic
     );
 
     /**
-     * Cap on how far back {@code METRICS_INFO} and {@code TS_INFO} scan data. When specified, the time range of
-     * these commands is narrowed to the most recent part of the range of the request filter: {@code [max(t1, t2 - cap), t2]} for a
-     * request filter with the range {@code [t1, t2]}, and {@code [now - cap, now]} when the request filter has no complete range.
-     * A warning is returned if the time range is narrowed. Defaults to uncapped.
+     * Cap on how far back {@code METRICS_INFO} and {@code TS_INFO} scan data. The time range of these commands is narrowed
+     * to the most recent part of the requested range: {@code [max(t1, t2 - cap), t2]} for a
+     * requested range {@code [t1, t2]}, and {@code [now - cap, now]} when no range is requested. The requested range is the one
+     * of the request filter and of a {@code WHERE} on {@code @timestamp} ahead of the command, or what both allow if the
+     * request has both. A requested range with no upper bound ends now, and the cap of one that ends later than now is
+     * counted back from now. The cap only moves the start of the range: a range with no upper bound also reads what is
+     * later than now.
+     * A warning is returned if the time range is narrowed. Defaults to one day, as these commands read every time series in
+     * their time range, which is slow over a wide range. {@code -1} removes the cap.
      */
     public static final Setting<TimeValue> ESQL_METRICS_INFO_MAX_TIME_RANGE = Setting.timeSetting(
         "esql.query.metrics_info_max_time_range",
-        TimeValue.MINUS_ONE,
+        TimeValue.timeValueDays(1),
         TimeValue.MINUS_ONE,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
 
     /**
-     * When enabled, time-series aggregates are reduced separately in each index before results are combined. This uses less memory and can
-     * improve query performance, but results may be approximate for time buckets that overlap index rollover boundaries and for windowed
-     * aggregates whose windows reach across those boundaries.
+     * When enabled, eligible time-series aggregates are reduced separately in each index before results are combined. This uses less memory
+     * and can improve query performance, but results may be approximate for time buckets that overlap index rollover boundaries.
+     * This setting applies only to aggregations without a window.
      */
     public static final Setting<Boolean> ESQL_TIME_SERIES_REDUCE_PER_INDEX = Setting.boolSetting(
         "esql.query.time_series.reduce_per_index",
@@ -219,6 +246,7 @@ public class EsqlFlags {
         ESQL_MAX_FILLNULL_FIELDS,
         ESQL_METRICS_INFO_MAX_TIME_RANGE,
         ESQL_TIME_SERIES_REDUCE_PER_INDEX,
+        ESQL_FETCH_PHASE,
         ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION,
         ESQL_MAX_PARENTHESES_COUNT
     );
@@ -237,7 +265,7 @@ public class EsqlFlags {
         ESQL_MAX_COMMAND_COUNT.getDefault(Settings.EMPTY),
         ESQL_METRICS_INFO_MAX_TIME_RANGE.getDefault(Settings.EMPTY),
         ESQL_TIME_SERIES_REDUCE_PER_INDEX.getDefault(Settings.EMPTY),
-        fetchPhaseMode(FETCH_PHASE_FEATURE_FLAG.isEnabled()),
+        fetchPhaseMode(FETCH_PHASE_FEATURE_FLAG.isEnabled(), ESQL_FETCH_PHASE.getDefault(Settings.EMPTY)),
         ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION.getDefault(Settings.EMPTY),
         ESQL_MAX_PARENTHESES_COUNT.getDefault(Settings.EMPTY)
     );
@@ -465,7 +493,7 @@ public class EsqlFlags {
             settings.get(ESQL_MAX_COMMAND_COUNT),
             settings.get(ESQL_METRICS_INFO_MAX_TIME_RANGE),
             settings.get(ESQL_TIME_SERIES_REDUCE_PER_INDEX),
-            fetchPhaseMode(FETCH_PHASE_FEATURE_FLAG.isEnabled()),
+            fetchPhaseMode(FETCH_PHASE_FEATURE_FLAG.isEnabled(), settings.get(ESQL_FETCH_PHASE)),
             settings.get(ESQL_MAX_BINARY_OPERATORS_PER_EXPRESSION),
             settings.get(ESQL_MAX_PARENTHESES_COUNT)
         );
@@ -570,16 +598,19 @@ public class EsqlFlags {
     }
 
     /**
-     * The only place the feature flag is read for planning. A build with the flag leaves the fetch phase off until a
-     * query turns it on with the {@code fetch_phase} pragma.
+     * The only place the feature flag is read for planning. A build without the flag ignores the setting. The setting
+     * turns on {@link FetchPhaseMode#AUTO}: a cluster plans the fetch phase only where it is likely faster.
      */
-    static FetchPhaseMode fetchPhaseMode(boolean featureFlagEnabled) {
-        return featureFlagEnabled ? FetchPhaseMode.DISABLED : FetchPhaseMode.UNAVAILABLE;
+    static FetchPhaseMode fetchPhaseMode(boolean featureFlagEnabled, boolean settingEnabled) {
+        if (featureFlagEnabled == false) {
+            return FetchPhaseMode.UNAVAILABLE;
+        }
+        return settingEnabled ? FetchPhaseMode.AUTO : FetchPhaseMode.DISABLED;
     }
 
     /**
-     * Whether the coordinator may plan the fetch phase, as far as the build is concerned. The {@code fetch_phase} pragma
-     * of a query can override it. See {@link FetchPhaseMode}.
+     * Whether the coordinator may plan the fetch phase, as far as the build and the cluster setting are concerned. The
+     * {@code fetch_phase} pragma of a query can override it. See {@link FetchPhaseMode}.
      */
     public FetchPhaseMode fetchPhaseMode() {
         return fetchPhaseMode;

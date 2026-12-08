@@ -59,6 +59,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -374,21 +375,9 @@ public class HollowIndexEngine extends Engine {
         // Acquire the engine reset read lock before the refresh listeners lock to prevent shard engine resets from running concurrently
         // while calling the refresh listeners, and to match InternalEngine#refresh's lock ordering.
         final var engineReadLock = engineConfig.getEngineResetLock().readLock();
-        if (block) {
-            engineReadLock.lock();
+        if (acquire(engineReadLock, block)) {
             try {
-                refreshListenersLock.lock();
-                try {
-                    executeRefreshListeners();
-                } finally {
-                    refreshListenersLock.unlock();
-                }
-            } finally {
-                engineReadLock.unlock();
-            }
-        } else if (engineReadLock.tryLock()) {
-            try {
-                if (refreshListenersLock.tryLock()) {
+                if (acquire(refreshListenersLock, block)) {
                     try {
                         executeRefreshListeners();
                     } finally {
@@ -400,6 +389,14 @@ public class HollowIndexEngine extends Engine {
             }
         }
         return new RefreshResult(false, config().getPrimaryTermSupplier().getAsLong(), commit.generation());
+    }
+
+    private static boolean acquire(Lock lock, boolean block) {
+        if (block) {
+            lock.lock();
+            return true;
+        }
+        return lock.tryLock();
     }
 
     private void executeRefreshListeners() {

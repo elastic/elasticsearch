@@ -273,6 +273,7 @@ import java.util.Map;
 import java.util.SequencedMap;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.IntPredicate;
 import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -6542,11 +6543,24 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 .toList();
             // only do implicit casting for date and date_nanos types for now, to be consistent with queries without subqueries
             List<DataType> commonTypes = commonTypes(outputs);
-            // The same columns in the branches as they are now: a nested merge may have resolved its output in this pass.
+            // The same columns in the branches as they are now: a nested merge may have resolved its output in this pass, and a
+            // Project above it still holds the column from before.
+            Map<NameId, Attribute> updatedById = new HashMap<>();
+            updatedUnionAllOutput.forEach(attr -> updatedById.put(attr.id(), attr));
             List<List<Attribute>> currentOutputs = unionAll.children()
                 .stream()
-                .map(child -> MergeBranchAlignment.alignedColumns(typesFrom.output(), child))
+                .map(
+                    child -> MergeBranchAlignment.alignedColumns(typesFrom.output(), child)
+                        .stream()
+                        .map(attr -> updatedById.getOrDefault(attr.id(), attr))
+                        .toList()
+                )
                 .toList();
+            // Only a column whose types conflict is asked about, so a merge without one never walks its branches for nulls.
+            List<Predicate<Attribute>> onlyNull = commonTypes.contains(null)
+                ? unionAll.children().stream().map(MergePlan::producesOnlyNull).toList()
+                : List.of();
+            IntPredicate alwaysNull = column -> isAlwaysNullInEverySubquery(column, currentOutputs, onlyNull);
 
             // Collect UnsupportedAttributes by column index so that rebuildUnionAllOutput
             // can use them for the UnionAll output, preserving original_types metadata.
@@ -6572,7 +6586,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                         commonTypes.get(i),
                         i,
                         outputs,
-                        currentOutputs,
+                        alwaysNull,
                         unionAll,
                         outputToPlans,
                         isProduced ? newAliases : new ArrayList<>(),
@@ -6657,7 +6671,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             DataType targetType,
             int columnIndex,
             List<List<Attribute>> outputs,
-            List<List<Attribute>> currentOutputs,
+            IntPredicate alwaysNull,
             UnionAll unionAll,
             Map<Attribute, List<LogicalPlan>> outputToPlans,
             List<Alias> newAliases,
@@ -6669,7 +6683,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     oldAttr,
                     columnIndex,
                     outputs,
-                    currentOutputs,
+                    alwaysNull,
                     unionAll,
                     outputToPlans,
                     newAliases,
@@ -6699,7 +6713,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             Attribute oldAttr,
             int columnIndex,
             List<List<Attribute>> outputs,
-            List<List<Attribute>> currentOutputs,
+            IntPredicate alwaysNull,
             UnionAll unionAll,
             Map<Attribute, List<LogicalPlan>> outputToPlans,
             List<Alias> newAliases,
@@ -6717,7 +6731,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     new UnsupportedEsField(oldAttr.name(), dataTypes),
                     "Column [" + oldAttr.name() + "] has conflicting data types in subqueries: " + dataTypes,
                     oldAttr.id(),
-                    isAlwaysNullInEverySubquery(k, currentOutputs)
+                    alwaysNull.test(k)
                 );
             });
 
@@ -6739,13 +6753,23 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * Whether every subquery supplies the column at {@code columnIndex} as {@code null} or as an
+         * Whether every subquery supplies the column at {@code columnIndex} as {@code null}, typed or not, or as an
          * {@link UnsupportedAttribute#isAlwaysNull() always null} unsupported column.
+         *
+         * @param onlyNull {@link MergePlan#producesOnlyNull} of each subquery
          */
-        private static boolean isAlwaysNullInEverySubquery(int columnIndex, List<List<Attribute>> outputs) {
-            for (List<Attribute> out : outputs) {
-                Attribute attr = out.get(columnIndex);
-                if (attr.dataType() != NULL && (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
+        private static boolean isAlwaysNullInEverySubquery(
+            int columnIndex,
+            List<List<Attribute>> outputs,
+            List<Predicate<Attribute>> onlyNull
+        ) {
+            for (int i = 0; i < outputs.size(); i++) {
+                Attribute attr = outputs.get(i).get(columnIndex);
+                // A type conflict in a nested merge is null filled in that merge's branches, so only its marker tells it holds values.
+                boolean isNull = attr instanceof UnsupportedAttribute ua
+                    ? ua.isAlwaysNull()
+                    : attr.dataType() == NULL || onlyNull.get(i).test(attr);
+                if (isNull == false) {
                     return false;
                 }
             }

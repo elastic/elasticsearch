@@ -742,3 +742,8 @@ tests:
   - :modules:data-streams:internalClusterTest
   method: testSyntheticId
   issue: https://github.com/elastic/elasticsearch/issues/169184
+- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlIT
+  tasks:
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  method: testCrossClusterAsyncQuery
+  issue: https://github.com/elastic/elasticsearch/issues/169188

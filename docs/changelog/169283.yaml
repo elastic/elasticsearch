@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 169283
+summary: "ESQL:DS: Shrink the default NDJSON segment to 1 MiB"
+type: enhancement

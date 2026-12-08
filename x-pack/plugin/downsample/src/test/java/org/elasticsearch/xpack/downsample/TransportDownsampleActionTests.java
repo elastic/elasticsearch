@@ -408,6 +408,53 @@ public class TransportDownsampleActionTests extends ESTestCase {
         );
     }
 
+    public void testDownsamplingFailsWhenReusingTargetWithDifferentConfiguration() {
+        final DownsampleConfig.SamplingMethod recordedMethod = randomFrom(DownsampleConfig.SamplingMethod.values());
+        final DateHistogramInterval recordedInterval = new DateHistogramInterval("1h");
+        final DownsampleConfig requestedConfig = switch (between(0, 2)) {
+            case 0 -> new DownsampleConfig(new DateHistogramInterval("30m"), recordedMethod);
+            case 1 -> new DownsampleConfig(recordedInterval, otherSamplingMethod(recordedMethod));
+            default -> new DownsampleConfig(new DateHistogramInterval("30m"), otherSamplingMethod(recordedMethod));
+        };
+        final IndexMetadata baseTarget = createTargetIndexMetadata(targetIndex, primaryShards, replicaShards).build();
+        final IndexMetadata.Builder startedTarget = IndexMetadata.builder(baseTarget)
+            .settings(
+                Settings.builder()
+                    .put(baseTarget.getSettings())
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_INTERVAL_KEY, recordedInterval.toString())
+                    .put(IndexMetadata.INDEX_DOWNSAMPLE_METHOD_KEY, recordedMethod.toString())
+                    .put(
+                        IndexMetadata.INDEX_DOWNSAMPLE_STATUS_KEY,
+                        randomFrom(IndexMetadata.DownsampleTaskStatus.STARTED, IndexMetadata.DownsampleTaskStatus.SUCCESS)
+                    )
+            );
+        var projectMetadata = ProjectMetadata.builder(projectId)
+            .put(createSourceIndexMetadata(sourceIndex, primaryShards, replicaShards))
+            .put(startedTarget)
+            .build();
+        var clusterState = ClusterState.builder(ClusterState.EMPTY_STATE)
+            .putProjectMetadata(projectMetadata)
+            .blocks(ClusterBlocks.builder().addIndexBlock(projectId, sourceIndex, IndexMetadata.INDEX_WRITE_BLOCK))
+            .build();
+        when(projectResolver.getProjectMetadata(any(ClusterState.class))).thenReturn(projectMetadata);
+
+        PlainActionFuture<AcknowledgedResponse> listener = new PlainActionFuture<>();
+        action.masterOperation(
+            task,
+            new DownsampleAction.Request(ESTestCase.TEST_REQUEST_TIMEOUT, sourceIndex, targetIndex, TimeValue.ONE_HOUR, requestedConfig),
+            clusterState,
+            listener
+        );
+        ResourceAlreadyExistsException e = expectThrows(ResourceAlreadyExistsException.class, listener::actionGet);
+        assertThat(e.getMessage(), containsString(", which differs from the current request"));
+    }
+
+    private static DownsampleConfig.SamplingMethod otherSamplingMethod(DownsampleConfig.SamplingMethod method) {
+        return method == DownsampleConfig.SamplingMethod.AGGREGATE
+            ? DownsampleConfig.SamplingMethod.LAST_VALUE
+            : DownsampleConfig.SamplingMethod.AGGREGATE;
+    }
+
     public void testDownsamplingWhenTargetIndexGetsDeleted() {
         var projectMetadata = ProjectMetadata.builder(projectId)
             .put(createSourceIndexMetadata(sourceIndex, primaryShards, replicaShards))

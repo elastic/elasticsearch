@@ -95,7 +95,6 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.util.Holder;
-import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
@@ -126,7 +125,6 @@ import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
-import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
@@ -136,7 +134,6 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
-import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
@@ -308,7 +305,8 @@ public class ComputeService {
         Client client,
         ExternalWorkerReadiness externalWorkerReadiness,
         EscfBulkService escfBulkService,
-        SearchTransportService searchTransportService
+        SearchTransportService searchTransportService,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         this.externalWorkerReadiness = externalWorkerReadiness;
         this.escfBulkService = escfBulkService;
@@ -344,7 +342,7 @@ public class ComputeService {
             transportService,
             exchangeService,
             searchExecutor,
-            client
+            replicaSelectionStats
         );
         this.clusterComputeHandler = new ClusterComputeHandler(
             this,
@@ -571,9 +569,13 @@ public class ComputeService {
      * majority of queries carry no external source that needs coalescing at all.
      */
     static PhysicalPlan coalesceSplits(PhysicalPlan plan, IntSupplier minGroupCount) {
+        boolean limitOnly = hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
         // externalCoalesceFloor never returns less than one, so zero is a safe "not yet resolved" marker.
         int[] resolvedFloor = new int[1];
         return plan.transformUp(ExternalSourceExec.class, exec -> {
+            if (limitOnly && exec.listingContinuation() != null) {
+                return exec;
+            }
             List<ExternalSplit> splits = exec.splits();
             if (SplitCoalescer.shouldCoalesce(splits.size()) == false) {
                 return exec;
@@ -669,16 +671,17 @@ public class ComputeService {
     }
 
     /**
-     * Whether Phase-2 should list one page and return a resume. LIMIT-only queries that stay on the
-     * coordinator (adaptive or {@code coordinator_only}) can page. A reducing operator, a Filter, or
-     * a distributing pragma stays eager: STATS must not stream, and WHERE wait for PR 2.
+     * Whether Phase-2 should list one page and return a resume. LIMIT queries that stay on the
+     * coordinator (adaptive or {@code coordinator_only}) can page, including {@code WHERE | LIMIT}.
+     * A reducing operator ({@code STATS}, {@code SORT}/{@code TopN}, {@code LIMIT BY}) or a
+     * distributing pragma stays eager.
      */
     static boolean requestPagedListing(PhysicalPlan plan, QueryPragmas pragmas) {
         String value = pragmas.externalDistribution();
         if ("round_robin".equals(value) || "weighted_round_robin".equals(value)) {
             return false;
         }
-        if (hasFilter(plan) || ExternalDistributionStrategy.hasReducingOperator(plan)) {
+        if (ExternalDistributionStrategy.hasReducingOperator(plan)) {
             return false;
         }
         return hasLimit(plan);
@@ -690,10 +693,15 @@ public class ComputeService {
         );
     }
 
-    private static boolean hasFilter(PhysicalPlan plan) {
-        return plan.anyMatch(
-            n -> n instanceof FilterExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Filter.class::isInstance))
-        );
+    /**
+     * Paged LIMIT keeps provider listing order. {@link SplitCoalescer} otherwise sorts
+     * largest-first, so a dense filter on the first listed file opened 21–25 files.
+     * Eager LIMIT (including implicit 1000) still coalesces. {@link #coalesceSplits}
+     * applies this per {@link ExternalSourceExec}: a continuation on one source does
+     * not skip coalescing another.
+     */
+    static boolean keepListingOrder(PhysicalPlan plan) {
+        return hasListingContinuation(plan) && hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
     }
 
     /** True when any relation or exec on {@code plan} still holds a paged-listing resume. */
@@ -873,7 +881,7 @@ public class ComputeService {
             configuration.pragmas().taskConcurrency(clusterService.getSettings()),
             requestPagedListing(plan, configuration.pragmas()),
             ActionListener.wrap(rewritten -> {
-                if (SplitCoalescer.shouldCoalesce(splits.size())) {
+                if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
                     splits.clear();
                     splits.addAll(coalesced);
@@ -2318,11 +2326,7 @@ public class ComputeService {
             // EqlSearchAction and INTO's bulk writes. They run as children of the compute task, so cancelling the ES|QL
             // query cancels the delegated EQL search instead of orphaning it (and hanging the driver that waits on it).
             var taskClient = new ParentTaskAssigningClient(client, task.taskInfo(transportService.getLocalNode().getId(), false).taskId());
-            // One snapshot of the project for the dataset rebind below and for the planner. The external request handler
-            // rebinds under its own snapshot before calling here; the planner does not consult datasets, so the two
-            // snapshots cannot disagree on anything that is read.
             ProjectMetadata projectMetadata = projectResolver.getProjectMetadata(clusterService.state());
-            DatasetConfigResolver datasetConfigResolver = DatasetConfigResolver.forProduction(projectMetadata);
             // DF producer/I/O reach QueryLoad only through this target; passing raw computeLoad
             // would charge the shard/no-shard inner target and omit the time from the query report.
             var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), outsideDrivers, outsideDrivers);
@@ -2345,7 +2349,6 @@ public class ComputeService {
                 projectMetadata,
                 physicalOperationProviders,
                 operatorFactoryRegistry,
-                datasetConfigResolver.snapshotBuild(),
                 context.fetchOperators(),
                 // the workers of parallel operators are tasks of the query, with no shard of their own
                 outsideDrivers == null ? parallelWorkers : TaskLoadAttribution.charging(parallelWorkers, outsideDrivers),
@@ -2377,8 +2380,7 @@ public class ComputeService {
                         localStats,
                         formatReaderRegistry,
                         coordinatorExternalSplits,
-                        planTimeProfile,
-                        datasetConfigResolver
+                        planTimeProfile
                     );
                     logicalPlanString = null;
                     logicalPlanJson = null;
@@ -2399,10 +2401,7 @@ public class ComputeService {
                     approximationApplied = localPlanResult.approximationApplied();
                 }
             } else {
-                // No reduce plan carries an external source today (reductionPlan replaces the breaker's children with
-                // an exchange source), and the external request handler rebinds before it gets here; the rebind is
-                // idempotent and free on a plan without external sources, so apply it rather than rely on that.
-                localPlan = plan.transformUp(ExternalSourceExec.class, datasetConfigResolver::rebind);
+                localPlan = plan;
                 logicalPlanString = null;
                 logicalPlanJson = null;
                 approximationApplied = false;

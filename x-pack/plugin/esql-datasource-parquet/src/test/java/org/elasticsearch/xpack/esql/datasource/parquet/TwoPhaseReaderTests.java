@@ -152,6 +152,165 @@ public class TwoPhaseReaderTests extends ESTestCase {
         assertEquals("id sets differ", singleIds, twoIds);
     }
 
+    /**
+     * Half the rows survive, alternating, so a batch is dense and not one run, and the row group
+     * has far more than {@link RowRanges#DEFAULT_MAX_TRANSITIONS} runs. Phase 2 fetches every
+     * page and the second phase bulk-decodes. Values must match the single-phase read.
+     */
+    public void testTwoPhaseDenseShuffledMatchesSinglePhase() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("flag")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("test_schema");
+
+        int rowCount = 4_000;
+        byte[] parquetData = buildParquet(schema, rowCount, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            Group g = factory.newGroup();
+            g.add("flag", (long) (i % 2));
+            g.add("label", repeat('x', 64) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute flag = new ReferenceAttribute(Source.EMPTY, "flag", DataType.LONG);
+        Expression filter = new Equals(Source.EMPTY, flag, new Literal(Source.EMPTY, 0L, DataType.LONG), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+
+        List<Page> singlePhase = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(parquetData, false)
+        );
+        int[] bulk = new int[1];
+        List<Page> twoPhase = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(parquetData, true),
+            1024,
+            bulk
+        );
+        try {
+            assertThat(twoPhase.stream().mapToInt(Page::getPositionCount).sum(), equalTo(rowCount / 2));
+            assertThat(bulk[0], greaterThan(0));
+            assertEquals(collectIds(singlePhase), collectIds(twoPhase));
+            assertEquals(labelsInOrder(singlePhase), labelsInOrder(twoPhase));
+        } finally {
+            singlePhase.forEach(Page::releaseBlocks);
+            twoPhase.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * Two survivor runs inside one batch, dense enough to prefer bulk, but few enough runs in the
+     * row group that phase 2 still page-filters. Bulk-decoding would read past a skipped gap page.
+     * The per-run arm must keep the single-phase values, and the async read must fetch fewer bytes.
+     */
+    public void testTwoPhaseDenseRunsWithPageSkippingMatchSinglePhase() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("flag")
+            .required(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("test_schema");
+
+        int rowCount = 4_096;
+        int runA = 300;
+        int runBStart = 900;
+        int runB = 1_600;
+        byte[] parquetData = buildParquetWithPageSize(schema, rowCount, 64, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            boolean keep = (i >= 100 && i < 100 + runA) || (i >= runBStart && i < runBStart + runB);
+            Group g = factory.newGroup();
+            g.add("flag", keep ? 1L : 0L);
+            g.add("label", repeat('y', 128) + "_" + i);
+            return g;
+        });
+
+        ReferenceAttribute flag = new ReferenceAttribute(Source.EMPTY, "flag", DataType.LONG);
+        Expression filter = new Equals(Source.EMPTY, flag, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+
+        CountingStorageObject syncObj = new CountingStorageObject(parquetData, false);
+        CountingStorageObject asyncObj = new CountingStorageObject(parquetData, true);
+        List<Page> singlePhase = readAllPages(new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed), syncObj, rowCount);
+        int[] bulk = new int[1];
+        List<Page> twoPhase = readAllPages(new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed), asyncObj, rowCount, bulk);
+        try {
+            assertThat(twoPhase.stream().mapToInt(Page::getPositionCount).sum(), equalTo(runA + runB));
+            assertThat(bulk[0], equalTo(0));
+            assertEquals(labelsInOrder(singlePhase), labelsInOrder(twoPhase));
+            assertThat(asyncObj.totalBytesRead.get(), lessThan(syncObj.totalBytesRead.get()));
+        } finally {
+            singlePhase.forEach(Page::releaseBlocks);
+            twoPhase.forEach(Page::releaseBlocks);
+        }
+    }
+
+    /**
+     * One row group, four batches, and the arm changes between them: dense alternating (bulk),
+     * a handful of scattered rows (per-run), one contiguous run (per-run), dense alternating again.
+     * Pages are 100 rows, so a 512-row batch ends mid-page. A null label every 17th row must survive
+     * the switch. Values match the single-phase read, which is the cursor check.
+     */
+    public void testTwoPhaseMixedArmsStayAligned() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .required(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("flag")
+            .optional(PrimitiveType.PrimitiveTypeName.BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("label")
+            .named("mixed_schema");
+
+        int batch = 512;
+        int rowCount = batch * 4;
+        byte[] parquetData = buildParquetWithPageRows(schema, rowCount, 100, i -> {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            int inBatch = i % batch;
+            boolean keep = switch (i / batch) {
+                case 0, 3 -> (i & 1) == 0;
+                case 1 -> inBatch == 3 || inBatch == 40 || inBatch == 200 || inBatch == 400;
+                case 2 -> inBatch < 256;
+                default -> false;
+            };
+            Group g = factory.newGroup();
+            g.add("flag", keep ? 1L : 0L);
+            if (i % 17 != 0) {
+                g.add("label", repeat('z', 64) + "_" + i);
+            }
+            return g;
+        });
+
+        ReferenceAttribute flag = new ReferenceAttribute(Source.EMPTY, "flag", DataType.LONG);
+        Expression filter = new Equals(Source.EMPTY, flag, new Literal(Source.EMPTY, 1L, DataType.LONG), null);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(List.of(filter));
+
+        List<Page> singlePhase = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(parquetData, false),
+            batch
+        );
+        int[] bulk = new int[1];
+        List<Page> twoPhase = readAllPages(
+            new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed),
+            new CountingStorageObject(parquetData, true),
+            batch,
+            bulk
+        );
+        try {
+            assertThat(bulk[0], greaterThan(0));
+            assertEquals(singlePhase.size(), twoPhase.size());
+            for (int p = 0; p < singlePhase.size(); p++) {
+                assertEquals(singlePhase.get(p).getPositionCount(), twoPhase.get(p).getPositionCount());
+            }
+            assertEquals(labelsInOrder(singlePhase), labelsInOrder(twoPhase));
+        } finally {
+            singlePhase.forEach(Page::releaseBlocks);
+            twoPhase.forEach(Page::releaseBlocks);
+        }
+    }
+
     public void testSinglePhaseFilteredReadMatchesWhenInitialPrefetchFails() throws Exception {
         MessageType schema = Types.buildMessage()
             .required(PrimitiveType.PrimitiveTypeName.INT64)
@@ -1899,13 +2058,62 @@ public class TwoPhaseReaderTests extends ESTestCase {
     }
 
     private List<Page> readAllPages(ParquetFormatReader reader, StorageObject obj) throws IOException {
-        try (CloseableIterator<Page> it = reader.read(obj, FormatReadContext.builder().batchSize(1024).build())) {
+        return readAllPages(reader, obj, 1024);
+    }
+
+    private List<Page> readAllPages(ParquetFormatReader reader, StorageObject obj, int batchSize) throws IOException {
+        return readAllPages(reader, obj, batchSize, null);
+    }
+
+    private List<Page> readAllPages(ParquetFormatReader reader, StorageObject obj, int batchSize, int[] bulkDecoded) throws IOException {
+        try (CloseableIterator<Page> it = reader.read(obj, FormatReadContext.builder().batchSize(batchSize).build())) {
             List<Page> pages = new ArrayList<>();
             while (it.hasNext()) {
                 pages.add(it.next());
             }
+            if (bulkDecoded != null) {
+                bulkDecoded[0] = ((OptimizedParquetColumnIterator) it).bulkDecodedColumns();
+            }
             return pages;
         }
+    }
+
+    private byte[] buildParquetWithPageRows(MessageType schema, int rowCount, int pageRows, IntFunction<Group> rowFactory)
+        throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        OutputFile out = buildOutputFile(baos);
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(out)
+                .withType(schema)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .withDictionaryEncoding(false)
+                .withRowGroupSize(64L * 1024 * 1024)
+                .withRowGroupRowCountLimit(rowCount)
+                .withPageRowCountLimit(pageRows)
+                .withConf(new PlainParquetConfiguration())
+                .build()
+        ) {
+            for (int i = 0; i < rowCount; i++) {
+                writer.write(rowFactory.apply(i));
+            }
+        }
+        return baos.toByteArray();
+    }
+
+    private static List<String> labelsInOrder(List<Page> pages) {
+        List<String> labels = new ArrayList<>();
+        BytesRef scratch = new BytesRef();
+        for (Page page : pages) {
+            BytesRefBlock label = page.getBlock(1);
+            for (int i = 0; i < label.getPositionCount(); i++) {
+                if (label.isNull(i)) {
+                    labels.add(null);
+                } else {
+                    labels.add(label.getBytesRef(label.getFirstValueIndex(i), scratch).utf8ToString());
+                }
+            }
+        }
+        return labels;
     }
 
     private static String repeat(char c, int n) {

@@ -31,7 +31,6 @@ import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasables;
@@ -39,6 +38,7 @@ import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.ingest.IngestService;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.logging.LogManager;
@@ -110,7 +110,7 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         ThreadPool threadPool,
         Client client,
         ClusterService clusterService,
-        BigArrays bigArrays,
+        IndexingPressure indexingPressure,
         Settings settings
     ) {
         super(NAME, transportService, actionFilters, threadPool, client, settings);
@@ -123,7 +123,7 @@ public class OTLPMetricsTransportAction extends AbstractOTLPTransportAction {
         clusterSettings.initializeAndWatch(XPackSettings.METRICS_BATCH_INDEXING_ENABLED, enabled -> metricsBatchIndexingEnabled = enabled);
         this.clusterService = clusterService;
         this.batchIndexingEnabled = new BatchIndexingEnabled(clusterSettings);
-        this.bytesRefRecycler = bigArrays.bytesRefRecycler();
+        this.bytesRefRecycler = indexingPressure.recycler();
     }
 
     @Override

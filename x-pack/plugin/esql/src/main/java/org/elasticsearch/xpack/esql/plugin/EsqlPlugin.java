@@ -443,9 +443,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
     public Collection<?> createComponents(PluginServices services) {
         Settings settings = services.clusterService().getSettings();
         BigArrays bigArrays = services.indicesService().getBigArrays().withCircuitBreaking();
-        this.escfBulkService.set(
-            new EscfBulkService(services.indexingPressure(), services.threadPool().generic(), services.bigArrays().bytesRefRecycler())
-        );
+        this.escfBulkService.set(new EscfBulkService(services.indexingPressure(), services.threadPool().generic()));
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
         this.clusterService.set(services.clusterService());
         // Streaming is unreleased: where its route is not registered, nothing could record these, so they are not registered either.

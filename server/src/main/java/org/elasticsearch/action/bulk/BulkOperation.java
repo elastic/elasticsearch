@@ -11,7 +11,6 @@ package org.elasticsearch.action.bulk;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.ExceptionsHelper;
@@ -46,7 +45,6 @@ import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.collect.Iterators;
-import org.elasticsearch.common.recycler.Recycler;
 import org.elasticsearch.common.util.concurrent.AtomicArray;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
@@ -56,6 +54,7 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
+import org.elasticsearch.index.IndexingPressure;
 import org.elasticsearch.index.engine.VersionConflictEngineException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.indices.IndexClosedException;
@@ -133,7 +132,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         boolean clusterHasFailureStoreFeature,
         BatchIndexingEnabled batchIndexingEnabled,
-        Recycler<BytesRef> recycler
+        IndexingPressure indexingPressure
     ) {
         this(
             task,
@@ -155,7 +154,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
             dataStreamFailureStoreSettings,
             clusterHasFailureStoreFeature,
             batchIndexingEnabled,
-            recycler
+            indexingPressure
         );
     }
 
@@ -179,7 +178,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
         DataStreamFailureStoreSettings dataStreamFailureStoreSettings,
         boolean clusterHasFailureStoreFeature,
         BatchIndexingEnabled batchIndexingEnabled,
-        Recycler<BytesRef> recycler
+        IndexingPressure indexingPressure
     ) {
         super(listener);
         this.task = task;
@@ -206,7 +205,7 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
             bulkRequest,
             ShardBatchIndexer.isBatchIndexingSupported(batchIndexingEnabled, clusterService),
             BulkBatchEncoders.supportsFloatArrayColumns(clusterService.state()),
-            recycler
+            indexingPressure.recycler()
         );
     }
 

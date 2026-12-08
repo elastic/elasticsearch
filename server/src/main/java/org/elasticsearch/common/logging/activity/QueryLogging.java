@@ -27,6 +27,22 @@ public interface QueryLogging {
      */
     String ES_QUERY_FIELDS_PREFIX = "elasticsearch.querylog.";
     /**
+     * The query language: {@code dsl}, {@code esql}, {@code promql}, {@code eql} or {@code sql}.
+     */
+    String QUERY_FIELD_TYPE = Namespace.ROOT.field("type");
+    /**
+     * How long the query took, in nanoseconds.
+     */
+    String QUERY_FIELD_TOOK = Namespace.ROOT.field("took");
+    /**
+     * How long the query took, in milliseconds.
+     */
+    String QUERY_FIELD_TOOK_MILLIS = Namespace.ROOT.field("took_millis");
+    /**
+     * Whether the query timed out.
+     */
+    String QUERY_FIELD_TIMED_OUT = Namespace.ROOT.field("timed_out");
+    /**
      * Query text.
      */
     String QUERY_FIELD_QUERY = Namespace.ROOT.field("query");
@@ -42,6 +58,9 @@ public interface QueryLogging {
      * Shard stats information - successful, skipped, failed.
      */
     String QUERY_FIELD_SHARDS = Namespace.ROOT.field("shards.");
+    String QUERY_FIELD_SHARDS_SUCCESSFUL = Namespace.ROOT.field("shards.successful");
+    String QUERY_FIELD_SHARDS_SKIPPED = Namespace.ROOT.field("shards.skipped");
+    String QUERY_FIELD_SHARDS_FAILED = Namespace.ROOT.field("shards.failed");
     /**
      * Is this search only targeting system indices?
      */
@@ -57,6 +76,10 @@ public interface QueryLogging {
      * Counts of the statuses of the clusters - successful, skipped, failed, etc.
      */
     String QUERY_FIELD_REMOTE_STATUS = Namespace.ROOT.field("clusters.");
+    /**
+     * How many clusters were involved in this query, the local one included.
+     */
+    String QUERY_FIELD_REMOTE_STATUS_TOTAL = Namespace.ROOT.field("clusters.total");
     /**
      * How many remote clusters were involved in this query?
      */

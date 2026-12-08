@@ -22,17 +22,29 @@ import java.util.Optional;
 public class SearchLogProducer implements ActivityLogProducer<SearchCaptureContext> {
 
     public static final String[] NEVER_MATCH = new String[] { "*", "-*" };
-    public static final String QUERY_FIELD_HAS_AGGREGATIONS = Namespace.DSL.field("has_aggregations");
-    public static final String QUERY_FIELD_SEARCH_HITS = Namespace.DSL.field("total_count");
-    public static final String QUERY_FIELD_SEARCH_HITS_GTE = Namespace.DSL.field("total_count_partial");
+
+    private static final Namespace NAMESPACE = Namespace.DSL;
+
+    public static final String QUERY_FIELD_HAS_AGGREGATIONS = NAMESPACE.field("has_aggregations");
+    public static final String QUERY_FIELD_SEARCH_HITS = NAMESPACE.field("total_count");
+    public static final String QUERY_FIELD_SEARCH_HITS_GTE = NAMESPACE.field("total_count_partial");
     /**
      * Whether the search came from another cluster, as one cluster's part of a cross-cluster search.
      */
-    public static final String QUERY_FIELD_IS_REMOTE = Namespace.DSL.field("is_remote");
+    public static final String QUERY_FIELD_IS_REMOTE = NAMESPACE.field("is_remote");
+
+    /**
+     * The root names these fields were written under before they moved under {@code dsl}. Readers query them there, so they are
+     * still written.
+     */
+    static final class Legacy {
+        static final String QUERY_FIELD_HAS_AGGREGATIONS = Namespace.ROOT.field("has_aggregations");
+        static final String QUERY_FIELD_IS_REMOTE = Namespace.ROOT.field("is_remote");
+    }
 
     @Override
     public Namespace namespace() {
-        return Namespace.DSL;
+        return NAMESPACE;
     }
 
     @Override
@@ -50,15 +62,14 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
         msg.field(QueryLogging.QUERY_FIELD_INDICES, context.getIndices());
         msg.field(QueryLogging.QUERY_FIELD_RESULT_COUNT, context.getResultCount());
         if (context.hasAggregations()) {
-            msg.field(namespace().field("has_aggregations"), true);
-            // Also at the root, where it was written before it moved under dsl: readers query it there.
-            msg.field(Namespace.ROOT.field("has_aggregations"), true);
+            msg.field(QUERY_FIELD_HAS_AGGREGATIONS, true);
+            msg.field(Legacy.QUERY_FIELD_HAS_AGGREGATIONS, true);
         }
         var totalHits = context.getTotalHits();
         if (totalHits != null) {
-            msg.field(namespace().field("total_count"), totalHits.value());
+            msg.field(QUERY_FIELD_SEARCH_HITS, totalHits.value());
             if (totalHits.relation() != TotalHits.Relation.EQUAL_TO) {
-                msg.field(namespace().field("total_count_partial"), true);
+                msg.field(QUERY_FIELD_SEARCH_HITS_GTE, true);
             }
         }
 
@@ -73,14 +84,13 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
             msg.field(QueryLogging.QUERY_FIELD_REMOTES, remotes);
             msg.field(QueryLogging.QUERY_FIELD_REMOTE_COUNT, remotes.size());
             // Count statuses
-            msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS + "total", clusters.size());
+            msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS_TOTAL, clusters.size());
             context.getCountsByStatus(clusters)
                 .forEach((status, count) -> msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS + status, count));
         }
         if (context.isFromRemote()) {
-            msg.field(namespace().field("is_remote"), true);
-            // Also at the root, where it was written before it moved under dsl: readers query it there.
-            msg.field(Namespace.ROOT.field("is_remote"), true);
+            msg.field(QUERY_FIELD_IS_REMOTE, true);
+            msg.field(Legacy.QUERY_FIELD_IS_REMOTE, true);
         }
         return Optional.of(msg);
     }

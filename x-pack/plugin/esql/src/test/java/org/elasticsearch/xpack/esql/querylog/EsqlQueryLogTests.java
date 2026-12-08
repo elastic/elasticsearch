@@ -205,11 +205,11 @@ public class EsqlQueryLogTests extends ESTestCase {
         String field = EsqlLogProducer.SETTINGS_PREFIX + QuerySettings.PARAM_ANY_VALUE.name();
 
         ESLogMessage onSnapshot = new ESLogMessage();
-        new EsqlLogProducer().addSettingsFields(onSnapshot, RESOLVED_SETTINGS, true);
+        EsqlLogProducer.addSettingsFields(onSnapshot, RESOLVED_SETTINGS, true);
         assertThat(onSnapshot.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
 
         ESLogMessage onRelease = new ESLogMessage();
-        new EsqlLogProducer().addSettingsFields(onRelease, RESOLVED_SETTINGS, false);
+        EsqlLogProducer.addSettingsFields(onRelease, RESOLVED_SETTINGS, false);
         assertThat(onRelease.getData(), not(hasKey(field)));
         // the settings that exist on every build are still logged
         assertThat(onRelease.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), is("Europe/Paris"));

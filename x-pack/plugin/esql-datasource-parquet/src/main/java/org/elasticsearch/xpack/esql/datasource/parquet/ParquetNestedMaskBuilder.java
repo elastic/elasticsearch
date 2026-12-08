@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.planner.Layout;
 
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -156,7 +157,14 @@ final class ParquetNestedMaskBuilder implements Releasable {
         try {
             for (Map.Entry<String, ColumnDescriptor> column : columns.entrySet()) {
                 String key = column.getKey();
-                reads.put(key, read(store, column.getValue(), slots.get(key), rows, types.get(key), key));
+                ColumnDescriptor leaf = column.getValue();
+                DataType leafType = types.get(key);
+                reads.put(
+                    key,
+                    leafType != null && NestedLeafBulkReader.supports(leafType, leaf.getPrimitiveType().getPrimitiveTypeName())
+                        ? readInBulk(rowGroup, leaf, slots.get(key), rows, leafType, key)
+                        : read(store, leaf, slots.get(key), rows, leafType, key)
+                );
             }
             for (int c = 0; c < conjuncts.size(); c++) {
                 boolean[] matched = matched(rows, conjuncts.get(c).predicate(), layouts.get(c), evaluators.get(c), reads);
@@ -251,7 +259,15 @@ final class ParquetNestedMaskBuilder implements Releasable {
         }
     }
 
-    private record LeafRead(int[] first, Block block) {}
+    record LeafRead(int[] first, Block block) {}
+
+    private LeafRead readInBulk(PageReadStore rowGroup, ColumnDescriptor leaf, int slotDefinition, int rows, DataType type, String path) {
+        try {
+            return NestedLeafBulkReader.read(rowGroup.getPageReader(leaf), leaf, slotDefinition, rows, type, path, blockFactory);
+        } catch (IOException e) {
+            throw new IllegalStateException("failed to read the nested columns", e);
+        }
+    }
 
     private LeafRead read(ColumnReadStoreImpl store, ColumnDescriptor leaf, int slotDefinition, int rows, DataType type, String path) {
         PrimitiveTypeName physical = leaf.getPrimitiveType().getPrimitiveTypeName();

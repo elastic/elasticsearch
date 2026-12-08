@@ -96,17 +96,8 @@ public class SourceFunctionResolver {
      */
     public void resolveSourceFunctions(LogicalPlan parsed, ProjectMetadata projectMetadata, ActionListener<LogicalPlan> listener) {
         List<UnresolvedSourceFunctionRelation> leaves = new ArrayList<>();
-        // Every place a call appears, not every call a user wrote. A plan reaches one leaf from more than one
-        // parent two ways. FORK hands every branch the one plan above it -- LogicalPlanBuilder#visitForkCommand
-        // applies each branch's factory to the same input -- so FROM f("x") | FORK (..) (..) walks down to one
-        // leaf once per branch. And LetResolver splices a bound plan in by reference rather than by copy, so a
-        // LET naming a call and referenced twice arrives the same way. Each of those places is asked on its own.
-        //
-        // Which is what the rest of the pipeline already does with a fork: Mapper#mapMergePlan maps every branch
-        // into its own fragment, so an EVAL above one runs per branch too, and two branches over an index scan it
-        // separately. Asking per place rather than once is also what lets a returned relation be installed
-        // untouched -- nothing is shared, so nothing has to be made safe to share, and the facility needs no
-        // opinion about what a function handed back.
+        // Every place a call appears, not every call written: FORK and LET reach one leaf from several parents, and
+        // each place is asked on its own, as SourceFunction#toRelation explains.
         parsed.forEachDown(node -> {
             if (node instanceof UnresolvedSourceFunctionRelation leaf) {
                 leaves.add(leaf);

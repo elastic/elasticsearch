@@ -67,6 +67,31 @@ abstract class KMeansLocal<V> {
         return centroids;
     }
 
+    /**
+     * Seeds a binary split with the first vector and the one farthest from it. Returns {@code null} if all
+     * distances from the first vector are zero, so a second clustering pass would be wasted.
+     */
+    static <V> V[] pickBinarySplitCentroids(ClusteringVectorValues<V> vectors, CentroidOps<V> ops) throws IOException {
+        // vectorValue may reuse its buffer on the next read.
+        V first = ops.copyOf(vectors.vectorValue(0));
+        int farthestOrd = 0;
+        float maxDistance = 0;
+        for (int i = 1; i < vectors.size(); i++) {
+            float distance = ops.squareDistance(first, vectors.vectorValue(i));
+            if (distance > maxDistance) {
+                maxDistance = distance;
+                farthestOrd = i;
+            }
+        }
+        if (farthestOrd == 0) {
+            return null;
+        }
+        V[] centroids = ops.newCentroidArrayShallow(2);
+        centroids[0] = first;
+        centroids[1] = ops.copyOf(vectors.vectorValue(farthestOrd));
+        return centroids;
+    }
+
     /** Assign vectors from {@code startOrd} to {@code endOrd} to the closest centroid. */
     protected static <V> boolean stepLloydSlice(
         ClusteringVectorValues<V> vectors,

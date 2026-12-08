@@ -207,8 +207,20 @@ public class HierarchicalKMeans<V> {
         Arrays.fill(assignments, -1);
         V[] centroids = initialCentroidsForClustering(vectors, k, warmStartCentroids, ops);
         KMeansIntermediate<V> kMeansIntermediate = new KMeansIntermediate<>(centroids, assignments, vectors::ordToDoc);
-        KMeansLocal<V> kMeansLocal = buildKmeansLocal(vectors.size(), m);
-        kMeansLocal.cluster(vectors, kMeansIntermediate);
+        buildKmeansLocal(vectors.size(), m).cluster(vectors, kMeansIntermediate);
+
+        if (kMeansIntermediate.centroids().length == 1) {
+            // Coincident seeds or rounded byte centroids can collapse a separable cluster. Retry once with
+            // two separated seeds. Recursion below handles either child if it still exceeds targetSize.
+            V[] retryCentroids = KMeansLocal.pickBinarySplitCentroids(vectors, ops);
+            if (retryCentroids == null) {
+                return kMeansIntermediate;
+            }
+            Arrays.fill(assignments, -1);
+            kMeansIntermediate = new KMeansIntermediate<>(retryCentroids, assignments, vectors::ordToDoc);
+            int retrySampleSize = Math.min(retryCentroids.length * samplesPerCluster, vectors.size());
+            buildKmeansLocal(vectors.size(), retrySampleSize).cluster(vectors, kMeansIntermediate);
+        }
 
         centroids = kMeansIntermediate.centroids();
         int[] centroidVectorCount = kMeansIntermediate.clusterCounts();

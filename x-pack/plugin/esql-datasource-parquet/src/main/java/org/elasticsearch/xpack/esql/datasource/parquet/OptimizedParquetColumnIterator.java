@@ -4416,7 +4416,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 } else if (positions == null) {
                     blocks[col] = readColumnBlockNoCleanup(col, info, rowsToRead);
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
-                    blocks[col] = pageColumnReaders[col].readBatchFiltered(rowsToRead, blockFactory, positions, survivorCount);
+                    // A nested filter keeps few rows, and the sparse read decodes only those: the dense read decodes the whole batch
+                    // and drops the rest.
+                    blocks[col] = nestedMasks != null
+                        ? pageColumnReaders[col].readBatchSparse(rowsToRead, blockFactory, positions, survivorCount)
+                        : pageColumnReaders[col].readBatchFiltered(rowsToRead, blockFactory, positions, survivorCount);
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, rowsToRead);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, positions, survivorCount);

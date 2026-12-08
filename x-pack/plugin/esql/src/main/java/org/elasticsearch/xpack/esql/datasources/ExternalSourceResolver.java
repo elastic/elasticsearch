@@ -3906,8 +3906,9 @@ public class ExternalSourceResolver {
     /**
      * Reapplies the FIRST_FILE_WINS per-file adjustment onto a raw harvest so split merge cannot serve values the scan
      * does not return, for a column the planner type cannot represent. Where the pair is {@link #convertiblePair} a
-     * reader converts a declared column and nulls an undeclared one, so the harvest describes neither and its extrema
-     * and counts are dropped; a text read at a string type is exempt, since it returns the raw token and cannot fail.
+     * reader converts a declared column, a footer reader nulls an undeclared one and a text reader parses each value
+     * under the error policy, so the harvest describes none of these reads and its extrema and counts are dropped; a
+     * text read at a string type is exempt, since it returns the raw token and cannot fail.
      * Otherwise a footer column takes the all-null contract under {@code null_field} ({@code unconvertibleColumnReadsNull})
      * and is withheld under any other mode, where a declared column fails the read or drops the file's rows. A signed
      * harvest under an {@code UNSIGNED_LONG} planner has its extrema encoded, and unsigned extrema under another planner
@@ -3939,8 +3940,9 @@ public class ExternalSourceResolver {
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(plannerType, fileType)) {
                 if (convertiblePair(fileType, plannerType) && (implicitNullsForAbsentColumn || isStringType(plannerType) == false)) {
-                    // A declared column is converted and an undeclared one read as nulls, so this harvest describes
-                    // neither read. Drop the extrema and the counts rather than serve either.
+                    // A declared column is converted; a footer reader reads an undeclared one as nulls and a text
+                    // reader parses each value under the error policy. The harvest describes none of these reads, so
+                    // drop the extrema and the counts rather than serve either.
                     if (invalidCountColumns == null) {
                         invalidCountColumns = new LinkedHashSet<>();
                     }
@@ -4016,7 +4018,8 @@ public class ExternalSourceResolver {
 
     /**
      * Whether a conversion exists from {@code fileType} to {@code plannerType}. A reader applies it to a declared
-     * column and reads an undeclared one as nulls, so a file's statistics for such a column describe neither read.
+     * column; a footer reader reads an undeclared one as nulls and a text reader parses each value under the error
+     * policy. Either way a file's statistics for such a column do not describe the read.
      */
     private static boolean convertiblePair(DataType fileType, DataType plannerType) {
         return DeclaredTypeCoercions.supports(fileType, plannerType);
@@ -4046,8 +4049,9 @@ public class ExternalSourceResolver {
             DataType fileType = entry.getValue();
             if (unrepresentableUnderAnchor(anchorType, fileType)) {
                 if (convertiblePair(fileType, anchorType)) {
-                    // A declared column is converted and an undeclared one read as nulls, so the harvest describes
-                    // neither read: drop extrema and counts after the merge.
+                    // A declared column is converted; a footer reader reads an undeclared one as nulls and a text
+                    // reader parses each value under the error policy. The harvest describes none of these reads:
+                    // drop extrema and counts after the merge.
                     invalidCountColumns.add(entry.getKey());
                 } else if (implicitNullsForAbsentColumn && unconvertibleColumnReadsNull) {
                     // Under null_field a footer reader nulls the whole column, declared or not, so the file's harvest

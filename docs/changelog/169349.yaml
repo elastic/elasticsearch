@@ -1,4 +1,4 @@
-pr: 0
+pr: 169349
 summary: Combine file statistics by `error_mode`, not by whether the column is declared, for a column a later Parquet or ORC file stores at a type the first file cannot represent
 area: ES|QL
 type: bug

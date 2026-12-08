@@ -50,14 +50,31 @@ public class LayeredMapTests extends ESTestCase {
         assertThat(base, equalTo(Map.of("a", 1L, "b", 2L)));
     }
 
-    public void testRemovingEntriesIsNotSupported() {
+    public void testMutationIsNotSupported() {
+        // the default Map methods only throw when they would actually mutate, so each call below is one that would
         final var map = LayeredMap.of(Map.of("a", 1L)).with("b", 2L);
         expectThrows(UnsupportedOperationException.class, () -> map.remove("a"));
         expectThrows(UnsupportedOperationException.class, () -> map.remove("b"));
         expectThrows(UnsupportedOperationException.class, () -> map.remove("missing"));
+        expectThrows(UnsupportedOperationException.class, () -> map.remove("a", 1L));
         expectThrows(UnsupportedOperationException.class, map::clear);
         expectThrows(UnsupportedOperationException.class, () -> map.put("c", 3L));
+        expectThrows(UnsupportedOperationException.class, () -> map.putAll(Map.of("c", 3L)));
+        expectThrows(UnsupportedOperationException.class, () -> map.putIfAbsent("c", 3L));
+        expectThrows(UnsupportedOperationException.class, () -> map.replace("a", 5L));
+        expectThrows(UnsupportedOperationException.class, () -> map.replace("a", 1L, 5L));
+        expectThrows(UnsupportedOperationException.class, () -> map.replaceAll((k, v) -> v + 1));
+        expectThrows(UnsupportedOperationException.class, () -> map.compute("a", (k, v) -> 5L));
+        expectThrows(UnsupportedOperationException.class, () -> map.computeIfAbsent("c", k -> 3L));
+        expectThrows(UnsupportedOperationException.class, () -> map.computeIfPresent("a", (k, v) -> 5L));
+        expectThrows(UnsupportedOperationException.class, () -> map.merge("a", 5L, Long::sum));
         assertThat(map, equalTo(Map.of("a", 1L, "b", 2L)));
+
+        // with no layers the entries come straight from the base, which may be mutable
+        final var base = new HashMap<>(Map.of("a", 1L));
+        final var noLayers = LayeredMap.of(base);
+        expectThrows(UnsupportedOperationException.class, () -> noLayers.replaceAll((k, v) -> v + 1));
+        assertThat(base, equalTo(Map.of("a", 1L)));
     }
 
     public void testEntrySetWithNoLayersIsAnUnmodifiableViewOfTheBase() {

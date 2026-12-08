@@ -122,7 +122,8 @@ public final class LayeredMap<K, V> extends AbstractMap<K, V> {
     @Override
     public Set<Entry<K, V>> entrySet() {
         if (layers.isEmpty()) {
-            return Collections.unmodifiableSet(base.entrySet());
+            // unmodifiableMap rather than unmodifiableSet, because only the former also stops Entry#setValue
+            return Collections.unmodifiableMap(base).entrySet();
         }
         Map<K, V> result = flattened;
         if (result == null) {

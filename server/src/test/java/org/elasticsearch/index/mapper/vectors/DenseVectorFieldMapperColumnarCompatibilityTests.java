@@ -603,7 +603,8 @@ public class DenseVectorFieldMapperColumnarCompatibilityTests extends AbstractCo
             EscfEncoder escfEncoder = new EscfEncoder(
                 BytesRefRecycler.NON_RECYCLING_INSTANCE,
                 encoder == SourceEncoder.SIMD,
-                floatElementPaths
+                floatElementPaths,
+                randomBoolean()
             )
         ) {
             escfEncoder.addDocument(new BytesArray(source), XContentType.JSON, 0);

@@ -858,6 +858,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
 
                 var vbcc = new VirtualBatchedCompoundCommit(
                     shardId,
+                    indexCommitRef.getIndexCommit().getDirectory(),
                     "node-id",
                     primaryTerm,
                     indexCommitRef.getIndexCommit().getGeneration(),

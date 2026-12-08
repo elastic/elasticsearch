@@ -42,6 +42,8 @@ public final class IbmWatsonxRequestUtils {
         String bearerTokenGenUrl = "https://iam.cloud.ibm.com/identity/token";
         String bearerToken = "";
 
+        // TODO: this token fetch uses its own HTTP client and bypasses the xpack.inference.http.proxy.* settings; in egress-restricted
+        // environments it will fail or skip the proxy
         // This synchronous IAM token fetch moved from the 4.x classic client to the 5.x classic client, using
         // execute(request, responseHandler) which also releases the connection deterministically.
         try (CloseableHttpClient httpClient = HttpClients.createDefault()) {

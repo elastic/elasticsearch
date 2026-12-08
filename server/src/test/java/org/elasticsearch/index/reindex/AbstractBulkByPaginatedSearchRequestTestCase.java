@@ -118,10 +118,6 @@ public abstract class AbstractBulkByPaginatedSearchRequestTestCase<R extends Abs
         assertThat("Sum of max docs over all slices equals original max docs", maxDocsForSlices, equalTo(originalMaxDocs));
     }
 
-    /**
-     * Assert every slice of a split gets the parent's full bulk_max_size rather than a share of it. The absent case is
-     * covered by testForSlice.
-     */
     public void testForSliceCopiesBulkMaxSizeUndivided() {
         assertEverySliceHasBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize());
     }

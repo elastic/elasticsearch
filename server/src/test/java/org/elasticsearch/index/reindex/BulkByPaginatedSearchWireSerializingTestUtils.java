@@ -389,7 +389,7 @@ public final class BulkByPaginatedSearchWireSerializingTestUtils {
      * Assert bulk_max_size reads back as null and every other field is unchanged when a request holding a value is sent to a node older
      * than the transport version that added it. The wrapper stands for the request type's wire test instance.
      */
-    public static <W> void assertBulkMaxSizeIsDroppedBeforeTransportVersion(
+    public static <W> void assertBulkMaxSizeIsNotSentToOlderNodes(
         W original,
         Function<W, AbstractBulkByPaginatedSearchRequest<?>> requestOf,
         CheckedBiFunction<W, TransportVersion, W, IOException> copyAtVersion,

@@ -336,9 +336,6 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         assertEquals("Validation Failed: 1: can't specify both manual and automatic slicing at the same time;", e.getMessage());
     }
 
-    /**
-     * Assert validation fails with the bulkMaxSize message when bulk_max_size is zero, since a bulk can't be bounded to no bytes.
-     */
     public void testValidateRejectsZeroBulkMaxSize() {
         ReindexRequest reindex = newRequest();
         reindex.setBulkMaxSize(ByteSizeValue.ZERO);
@@ -346,9 +343,6 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         assertEquals("Validation Failed: 1: bulkMaxSize must be greater than 0 if it is set but it was [0b];", e.getMessage());
     }
 
-    /**
-     * Assert validation fails with the bulkMaxSize message when bulk_max_size is negative.
-     */
     public void testValidateRejectsNegativeBulkMaxSize() {
         ReindexRequest reindex = newRequest();
         reindex.setBulkMaxSize(ByteSizeValue.MINUS_ONE);
@@ -356,18 +350,12 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         assertEquals("Validation Failed: 1: bulkMaxSize must be greater than 0 if it is set but it was [-1b];", e.getMessage());
     }
 
-    /**
-     * Assert validation passes when bulk_max_size isn't set.
-     */
     public void testValidateAcceptsAbsentBulkMaxSize() {
         ReindexRequest reindex = newRequest();
         reindex.setBulkMaxSize(null);
         assertNull(reindex.validate());
     }
 
-    /**
-     * Assert validation passes when bulk_max_size is greater than zero.
-     */
     public void testValidateAcceptsPositiveBulkMaxSize() {
         ReindexRequest reindex = newRequest();
         reindex.setBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize());

@@ -542,7 +542,7 @@ public abstract class AbstractBulkByPaginatedSearchRequest<Self extends Abstract
             .setWaitForActiveShards(activeShardCount)
             .setRetryBackoffInitialTime(retryBackoffInitialTime)
             .setMaxRetries(maxRetries)
-            // Each slice bulks up to the full size, so unlike requests per second it isn't divided
+            // Each slice sends its own bulks, so every slice keeps the full size
             .setBulkMaxSize(bulkMaxSize)
             // Parent task will store result
             .setShouldStoreResult(false)

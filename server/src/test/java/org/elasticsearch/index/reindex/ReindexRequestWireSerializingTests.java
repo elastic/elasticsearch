@@ -142,8 +142,8 @@ public class ReindexRequestWireSerializingTests extends AbstractWireSerializingT
      * Assert bulk_max_size reads back as null and every other field is unchanged when the request is sent to a node older than the
      * transport version that added it.
      */
-    public void testBulkMaxSizeIsDroppedBeforeTransportVersion() throws IOException {
-        BulkByPaginatedSearchWireSerializingTestUtils.assertBulkMaxSizeIsDroppedBeforeTransportVersion(
+    public void testBulkMaxSizeIsNotSentToOlderNodes() throws IOException {
+        BulkByPaginatedSearchWireSerializingTestUtils.assertBulkMaxSizeIsNotSentToOlderNodes(
             createTestInstance(),
             wrapper -> wrapper.request,
             this::copyInstance,

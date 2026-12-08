@@ -9,6 +9,8 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
@@ -17,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.preoptimizer.LogicalPlanPreOptimizerRule;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -24,13 +27,16 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.fieldAttribute;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.of;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.randomMinimumVersion;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.mockito.Mockito.mock;
 
@@ -53,6 +59,41 @@ public class LogicalPlanPreOptimizerTests extends ESTestCase {
             IllegalStateException e = as(exceptionHolder.get(), IllegalStateException.class);
             assertThat(e.getMessage(), equalTo("Expected analyzed plan"));
         });
+    }
+
+    public void testResponseHeadersPreservedWhenRuleCompletesOnAnotherThreadBeforeReturn() {
+        LogicalPlan plan = EsqlTestUtils.relation();
+        plan.setAnalyzed();
+        String expectedWarning = "pre-optimizer async warning";
+        LogicalPlanPreOptimizerRule asyncWarningRule = (p, l) -> {
+            Thread worker = new Thread(() -> {
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    HeaderWarning.addWarning("{}", expectedWarning);
+                    l.onResponse(p);
+                }
+            });
+            worker.start();
+            try {
+                worker.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                l.onFailure(e);
+            }
+        };
+
+        AtomicReference<List<String>> observedWarnings = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        new LogicalPlanPreOptimizer(List.of(asyncWarningRule)).preOptimize(
+            plan,
+            ActionListener.wrap(
+                r -> observedWarnings.set(List.copyOf(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()))),
+                failure::set
+            )
+        );
+
+        assertNull(failure.get());
+        assertNotNull(observedWarnings.get());
+        assertThat(observedWarnings.get(), hasItem(containsString(expectedWarning)));
     }
 
     public LogicalPlan preOptimizedPlan(LogicalPlan plan) throws Exception {

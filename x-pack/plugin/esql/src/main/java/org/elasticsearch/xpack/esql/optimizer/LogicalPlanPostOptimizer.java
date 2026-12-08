@@ -32,7 +32,10 @@ public class LogicalPlanPostOptimizer {
             listener.onFailure(new IllegalStateException("Expected optimized plan"));
             return;
         }
-        SubscribableListener<LogicalPlan> chain = SubscribableListener.newSucceeded(plan);
+        // Wire all rules and the completion listener before starting so an async rule cannot complete
+        // on another thread with response headers before downstream listeners subscribe.
+        SubscribableListener<LogicalPlan> start = new SubscribableListener<>();
+        SubscribableListener<LogicalPlan> chain = start;
         for (LogicalPlanPostOptimizerRule rule : rules) {
             chain = chain.andThen((l, p) -> rule.apply(p, context, l));
         }
@@ -40,5 +43,6 @@ public class LogicalPlanPostOptimizer {
             p.setOptimized();
             l.onResponse(p);
         }));
+        start.onResponse(plan);
     }
 }

@@ -1006,7 +1006,11 @@ public class EsqlSession {
                     var physicalPlanOptimizer = new PhysicalPlanOptimizer(new PhysicalOptimizerContext(configuration, minimumVersion));
 
                     var columnMetadata = new Holder<Map<NameId, Map<String, Object>>>();
-                    SubscribableListener.<LogicalPlan>newForked(l -> preOptimizedPlan(plan, logicalPlanPreOptimizer, planTimeProfile, l))
+                    // Wire the chain before starting so an async stage cannot complete and emit response headers
+                    // (e.g. Warning headers) before downstream listeners subscribe; otherwise SubscribableListener
+                    // invokes them inline on this thread without those headers.
+                    SubscribableListener<Void> executionChainStart = new SubscribableListener<>();
+                    executionChainStart.<LogicalPlan>andThen(l -> preOptimizedPlan(plan, logicalPlanPreOptimizer, planTimeProfile, l))
                         .<LogicalPlan>andThen((l, p) -> {
                             assert planningCpu.isMeteringCurrentThread() : "logical optimizer reached on an unmetered thread";
                             preMapper.preMapper(
@@ -1073,6 +1077,7 @@ public class EsqlSession {
                             l.onResponse(withAdditionalData);
                         })
                         .addListener(listener);
+                    executionChainStart.onResponse(null);
                 }
 
                 @Override
@@ -2515,7 +2520,11 @@ public class EsqlSession {
         // view does not count here: the view's own settings nullify its body (ViewQuerySettings#from), and must not
         // change how the caller's query resolves.
         boolean nullify = exemplars || callerScopeHasPromql(parsed);
-        SubscribableListener.<PreAnalysisResult>newForked(
+        // Wire the chain before starting so an async stage cannot complete and emit response headers
+        // (e.g. Warning headers from Analyzer#analyze) before downstream listeners subscribe; otherwise
+        // SubscribableListener#addListener invokes them inline on this thread without those headers.
+        SubscribableListener<Void> start = new SubscribableListener<>();
+        start.<PreAnalysisResult>andThen(
             l -> preAnalyzeMainIndices(
                 preAnalysis,
                 configuration,
@@ -2656,6 +2665,7 @@ public class EsqlSession {
                 );
             })
             .addListener(logicalPlanListener);
+        start.onResponse(null);
     }
 
     /**

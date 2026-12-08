@@ -59,10 +59,14 @@ public class LogicalPlanPreOptimizer {
      * @param listener the listener returning the pre-optimized plan when pre-optimization is complete
      */
     private void doPreOptimize(LogicalPlan plan, ActionListener<LogicalPlan> listener) {
-        SubscribableListener<LogicalPlan> rulesListener = SubscribableListener.newSucceeded(plan);
+        // Wire all rules and the completion listener before starting so an async rule cannot complete
+        // on another thread with response headers before downstream listeners subscribe.
+        SubscribableListener<LogicalPlan> start = new SubscribableListener<>();
+        SubscribableListener<LogicalPlan> rulesListener = start;
         for (LogicalPlanPreOptimizerRule preOptimizerRule : preOptimizerRules) {
             rulesListener = rulesListener.andThen((l, p) -> preOptimizerRule.apply(p, l));
         }
         rulesListener.addListener(listener);
+        start.onResponse(plan);
     }
 }

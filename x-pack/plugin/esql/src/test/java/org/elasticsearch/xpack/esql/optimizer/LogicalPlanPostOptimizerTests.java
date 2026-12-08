@@ -8,7 +8,10 @@
 package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.logging.HeaderWarning;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
@@ -21,8 +24,11 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.hasItem;
 
 public class LogicalPlanPostOptimizerTests extends ESTestCase {
     // These rules do not send transport requests.
@@ -83,6 +89,41 @@ public class LogicalPlanPostOptimizerTests extends ESTestCase {
 
         expectThrows(IllegalArgumentException.class, future::actionGet);
         assertFalse(secondApplied.get());
+    }
+
+    public void testResponseHeadersPreservedWhenRuleCompletesOnAnotherThreadBeforeReturn() {
+        LogicalPlan plan = optimized(EsqlTestUtils.relation());
+        String expectedWarning = "post-optimizer async warning";
+        LogicalPlanPostOptimizerRule asyncWarningRule = (p, context, l) -> {
+            Thread worker = new Thread(() -> {
+                try (ThreadContext.StoredContext ignored = threadContext.stashContext()) {
+                    HeaderWarning.addWarning("{}", expectedWarning);
+                    l.onResponse(p);
+                }
+            });
+            worker.start();
+            try {
+                worker.join();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                l.onFailure(e);
+            }
+        };
+
+        AtomicReference<List<String>> observedWarnings = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        new LogicalPlanPostOptimizer(List.of(asyncWarningRule)).postOptimize(
+            plan,
+            CONTEXT,
+            ActionListener.wrap(
+                r -> observedWarnings.set(List.copyOf(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()))),
+                failure::set
+            )
+        );
+
+        assertNull(failure.get());
+        assertNotNull(observedWarnings.get());
+        assertThat(observedWarnings.get(), hasItem(containsString(expectedWarning)));
     }
 
     private static LogicalPlan optimized(LogicalPlan plan) {

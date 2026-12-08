@@ -1,0 +1,5 @@
+pr: 0
+summary: Combine external dataset file statistics by column type, not by whether the column was declared
+area: ES|QL
+type: enhancement
+issues: []

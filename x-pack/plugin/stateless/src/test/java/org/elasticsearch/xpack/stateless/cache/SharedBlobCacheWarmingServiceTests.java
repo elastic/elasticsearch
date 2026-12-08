@@ -141,6 +141,7 @@ import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingServ
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING_EARLY;
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.INDEXING_MERGE;
 import static org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService.Type.SEARCH;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -1378,6 +1379,213 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         }
     }
 
+    /**
+     * When the early regions are warmed first (queue ordered by blobOffset), a blob that got its slot is counted as running until
+     * it is warmed, even if its regions wait in the ordered runner, while the metrics of the ordered runner only count the regions that
+     * are being fetched as running, and the regions that wait for their turn as queued.
+     */
+    public void testOrderedRunnerMetricsWhenWarmingEarlyRegionsFirst() throws Exception {
+        final long primaryTerm = randomLongBetween(10, 42);
+        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
+        final long blobSize = 3 * regionSizeInBytes;
+        final String firstBlob = BccBlob.blobNameFromGeneration(1);
+        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        final var meterRegistry = new RecordingMeterRegistry();
+        final String thirdBlob = BccBlob.blobNameFromGeneration(3);
+        final var firstBlobRegion0ReadStarted = new CountDownLatch(1);
+        final var releaseFirstBlobRegion0Read = new CountDownLatch(1);
+        final var thirdBlobReadStarted = new CountDownLatch(1);
+        final var releaseThirdBlobRead = new CountDownLatch(1);
+
+        try (
+            var fakeNode = newCapturingWarmingNode(
+                primaryTerm,
+                regionSizeInBytes,
+                // the ordered runner fetches one region at a time, so the regions of the second blob wait behind the first blob
+                earlyRegionsFirstOneRegionAtATimeSettings(),
+                capturedTasks,
+                (name, position) -> {
+                    if (name.equals(firstBlob) && position == 0) {
+                        firstBlobRegion0ReadStarted.countDown();
+                        safeAwait(releaseFirstBlobRegion0Read);
+                    } else if (name.equals(thirdBlob)) {
+                        thirdBlobReadStarted.countDown();
+                        safeAwait(releaseThirdBlobRead);
+                    }
+                },
+                meterRegistry
+            )
+        ) {
+            try {
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 2, blobSize);
+                final var indexShard = mockSearchShard(fakeNode);
+
+                final var firstFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
+                final var secondFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 2, blobSize);
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(2L));
+                assertThat(runningBlobs(meterRegistry), equalTo(0L));
+                assertThat(runningRegions(meterRegistry), equalTo(0L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+
+                // the first blob gets its slot, and its first region is being read, which holds the only slot of the ordered runner, while
+                // its other 2 regions wait
+                capturedTasks.remove().onResponse(() -> {});
+                safeAwait(firstBlobRegion0ReadStarted);
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(1L));
+                assertThat(runningBlobs(meterRegistry), equalTo(1L));
+                assertThat(runningRegions(meterRegistry), equalTo(1L));
+                assertThat(queuedRegions(meterRegistry), equalTo(2L));
+
+                // the second blob gets its slot and submits its 3 regions, but none of them can be fetched yet: the blob is running, but
+                // none of its regions is
+                capturedTasks.remove().onResponse(() -> {});
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(0L));
+                assertThat(runningBlobs(meterRegistry), equalTo(2L));
+                assertThat(runningRegions(meterRegistry), equalTo(1L));
+                assertThat(queuedRegions(meterRegistry), equalTo(5L));
+
+                releaseFirstBlobRegion0Read.countDown();
+                safeGet(firstFuture);
+                safeGet(secondFuture);
+                // the blob metrics are updated before the listeners are completed, so they are already back to zero
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(0L));
+                assertThat(runningBlobs(meterRegistry), equalTo(0L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+                assertThat(
+                    measurementsTotal(
+                        meterRegistry,
+                        InstrumentType.LONG_COUNTER,
+                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC
+                    ),
+                    equalTo(2L)
+                );
+
+                // The slot of a region is released after the listener of its blob is completed, so the slots of the last regions of the
+                // blobs above may not be released yet. As the ordered runner fetches one region at a time, the only region of a third blob
+                // is read once they are, and then it is the only running region.
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 3, regionSizeInBytes);
+                final var thirdFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 3, regionSizeInBytes);
+                capturedTasks.remove().onResponse(() -> {});
+                safeAwait(thirdBlobReadStarted);
+                assertThat(runningRegions(meterRegistry), equalTo(1L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+                releaseThirdBlobRead.countDown();
+                safeGet(thirdFuture);
+            } finally {
+                releaseFirstBlobRegion0Read.countDown();
+                releaseThirdBlobRead.countDown();
+            }
+        }
+    }
+
+    /**
+     * The regions that are still waiting in the ordered runner when the store closes are not fetched, but they still leave the runner,
+     * so the runner is drained, and the blobs are still counted as done.
+     */
+    public void testRegionsAreNotFetchedWhenStoreClosesWhileTheyWaitInOrderedRunner() throws Exception {
+        final long primaryTerm = randomLongBetween(10, 42);
+        final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
+        final long blobSize = 3 * regionSizeInBytes;
+        final String firstBlob = BccBlob.blobNameFromGeneration(1);
+        final var capturedTasks = new LinkedBlockingQueue<AbstractWarmingTask>();
+        final var meterRegistry = new RecordingMeterRegistry();
+        final var reads = Collections.synchronizedList(new ArrayList<String>());
+        final var firstBlobRegion0ReadStarted = new CountDownLatch(1);
+        final var releaseFirstBlobRegion0Read = new CountDownLatch(1);
+
+        try (
+            var fakeNode = newCapturingWarmingNode(
+                primaryTerm,
+                regionSizeInBytes,
+                // the ordered runner fetches one region at a time, so all the other regions wait behind the region 0 of the first blob
+                earlyRegionsFirstOneRegionAtATimeSettings(),
+                capturedTasks,
+                (name, position) -> {
+                    reads.add(name + "@" + position);
+                    if (name.equals(firstBlob) && position == 0) {
+                        firstBlobRegion0ReadStarted.countDown();
+                        safeAwait(releaseFirstBlobRegion0Read);
+                    }
+                },
+                meterRegistry
+            )
+        ) {
+            try {
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 1, blobSize);
+                writeRandomBccBlobAndMarkUploaded(fakeNode, primaryTerm, 2, blobSize);
+                final var indexShard = mockSearchShard(fakeNode);
+
+                final var firstFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 1, blobSize);
+                final var secondFuture = requestWarmingOfWholeBccBlob(fakeNode, indexShard, primaryTerm, 2, blobSize);
+                capturedTasks.remove().onResponse(() -> {});
+                safeAwait(firstBlobRegion0ReadStarted);
+                // the second blob is not cancelled yet when it gets its slot, so its regions are queued
+                capturedTasks.remove().onResponse(() -> {});
+                assertThat(runningBlobs(meterRegistry), equalTo(2L));
+                assertThat(runningRegions(meterRegistry), equalTo(1L));
+                assertThat(queuedRegions(meterRegistry), equalTo(5L));
+
+                // when the queued regions leave the runner they are cancelled
+                fakeNode.searchStore.close();
+                releaseFirstBlobRegion0Read.countDown();
+                safeGet(firstFuture);
+                safeGet(secondFuture);
+
+                assertThat("only the region that was being fetched when the store closed is read", reads, contains(firstBlob + "@0"));
+                assertThat(runningBlobs(meterRegistry), equalTo(0L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+                assertThat(
+                    measurementsTotal(
+                        meterRegistry,
+                        InstrumentType.LONG_COUNTER,
+                        SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_DONE_TOTAL_METRIC
+                    ),
+                    equalTo(2L)
+                );
+            } finally {
+                releaseFirstBlobRegion0Read.countDown();
+            }
+        }
+    }
+
+    private static long enqueuedBlobs(RecordingMeterRegistry meterRegistry) {
+        return measurementsTotal(
+            meterRegistry,
+            InstrumentType.LONG_UP_DOWN_COUNTER,
+            SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_ENQUEUED_CURRENT_METRIC
+        );
+    }
+
+    /// The number of regions being fetched, as reported by the metrics of the ordered runner of the fetches of the regions
+    private static long runningRegions(RecordingMeterRegistry meterRegistry) {
+        return orderedRunnerGauge(meterRegistry, "running.current");
+    }
+
+    /// The number of regions waiting for their turn to be fetched, as reported by the metrics of the ordered runner of the fetches of the
+    /// regions
+    private static long queuedRegions(RecordingMeterRegistry meterRegistry) {
+        return orderedRunnerGauge(meterRegistry, "queue.size");
+    }
+
+    private static long orderedRunnerGauge(RecordingMeterRegistry meterRegistry, String name) {
+        // the gauges are async, so they only record a measurement when they are collected, and every collection records a new one. The
+        // recorder is not reset, as that would also reset the measurements of the counters of the blobs.
+        meterRegistry.getRecorder().collect();
+        return meterRegistry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_ASYNC_GAUGE, "es.throttled_task_runner.warm_byte_range_ordered.tasks." + name)
+            .getLast()
+            .getLong();
+    }
+
+    private static long runningBlobs(RecordingMeterRegistry meterRegistry) {
+        return measurementsTotal(
+            meterRegistry,
+            InstrumentType.LONG_UP_DOWN_COUNTER,
+            SharedBlobCacheWarmingService.BLOB_CACHE_WARMING_BCC_BLOBS_RUNNING_CURRENT_METRIC
+        );
+    }
+
     public void testWarmByteRangeTaskFailureFailsWarmingAndReleasesItsSlot() throws Exception {
         final long primaryTerm = randomLongBetween(10, 42);
         final long regionSizeInBytes = SharedBytes.PAGE_SIZE;
@@ -1523,7 +1731,26 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         Queue<AbstractWarmingTask> capturedTasks,
         CheckedBiConsumer<String, Long, IOException> onRead
     ) throws IOException {
-        return new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm) {
+        return newCapturingWarmingNode(primaryTerm, regionSizeInBytes, extraSettings, capturedTasks, onRead, null);
+    }
+
+    /// Same as above, and if `meterRegistry` is not null, the metrics of the warming service are recorded in it.
+    private FakeStatelessNode newCapturingWarmingNode(
+        long primaryTerm,
+        long regionSizeInBytes,
+        Settings extraSettings,
+        Queue<AbstractWarmingTask> capturedTasks,
+        CheckedBiConsumer<String, Long, IOException> onRead,
+        RecordingMeterRegistry meterRegistry
+    ) throws IOException {
+        return new FakeStatelessNode(
+            this::newEnvironment,
+            this::newNodeEnvironment,
+            xContentRegistry(),
+            primaryTerm,
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+            meterRegistry
+        ) {
             @Override
             protected Settings nodeSettings() {
                 return Settings.builder()
@@ -1563,7 +1790,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 return new SharedBlobCacheWarmingService(
                     cacheService,
                     threadPool,
-                    telemetryProvider,
+                    meterRegistry == null ? telemetryProvider : telemetryProvider(meterRegistry),
                     clusterSettings,
                     searchRecoveryTimeoutCalculationService
                 ) {

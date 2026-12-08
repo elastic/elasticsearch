@@ -173,6 +173,6 @@ final class FlatBytesRefAccumulator {
      */
     BytesRefVector build(BlockFactory blockFactory) {
         assert count > 0 : "an empty batch has no flat storage";
-        return blockFactory.newDirectBytesRefVector(bytes, offsets, count);
+        return blockFactory.newDirectBytesRefVector(bytes, offsets, count, 0L);
     }
 }

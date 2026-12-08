@@ -323,9 +323,12 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                         } else if (isDense(firstDocId, lastDocId, count)) {
                             try (var builder = factory.singletonBytesRefs(count)) {
                                 int bulkLength = length * count;
-                                byte[] bytes = new byte[bulkLength];
+                                byte[] bytes = builder.bytes(bulkLength);
                                 bytesSlice.readBytes((long) firstDocId * length, bytes, 0, bulkLength);
-                                builder.appendBytesRefs(bytes, length);
+                                int[] offsets = builder.offsets();
+                                for (int i = 0; i <= count; i++) {
+                                    offsets[i] = i * length;
+                                }
                                 return builder.build();
                             }
                         } else {
@@ -398,7 +401,8 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                             }
                         } else if (isDense(firstDocId, lastDocId, count)) {
                             try (var builder = factory.singletonBytesRefs(count)) {
-                                int[] offsets = new int[count + 1];
+                                int[] offsets = builder.offsets();
+                                offsets[0] = 0;
 
                                 long startOffset = addresses.get(firstDocId);
                                 for (int i = offset, j = 1; i < docs.count(); i++, j++) {
@@ -407,9 +411,8 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
                                 }
 
                                 int length = Math.toIntExact(addresses.get(lastDocId + 1L) - startOffset);
-                                byte[] bytes = new byte[length];
+                                byte[] bytes = builder.bytes(length);
                                 bytesSlice.readBytes(startOffset, bytes, 0, length);
-                                builder.appendBytesRefs(bytes, offsets);
                                 return builder.build();
                             }
                         } else {
@@ -970,9 +973,9 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             final int bufferSize = computeMultipleBlockBufferSize(firstBlockId, endBlockId);
 
             int offsetBufferIndex = 0;
-            final int[] offsetBuffer = new int[count + 1];
+            final int[] offsetBuffer = builder.offsets();
             int valuesBufferIndex = 0;
-            final byte[] valuesBuffer = new byte[bufferSize];
+            final byte[] valuesBuffer = builder.bytes(bufferSize);
 
             for (long blockId = firstBlockId; blockId <= endBlockId; blockId++) {
                 int blockStartDocId = (int) docOffsets.get(blockId);
@@ -1006,7 +1009,6 @@ public abstract class AbstractTSDBDocValuesProducer extends DocValuesProducer im
             limitDocNumForBlock = docOffsets.get(endBlockId + 1);
 
             assert count == offsetBufferIndex;
-            builder.appendBytesRefs(valuesBuffer, offsetBuffer);
         }
 
         long findBlock(int docNumber, int numBlocks, long fromIndex) {

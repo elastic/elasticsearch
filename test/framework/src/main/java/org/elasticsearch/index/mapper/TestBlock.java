@@ -134,22 +134,27 @@ public class TestBlock implements BlockLoader.Block {
                         super(expectedCount);
                     }
 
+                    private final int[] offsets = new int[expectedCount + 1];
+                    private byte[] bytes;
+
                     @Override
-                    public BlockLoader.SingletonBytesRefBuilder appendBytesRefs(byte[] bytes, int[] offsets) {
-                        for (int i = 0; i < offsets.length - 1; i++) {
-                            BytesRef ref = new BytesRef(bytes, offsets[i], offsets[i + 1] - offsets[i]);
-                            add(BytesRef.deepCopyOf(ref));
-                        }
-                        return this;
+                    public int[] offsets() {
+                        return offsets;
                     }
 
                     @Override
-                    public BlockLoader.SingletonBytesRefBuilder appendBytesRefs(byte[] bytes, int bytesRefLengths) {
+                    public byte[] bytes(int size) {
+                        assertNull(bytes);
+                        return bytes = new byte[size];
+                    }
+
+                    @Override
+                    public TestBlock build() {
+                        assertNotNull(bytes);
                         for (int i = 0; i < count; i++) {
-                            BytesRef ref = new BytesRef(bytes, i * bytesRefLengths, bytesRefLengths);
-                            add(BytesRef.deepCopyOf(ref));
+                            add(BytesRef.deepCopyOf(new BytesRef(bytes, offsets[i], offsets[i + 1] - offsets[i])));
                         }
-                        return this;
+                        return super.build();
                     }
                 }
                 return new BytesRefsBuilder();

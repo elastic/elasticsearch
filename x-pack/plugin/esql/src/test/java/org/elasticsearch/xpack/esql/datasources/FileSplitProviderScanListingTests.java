@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -72,6 +73,12 @@ public class FileSplitProviderScanListingTests extends ESTestCase {
         FileList expected = GlobExpander.expandAndCompact(PATTERN, new ListingWalkHarness(tree), null, Map.of(), StoragePath.of(PATTERN));
 
         ListingWalkHarness harness = new ListingWalkHarness(tree);
+        CountDownLatch overlapped = new CountDownLatch(2);
+        harness.setListObjectsDelayNanos(() -> {
+            overlapped.countDown();
+            awaitQuietly(overlapped);
+            return 0L;
+        });
         ExecutorService io = Executors.newFixedThreadPool(4);
         try (StorageProviderRegistry registry = registry(harness)) {
             FileSplitProvider provider = provider(registry);
@@ -355,5 +362,16 @@ public class FileSplitProviderScanListingTests extends ESTestCase {
             @Override
             public void close() {}
         };
+    }
+
+    private static void awaitQuietly(CountDownLatch latch) {
+        try {
+            if (latch.await(30, TimeUnit.SECONDS) == false) {
+                throw new AssertionError("timed out waiting for overlapping listObjects");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted waiting for overlapping listObjects", e);
+        }
     }
 }

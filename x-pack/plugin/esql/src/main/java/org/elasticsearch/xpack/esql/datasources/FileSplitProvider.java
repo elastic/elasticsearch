@@ -951,7 +951,6 @@ public class FileSplitProvider implements SplitProvider {
                 withStorageRetryCancellation(discoveryFanOutExecutor(requestedExecutor), context.isCancelled())
             );
             if (extents.boundsFileSet()) {
-                started = true;
                 listingService.expandAsync(
                     listing.pattern,
                     listing.provider,
@@ -966,10 +965,10 @@ public class FileSplitProvider implements SplitProvider {
                     completing,
                     listing.folderRange
                 );
+                started = true;
                 return;
             }
             if (listingService.isCacheable(listing.provider)) {
-                started = true;
                 listingService.cachedListingAsync(
                     listing.pattern,
                     listing.storagePath,
@@ -987,9 +986,9 @@ public class FileSplitProvider implements SplitProvider {
                     completing,
                     listing.folderRange
                 );
+                started = true;
                 return;
             }
-            started = true;
             listingService.expandAsync(
                 listing.pattern,
                 listing.provider,
@@ -1004,10 +1003,13 @@ public class FileSplitProvider implements SplitProvider {
                 completing,
                 listing.folderRange
             );
+            started = true;
         } catch (Exception e) {
             completing.onFailure(e);
         } finally {
-            // expandAsync may throw Error; runAfter already closed if the listener ran. closeLease is idempotent.
+            // Flag is set after expandAsync returns, as FileSourceFactory does: an Error during slot
+            // build never marks started, so the lease still closes. runAfter already closed if the
+            // listener ran. closeLease is idempotent.
             if (started == false) {
                 StorageProviderCache.closeLease(listing.provider);
             }

@@ -1612,22 +1612,21 @@ public class SharedBlobCacheWarmingService {
                 fileExtension,
                 preWarmForIdLookup,
                 alsoPrewarmIdDictionary && warmingRun.type == Type.INDEXING_EARLY // only before the handoff
-            )
-                || blobLocation.fileLength() <= BUFFER_SIZE) {
-                    // warm entire file when it is small or required for id lookup
-                    addLocation(blobLocation, fileName, listeners.acquire());
-                } else {
-                    // header
-                    addLocation(blobLocation, fileName, blobLocation.offset(), BUFFER_SIZE, listeners.acquire());
-                    // footer
-                    addLocation(
-                        blobLocation,
-                        fileName,
-                        blobLocation.offset() + blobLocation.fileLength() - CodecUtil.footerLength(),
-                        CodecUtil.footerLength(),
-                        listeners.acquire()
-                    );
-                }
+            ) || blobLocation.fileLength() <= BUFFER_SIZE) {
+                // warm entire file when it is small or required for id lookup
+                addLocation(blobLocation, fileName, listeners.acquire());
+            } else {
+                // header
+                addLocation(blobLocation, fileName, blobLocation.offset(), BUFFER_SIZE, listeners.acquire());
+                // footer
+                addLocation(
+                    blobLocation,
+                    fileName,
+                    blobLocation.offset() + blobLocation.fileLength() - CodecUtil.footerLength(),
+                    CodecUtil.footerLength(),
+                    listeners.acquire()
+                );
+            }
         }
 
         private void addLocation(BlobLocation location, String fileName, ActionListener<Void> listener) {

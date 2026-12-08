@@ -35,6 +35,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.Sample;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 
 import java.util.Collection;
 import java.util.List;
@@ -145,13 +146,9 @@ enum ValueCardinality {
                     // from _source or converted is not a plain mapped field, so its EsField never carries the flag.
                     return attribute instanceof FieldAttribute field && field.field().isStaticallySingleValued() ? SINGLE : MAYBE_MULTI;
                 }
-                // These keep, drop or reorder rows without changing columns.
-                case Filter filter -> plan = filter.child();
-                case Limit limit -> plan = limit.child();
-                case LimitBy limitBy -> plan = limitBy.child();
-                case Sample sample -> plan = sample.child();
-                case OrderBy orderBy -> plan = orderBy.child();
-                case TopN topN -> plan = topN.child();
+                // These keep, drop or reorder rows without changing columns. EVAL and PROJECT also preserve cardinality, but are handled
+                // above, since they can define the column that is asked about.
+                case UnaryPlan unary when preservesCardinality(unary) -> plan = unary.child();
                 case GeneratingPlan<?> generating -> {
                     // Nodes such as DISSECT, GROK and ENRICH add columns and keep the columns of the child.
                     // EVAL is also a GeneratingPlan, but it is handled above, since it can prove its own fields.
@@ -167,6 +164,25 @@ enum ValueCardinality {
                 }
             }
         }
+    }
+
+    /**
+     * Whether the columns that {@code plan} takes from its child keep their cardinality: a column is single-valued above {@code plan}
+     * exactly when it is single-valued below it. This is true for nodes that only filter, limit or sort rows, choose or rename columns
+     * ({@code KEEP}, {@code RENAME}), or add columns ({@code EVAL}).
+     * <p>
+     * It says nothing about the columns the node defines itself, such as the fields of an {@code EVAL}. {@link #ofOutput} resolves
+     * those before it uses this method.
+     */
+    static boolean preservesCardinality(LogicalPlan plan) {
+        return plan instanceof Eval
+            || plan instanceof Project
+            || plan instanceof Filter
+            || plan instanceof Limit
+            || plan instanceof LimitBy
+            || plan instanceof Sample
+            || plan instanceof OrderBy
+            || plan instanceof TopN;
     }
 
     /**

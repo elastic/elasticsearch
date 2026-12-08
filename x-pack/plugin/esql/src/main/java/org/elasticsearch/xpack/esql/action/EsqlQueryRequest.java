@@ -142,6 +142,14 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         this.tables.putAll(source.tables);
     }
 
+    /**
+     * Copies {@code source}, except that the copy is synchronous or asynchronous as given.
+     */
+    EsqlQueryRequest(EsqlQueryRequest source, boolean async) {
+        this(source);
+        this.async = async;
+    }
+
     public EsqlQueryRequest() {}
 
     public EsqlQueryRequest(StreamInput in) throws IOException {
@@ -205,7 +213,7 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
         InferenceSettings inferenceSettings,
         EsqlFlags flags
     ) {
-        EsqlStatement statement = parser.parse(query(), params(), inferenceSettings, pragmas(), flags);
+        EsqlStatement statement = parser.parse(query(), params(), inferenceSettings, pragmas(), flags, requestSettings());
         QuerySettings.validate(statement, settingsValidationCtx);
         return statement;
     }
@@ -382,8 +390,15 @@ public class EsqlQueryRequest extends org.elasticsearch.xpack.core.esql.action.E
 
     @Override
     public Task createTask(TaskId taskId, String type, String action, TaskId parentTaskId, Map<String, String> headers) {
-        var status = new EsqlQueryStatus(new AsyncExecutionId(UUIDs.randomBase64UUID(), taskId), keepAlive);
-        return new EsqlQueryRequestTask(queryDescription(), taskId.getId(), type, action, parentTaskId, headers, status);
+        return new EsqlQueryRequestTask(queryDescription(), taskId.getId(), type, action, parentTaskId, headers, newTaskStatus(taskId));
+    }
+
+    /**
+     * The status of the task of this request, which is what the tasks API and the list of running queries show for it. Every task
+     * of an ES|QL query has this status, so that the list of running queries can read it off any of them.
+     */
+    protected final EsqlQueryStatus newTaskStatus(TaskId taskId) {
+        return new EsqlQueryStatus(new AsyncExecutionId(UUIDs.randomBase64UUID(), taskId), keepAlive);
     }
 
     private static class EsqlQueryRequestTask extends CancellableTask {

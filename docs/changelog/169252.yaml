@@ -1,5 +1,5 @@
 area: Reindex
 issues: []
-pr: 0
+pr: 169252
 summary: Add bulk_max_size to reindex, update by query and delete by query
 type: enhancement

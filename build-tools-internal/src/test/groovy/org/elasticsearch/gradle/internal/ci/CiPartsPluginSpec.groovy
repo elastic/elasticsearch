@@ -10,6 +10,9 @@
 package org.elasticsearch.gradle.internal.ci
 
 import org.elasticsearch.gradle.fixtures.AbstractProjectBuilderPluginSpec
+import org.elasticsearch.gradle.internal.info.BuildParameterExtension
+import org.elasticsearch.gradle.internal.info.BuildParameterService
+import org.elasticsearch.gradle.internal.util.ParamsUtils
 import org.gradle.api.Project
 import org.gradle.api.internal.TaskInternal
 import org.gradle.api.plugins.JavaPlugin
@@ -68,6 +71,27 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         dependencies(1) == [] as Set
     }
 
+    def "a release build's home part also runs assemble"() {
+        given:
+        registerBuildParams(false)
+        applyPluginUnderTest(project)
+
+        expect:
+        dependencies(2).containsAll([":lib:check", ":lib:assemble"])
+        dependencies(1).contains(":lib:assemble") == false
+        dependencies(3).contains(":lib:assemble") == false
+    }
+
+    def "a snapshot build's home part runs check only"() {
+        given:
+        registerBuildParams(true)
+        applyPluginUnderTest(project)
+
+        expect:
+        dependencies(2).contains(":lib:check")
+        dependencies(2).contains(":lib:assemble") == false
+    }
+
     def "a project missing from the assignment goes to the part its path hashes to"() {
         given:
         def other = buildProject("other", rootProject)
@@ -113,6 +137,16 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
     def "requested parts are read from part task names with or without a project path"() {
         expect:
         CiPartsPlugin.requestedParts(["checkPart1", ":server:checkPart10", "check", "checkPartX", "precheckPart2x"]) == [1, 10] as Set
+    }
+
+    /** Registers the build parameters service that elasticsearch.global-build-info registers in real builds. */
+    private void registerBuildParams(boolean snapshotBuild) {
+        BuildParameterExtension params = Stub(BuildParameterExtension) {
+            getSnapshotBuild() >> snapshotBuild
+        }
+        project.gradle.sharedServices.registerIfAbsent(ParamsUtils.BUILD_PARAMS_SERVICE_NAME, BuildParameterService) { spec ->
+            spec.parameters.buildParams.set(params)
+        }
     }
 
     private static boolean runs(task) {

@@ -30,6 +30,7 @@ import java.util.Map;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * {@link AllowlistEnforcingStorageProvider} checks every path before the provider beneath it sees it, and hands that
@@ -132,6 +133,24 @@ public class AllowlistEnforcingStorageProviderTests extends ESTestCase {
         assertThat(children.directories().get(0).toString(), equalTo(root + "/a/../b/p"));
         StorageChildren grandchildren = tree.listChildren(children.directories().get(0), 10);
         assertThat(grandchildren.files().get(0).path().toString(), equalTo(expected));
+    }
+
+    /** Metadata asked for under a path spelled with {@code ..} names the object by that path, as a listing does. */
+    public void testObjectMetadataNamesTheObjectAsAskedFor() throws IOException {
+        String root = StoragePath.fileUri(allowed);
+        StorageProvider tree = new AllowlistEnforcingStorageProvider(new Tree(root + "/b/x.csv"), access());
+        StoragePath asked = StoragePath.of(root + "/a/../b/x.csv");
+        assertThat(tree.objectMetadata(asked).path(), sameInstance(asked));
+    }
+
+    /** A directory spelled with a trailing backslash, as on Windows, gets no extra separator before a listed name. */
+    public void testListedPathUnderATrailingBackslash() {
+        StoragePath written = StoragePath.of("FILE:///r/a\\..\\b\\");
+        StoragePath listed = StoragePath.of("file:///r/b/p/x.csv");
+        assertThat(
+            AllowlistEnforcingStorageProvider.asWritten(listed, written, StoragePath.of("file:///r/b")).toString(),
+            equalTo("FILE:///r/a\\..\\b\\p/x.csv")
+        );
     }
 
     /** A glob whose fixed part holds {@code ..} matches the files under the directory it resolves to. */
@@ -242,6 +261,11 @@ public class AllowlistEnforcingStorageProviderTests extends ESTestCase {
         @Override
         public boolean exists(StoragePath path) {
             return files.contains(path.toString());
+        }
+
+        @Override
+        public StorageEntry objectMetadata(StoragePath path) {
+            return files.contains(path.toString()) ? entry(path.toString()) : null;
         }
 
         @Override

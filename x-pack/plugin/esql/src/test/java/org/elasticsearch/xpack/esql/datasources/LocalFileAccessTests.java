@@ -364,6 +364,17 @@ public class LocalFileAccessTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> access.ensureAccessible(relative));
     }
 
+    /** An allowed path that is relative on POSIX reaches the provider as the absolute path it was checked as. */
+    public void testAllowedRelativePathIsRewrittenToItsAbsolutePath() {
+        assumeFalse("C: is a drive on Windows", Constants.WINDOWS);
+        Path processDirectory = PathUtils.get("").toAbsolutePath().normalize();
+        LocalFileAccess access = allowing(processDirectory);
+        StoragePath relative = StoragePath.of("file:///C:/inside.csv");
+        StoragePath returned = access.ensureAccessible(relative);
+        assertThat(returned.localPath(), equalTo(StoragePath.ofLocalPath(processDirectory.resolve("C:/inside.csv")).localPath()));
+        assertTrue(PathUtils.get(returned.localPath()).isAbsolute());
+    }
+
     public void testEnsureAccessibleRefusesWhenDisabled() {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,

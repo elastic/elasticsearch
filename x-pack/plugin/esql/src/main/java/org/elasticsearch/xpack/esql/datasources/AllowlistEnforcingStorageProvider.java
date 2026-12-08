@@ -101,7 +101,13 @@ final class AllowlistEnforcingStorageProvider extends DelegatingStorageProvider 
 
     @Override
     public StorageEntry objectMetadata(StoragePath path) throws IOException {
-        return delegate.objectMetadata(localFileAccess.ensureAccessible(path));
+        StoragePath checked = localFileAccess.ensureAccessible(path);
+        StorageEntry entry = delegate.objectMetadata(checked);
+        if (entry == null || checked == path) {
+            return entry;
+        }
+        // The caller names the object by the path it asked for, as it does for an object it listed.
+        return new StorageEntry(path, entry.length(), entry.lastModified(), entry.version());
     }
 
     private static StorageIterator asWritten(StorageIterator listed, StoragePath written, StoragePath checked) {
@@ -131,14 +137,14 @@ final class AllowlistEnforcingStorageProvider extends DelegatingStorageProvider 
     }
 
     /** {@code listed}, found under {@code checked}, spelled under {@code written} instead. */
-    private static StoragePath asWritten(StoragePath listed, StoragePath written, StoragePath checked) {
+    static StoragePath asWritten(StoragePath listed, StoragePath written, StoragePath checked) {
         String from = withTrailingSlash(checked.toString());
         String path = listed.toString();
         return path.startsWith(from) ? StoragePath.of(withTrailingSlash(written.toString()) + path.substring(from.length())) : listed;
     }
 
     private static String withTrailingSlash(String path) {
-        return path.endsWith("/") ? path : path + "/";
+        return path.endsWith("/") || path.endsWith("\\") ? path : path + "/";
     }
 
     /** Owns nothing beyond the delegate, which the registry handed it to own. */

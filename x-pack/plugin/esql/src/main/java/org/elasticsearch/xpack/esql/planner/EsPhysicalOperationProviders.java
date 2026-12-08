@@ -642,6 +642,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 context.sortBound()
             );
         } else if (esQueryExec.indexMode().isTsdb()) {
+            NewestDocPerTsid.Mode newestDocPerTsid = context.newestDocPerTsid().get();
             luceneFactory = new TimeSeriesSourceOperator.Factory(
                 shardContexts,
                 querySupplier(esQueryExec.queryBuilderAndTags()),
@@ -652,7 +653,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 limit,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                context.newestDocPerTsid().get()
+                newestDocPerTsid != null,
+                newestDocPerTsid == null ? null : newestDocPerTsid.timeBucket()
             );
         } else {
             // A no-limit scan (e.g. STATS) visits every matching doc, so it shares the cost-threshold rule with count and

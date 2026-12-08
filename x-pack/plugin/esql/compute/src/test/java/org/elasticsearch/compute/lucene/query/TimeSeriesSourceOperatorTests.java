@@ -278,7 +278,8 @@ public class TimeSeriesSourceOperatorTests extends SourceOperatorTestCase {
                     Limiter.NO_LIMIT,
                     () -> 0L,
                     QueryWarnings.EMIT,
-                    false
+                    false,
+                    null
                 )
             ) {
                 int collectedDocs = 0;
@@ -381,7 +382,8 @@ public class TimeSeriesSourceOperatorTests extends SourceOperatorTestCase {
             LuceneOperator.NO_LIMIT,
             () -> 0L,
             QueryWarnings.EMIT,
-            true
+            true,
+            null
         );
         assertThat(factory.describe(), containsString("newestDocPerTsid"));
         Map<LeafReaderContext, List<Integer>> docsPerLeaf = new HashMap<>();

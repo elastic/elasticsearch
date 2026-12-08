@@ -7,19 +7,24 @@
 
 package org.elasticsearch.xpack.esql.planner;
 
+import org.elasticsearch.common.Rounding;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.AggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.FirstDocId;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PackDimsAgg;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
+import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.EvalExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
@@ -36,10 +41,12 @@ import java.util.Set;
  * skip the rest; see {@code TimeSeriesSourceOperator}.
  * <p>
  * {@code LAST_OVER_TIME} per {@code _tsid} only reads the newest value of each series, and dimension values are the same in every
- * document of a series. Three things must hold for the newest matching document to be enough:
+ * document of a series. Grouped by a time bucket too, it only reads the newest value of each bucket of each series. Three things
+ * must hold for the newest matching document of each series or bucket to be enough:
  * <ul>
  *     <li>
- *         the aggregation groups by {@code _tsid} alone and computes nothing but {@code LAST_OVER_TIME} and per-series constants;
+ *         the aggregation groups by {@code _tsid} alone, or by {@code _tsid} and a time bucket that rounds {@code @timestamp}
+ *         down, and computes nothing but {@code LAST_OVER_TIME} and per-series constants;
  *     </li>
  *     <li>
  *         the query requires every {@code LAST_OVER_TIME} field to exist, which {@code IgnoreNullMetrics} usually takes care of,
@@ -53,23 +60,43 @@ import java.util.Set;
 final class NewestDocPerTsid {
     private NewestDocPerTsid() {}
 
+    /**
+     * How the source may skip documents.
+     *
+     * @param timeBucket rounds timestamps down to the start of their time bucket, if the source needs the newest document of each
+     *                   bucket of each series; {@code null} if it needs the newest document of each series
+     */
+    record Mode(@Nullable Rounding.Prepared timeBucket) {}
+
     static boolean suffices(TimeSeriesAggregateExec aggregate) {
-        if (aggregate.timeBucket() != null || groupsByTsidOnly(aggregate) == false) {
-            return false;
+        return mode(aggregate, FoldContext.small()) != null;
+    }
+
+    /**
+     * How the source of {@code aggregate} may skip documents, or {@code null} if it needs every matching document.
+     */
+    @Nullable
+    static Mode mode(TimeSeriesAggregateExec aggregate, FoldContext foldContext) {
+        if (groupsByTsidAndTimeBucket(aggregate) == false) {
+            return null;
+        }
+        if (aggregate.timeBucket() != null && roundsTimestampDown(aggregate.timeBucket()) == false) {
+            return null;
         }
         EsQueryExec source = sourceWithoutDroppingRows(aggregate.child());
         if (source == null) {
-            return false;
+            return null;
         }
         Set<String> lastOverTimeFields = new HashSet<>();
         for (NamedExpression ne : aggregate.aggregates()) {
-            if (ne instanceof Attribute attribute) {
+            // Groupings may come back aliased, as a named BUCKET does
+            if (Alias.unwrap(ne) instanceof Attribute attribute) {
                 if (aggregate.groupings().contains(attribute) == false) {
-                    return false;
+                    return null;
                 }
             } else if (ne instanceof Alias alias && alias.child() instanceof AggregateFunction af) {
                 if (af.hasFilter() || af.hasWindow()) {
-                    return false;
+                    return null;
                 }
                 switch (af) {
                     case LastOverTime lastOverTime -> {
@@ -78,7 +105,7 @@ final class NewestDocPerTsid {
                             && DataStreamTimestampFieldMapper.DEFAULT_PATH.equals(timestamp.fieldName().string())) {
                             lastOverTimeFields.add(EsPhysicalOperationProviders.getFieldName(field));
                         } else {
-                            return false;
+                            return null;
                         }
                     }
                     case FirstDocId ignored -> {
@@ -94,22 +121,40 @@ final class NewestDocPerTsid {
                         // Dimensions are the same in every document of a series
                     }
                     default -> {
-                        return false;
+                        return null;
                     }
                 }
             } else {
-                return false;
+                return null;
             }
         }
-        return lastOverTimeFields.isEmpty() == false
-            && EsPhysicalOperationProviders.nullsFilteredFieldsAfterSourceQueries(source.queryBuilderAndTags())
-                .containsAll(lastOverTimeFields);
+        if (lastOverTimeFields.isEmpty()
+            || EsPhysicalOperationProviders.nullsFilteredFieldsAfterSourceQueries(source.queryBuilderAndTags())
+                .containsAll(lastOverTimeFields) == false) {
+            return null;
+        }
+        return new Mode(aggregate.timeBucket() == null ? null : aggregate.timeBucket().getDateRounding(foldContext, null, null));
     }
 
-    private static boolean groupsByTsidOnly(TimeSeriesAggregateExec aggregate) {
-        return aggregate.groupings().size() == 1
+    /**
+     * Whether {@code aggregate} groups by {@code _tsid} alone, or by {@code _tsid} and its time bucket, which the first pass of a
+     * time-series aggregation always groups by second.
+     */
+    private static boolean groupsByTsidAndTimeBucket(TimeSeriesAggregateExec aggregate) {
+        return aggregate.groupings().size() == (aggregate.timeBucket() == null ? 1 : 2)
             && aggregate.groupings().getFirst() instanceof MetadataAttribute tsid
             && MetadataAttribute.TSID_FIELD.equals(tsid.name());
+    }
+
+    /**
+     * Whether {@code timeBucket} rounds {@code @timestamp} in millis down to the start of its bucket, which is how the source
+     * tells the buckets of a series apart.
+     */
+    private static boolean roundsTimestampDown(Bucket timeBucket) {
+        return timeBucket.field() instanceof FieldAttribute field
+            && DataStreamTimestampFieldMapper.DEFAULT_PATH.equals(field.fieldName().string())
+            && field.dataType() == DataType.DATETIME
+            && timeBucket.roundingConfiguration() == Rounding.RoundingConvention.DOWN;
     }
 
     private static boolean onlyDimensions(AggregateFunction af) {

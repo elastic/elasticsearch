@@ -8,6 +8,7 @@
 package org.elasticsearch.compute.lucene.query;
 
 import org.apache.lucene.search.LeafCollector;
+import org.elasticsearch.common.Rounding;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.ShardContext;
@@ -15,6 +16,7 @@ import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.compute.operator.Limiter;
 import org.elasticsearch.compute.operator.SourceOperator;
 import org.elasticsearch.compute.querydsl.query.QueryWarnings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.RefCounted;
 
 import java.io.IOException;
@@ -26,7 +28,8 @@ import java.util.function.LongSupplier;
  * Extension of {@link LuceneSourceOperator} for time-series aggregation that inserts metadata blocks,
  * such as slice index and future max timestamp, to allow downstream operators to optimize processing.
  * <p>
- * With {@code newestDocPerTsid}, it emits only the newest matching document of each time series in a segment; see
+ * With {@code newestDocPerTsid}, it emits only the newest matching document of each time series, or of each time bucket of each
+ * time series, in a segment; see
  * {@link NewestDocPerTsidCollector}.
  */
 public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
@@ -35,6 +38,8 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
 
     public static final class Factory extends LuceneSourceOperator.Factory {
         private final boolean newestDocPerTsid;
+        @Nullable
+        private final Rounding.Prepared newestDocPerTimeBucket;
 
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
@@ -57,13 +62,17 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
                 limit,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                false
+                false,
+                null
             );
         }
 
         /**
          * @param newestDocPerTsid emit only the newest matching document of each time series. Only correct if the consumers need
          *                         nothing else, and nothing between this source and them drops documents.
+         * @param newestDocPerTimeBucket with {@code newestDocPerTsid}, rounds timestamps down to the start of their time bucket, to
+         *                               emit the newest matching document of each bucket of each series instead; {@code null} for
+         *                               no buckets. It must never round up.
          */
         public Factory(
             IndexedByShardId<? extends ShardContext> contexts,
@@ -75,7 +84,8 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
             int limit,
             LongSupplier directoryBytesRead,
             QueryWarnings singleValueQueryWarnings,
-            boolean newestDocPerTsid
+            boolean newestDocPerTsid,
+            @Nullable Rounding.Prepared newestDocPerTimeBucket
         ) {
             super(
                 contexts,
@@ -91,7 +101,9 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
                 LuceneSliceQueue.MIN_DOCS_PER_SLICE,
                 singleValueQueryWarnings
             );
+            assert newestDocPerTimeBucket == null || newestDocPerTsid : "time buckets only apply to the newest document per series";
             this.newestDocPerTsid = newestDocPerTsid;
+            this.newestDocPerTimeBucket = newestDocPerTimeBucket;
         }
 
         @Override
@@ -105,7 +117,8 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
                 limiter,
                 directoryBytesRead,
                 singleValueQueryWarnings,
-                newestDocPerTsid
+                newestDocPerTsid,
+                newestDocPerTimeBucket
             );
         }
 
@@ -116,11 +129,14 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
                 + ", limit = "
                 + limit
                 + (newestDocPerTsid ? ", newestDocPerTsid" : "")
+                + (newestDocPerTimeBucket != null ? ", newestDocPerTimeBucket" : "")
                 + "]";
         }
     }
 
     private final boolean newestDocPerTsid;
+    @Nullable
+    private final Rounding.Prepared newestDocPerTimeBucket;
     private NewestDocPerTsidCollector newestDocPerTsidCollector;
 
     public TimeSeriesSourceOperator(
@@ -132,7 +148,8 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
         Limiter limiter,
         LongSupplier directoryBytesRead,
         QueryWarnings singleValueQueryWarnings,
-        boolean newestDocPerTsid
+        boolean newestDocPerTsid,
+        @Nullable Rounding.Prepared newestDocPerTimeBucket
     ) {
         super(
             shardContextCounters,
@@ -148,6 +165,7 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
             true
         );
         this.newestDocPerTsid = newestDocPerTsid;
+        this.newestDocPerTimeBucket = newestDocPerTimeBucket;
     }
 
     @Override
@@ -156,7 +174,7 @@ public final class TimeSeriesSourceOperator extends LuceneSourceOperator {
             return super.leafCollector(scorer);
         }
         if (newestDocPerTsidCollector == null) {
-            newestDocPerTsidCollector = new NewestDocPerTsidCollector(super.leafCollector(scorer));
+            newestDocPerTsidCollector = new NewestDocPerTsidCollector(super.leafCollector(scorer), newestDocPerTimeBucket);
         }
         newestDocPerTsidCollector.setLeaf(scorer, scorer.leafReaderContext());
         return newestDocPerTsidCollector;

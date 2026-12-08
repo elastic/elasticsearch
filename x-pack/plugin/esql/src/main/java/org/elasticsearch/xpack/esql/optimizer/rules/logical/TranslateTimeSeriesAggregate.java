@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.optimizer.rules.logical;
 
 import org.elasticsearch.common.Rounding;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
@@ -353,15 +354,15 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
         }
         // Inject _tsid (and adjust the index mode) only into the time-series source of this aggregate, again
         // without descending into nested sub-plans on the right-hand side of a join - see addTsidToTimeSeriesSource.
-        LogicalPlan newChild = addTsidToTimeSeriesSource(
-            aggregate.child(),
-            tsid.get(),
-            requiredTimeSeriesSource.get() || mayOnlyNeedNewestDocPerTsid(firstPassGroupings, firstPassAggs)
-        );
         Bucket userBucket = timeBucketSpecRef.get();
         if (userBucket == null) {
             userBucket = (Bucket) Alias.unwrap(timeBucket);
         }
+        LogicalPlan newChild = addTsidToTimeSeriesSource(
+            aggregate.child(),
+            tsid.get(),
+            requiredTimeSeriesSource.get() || mayOnlyNeedNewestDocPerTsid(firstPassGroupings, firstPassAggs, userBucket)
+        );
         final var firstPhase = new TimeSeriesAggregate(
             aggregate.source(),
             newChild,
@@ -424,13 +425,23 @@ public final class TranslateTimeSeriesAggregate extends AnalyzerRules.Parameteri
     }
 
     /**
-     * Whether the first pass may only need the newest document of each time series: it groups by {@code _tsid} alone and computes
-     * nothing but {@code LAST_OVER_TIME} and per-series constants. Such a pass keeps the time-series source, because only that source
-     * can skip to the newest document of each series. {@code NewestDocPerTsid} makes the final decision on the data node, once the
-     * filters are pushed down; if it declines, the time-series source reads every document.
+     * Whether the first pass may only need the newest document of each time series, or of each time bucket of each series: it groups
+     * by {@code _tsid} alone, or by {@code _tsid} and the time bucket, and computes nothing but {@code LAST_OVER_TIME} and per-series
+     * constants, and its time buckets round down. Such a pass keeps the time-series source, because only that source can skip to the newest document of each series
+     * or bucket. {@code NewestDocPerTsid} makes the final decision on the data node, once the filters are pushed down; if it
+     * declines, the time-series source reads every document.
      */
-    private static boolean mayOnlyNeedNewestDocPerTsid(List<Expression> firstPassGroupings, List<NamedExpression> firstPassAggs) {
-        if (firstPassGroupings.size() != 1) {
+    private static boolean mayOnlyNeedNewestDocPerTsid(
+        List<Expression> firstPassGroupings,
+        List<NamedExpression> firstPassAggs,
+        @Nullable Bucket timeBucket
+    ) {
+        // The first pass groups by _tsid, and then by the time bucket if there is one
+        if (firstPassGroupings.size() != (timeBucket == null ? 1 : 2)) {
+            return false;
+        }
+        // The source tells the buckets of a series apart only if they round down, which TSTEP's buckets don't
+        if (timeBucket != null && timeBucket.roundingConfiguration() != Rounding.RoundingConvention.DOWN) {
             return false;
         }
         boolean lastOverTime = false;

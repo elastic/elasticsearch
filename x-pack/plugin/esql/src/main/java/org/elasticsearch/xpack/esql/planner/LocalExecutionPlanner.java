@@ -531,7 +531,7 @@ public class LocalExecutionPlanner {
             physicalOperationProviders.analysisRegistry(),
             new Holder<>(),
             new Holder<>(),
-            new Holder<>(false),
+            new Holder<>(),
             singleNodeOptimizations,
             sortBound,
             reducingExternalScan
@@ -951,8 +951,10 @@ public class LocalExecutionPlanner {
         LocalExecutionPlannerContext context,
         boolean allowPartitionedOutput
     ) {
-        boolean newestDocPerTsid = aggregate instanceof TimeSeriesAggregateExec ts && NewestDocPerTsid.suffices(ts);
-        boolean previousNewestDocPerTsid = context.newestDocPerTsid().get();
+        NewestDocPerTsid.Mode newestDocPerTsid = aggregate instanceof TimeSeriesAggregateExec ts
+            ? NewestDocPerTsid.mode(ts, context.foldCtx())
+            : null;
+        NewestDocPerTsid.Mode previousNewestDocPerTsid = context.newestDocPerTsid().get();
         context.newestDocPerTsid().set(newestDocPerTsid);
         final PhysicalOperation source;
         try {
@@ -3906,10 +3908,11 @@ public class LocalExecutionPlanner {
         Holder<TopNExec> lastVisitedTopN,
         Holder<LuceneMinCompetitiveTimestampTopN> luceneMinCompetitivePilot,
         /**
-         * Whether the time-series source being planned only needs the newest matching document of each time series. Set while
-         * planning the input of a {@link TimeSeriesAggregateExec} that {@link NewestDocPerTsid#suffices}.
+         * Whether the time-series source being planned only needs the newest matching document of each time series, or of each
+         * time bucket of each series; {@code null} if it needs every document. Set while planning the input of a
+         * {@link TimeSeriesAggregateExec} for which {@link NewestDocPerTsid#mode} returns a mode.
          */
-        Holder<Boolean> newestDocPerTsid,
+        Holder<NewestDocPerTsid.Mode> newestDocPerTsid,
         boolean singleNodeOptimizations,
         @Nullable SharedSortBound sortBound,
         boolean reducingExternalScan

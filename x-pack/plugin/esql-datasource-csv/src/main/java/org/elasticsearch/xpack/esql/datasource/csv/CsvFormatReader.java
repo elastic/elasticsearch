@@ -3692,8 +3692,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * it, and raising the cap is the remedy, so the message names the setting. At the ceiling raising it is rejected
      * too, and the same number bounds a split locating a settled schema's columns
      * ({@link #MAX_HEADER_SPLIT_COLUMNS}), which no setting raises, so the message states the width instead of offering
-     * a remedy that does not work. It speaks of the file rather than the schema because at that cap the file's own
-     * header is what is too wide, whether or not a schema was being resolved from it.
+     * a remedy that does not work. It speaks of the file rather than the schema because at that cap the file itself,
+     * its header or its sampled rows, is what is too wide, whether or not a schema was being resolved from it.
      */
     static String columnCapMessage(int maxFields) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {

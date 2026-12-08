@@ -266,7 +266,7 @@ The `schema_max_fields` dataset setting (for [CSV and TSV](esql-data-federation-
 
 The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read. With `dynamic: true`, each file's inferred schema is held to the limit as well.
 
-{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Under `first_file_wins`, a later CSV, TSV, or compressed NDJSON file is read with the first file's schema even if it has more columns or fields than the limit.
+{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Under `first_file_wins`, a later file is read with the first file's schema even if it has more columns or fields than the limit.
 
 With a declared schema, a Parquet file with more than 100,000 columns, the highest value the limit accepts, can still fail the query whatever the limit is set to, because the planner reads the file's footer to check the declared types.
 

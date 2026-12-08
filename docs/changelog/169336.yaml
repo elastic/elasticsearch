@@ -11,7 +11,7 @@ breaking:
     query reads with, rather than every file's width. When that schema is already fixed, by
     `mappings` or by the first file under `first_file_wins`, a later file is read with it even if
     the file has more columns than the limit. Under `first_file_wins`, a later compressed NDJSON
-    file that wide was previously refused, and so was a later CSV or TSV file that wide with a
+    file that wide read in parallel was previously refused, and so was a later CSV or TSV file that wide with a
     header row, or without one when it was compressed with gzip or zstd or had
     `multi_value_syntax` set to `brackets`.
   impact: >-
@@ -23,6 +23,6 @@ breaking:
     `esql.external.schema_max_fields` can be set to (100,000), where the file was previously
     read: a CSV or TSV file whose header has more than 100,000 columns, a headerless CSV or TSV
     file read in parallel whose sampled rows have more than 100,000 columns, and an NDJSON file
-    compressed with gzip or zstd that has more than 100,000 fields. Affects deployments where
+    compressed with gzip or zstd and read in parallel that has more than 100,000 fields. Affects deployments where
     ES|QL Data Federation is enabled.
   notable: false

@@ -11,6 +11,7 @@ import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -56,5 +57,17 @@ public interface IndependentSubqueryJoin {
             }
         }
         return false;
+    }
+
+    /**
+     * Like {@code Node#forEachDown(Class, Consumer)}, but does not descend into the right side of an {@link IndependentSubqueryJoin}.
+     */
+    static <T extends LogicalPlan> void forEachDownInMainScope(LogicalPlan plan, Class<T> type, Consumer<? super T> action) {
+        if (type.isInstance(plan)) {
+            action.accept(type.cast(plan));
+        }
+        for (LogicalPlan child : mainScopeChildren(plan)) {
+            forEachDownInMainScope(child, type, action);
+        }
     }
 }

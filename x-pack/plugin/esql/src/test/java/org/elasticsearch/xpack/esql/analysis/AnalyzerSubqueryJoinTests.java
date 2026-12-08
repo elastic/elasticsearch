@@ -224,6 +224,34 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
+     * A {@code FORK} after the join aligns the unmapped fields of its branches, which an unmapped field that the subquery drops is not
+     * one of: it is neither a column of the {@code FORK} nor loaded on the left side.
+     */
+    public void testUnmappedFieldDroppedInSubqueryBeforeFork() {
+        for (String joinType : JOIN_TYPES) {
+            for (UnmappedResolution resolution : List.of(
+                UnmappedResolution.NULLIFY,
+                UnmappedResolution.LOAD,
+                UnmappedResolution.LOAD_ALL
+            )) {
+                LogicalPlan plan = analyzer().unmappedResolution(resolution).query(Strings.format("""
+                    FROM test
+                    | EVAL language_code = languages
+                    | %s JOIN (FROM languages | EVAL right_foo = foo | DROP foo) ON language_code
+                    | FORK (WHERE true) (WHERE true)
+                    """, joinType));
+                String description = joinType + ", " + resolution.settingValue();
+                assertTrue(description, hasColumn(plan, "right_foo"));
+                assertFalse(description, hasColumn(plan, "foo"));
+                assertFalse(
+                    description,
+                    plan.anyMatch(p -> p instanceof SubqueryJoin join && join.left().anyMatch(left -> hasColumn(left, "foo")))
+                );
+            }
+        }
+    }
+
+    /**
      * A left key missing from the left side is nullified or loaded there, as in {@code LOOKUP JOIN}. A loaded key is a keyword,
      * which the integer key of the subquery doesn't match.
      */

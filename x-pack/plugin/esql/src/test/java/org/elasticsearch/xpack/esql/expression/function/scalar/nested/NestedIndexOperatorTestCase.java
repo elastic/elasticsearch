@@ -41,7 +41,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasSize;
 
 /**
  * Runs an operator that reads nested children over a real index, so the circuit breaker and random allocation failures
@@ -74,10 +74,10 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
     private final List<DirectoryReader> readers = new ArrayList<>();
     protected EsPhysicalOperationProviders.DefaultShardContext shard;
     private final List<EsPhysicalOperationProviders.DefaultShardContext> shardContexts = new ArrayList<>();
-    /** The doc id of each parent in its segment, which follows its children. */
+    /** The doc id of each parent in its segment of its shard, which follows its children. */
     private final int[] parentDocs = new int[PARENTS];
     private final int[] parentSegments = new int[PARENTS];
-    private final Map<Long, Integer> parentOfDoc = new HashMap<>();
+    private final Map<DocKey, Integer> parentOfDoc = new HashMap<>();
 
     /** How many parents each segment holds. */
     protected int parentsPerSegment() {
@@ -86,8 +86,9 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
 
     /**
      * How many shards the parents are spread over, parent {@code i} in shard {@code i % shardCount()}. Every shard has its own
-     * reader over an index with the same segments and doc ids, whose prices are raised by {@link #SHARD_PRICE_OFFSET} for each
-     * shard before it, so a read from the wrong shard gives the wrong price.
+     * reader over an index of every parent. A shard gives the parents of the other shards {@code (i + 1) % 4} children, so its
+     * doc ids differ from theirs, and raises its prices by {@link #SHARD_PRICE_OFFSET} for each shard before it. A lookup or a
+     * read in the wrong shard gives the wrong children or the wrong price.
      */
     protected int shardCount() {
         return 1;
@@ -110,7 +111,7 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                 new ShardId(mapperService.index(), s)
             );
             readers.add(reader);
-            assertThat(reader.leaves().size(), equalTo(segments));
+            assertThat(reader.leaves(), hasSize(segments));
             SearchExecutionContext context = mapperHelper.createSearchExecutionContext(mapperService, newSearcher(reader, false));
             shardContexts.add(new EsPhysicalOperationProviders.DefaultShardContext(s, new NoOpReleasable(), context, AliasFilter.EMPTY));
         }
@@ -129,7 +130,8 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                 int parent = i;
                 ParsedDocument parsed = mapperService.documentMapper().parse(mapperHelper.source(b -> {
                     b.startArray("items");
-                    for (int j = 0; j < parent % 4; j++) {
+                    int children = parent % shardCount() == shardId ? parent % 4 : (parent + 1) % 4;
+                    for (int j = 0; j < children; j++) {
                         b.startObject()
                             .field("price", 10L * parent + j + (long) shardId * SHARD_PRICE_OFFSET)
                             .field("note", "n" + j)
@@ -139,9 +141,11 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
                 }));
                 writer.addDocuments(parsed.docs());
                 doc += parsed.docs().size();
-                parentDocs[i] = doc - 1;
-                parentSegments[i] = segment;
-                parentOfDoc.put(docKey(segment, doc - 1), i);
+                if (i % shardCount() == shardId) {
+                    parentDocs[i] = doc - 1;
+                    parentSegments[i] = segment;
+                    parentOfDoc.put(new DocKey(shardId, segment, doc - 1), i);
+                }
                 if ((i + 1) % parentsPerSegment() == 0 && i + 1 < PARENTS) {
                     writer.flush();
                     segment++;
@@ -156,9 +160,7 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
         return shardContexts.size() == 1 ? new IndexedByShardIdFromSingleton<>(shard) : new IndexedByShardIdFromList<>(shardContexts);
     }
 
-    private static long docKey(int segment, int doc) {
-        return ((long) segment << 32) | doc;
-    }
+    private record DocKey(int shard, int segment, int doc) {}
 
     @After
     public void closeIndex() throws IOException {
@@ -213,6 +215,6 @@ public abstract class NestedIndexOperatorTestCase extends OperatorTestCase {
     /** The parent at each position of {@code page}, whose block 0 holds the parents' doc ids. */
     protected final int parent(Page page, int position) {
         DocVector docs = page.<DocBlock>getBlock(0).asVector();
-        return parentOfDoc.get(docKey(docs.segments().getInt(position), docs.docs().getInt(position)));
+        return parentOfDoc.get(new DocKey(docs.shards().getInt(position), docs.segments().getInt(position), docs.docs().getInt(position)));
     }
 }

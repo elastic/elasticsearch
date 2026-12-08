@@ -267,17 +267,19 @@ public class NestedExpandOperatorTests extends NestedIndexOperatorTestCase {
     }
 
     public void testBuffersAreReservedOncePerOperatorAndCapAtPageSize() {
-        assumeTrue("the bytes the idle operator holds for its readers depend on the data of each shard", shardCount() == 1);
         long small = breakerUsedWhileOperatorIdle(10);
         long large = breakerUsedWhileOperatorIdle(50);
         assertThat(large - small, equalTo(5L * Integer.BYTES * (16 - 10)));
     }
 
-    /** The bytes the breaker holds once the operator has given back every row of three input pages, which it still holds. */
+    /**
+     * The bytes the breaker holds once the operator has given back every row of three input pages, which it still holds. It reads
+     * no child column, as a reader keeps bytes for each shard and segment it has read from.
+     */
     private long breakerUsedWhileOperatorIdle(int size) {
         var context = driverContext();
         long[] used = new long[3];
-        try (Operator operator = factory(size).get(context)) {
+        try (Operator operator = new NestedExpandOperator.Factory(0, childrenWithoutColumns(), "items", size).get(context)) {
             int[][] ranges = { { 0, 6 }, { 6, 10 }, { 10, 11 } };
             for (int r = 0; r < ranges.length; r++) {
                 operator.addInput(parents(context.blockFactory(), ranges[r][0], ranges[r][1] - ranges[r][0]));

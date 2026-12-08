@@ -79,6 +79,9 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
 
     private final PageTerms pageTerms = new PageTerms();
 
+    /** The ordinal of each run of one term in a sorted page, in the order the runs arrive. */
+    private int[] runOrdinals = new int[0];
+
     DictionaryStringColumnReader(StringColumnMetadata.Dictionary column, ColumnInputs inputs, IndexInput skipIndex) throws IOException {
         // The ordinals are what this column addresses in blocks; the dictionary keeps one term to a block.
         super(column, inputs, column.ordinals().blockSize());
@@ -845,6 +848,92 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             }
         }
 
+        // A column whose values arrive in term order hands a page over as runs of one term, which already are the
+        // page's terms in term order, so none of them needs finding by hashing. Escapes are named by their bytes
+        // and not by a term, so a page that holds one takes the general path.
+        if (valuesSorted() && escapedInPage == 0 && values > 0) {
+            final int runs = countSortedRuns(values);
+            if (runs > 0) {
+                return appendRuns(values, runs, counts, docCount, sink);
+            }
+        }
+        return appendFromPageTerms(values, escapedInPage, counts, docCount, sink);
+    }
+
+    /**
+     * How many runs of one term {@code pageOrdinals[0..values)} holds, or -1 when they do not arrive in
+     * non-decreasing order. The column's sorted flag says they should, but a page that disagrees is handed to the
+     * general path rather than trusted, so a wrong flag costs time and never correctness. Nothing is written.
+     */
+    int countSortedRuns(int values) {
+        int runs = 1;
+        int previous = pageOrdinals[0];
+        for (int i = 1; i < values; i++) {
+            final int ordinal = pageOrdinals[i];
+            if (ordinal < previous) {
+                return -1;
+            }
+            if (ordinal != previous) {
+                runs++;
+                previous = ordinal;
+            }
+        }
+        return runs;
+    }
+
+    /**
+     * Hands over a page whose ordinals do not go down and hold no escape. Each run of one ordinal is a distinct term
+     * of the page, and the runs follow term order, so a run's place is its slot. Equal ordinals are always adjacent
+     * here, so no term appears in two runs.
+     */
+    private boolean appendRuns(int values, int runs, int[] counts, int docCount, StringBlockSink sink) throws IOException {
+        // Too many entries for ordinals to be worth it: handed over as values, which name each ordinal as it is.
+        if ((long) runs * MIN_PAGE_REPEAT > values) {
+            appendValues(values, counts, docCount, sink);
+            return true;
+        }
+        if (runOrdinals.length < runs) {
+            charge((long) (runs - runOrdinals.length) * Integer.BYTES);
+            runOrdinals = new int[runs];
+        }
+        int slot = 0;
+        runOrdinals[0] = pageOrdinals[0];
+        for (int i = 0; i < values; i++) {
+            if (pageOrdinals[i] != runOrdinals[slot]) {
+                runOrdinals[++slot] = pageOrdinals[i];
+            }
+            pageOrdinals[i] = slot;
+        }
+        assert slot + 1 == runs : "found " + (slot + 1) + " runs, counted " + runs;
+        pageBytesLength = 0;
+        for (int s = 0; s < runs; s++) {
+            termAt(runOrdinals[s], scratch);
+            appendToPage(s, scratch);
+        }
+        point(pageDictionary, runs);
+        sink.appendOrdinals(pageOrdinals, values, counts, docCount, pageDictionary, runs);
+        return true;
+    }
+
+    /** Hands {@code pageOrdinals[0..values)} over as the values they name. */
+    private void appendValues(int values, int[] counts, int docCount, StringBlockSink sink) throws IOException {
+        try (StringBlockSink.Values out = sink.values(values, counts, docCount)) {
+            for (int i = 0; i < values; i++) {
+                final int ordinal = pageOrdinals[i];
+                if (ordinal < escapeOrdinal) {
+                    termAt(ordinal, scratch);
+                } else {
+                    escapes.get(escapeRankOf(pageValueAddresses[i]), scratch);
+                }
+                out.append(scratch);
+            }
+            out.finish();
+        }
+    }
+
+    /** The general path: finds the page's distinct terms by their ordinals, whatever order the values arrive in. */
+    private boolean appendFromPageTerms(int values, int escapedInPage, int[] counts, int docCount, StringBlockSink sink)
+        throws IOException {
         // The terms this page holds, each once and in term order: a term's place among them is its slot.
         final int distinct = pageTerms.collect(values);
 
@@ -853,18 +942,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
         // ones turn out to hold, so none of it needs naming.
         final long fewestSlots = distinct + (escapedInPage > 0 ? 1 : 0);
         if (fewestSlots * MIN_PAGE_REPEAT > values) {
-            try (StringBlockSink.Values out = sink.values(values, counts, docCount)) {
-                for (int i = 0; i < values; i++) {
-                    final int ordinal = pageOrdinals[i];
-                    if (ordinal < escapeOrdinal) {
-                        termAt(ordinal, scratch);
-                    } else {
-                        escapes.get(escapeRankOf(pageValueAddresses[i]), scratch);
-                    }
-                    out.append(scratch);
-                }
-                out.finish();
-            }
+            appendValues(values, counts, docCount, sink);
             return true;
         }
 

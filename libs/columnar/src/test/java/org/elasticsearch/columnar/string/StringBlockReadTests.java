@@ -13,8 +13,10 @@ import org.apache.lucene.util.BytesRef;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import static org.elasticsearch.columnar.ColumnarTestUtils.randomValidBlockSize;
@@ -464,6 +466,187 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
             assertPage(reader, docValues, docs, 0, docs.length, Shape.ANY);
         });
+    }
+
+    /**
+     * A column in term order, the shape an index sort on the field gives: a page is a few runs of one term each and
+     * is named by them without hashing. Pages start and end in the middle of runs, and one page is a single run.
+     */
+    public void testSortedPageOfRunsComesBackAsOrdinals() throws IOException {
+        final int terms = between(3, 40);
+        final BytesRef[] docValues = new BytesRef[between(2000, 6000)];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(String.format(Locale.ROOT, "host-%05d", d * terms / docValues.length));
+        }
+        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            assertTrue("the terms earn a dictionary", reader.hasDictionary());
+            assertTrue("the values are in term order", reader.valuesSorted());
+            final int[] docs = new int[docValues.length];
+            for (int d = 0; d < docs.length; d++) {
+                docs[d] = d;
+            }
+            for (int page : new int[] { 1, 16, 100, 512, 1000, between(1, 3000) }) {
+                // Offset by a random amount so the first page ends part way through a run.
+                for (int from = between(0, 50); from < docs.length; from += page) {
+                    final int count = Math.min(page, docs.length - from);
+                    assertPage(reader, docValues, docs, from, count, Shape.ANY);
+                }
+            }
+            // A page inside one run is a single term, handed over as ordinals.
+            final int runLength = docValues.length / terms;
+            if (runLength >= 64) {
+                final Rebuilt rebuilt = new Rebuilt();
+                assertTrue(reader.readBlock(docs, 1, 32, rebuilt));
+                assertTrue("one run is one term of ordinals", rebuilt.wasOrdinals);
+            }
+        });
+    }
+
+    /**
+     * Many runs on a page, more terms than a page holds values, and so the dictionary is larger than the page: the
+     * case the hashed path is for and the sorted one replaces. Each page's dictionary has one entry a term.
+     */
+    public void testSortedPageWithManyRunsKeepsOneSlotATerm() throws IOException {
+        final int terms = between(600, 3000);
+        final int run = between(4, 8);
+        final BytesRef[] docValues = new BytesRef[terms * run];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(String.format(Locale.ROOT, "term-%06d", d / run));
+        }
+        // Room for every term: one the dictionary drops is an escape, and a column with an escape is not sorted.
+        final DictionaryPolicy roomForEveryTerm = new DictionaryPolicy(8 << 20, 0.5, 0.9);
+        assertDistinctOrdinals("sorted runs", docValues, roomForEveryTerm, 512, new int[] { 100, 1000, 4096 });
+        withColumn(
+            docValues,
+            randomValidBlockSize(),
+            randomChunkCodec(),
+            randomTargetChunkBytes(),
+            roomForEveryTerm,
+            (metadata, reader) -> {
+                assertEquals("every term is in the dictionary", 0L, reader.escapeCount());
+                assertTrue("the values are in term order", reader.valuesSorted());
+            }
+        );
+    }
+
+    /**
+     * A sorted column that not every document has a value in, and whose documents hold several. Sorted order runs
+     * across documents, so a page's runs span them, and the counts say where each document's values end.
+     */
+    public void testSortedPageOfSparseAndMultiValuedDocuments() throws IOException {
+        final int terms = between(3, 30);
+        final BytesRef[][] docSlots = new BytesRef[between(1500, 5000)][];
+        int totalSlots = 0;
+        for (int d = 0; d < docSlots.length; d++) {
+            if (random().nextInt(3) != 0) {
+                docSlots[d] = new BytesRef[random().nextInt(3) == 0 ? between(0, 3) : 1];
+                totalSlots += docSlots[d].length;
+            }
+        }
+        // Each term takes an even share of the values, so it is common enough for the dictionary to keep.
+        int slotIndex = 0;
+        for (BytesRef[] slots : docSlots) {
+            if (slots != null) {
+                for (int i = 0; i < slots.length; i++) {
+                    slots[i] = new BytesRef(String.format(Locale.ROOT, "host-%05d", slotIndex++ * terms / totalSlots));
+                }
+            }
+        }
+        for (DictionaryPolicy policy : List.of(DictionaryPolicy.NONE, ROOMY)) {
+            withColumn(docSlots, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), policy, (metadata, reader) -> {
+                assertTrue("the values are in term order", reader.valuesSorted());
+                for (int page : new int[] { 7, 128, 1000 }) {
+                    for (int from = 0; from < docSlots.length; from += page) {
+                        final int count = Math.min(page, docSlots.length - from);
+                        final int[] docs = new int[count];
+                        for (int i = 0; i < count; i++) {
+                            docs[i] = from + i;
+                        }
+                        final List<List<String>> perDoc = new ArrayList<>();
+                        assertTrue(reader.readBlock(docs, 0, count, new ValuesSink() {
+                            @Override
+                            protected void page(List<BytesRef> values, int[] valueCounts, int docCount) {
+                                int at = 0;
+                                for (int i = 0; i < docCount; i++) {
+                                    final int held = valueCounts == null ? 1 : valueCounts[i];
+                                    final List<String> doc = new ArrayList<>();
+                                    for (int v = 0; v < held; v++) {
+                                        doc.add(values.get(at++).utf8ToString());
+                                    }
+                                    perDoc.add(doc);
+                                }
+                                assertEquals("values accounted for", values.size(), at);
+                            }
+                        }));
+                        assertEquals("documents in the page", count, perDoc.size());
+                        for (int i = 0; i < count; i++) {
+                            final List<String> expected = new ArrayList<>();
+                            if (docSlots[docs[i]] != null) {
+                                for (BytesRef slot : docSlots[docs[i]]) {
+                                    expected.add(slot.utf8ToString());
+                                }
+                            }
+                            assertEquals("document " + docs[i], expected, perDoc.get(i));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /**
+     * A page is read as a sorted one only after its ordinals are seen not to go down, so a column whose flag is
+     * wrong for a page is not misread. The counting is checked directly, since a writer never sets the flag wrongly.
+     */
+    public void testRunsAreCountedOnlyWhereOrdinalsDoNotGoDown() throws IOException {
+        final BytesRef[] docValues = new BytesRef[600];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef("term-" + (d / 100));
+        }
+        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            final DictionaryStringColumnReader dictionary = (DictionaryStringColumnReader) reader;
+            dictionary.pageOrdinals = new int[] { 5, 5, 5, 6, 8, 8, 9 };
+            assertEquals("runs of equal ordinals", 4, dictionary.countSortedRuns(7));
+            assertEquals("one value is one run", 1, dictionary.countSortedRuns(1));
+            dictionary.pageOrdinals = new int[] { 5, 5, 7, 6, 8 };
+            assertEquals("a drop is not sorted", -1, dictionary.countSortedRuns(5));
+            dictionary.pageOrdinals = new int[] { 5, 5, 5, 5 };
+            assertEquals("a single term", 1, dictionary.countSortedRuns(4));
+            dictionary.pageOrdinals = new int[] { 9, 5 };
+            assertEquals("a drop at the end", -1, dictionary.countSortedRuns(2));
+        });
+    }
+
+    /** Random sorted columns, each page checked against the values the documents hold. */
+    public void testRandomSortedColumns() throws IOException {
+        final int terms = between(1, 2000);
+        final BytesRef[] docValues = new BytesRef[between(1, 8000)];
+        final int[] cuts = new int[docValues.length];
+        for (int d = 0; d < docValues.length; d++) {
+            cuts[d] = between(0, terms - 1);
+        }
+        Arrays.sort(cuts);
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(String.format(Locale.ROOT, "k-%05d", cuts[d]));
+        }
+        for (DictionaryPolicy policy : List.of(DictionaryPolicy.NONE, new DictionaryPolicy(8 << 20, 0.5, 0.9))) {
+            withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), policy, (metadata, reader) -> {
+                // A term the dictionary leaves out is an escape, and a column with one is not called sorted. Whatever the
+                // flag, every page has to rebuild the documents' values.
+                if (reader.escapeCount() == 0) {
+                    assertTrue("the values are in term order", reader.valuesSorted());
+                }
+                final int[] docs = new int[docValues.length];
+                for (int d = 0; d < docs.length; d++) {
+                    docs[d] = d;
+                }
+                for (int from = 0; from < docs.length;) {
+                    final int count = Math.min(randomFrom(1, 16, 128, between(1, 5000)), docs.length - from);
+                    assertPage(reader, docValues, docs, from, count, Shape.ANY);
+                    from += count;
+                }
+            });
+        }
     }
 
     private enum Shape {

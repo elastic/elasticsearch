@@ -83,6 +83,8 @@ import java.util.stream.LongStream;
 import static org.elasticsearch.test.ESIntegTestCase.Scope.TEST;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.core.ClientHelper.ESQL_ORIGIN;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_BYTES;
+import static org.elasticsearch.xpack.esql.plugin.TransportReadStreamPagesActionRequestTests.DEFAULT_MAX_BATCH_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_FAILURE;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_STATUS;
@@ -214,13 +216,13 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
     public void testALargeResultIsReadInBatches() throws Exception {
         int batches = 3;
-        createStream("large").appendPages(batches, TransportReadStreamPagesAction.MAX_BATCH_ROWS).complete();
+        createStream("large").appendPages(batches, DEFAULT_MAX_BATCH_ROWS).complete();
         awaitStored();
         PageReadCounter.reads.set(0);
 
         Read read = get("large");
 
-        long rows = (long) batches * TransportReadStreamPagesAction.MAX_BATCH_ROWS;
+        long rows = (long) batches * DEFAULT_MAX_BATCH_ROWS;
         assertThat(read.values(), equalTo(range(0, rows)));
         assertEnd(read, true, rows);
         assertThat("one read for each page", PageReadCounter.reads.get(), equalTo(batches));
@@ -1073,7 +1075,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
                 StreamQueryTestUtils.readStreamMetadata(client, streamId),
                 reader,
                 pageFactory,
-                ActionListener.wrap(completions::add, completions::add)
+                ActionListener.wrap(completions::add, completions::add),
+                DEFAULT_MAX_BATCH_ROWS,
+                DEFAULT_MAX_BATCH_BYTES
             ).start();
         }
 

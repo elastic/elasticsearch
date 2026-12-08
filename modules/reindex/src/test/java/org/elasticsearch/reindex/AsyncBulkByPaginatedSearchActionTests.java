@@ -610,22 +610,43 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert the job keeps going to {@code max_docs} when a no-scroll page is larger than {@code max_docs} and a hit among the first
-     * {@code max_docs} is skipped.
+     * Assert the job keeps going to {@code max_docs} when a no-scroll page is larger than {@code max_docs} and some of the first
+     * {@code max_docs} hits are skipped.
      */
-    public void testNoScrollPageLargerThanMaxDocsWithNoopAmongFirstHitsProcessesMaxDocs() {
+    public void testNoScrollPageLargerThanMaxDocsWithNoopsAmongFirstHitsProcessesMaxDocs() {
         configurePitOrScroll();
         final int maxDocs = between(1, 10);
-        final int pageSize = maxDocs + between(1, 10);
+        final int hitsBeyondMaxDocs = between(1, 10);
         testRequest.setMaxDocs(maxDocs);
-        final var page = noScrollPage(pageSize);
-        final var action = actionSkipping(Set.of(page.hitIds().get(between(0, maxDocs - 1))));
+        final var page = noScrollPage(maxDocs + hitsBeyondMaxDocs);
+        // The page can only reach max_docs while the skipped hits number no more than the hits beyond max_docs
+        final int skipped = between(1, Math.min(maxDocs, hitsBeyondMaxDocs));
+        final var action = actionSkipping(Set.copyOf(randomSubsetOf(skipped, page.hitIds().subList(0, maxDocs))));
 
         action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
 
         final var status = safeGet(listener).getStatus();
         assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) maxDocs));
         assertThat(page.nextPageRequested().get(), equalTo(false));
+    }
+
+    /**
+     * Assert the job completes after writing the hits that aren't skipped, in one bulk, when some of a no-scroll page are noops and no
+     * {@code max_docs} is set.
+     */
+    public void testNoScrollPageOfSomeNoopsWritesTheRestAndCompletes() {
+        configurePitOrScroll();
+        final int pageSize = between(2, 20);
+        final int noops = between(1, pageSize - 1);
+        final var page = noScrollPage(pageSize);
+        final var action = actionSkipping(Set.copyOf(randomSubsetOf(noops, page.hitIds())));
+
+        action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) (pageSize - noops)));
+        assertThat(page.nextPageRequested().get(), equalTo(false));
+        assertThat(client.bulksAttempts.get(), equalTo(1));
     }
 
     /**

@@ -349,6 +349,21 @@ public class LocalFileAccessTests extends ESTestCase {
         expectThrows(IllegalArgumentException.class, () -> access.ensureAccessible(rewritten));
     }
 
+    /**
+     * On POSIX {@code file:///C:/outside.csv} names the relative path {@code C:/outside.csv}, which the provider opens
+     * against the process directory. Both checks resolve it there too, so it is refused rather than judged against a root.
+     */
+    public void testPathRelativeOnPosixIsResolvedAgainstTheProcessDirectory() {
+        assumeFalse("C: is a drive on Windows", Constants.WINDOWS);
+        Path allowed = createTempDir();
+        assumeFalse("the process directory is under the test root", PathUtils.get("").toAbsolutePath().startsWith(allowed));
+        LocalFileAccess access = allowing(allowed);
+        StoragePath relative = StoragePath.of("file:///C:/outside.csv");
+        assertThat(relative.localPath(), equalTo("C:/outside.csv"));
+        expectThrows(IllegalArgumentException.class, () -> access.check(relative));
+        expectThrows(IllegalArgumentException.class, () -> access.ensureAccessible(relative));
+    }
+
     public void testEnsureAccessibleRefusesWhenDisabled() {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,

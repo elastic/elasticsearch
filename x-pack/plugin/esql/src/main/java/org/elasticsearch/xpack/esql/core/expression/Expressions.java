@@ -116,15 +116,25 @@ public final class Expressions {
      * Keep {@link UnsupportedAttribute}s already on {@code existingOutput}. LOAD_ALL UnionAll type conflicts put that
      * attribute on the union output while the children hold null-keyword aliases so they can still execute; rebuilding
      * from the children would report {@code keyword} and drop {@code original_types}.
+     * <p>
+     * A kept attribute stays {@link UnsupportedAttribute#isAlwaysNull() always null} only if the rebuilt column is an always
+     * null unsupported column too: a column that may now hold values must not be ignored as always null.
      */
     public static List<Attribute> keepExistingUnsupportedAttributes(List<Attribute> converted, List<Attribute> existingOutput) {
-        Map<String, Attribute> existing = existingOutput.stream()
+        Map<String, UnsupportedAttribute> existing = existingOutput.stream()
             .filter(attr -> attr instanceof UnsupportedAttribute)
             .map(attr -> (UnsupportedAttribute) attr)
             .collect(Collectors.toMap(FieldAttribute::name, e -> e));
-        return existing.isEmpty()
-            ? converted
-            : new ArrayList<>(converted.stream().map(attr -> existing.getOrDefault(attr.name(), attr)).toList());
+        if (existing.isEmpty()) {
+            return converted;
+        }
+        return new ArrayList<>(converted.stream().map(attr -> {
+            UnsupportedAttribute kept = existing.get(attr.name());
+            if (kept == null) {
+                return attr;
+            }
+            return kept.withAlwaysNull(kept.isAlwaysNull() && attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull());
+        }).toList());
     }
 
     public static boolean anyMatch(List<? extends Expression> exps, Predicate<? super Expression> predicate) {

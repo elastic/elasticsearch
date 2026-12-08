@@ -271,6 +271,8 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         int pageBytes = 128 * 1024;
         writePages(streamId, 0, sameSizeBlobs(3, pageBytes));
         refreshPages();
+        // replica recovery replays the pages on a node and charges the request breaker while it does
+        ensureGreen(EsqlStreamResultsIndexDescriptor.INDEX);
         Request request = Request.fromSeq(streamId, 1).withMaxBytes(pageBytes + 1);
         long baseline = getRequestBreakerUsed();
         try {

@@ -59,12 +59,13 @@ public final class LookupReservation {
     }
 
     /**
-     * Charges the {@code bytes} that the values of a lookup take.
+     * Charges {@code bytes} that the values of a lookup take. A lookup can charge its values in several parts as it reads them.
      *
      * <p>Nothing is charged while the reservation is not held, since nothing would release the charge. That is the case for a lookup
      * that completes after its rewrite has failed, whose values are dropped.
      *
-     * @throws CircuitBreakingException if the breaker has no room. The values aren't charged, so the caller must drop them.
+     * @throws CircuitBreakingException if the breaker has no room. These bytes aren't charged, so the caller must drop the values they are
+     * for. What was charged before stays charged until the last hold is closed.
      */
     public synchronized void reserve(long bytes) {
         assert bytes >= 0 : bytes;

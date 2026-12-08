@@ -455,6 +455,65 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
     }
 
     /**
+     * A lookup is charged for its values while it reads them, so one whose document holds more values than the breaker has room for
+     * stops at the chunk that goes over the breaker's limit, without reading the rest.
+     */
+    public void testLookupValuesTripTheBreakerWhileTheyAreRead() throws IOException {
+        long chunk = TermsQueryBuilder.LookupValues.CHARGE_CHUNK_BYTES;
+        int valueLength = between(500, 1000);
+        // a value takes at least a byte per character, so these take at least six chunks
+        List<Object> lookupValues = new ArrayList<>();
+        for (long chars = 0; chars < 6 * chunk; chars += valueLength) {
+            lookupValues.add(randomAlphaOfLength(valueLength));
+        }
+        BytesReference source = lookupSource(lookupValues);
+        long limit = randomLongBetween(chunk, 3 * chunk);
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofBytes(limit));
+        LookupReservation reservation = new LookupReservation(breaker);
+        TermsQueryBuilder.LookupValues values = new TermsQueryBuilder.LookupValues(Integer.MAX_VALUE, reservation);
+        try (Releasable ignored = reservation.hold()) {
+            expectThrows(CircuitBreakingException.class, () -> TermsQueryBuilder.readLookupValues(source, termsPath, values));
+            assertThat(values.list().size(), lessThan(lookupValues.size()));
+            // it stopped within two chunks past the breaker's limit
+            assertThat(TermsQueryBuilder.BinaryValues.ramBytesUsed(values.list()), lessThan(limit + 2 * chunk));
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /**
+     * A lookup is charged for its values a chunk at a time while it reads them, and for the rest once it has read them all, which adds
+     * up to what the values take.
+     */
+    public void testLookupValuesAreChargedWhatTheyTake() throws IOException {
+        long chunk = TermsQueryBuilder.LookupValues.CHARGE_CHUNK_BYTES;
+        List<Object> fewValues = randomList(0, 100, () -> switch (between(0, 3)) {
+            case 0 -> randomInt();
+            case 1 -> randomDouble();
+            case 2 -> randomBoolean();
+            case 3 -> randomAlphaOfLengthBetween(0, 100);
+            default -> throw new AssertionError();
+        });
+        // a value takes at least a byte per character, so these take at least three chunks
+        int manyValuesCount = Math.toIntExact(3 * chunk / 1000);
+        List<Object> manyValues = randomList(manyValuesCount, manyValuesCount, () -> randomAlphaOfLength(between(1000, 2000)));
+        for (List<Object> lookupValues : List.of(fewValues, manyValues)) {
+            BytesReference source = lookupSource(lookupValues);
+            CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(100));
+            LookupReservation reservation = new LookupReservation(breaker);
+            TermsQueryBuilder.LookupValues values = new TermsQueryBuilder.LookupValues(Integer.MAX_VALUE, reservation);
+            try (Releasable ignored = reservation.hold()) {
+                assertEquals(lookupValues.size(), TermsQueryBuilder.readLookupValues(source, termsPath, values));
+                long chargedWhileRead = breaker.getUsed();
+                values.chargeRest();
+                assertThat(breaker.getUsed(), equalTo(TermsQueryBuilder.BinaryValues.ramBytesUsed(values.list())));
+                // less than a chunk of the values is left to charge once they are all read, besides the list that holds them
+                assertThat(breaker.getUsed() - chargedWhileRead, lessThan(2 * chunk));
+            }
+            assertThat(breaker.getUsed(), equalTo(0L));
+        }
+    }
+
+    /**
      * The values that a lookup reads straight from the source of a document are those that are extracted from the parsed source.
      */
     public void testReadLookupValuesMatchesValuesExtractedFromParsedSource() throws IOException {
@@ -470,18 +529,18 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
                 String reason = "path [" + path + "] of " + parsedSource;
                 List<Object> expected = XContentMapValues.extractRawValues(path, parsedSource);
 
-                List<Object> values = new ArrayList<>();
-                int count = TermsQueryBuilder.readLookupValues(source, path, Integer.MAX_VALUE, values);
+                TermsQueryBuilder.LookupValues values = new TermsQueryBuilder.LookupValues(Integer.MAX_VALUE, null);
+                int count = TermsQueryBuilder.readLookupValues(source, path, values);
                 assertEquals(reason, expected.size(), count);
-                assertThat(reason, comparable(values), containsInAnyOrder(comparable(expected).toArray()));
+                assertThat(reason, comparable(values.list()), containsInAnyOrder(comparable(expected).toArray()));
 
                 // no more values than the limit are kept, and all of them are counted
                 int limit = between(0, expected.size());
-                List<Object> limitedValues = new ArrayList<>();
-                assertEquals(reason, expected.size(), TermsQueryBuilder.readLookupValues(source, path, limit, limitedValues));
-                assertEquals(reason, limit, limitedValues.size());
+                TermsQueryBuilder.LookupValues limitedValues = new TermsQueryBuilder.LookupValues(limit, null);
+                assertEquals(reason, expected.size(), TermsQueryBuilder.readLookupValues(source, path, limitedValues));
+                assertEquals(reason, limit, limitedValues.list().size());
                 List<Object> remaining = comparable(expected);
-                for (Object value : comparable(limitedValues)) {
+                for (Object value : comparable(limitedValues.list())) {
                     assertTrue(reason, remaining.remove(value));
                 }
             }
@@ -510,14 +569,14 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
     }
 
     private static List<Object> readLookupValues(BytesReference source, String path) throws IOException {
-        List<Object> values = new ArrayList<>();
-        int count = TermsQueryBuilder.readLookupValues(source, path, Integer.MAX_VALUE, values);
-        assertEquals(values.size(), count);
+        TermsQueryBuilder.LookupValues values = new TermsQueryBuilder.LookupValues(Integer.MAX_VALUE, null);
+        int count = TermsQueryBuilder.readLookupValues(source, path, values);
+        assertEquals(values.list().size(), count);
         assertEquals(
             XContentMapValues.extractRawValues(path, XContentHelper.convertToMap(source, false, XContentType.JSON).v2()).size(),
             count
         );
-        return values;
+        return values.list();
     }
 
     private static final List<String> LOOKUP_SOURCE_FIELDS = List.of("a", "b", "c", "a.b", "b.c", "a.b.c", "a.c", "d", "");
@@ -576,6 +635,15 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
 
     private List<Object> randomLookupTerms() {
         return new ArrayList<>(Arrays.asList(generateRandomStringArray(100, 10, false, false)));
+    }
+
+    /**
+     * The source of a lookup document that holds {@code values} at {@link #termsPath}.
+     */
+    private BytesReference lookupSource(List<Object> values) throws IOException {
+        try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
+            return BytesReference.bytes(builder.startObject().array(termsPath, values.toArray()).endObject());
+        }
     }
 
     /**

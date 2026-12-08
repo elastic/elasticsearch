@@ -28,6 +28,7 @@ import org.elasticsearch.common.ParsingException;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
@@ -35,6 +36,7 @@ import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.common.lucene.BytesRefs;
+import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.common.xcontent.XContentParserUtils;
@@ -444,14 +446,14 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
 
     /**
      * Reads the values at {@code path} from the source of a document into {@code values}, and returns how many values the path holds.
-     * At most {@code limit} values are read into {@code values}, however many the path holds.
+     * No more values than the limit of {@code values} are read into it, however many the path holds.
      * <p>
      * The values are those that {@link XContentMapValues#extractRawValues(String, Map)} returns for the parsed source. The source is not
      * parsed into a map though, which takes several times the size of the whole source on the heap whatever the path selects. Only
      * the values at the path are read, and the rest of the document is skipped.
      */
     // Package-private for testing.
-    static int readLookupValues(BytesReference source, String path, int limit, List<Object> values) throws IOException {
+    static int readLookupValues(BytesReference source, String path, LookupValues values) throws IOException {
         final String[] pathElements = path.split("\\.");
         if (pathElements.length == 0) {
             return 0;
@@ -459,7 +461,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         // It is safe to use EMPTY here because this never uses namedObject
         try (XContentParser parser = XContentHelper.createParser(NamedXContentRegistry.EMPTY, LoggingDeprecationHandler.INSTANCE, source)) {
             XContentParserUtils.ensureExpectedToken(XContentParser.Token.START_OBJECT, parser.nextToken(), parser);
-            return readLookupValues(parser, pathElements, 0, limit, values);
+            return readLookupValues(parser, pathElements, 0, values);
         }
     }
 
@@ -467,8 +469,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
      * Reads the values of the object that the parser is positioned at the start of, which the first {@code index} elements of the path
      * lead to.
      */
-    private static int readLookupValues(XContentParser parser, String[] path, int index, int limit, List<Object> values)
-        throws IOException {
+    private static int readLookupValues(XContentParser parser, String[] path, int index, LookupValues values) throws IOException {
         int count = 0;
         for (XContentParser.Token token = parser.nextToken(); token != XContentParser.Token.END_OBJECT; token = parser.nextToken()) {
             XContentParserUtils.ensureExpectedToken(XContentParser.Token.FIELD_NAME, token, parser);
@@ -477,7 +478,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
             if (nextIndex == -1) {
                 parser.skipChildren();
             } else {
-                count += readLookupValues(parser, token, path, nextIndex, limit, values);
+                count += readLookupValues(parser, token, path, nextIndex, values);
             }
         }
         return count;
@@ -488,26 +489,20 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
      * the path lead to. Only a path that is fully consumed leads to values: an object at the end of the path holds none, and neither
      * does anything but an object or an array short of it.
      */
-    private static int readLookupValues(
-        XContentParser parser,
-        XContentParser.Token token,
-        String[] path,
-        int index,
-        int limit,
-        List<Object> values
-    ) throws IOException {
+    private static int readLookupValues(XContentParser parser, XContentParser.Token token, String[] path, int index, LookupValues values)
+        throws IOException {
         return switch (token) {
             case START_OBJECT -> {
                 if (index == path.length) {
                     parser.skipChildren();
                     yield 0;
                 }
-                yield readLookupValues(parser, path, index, limit, values);
+                yield readLookupValues(parser, path, index, values);
             }
             case START_ARRAY -> {
                 int count = 0;
                 for (var element = parser.nextToken(); element != XContentParser.Token.END_ARRAY; element = parser.nextToken()) {
-                    count += readLookupValues(parser, element, path, index, limit, values);
+                    count += readLookupValues(parser, element, path, index, values);
                 }
                 yield count;
             }
@@ -516,7 +511,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
                 if (index < path.length) {
                     yield 0;
                 }
-                if (values.size() < limit) {
+                if (values.isFull() == false) {
                     values.add(lookupValue(parser, token));
                 }
                 yield 1;
@@ -565,6 +560,73 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
     }
 
     /**
+     * The values that a lookup reads from a document, charged to the {@link LookupReservation} of the rewrite while they are read. A
+     * document can hold more values than the breaker has room for, so the breaker is checked as they are read, and the lookup stops at
+     * the chunk that goes over the breaker's limit. The breaker is checked once per {@link #CHARGE_CHUNK_BYTES} of values, since a check
+     * of the request breaker also checks the parent breaker, which can read the heap usage of the JVM.
+     */
+    // Package-private for testing.
+    static final class LookupValues {
+        static final long CHARGE_CHUNK_BYTES = ByteSizeUnit.MB.toBytes(1);
+
+        private final List<Object> values = new ArrayList<>();
+        private final int limit;
+        @Nullable
+        private final LookupReservation reservation;
+        /** What the values take, besides the list that holds them. */
+        private long valueBytes;
+        private long chargedBytes;
+
+        /**
+         * @param limit the most values to keep
+         * @param reservation what the values are charged to, or {@code null} if they are not charged
+         */
+        LookupValues(int limit, @Nullable LookupReservation reservation) {
+            this.limit = limit;
+            this.reservation = reservation;
+        }
+
+        boolean isFull() {
+            return values.size() >= limit;
+        }
+
+        /**
+         * Keeps {@code value}, and once the values kept since the last charge take a chunk, charges them.
+         *
+         * @throws CircuitBreakingException if the breaker has no room for the chunk
+         */
+        void add(Object value) {
+            assert isFull() == false;
+            values.add(value);
+            valueBytes += BinaryValues.valueRamBytesUsed(value);
+            if (valueBytes - chargedBytes >= CHARGE_CHUNK_BYTES) {
+                charge(valueBytes - chargedBytes);
+            }
+        }
+
+        /**
+         * Charges what {@link #add} has not: the list, and the values kept since the last charge. The values are then charged
+         * {@link BinaryValues#ramBytesUsed(List)} in total.
+         *
+         * @throws CircuitBreakingException if the breaker has no room for it
+         */
+        void chargeRest() {
+            charge(BinaryValues.shallowRamBytesUsed(values.size()) + valueBytes - chargedBytes);
+        }
+
+        private void charge(long bytes) {
+            if (reservation != null) {
+                reservation.reserve(bytes);
+            }
+            chargedBytes += bytes;
+        }
+
+        List<Object> list() {
+            return values;
+        }
+    }
+
+    /**
      * Resolves a {@code terms} lookup: fetches the referenced document and extracts the values at the lookup path.
      * <p>
      * Registered as a unique async action ({@link QueryRewriteContext#registerUniqueAsyncAction}) so that clauses pointing at
@@ -572,7 +634,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
      * {@code index.max_terms_count} limit is applied here, so an oversized lookup is rejected before the query is built.
      * <p>
      * The values it resolves are part of the rewritten query until the request completes, and a request can resolve any number of
-     * lookups, so they are charged to the {@link LookupReservation} of the rewrite.
+     * lookups, so they are charged to the {@link LookupReservation} of the rewrite as they are read, see {@link LookupValues}.
      */
     private static final class TermsLookupFetch extends QueryRewriteAsyncAction<BinaryValues, TermsLookupFetch> {
         private final TermsLookup termsLookup;
@@ -602,16 +664,14 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
                 }
                 // extracted values come straight from the document source, so they still need converting (unlike inline values,
                 // which are already converted while parsing the query)
-                List<Object> extractedValues = new ArrayList<>();
-                int termsCount = readLookupValues(getResponse.getSourceAsBytesRef(), termsLookup.path(), maxTermsCount, extractedValues);
+                LookupValues extractedValues = new LookupValues(maxTermsCount, reservation);
+                int termsCount = readLookupValues(getResponse.getSourceAsBytesRef(), termsLookup.path(), extractedValues);
                 if (termsCount > maxTermsCount) {
                     // reject here, during rewrite, before the values are copied into every clause and serialized to the data nodes
                     throw tooManyTermsException(termsCount, maxTermsCount);
                 }
-                if (reservation != null) {
-                    reservation.reserve(BinaryValues.ramBytesUsed(extractedValues));
-                }
-                return new BinaryValues(extractedValues, true);
+                extractedValues.chargeRest();
+                return new BinaryValues(extractedValues.list(), true);
             }));
         }
 
@@ -749,18 +809,29 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
             this.chargedByStream = null;
         }
 
-        private static long ramBytesUsed(List<Object> values) {
-            long bytes = RamUsageEstimator.alignObjectSize(
-                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * values.size()
-            );
+        // Package-private for testing.
+        static long ramBytesUsed(List<Object> values) {
+            long bytes = shallowRamBytesUsed(values.size());
             for (Object value : values) {
-                if (value instanceof BytesRef bytesRef) {
-                    bytes += BYTES_REF_SHALLOW_SIZE + RamUsageEstimator.sizeOf(bytesRef.bytes);
-                } else {
-                    bytes += RamUsageEstimator.sizeOfObject(value, 0);
-                }
+                bytes += valueRamBytesUsed(value);
             }
             return bytes;
+        }
+
+        /**
+         * What a list of {@code size} values takes, besides the values.
+         */
+        private static long shallowRamBytesUsed(int size) {
+            return RamUsageEstimator.alignObjectSize(
+                RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + (long) RamUsageEstimator.NUM_BYTES_OBJECT_REF * size
+            );
+        }
+
+        private static long valueRamBytesUsed(Object value) {
+            if (value instanceof BytesRef bytesRef) {
+                return BYTES_REF_SHALLOW_SIZE + RamUsageEstimator.sizeOf(bytesRef.bytes);
+            }
+            return RamUsageEstimator.sizeOfObject(value, 0);
         }
 
         /**

@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
+import org.elasticsearch.Build;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNode;
@@ -317,10 +318,20 @@ public class ExternalDistributionTests extends ESTestCase {
         QueryPragmas pagedAdaptive = pagedReducers(null);
         QueryPragmas pagedPinned = pagedReducers("coordinator_only");
         QueryPragmas pagedRoundRobin = pagedReducers("round_robin");
+        // The pragma is snapshot-only; a release build must stay eager even when the setting is present.
+        boolean snapshot = Build.current().isSnapshot();
 
-        assertTrue("pinned reducing plan pages", ComputeService.requestPagedListing(stats, pagedPinned, multi, local, null));
-        assertTrue("single-node reducing plan pages", ComputeService.requestPagedListing(stats, pagedAdaptive, single, local, null));
-        assertTrue("index-only reducing plan pages", ComputeService.requestPagedListing(stats, pagedAdaptive, indexOnly, index, null));
+        assertEquals("pinned reducing plan pages", snapshot, ComputeService.requestPagedListing(stats, pagedPinned, multi, local, null));
+        assertEquals(
+            "single-node reducing plan pages",
+            snapshot,
+            ComputeService.requestPagedListing(stats, pagedAdaptive, single, local, null)
+        );
+        assertEquals(
+            "index-only reducing plan pages",
+            snapshot,
+            ComputeService.requestPagedListing(stats, pagedAdaptive, indexOnly, index, null)
+        );
         assertFalse("remote workers stay eager", ComputeService.requestPagedListing(stats, pagedAdaptive, multi, local, null));
         assertFalse("pragma off stays eager", ComputeService.requestPagedListing(stats, QueryPragmas.EMPTY, single, local, null));
         assertFalse("round_robin stays eager", ComputeService.requestPagedListing(stats, pagedRoundRobin, single, local, null));

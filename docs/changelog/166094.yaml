@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 166094
-summary: Fix Parquet filter on dotted column names
-type: bug

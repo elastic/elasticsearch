@@ -14,9 +14,13 @@ import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.transport.TransportAddress;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.threadpool.Scheduler;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.ml.MlConfigVersion;
 import org.elasticsearch.xpack.core.ml.MlTasks;
 import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
@@ -40,6 +44,7 @@ import org.elasticsearch.xpack.ml.job.process.autodetect.AutodetectProcessManage
 import org.elasticsearch.xpack.ml.process.MlController;
 import org.elasticsearch.xpack.ml.process.MlMemoryTracker;
 import org.junit.Before;
+import org.mockito.ArgumentCaptor;
 
 import java.net.InetAddress;
 import java.time.Clock;
@@ -49,16 +54,30 @@ import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.List;
+import java.util.Set;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.MAX_GRACEFUL_SHUTDOWN_TIME;
+import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_IN_FLIGHT_TIMEOUT;
+import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_RECHECK_INTERVAL;
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.isNodeSafeToShutdown;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 public class MlLifeCycleServiceTests extends ESTestCase {
+
+    private static final String REASON = "previously assigned node [node-2-name] is shutting down";
 
     private ClusterService clusterService;
     private DatafeedRunner datafeedRunner;
@@ -66,6 +85,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
     private AutodetectProcessManager autodetectProcessManager;
     private DataFrameAnalyticsManager analyticsManager;
     private MlMemoryTracker memoryTracker;
+    private ThreadPool threadPool;
 
     @Before
     public void setupMocks() {
@@ -75,6 +95,9 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         autodetectProcessManager = mock(AutodetectProcessManager.class);
         analyticsManager = mock(DataFrameAnalyticsManager.class);
         memoryTracker = mock(MlMemoryTracker.class);
+        threadPool = mock(ThreadPool.class);
+        when(threadPool.schedule(any(), any(), any())).thenReturn(mock(Scheduler.ScheduledCancellable.class));
+        givenMaxVacatingJobs(0);
     }
 
     public void testIsNodeSafeToShutdown() {
@@ -267,6 +290,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
 
         MlLifeCycleService mlLifeCycleService = new MlLifeCycleService(
             clusterService,
+            threadPool,
             datafeedRunner,
             mlController,
             autodetectProcessManager,
@@ -329,6 +353,7 @@ public class MlLifeCycleServiceTests extends ESTestCase {
 
         MlLifeCycleService mlLifeCycleService = new MlLifeCycleService(
             clusterService,
+            threadPool,
             datafeedRunner,
             mlController,
             autodetectProcessManager,
@@ -379,5 +404,240 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         assertThat(mlLifeCycleService.getShutdownStartTime("node-1"), is(clock.instant()));
 
         verifyNoMoreInteractions(datafeedRunner, mlController, autodetectProcessManager, analyticsManager, memoryTracker);
+    }
+
+    public void testMaxVacatingJobsShouldHoldNextJobsUntilVacatedJobsOpenElsewhere() {
+        MlLifeCycleService service = createService(2);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1", "job-2"));
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        Instant now = Instant.now();
+
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        addJob(tasks, "job-3", "node-2", JobState.OPENED);
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(now));
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Consumer<String>> beforeVacating = ArgumentCaptor.forClass(Consumer.class);
+        verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(2), beforeVacating.capture());
+        beforeVacating.getValue().accept("job-1");
+        verify(datafeedRunner).vacateDatafeedOfJob("job-1", REASON);
+
+        // job-1 is opening on node-3 and job-2 waits for assignment: both still count.
+        tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-3", null);
+        addJob(tasks, "job-2", null, null);
+        addJob(tasks, "job-3", "node-2", JobState.OPENED);
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(now.plusSeconds(10)));
+        verify(autodetectProcessManager, times(1)).vacateOpenJobsOnThisNode(anyInt(), any());
+
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(eq(1), any())).thenReturn(List.of("job-3"));
+        tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-3", JobState.OPENED);
+        addJob(tasks, "job-2", null, null);
+        addJob(tasks, "job-3", "node-2", JobState.OPENED);
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(now.plusSeconds(20)));
+        verify(autodetectProcessManager).vacateOpenJobsOnThisNode(eq(1), any());
+        verify(datafeedRunner, never()).vacateAllDatafeedsOnThisNode(anyString());
+    }
+
+    public void testVacatingJobGivenFailedStateShouldFreeItsSlot() {
+        PersistentTasksCustomMetadata.Builder next = PersistentTasksCustomMetadata.builder();
+        addJob(next, "job-1", "node-2", JobState.FAILED);
+        addJob(next, "job-2", "node-2", JobState.OPENED);
+        assertVacatingJobOneFreesSlot(next, Duration.ZERO);
+    }
+
+    public void testVacatingJobGivenTaskRemovedShouldFreeItsSlot() {
+        PersistentTasksCustomMetadata.Builder next = PersistentTasksCustomMetadata.builder();
+        addJob(next, "job-2", "node-2", JobState.OPENED);
+        assertVacatingJobOneFreesSlot(next, Duration.ZERO);
+    }
+
+    public void testVacatingJobGivenAwaitingUpgradeShouldFreeItsSlot() {
+        PersistentTasksCustomMetadata.Builder next = PersistentTasksCustomMetadata.builder();
+        next.addTask(MlTasks.jobTaskId("job-1"), MlTasks.JOB_TASK_NAME, new OpenJobAction.JobParams("job-1"), MlTasks.AWAITING_UPGRADE);
+        addJob(next, "job-2", "node-2", JobState.OPENED);
+        assertVacatingJobOneFreesSlot(next, Duration.ZERO);
+    }
+
+    public void testVacatingJobGivenNotOpenedWithinTimeoutShouldFreeItsSlot() {
+        PersistentTasksCustomMetadata.Builder next = PersistentTasksCustomMetadata.builder();
+        addJob(next, "job-1", null, null);
+        addJob(next, "job-2", "node-2", JobState.OPENED);
+        assertVacatingJobOneFreesSlot(next, VACATE_IN_FLIGHT_TIMEOUT);
+    }
+
+    public void testVacatingJobGivenStillOnThisNodeJustBeforeTimeoutShouldKeepItsSlot() {
+        MlLifeCycleService service = createService(1);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1"));
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        Instant now = Instant.now();
+
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(now));
+        Instant justBeforeTimeout = now.plus(VACATE_IN_FLIGHT_TIMEOUT).minusSeconds(1);
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(justBeforeTimeout));
+
+        verify(autodetectProcessManager, times(1)).vacateOpenJobsOnThisNode(anyInt(), any());
+    }
+
+    public void testShutdownMarkerRemovedShouldStopVacatingAndCancelRecheck() {
+        MlLifeCycleService service = createService(1);
+        Scheduler.ScheduledCancellable recheck = mock(Scheduler.ScheduledCancellable.class);
+        when(threadPool.schedule(any(), any(), any())).thenReturn(recheck);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1"));
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        ClusterState state = stateWithLocalNode2(tasks);
+        Clock clock = fixedClock(Instant.now());
+
+        service.signalGracefulShutdown(state, List.of("node-2"), clock);
+        verify(threadPool).schedule(any(), eq(VACATE_RECHECK_INTERVAL), any());
+
+        service.signalGracefulShutdown(state, List.of("node-1"), clock);
+        verify(recheck).cancel();
+        verify(autodetectProcessManager, times(1)).vacateOpenJobsOnThisNode(anyInt(), any());
+
+        // A new marker starts a new drain with a full set of slots.
+        service.signalGracefulShutdown(state, List.of("node-2"), clock);
+        verify(autodetectProcessManager, times(2)).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    public void testNoJobsLeftToVacateShouldVacateRemainingDatafeedsWithoutRecheck() {
+        MlLifeCycleService service = createService(2);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1"));
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(0);
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
+
+        verify(datafeedRunner).vacateAllDatafeedsOnThisNode(REASON);
+        verify(threadPool, never()).schedule(any(), any(), any());
+    }
+
+    public void testRecheckGivenJobsStillHeldShouldRunAnotherVacatePass() {
+        MlLifeCycleService service = createService(1);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1"));
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
+        ArgumentCaptor<Runnable> recheck = ArgumentCaptor.forClass(Runnable.class);
+        verify(threadPool).schedule(recheck.capture(), eq(VACATE_RECHECK_INTERVAL), any());
+
+        PersistentTasksCustomMetadata.Builder next = PersistentTasksCustomMetadata.builder();
+        addJob(next, "job-1", "node-3", JobState.OPENED);
+        addJob(next, "job-2", "node-2", JobState.OPENED);
+        when(clusterService.state()).thenReturn(stateWithLocalNode2(next));
+        recheck.getValue().run();
+
+        verify(autodetectProcessManager, times(2)).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    public void testIsNodeSafeToShutdownGivenSlowProgressShouldTimeOutFromLastProgress() {
+        MlLifeCycleService service = createService(0);
+        Instant start = Instant.now();
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-3", JobState.OPENED);
+        addJob(tasks, "job-2", "node-3", JobState.OPENED);
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-3"), fixedClock(start));
+
+        Instant progress = start.plus(Duration.ofMinutes(9));
+        tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-2", "node-3", JobState.OPENED);
+        ClusterState state = stateWithLocalNode2(tasks);
+        service.signalGracefulShutdown(state, List.of("node-3"), fixedClock(progress));
+
+        assertThat(service.getShutdownStartTime("node-3"), is(start));
+        Instant lastProgress = service.getLastProgressTime("node-3");
+        assertThat(lastProgress, is(progress));
+        Clock pastStartTimeout = fixedClock(start.plus(MAX_GRACEFUL_SHUTDOWN_TIME).plusSeconds(1));
+        assertThat(isNodeSafeToShutdown("node-3", state, lastProgress, pastStartTimeout), is(false));
+        Clock atProgressTimeout = fixedClock(progress.plus(MAX_GRACEFUL_SHUTDOWN_TIME));
+        assertThat(isNodeSafeToShutdown("node-3", state, lastProgress, atProgressTimeout), is(false));
+        Clock pastProgressTimeout = fixedClock(progress.plus(MAX_GRACEFUL_SHUTDOWN_TIME).plusSeconds(1));
+        assertThat(isNodeSafeToShutdown("node-3", state, lastProgress, pastProgressTimeout), is(true));
+    }
+
+    private void assertVacatingJobOneFreesSlot(PersistentTasksCustomMetadata.Builder next, Duration elapsed) {
+        MlLifeCycleService service = createService(1);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1"));
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        Instant now = Instant.now();
+
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(now));
+        verify(autodetectProcessManager, times(1)).vacateOpenJobsOnThisNode(eq(1), any());
+
+        service.signalGracefulShutdown(stateWithLocalNode2(next), List.of("node-2"), fixedClock(now.plus(elapsed)));
+        verify(autodetectProcessManager, times(2)).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    private void givenMaxVacatingJobs(int maxVacatingJobs) {
+        Settings settings = Settings.builder().put(MachineLearning.MAX_VACATING_JOBS.getKey(), maxVacatingJobs).build();
+        when(clusterService.getSettings()).thenReturn(settings);
+        when(clusterService.getClusterSettings()).thenReturn(new ClusterSettings(settings, Set.of(MachineLearning.MAX_VACATING_JOBS)));
+    }
+
+    private MlLifeCycleService createService(int maxVacatingJobs) {
+        givenMaxVacatingJobs(maxVacatingJobs);
+        return new MlLifeCycleService(
+            clusterService,
+            threadPool,
+            datafeedRunner,
+            mlController,
+            autodetectProcessManager,
+            analyticsManager,
+            memoryTracker
+        );
+    }
+
+    /**
+     * Adds a job task. A null node leaves the task unassigned. A null state means the
+     * assigned node has not reported a state for this allocation yet, which reads as OPENING.
+     */
+    private static void addJob(PersistentTasksCustomMetadata.Builder tasks, String jobId, String nodeId, JobState state) {
+        String taskId = MlTasks.jobTaskId(jobId);
+        tasks.addTask(
+            taskId,
+            MlTasks.JOB_TASK_NAME,
+            new OpenJobAction.JobParams(jobId),
+            new PersistentTasksCustomMetadata.Assignment(nodeId, "test assignment")
+        );
+        if (state != null) {
+            tasks.updateTaskState(taskId, new JobTaskState(state, tasks.getLastAllocationId(), null, Instant.now()));
+        }
+    }
+
+    private static ClusterState stateWithLocalNode2(PersistentTasksCustomMetadata.Builder tasks) {
+        DiscoveryNodes.Builder nodes = DiscoveryNodes.builder();
+        for (int i = 1; i <= 3; i++) {
+            nodes.add(
+                DiscoveryNodeUtils.create(
+                    "node-" + i + "-name",
+                    "node-" + i,
+                    new TransportAddress(InetAddress.getLoopbackAddress(), 9299 + i),
+                    Collections.emptyMap(),
+                    DiscoveryNodeRole.roles()
+                )
+            );
+        }
+        nodes.masterNodeId("node-1").localNodeId("node-2");
+        Metadata metadata = Metadata.builder().putCustom(PersistentTasksCustomMetadata.TYPE, tasks.build()).build();
+        return ClusterState.builder(ClusterState.EMPTY_STATE).nodes(nodes).metadata(metadata).build();
+    }
+
+    private static Clock fixedClock(Instant instant) {
+        return Clock.fixed(instant, ZoneId.systemDefault());
     }
 }

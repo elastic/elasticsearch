@@ -84,6 +84,7 @@ import java.io.InputStream;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZonedDateTime;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
@@ -239,10 +240,21 @@ public class AutodetectProcessManager implements ClusterStateListener {
      * The intended user of this functionality is the node shutdown API.
      * Jobs that are already closing continue to close.
      */
-    public synchronized void vacateOpenJobsOnThisNode() {
+    public void vacateOpenJobsOnThisNode() {
+        vacateOpenJobsOnThisNode(Integer.MAX_VALUE, jobId -> {});
+    }
 
+    /**
+     * Like {@link #vacateOpenJobsOnThisNode()}, but vacates at most {@code maxJobs} jobs.
+     * {@code beforeVacating} runs for each job after it is marked as vacating and before its process starts to close.
+     * @return IDs of the jobs this call started to vacate.
+     */
+    public synchronized List<String> vacateOpenJobsOnThisNode(int maxJobs, Consumer<String> beforeVacating) {
+        List<String> vacated = new ArrayList<>();
         for (ProcessContext processContext : processByAllocation.values()) {
-
+            if (vacated.size() >= maxJobs) {
+                break;
+            }
             // We ignore jobs that either don't have a running process yet or already closing.
             // - The ones that don't yet have a running process will get picked up on a subsequent call to this
             // method. This is simpler than trying to interact with a job before its process is started,
@@ -250,12 +262,28 @@ public class AutodetectProcessManager implements ClusterStateListener {
             // since it will only just have been started.
             // - For jobs that are already closing we might as well let them close on the current node
             // rather than trying to vacate them to a different node first.
-            if (processContext.getState() == ProcessContext.ProcessStateName.RUNNING && processContext.getJobTask().triggerVacate()) {
+            JobTask jobTask = processContext.getJobTask();
+            if (processContext.getState() == ProcessContext.ProcessStateName.RUNNING && jobTask.triggerVacate()) {
+                vacated.add(jobTask.getJobId());
+                beforeVacating.accept(jobTask.getJobId());
                 // We need to fork here, as persisting state is a potentially long-running operation
                 threadPool.executor(MachineLearning.UTILITY_THREAD_POOL_NAME)
-                    .execute(() -> closeProcessAndTask(processContext, processContext.getJobTask(), "node is shutting down"));
+                    .execute(() -> closeProcessAndTask(processContext, jobTask, "node is shutting down"));
             }
         }
+        return vacated;
+    }
+
+    /**
+     * Number of jobs on this node that are neither vacating nor closing, including jobs whose process has not started yet.
+     */
+    public int numberOfJobsNotYetVacating() {
+        return (int) processByAllocation.values().stream().filter(processContext -> {
+            JobTask jobTask = processContext.getJobTask();
+            return processContext.getState() != ProcessContext.ProcessStateName.DYING
+                && jobTask.isVacating() == false
+                && jobTask.isClosing() == false;
+        }).count();
     }
 
     /**

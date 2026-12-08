@@ -285,6 +285,17 @@ public class DatafeedRunner {
         }
     }
 
+    /**
+     * Like {@link #vacateAllDatafeedsOnThisNode}, but only for the datafeed of the given job.
+     */
+    public void vacateDatafeedOfJob(String jobId, String reason) {
+        for (Holder holder : runningDatafeedsOnThisNode.values()) {
+            if (holder.getJobId().equals(jobId) && holder.isIsolated() == false) {
+                holder.vacateNode(reason);
+            }
+        }
+    }
+
     public boolean finishedLookBack(TransportStartDatafeedAction.DatafeedTask task) {
         Holder holder = runningDatafeedsOnThisNode.get(task.getAllocationId());
         return holder != null && holder.isLookbackFinished();

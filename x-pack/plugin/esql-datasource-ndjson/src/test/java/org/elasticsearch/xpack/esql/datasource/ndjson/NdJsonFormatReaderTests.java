@@ -145,9 +145,8 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * The field cap bounds a declared read exactly as it bounds an inferred one: the same wide file is refused either
-     * way, because the cap is about the file and not about how the dataset was written down. Raising the cap is the
-     * way to read a wide file, and it works the same either way.
+     * {@code withDeclaredProvenanceBinding(true)} no longer lifts the field cap: an unpinned {@code metadata()} resolves
+     * the file's schema and is held to {@code schema_max_fields} whatever the provenance.
      */
     public void testTheFieldCapBoundsADeclaredReadToo() throws IOException {
         NdJsonFormatReader capped = new NdJsonFormatReader(Settings.EMPTY, blockFactory);

@@ -2843,14 +2843,13 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * The width cap bounds a read whose types the dataset declared exactly as it bounds an inferred one: one file, one
-     * outcome, decided by the file's width rather than by how the dataset was written down. Raising the cap is the way
-     * to read a wide file, and it works the same either way.
+     * {@code withDeclaredProvenanceBinding(true)} no longer lifts the column cap: an unpinned {@code metadata()}
+     * resolves the footer's schema and is held to {@code schema_max_fields} whatever the provenance.
      */
     public void testTheWidthCapBoundsADeclaredReadToo() throws Exception {
         byte[] data = wideOptionalLongFile(6);
         FormatReader declared = new ParquetFormatReader(blockFactory).withSchemaMaxFields(5).withDeclaredProvenanceBinding(true);
-        expectThrows(Exception.class, () -> declared.metadata(createStorageObject(data)));
+        expectThrows(ExternalClientException.class, () -> declared.metadata(createStorageObject(data)));
         FormatReader raised = new ParquetFormatReader(blockFactory).withSchemaMaxFields(6);
         assertEquals(6, raised.metadata(createStorageObject(data)).schema().size());
     }

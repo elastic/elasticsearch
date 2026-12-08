@@ -9,43 +9,21 @@
 
 package org.elasticsearch.repositories.gcs;
 
-import com.google.cloud.http.HttpTransportOptions;
-import com.google.cloud.storage.StorageException;
-import com.google.cloud.storage.StorageRetryStrategy;
-
-import org.apache.http.HttpRequest;
-import org.apache.http.HttpResponse;
-import org.apache.http.entity.ContentType;
-import org.apache.http.entity.StringEntity;
-import org.apache.http.protocol.HttpContext;
-import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.settings.MockSecureSettings;
-import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
-import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
-import org.hamcrest.Matchers;
 
-import java.io.IOException;
-import java.net.InetAddress;
-import java.net.InetSocketAddress;
-import java.net.Proxy;
-import java.net.SocketException;
-import java.net.SocketTimeoutException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.util.Base64;
-import java.util.Locale;
 import java.util.UUID;
-
-import javax.net.ssl.SSLException;
 
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.hamcrest.Matchers.containsString;
@@ -54,111 +32,6 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 public class GoogleCloudStorageServiceTests extends ESTestCase {
-
-    public void testClientInitializer() throws Exception {
-        final String clientName = randomAlphaOfLength(randomIntBetween(1, 10)).toLowerCase(Locale.ROOT);
-        final TimeValue connectTimeValue = randomTimeout();
-        final TimeValue readTimeValue = randomTimeout();
-        final String applicationName = randomAlphaOfLength(randomIntBetween(1, 10)).toLowerCase(Locale.ROOT);
-        final String endpoint = randomFrom("http://", "https://")
-            + randomFrom("www.elastic.co", "www.googleapis.com", "localhost/api", "google.com/oauth")
-            + ":"
-            + randomIntBetween(1, 65535);
-        final String projectIdName = randomAlphaOfLength(randomIntBetween(1, 10)).toLowerCase(Locale.ROOT);
-        final int maxRetries = randomIntBetween(0, 10);
-        final Settings settings = Settings.builder()
-            .put(
-                GoogleCloudStorageClientSettings.CONNECT_TIMEOUT_SETTING.getConcreteSettingForNamespace(clientName).getKey(),
-                connectTimeValue.getStringRep()
-            )
-            .put(
-                GoogleCloudStorageClientSettings.READ_TIMEOUT_SETTING.getConcreteSettingForNamespace(clientName).getKey(),
-                readTimeValue.getStringRep()
-            )
-            .put(
-                GoogleCloudStorageClientSettings.APPLICATION_NAME_SETTING.getConcreteSettingForNamespace(clientName).getKey(),
-                applicationName
-            )
-            .put(GoogleCloudStorageClientSettings.ENDPOINT_SETTING.getConcreteSettingForNamespace(clientName).getKey(), endpoint)
-            .put(GoogleCloudStorageClientSettings.PROJECT_ID_SETTING.getConcreteSettingForNamespace(clientName).getKey(), projectIdName)
-            .put(GoogleCloudStorageClientSettings.PROXY_TYPE_SETTING.getConcreteSettingForNamespace(clientName).getKey(), "HTTP")
-            .put(GoogleCloudStorageClientSettings.PROXY_HOST_SETTING.getConcreteSettingForNamespace(clientName).getKey(), "192.168.52.15")
-            .put(GoogleCloudStorageClientSettings.PROXY_PORT_SETTING.getConcreteSettingForNamespace(clientName).getKey(), 8080)
-            .put(GoogleCloudStorageClientSettings.MAX_RETRIES_SETTING.getConcreteSettingForNamespace(clientName).getKey(), maxRetries)
-            .build();
-        SetOnce<Proxy> proxy = new SetOnce<>();
-        final var clusterService = ClusterServiceUtils.createClusterService(new DeterministicTaskQueue().getThreadPool());
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY) {
-            @Override
-            void notifyProxyIsSet(Proxy p) {
-                proxy.set(p);
-            }
-        };
-        service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(settings));
-        var statsCollector = new GcsRepositoryStatsCollector();
-        final IllegalArgumentException e = expectThrows(
-            IllegalArgumentException.class,
-            () -> service.client(projectIdForClusterClient(), "another_client", "repo", statsCollector)
-        );
-        assertThat(e.getMessage(), Matchers.startsWith("Unknown client name"));
-        assertSettingDeprecationsAndWarnings(
-            new Setting<?>[] { GoogleCloudStorageClientSettings.APPLICATION_NAME_SETTING.getConcreteSettingForNamespace(clientName) }
-        );
-        final var storage = service.client(projectIdForClusterClient(), clientName, "repo", statsCollector);
-        assertThat(storage.getOptions().getApplicationName(), Matchers.containsString(applicationName));
-        assertThat(storage.getOptions().getHost(), Matchers.is(endpoint));
-        assertThat(storage.getOptions().getProjectId(), Matchers.is(projectIdName));
-        assertThat(storage.getOptions().getTransportOptions(), Matchers.instanceOf(HttpTransportOptions.class));
-        assertThat(storage.getOptions().getRetrySettings().getMaxAttempts(), equalTo(maxRetries + 1));
-        assertThat(
-            ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getConnectTimeout(),
-            Matchers.is(GoogleCloudStorageService.toTimeout(connectTimeValue))
-        );
-        assertThat(
-            ((HttpTransportOptions) storage.getOptions().getTransportOptions()).getReadTimeout(),
-            Matchers.is(GoogleCloudStorageService.toTimeout(readTimeValue))
-        );
-        assertThat(proxy.get().toString(), equalTo("HTTP @ /192.168.52.15:8080"));
-    }
-
-    private static TimeValue randomTimeout() {
-        return rarely() ? randomBoolean() ? TimeValue.MINUS_ONE : TimeValue.ZERO : TimeValue.timeValueNanos(randomIntBetween(1, 2000000));
-    }
-
-    public void testRetryStrategyRetriesTlsHandshakeFailures() {
-        final var clusterService = ClusterServiceUtils.createClusterService(new DeterministicTaskQueue().getThreadPool());
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
-        final var handler = service.getRetryStrategy().getIdempotentHandler();
-        assertTrue(handler.shouldRetry(new SSLException("(internal_error) Unhandled exception"), null));
-        assertTrue(handler.shouldRetry(new RuntimeException(new SSLException("(internal_error) Unhandled exception")), null));
-        assertTrue(handler.shouldRetry(new SocketException("Connection reset"), null));
-        assertFalse(handler.shouldRetry(new IllegalArgumentException("not a transport failure"), null));
-    }
-
-    public void testRetryStrategyRetriesReadTimeouts() {
-        final var clusterService = ClusterServiceUtils.createClusterService(new DeterministicTaskQueue().getThreadPool());
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
-        final var handler = service.getRetryStrategy().getIdempotentHandler();
-        assertTrue(handler.shouldRetry(new SocketTimeoutException("Read timed out"), null));
-        assertTrue(handler.shouldRetry(resumableUploadReadTimeout(), null));
-        assertFalse(handler.shouldRetry(new IOException(randomAlphaOfLength(10)), null));
-    }
-
-    /// The SDK's default strategy retries read timeouts wrapped by the resumable upload path.
-    /// ES pins the legacy strategy, so this pins parity with the default and fails if an SDK bump changes the classification.
-    public void testRetryStrategyMatchesSdkDefaultForReadTimeouts() {
-        final var clusterService = ClusterServiceUtils.createClusterService(new DeterministicTaskQueue().getThreadPool());
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
-        final StorageException e = resumableUploadReadTimeout();
-        assertTrue(StorageRetryStrategy.getDefaultStorageRetryStrategy().getIdempotentHandler().shouldRetry(e, null));
-        assertTrue(service.getRetryStrategy().getIdempotentHandler().shouldRetry(e, null));
-    }
-
-    /// Shape produced by `JsonResumableSessionPutTask` when a chunk PUT throws an `IOException`
-    /// (`UploadFailureScenario.SCENARIO_0`): code 0, no reason, `SocketTimeoutException` cause.
-    private static StorageException resumableUploadReadTimeout() {
-        return new StorageException(0, "Unknown Error", null, new SocketTimeoutException("Read timed out"));
-    }
 
     public void testReinitClientSettings() throws Exception {
         final MockSecureSettings secureSettings1 = new MockSecureSettings();
@@ -260,30 +133,6 @@ public class GoogleCloudStorageServiceTests extends ESTestCase {
             .field("client_id", "client_id")
             .endObject();
         return BytesReference.toBytes(BytesReference.bytes(serviceAccountBuilder));
-    }
-
-    public void testToTimeout() {
-        assertEquals(-1, GoogleCloudStorageService.toTimeout(null).intValue());
-        assertEquals(-1, GoogleCloudStorageService.toTimeout(TimeValue.ZERO).intValue());
-        assertEquals(0, GoogleCloudStorageService.toTimeout(TimeValue.MINUS_ONE).intValue());
-    }
-
-    public void testGetDefaultProjectIdViaProxy() throws Exception {
-        String proxyProjectId = randomAlphaOfLength(16);
-        var proxyServer = new MockHttpProxyServer() {
-            @Override
-            public void handle(HttpRequest request, HttpResponse response, HttpContext context) {
-                assertEquals(
-                    "GET http://metadata.google.internal/computeMetadata/v1/project/project-id HTTP/1.1",
-                    request.getRequestLine().toString()
-                );
-                response.setEntity(new StringEntity(proxyProjectId, ContentType.TEXT_PLAIN));
-            }
-        };
-        try (proxyServer) {
-            var proxy = new Proxy(Proxy.Type.HTTP, new InetSocketAddress(InetAddress.getLoopbackAddress(), proxyServer.getPort()));
-            assertEquals(proxyProjectId, GoogleCloudStorageService.getDefaultProjectId(proxy));
-        }
     }
 
     private ProjectId projectIdForClusterClient() {

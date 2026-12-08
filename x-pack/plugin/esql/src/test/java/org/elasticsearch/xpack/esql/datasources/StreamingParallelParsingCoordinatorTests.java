@@ -97,6 +97,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -2797,8 +2798,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
      * Same gated inter-chunk gap as {@link #testProducerLoopDoesNotDropRowsAcrossDeterministicPoisonGap}
      * but drained with production {@code tryAdvanceOrPark} (no {@code hasNext} fallback). A lone
      * POISON must park, not declare EOF. Wait until the drain parks at chunk 1 before opening the
-     * gate so a late chunk-0 POISON cannot skip the gap. Leftover empty-polls can start after drain;
-     * wait until {@code isExhausted()} is true rather than sampling it once (#164484).
+     * gate so a late chunk-0 POISON cannot skip the gap. Leftover empty-polls after drain are not
+     * producer work, so {@code isExhausted()} stays true (#164484).
      */
     public void testTryAdvanceOrParkDoesNotDropRowsAcrossDeterministicPoisonGap() throws Exception {
         int linesPerFile = 2000;
@@ -2843,8 +2844,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
 
             gate.countDown();
             List<String> rows = done.actionGet(TimeValue.timeValueSeconds(30));
-            assertBusy(() -> assertTrue("drain finished so the iterator must be exhausted", iter.isExhausted()));
             assertEquals("every row across the gated gap must be delivered", linesPerFile, rows.size());
+            assertTrue("drain finished so the iterator must be exhausted", iter.isExhausted());
             for (int i = 0; i < linesPerFile; i++) {
                 assertEquals("row order preserved across the gap", "line-" + String.format(Locale.ROOT, "%04d", i), rows.get(i));
             }
@@ -2861,22 +2862,22 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Leftover {@code runParserOnce} after an inline steal is counted only when it runs. Drain can
-     * already have every row while that empty-poll has incremented {@code tasksOutstanding}, so a
-     * one-shot {@code isExhausted()} is false (#164484). Do not count at submit: a rejected
-     * {@code execute} would stick the counter.
+     * Leftover {@code runParserOnce} after an inline steal empty-polls. That is not producer work:
+     * drain can already be at EOF with unstarted leftovers, and running them must not increment
+     * {@code tasksOutstanding} or flip {@code isExhausted()} (#164484). Do not count at submit: a
+     * rejected {@code execute} would stick the counter, and a drain waiting on queued leftovers
+     * deadlocks when it holds the only free pool slot.
      */
-    public void testIsExhaustedIsFalseWhileLeftoverEmptyPollIsInFlight() throws Exception {
+    public void testLeftoverEmptyPollDoesNotFlipExhausted() throws Exception {
         int linesPerFile = 2000;
         int chunkSize = 64;
         int batchSize = 8;
         int parsingParallelism = 4;
 
-        CountDownLatch leftoverCounted = new CountDownLatch(1);
-        CountDownLatch leftoverHold = new CountDownLatch(1);
         ExecutorService pool = Executors.newFixedThreadPool(6);
         AtomicReference<Runnable> segmentator = new AtomicReference<>();
         List<Runnable> parserTasks = new CopyOnWriteArrayList<>();
+        CountDownLatch releaseEmptyPoll = new CountDownLatch(1);
         Executor executor = command -> {
             if (segmentator.compareAndSet(null, command)) {
                 pool.execute(command);
@@ -2885,6 +2886,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             parserTasks.add(command);
         };
         StreamingParallelParsingCoordinator.StreamingParallelIterator it = null;
+        Future<?> leftoverEmptyPoll = null;
         try {
             it = (StreamingParallelParsingCoordinator.StreamingParallelIterator) StreamingParallelParsingCoordinator.parallelRead(
                 new LineFormatReader(chunkSize),
@@ -2899,27 +2901,45 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             List<String> rows = drainLinesViaTryAdvanceOrPark(iter);
             assertEquals(linesPerFile, rows.size());
             assertFalse("dispatch must have submitted leftover parser tasks", parserTasks.isEmpty());
-            iter.afterConsumeChunkCount = () -> {
-                leftoverCounted.countDown();
+            assertTrue("drain EOF is not waiting on unstarted leftover empty-polls", iter.isExhausted());
+            CountDownLatch emptyPollReached = new CountDownLatch(1);
+            iter.afterEmptyPoll = () -> {
+                emptyPollReached.countDown();
                 try {
-                    if (leftoverHold.await(30, TimeUnit.SECONDS) == false) {
-                        throw new AssertionError("timed out holding leftover consumeChunk");
+                    if (releaseEmptyPoll.await(30, TimeUnit.SECONDS) == false) {
+                        throw new AssertionError("timed out holding leftover empty-poll");
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    throw new AssertionError("interrupted holding leftover consumeChunk", e);
+                    // CountDownLatch.await throws on a pre-set interrupt even when the latch is
+                    // already 0. finally's shutdownNow races the parked leftover after release.
+                    if (releaseEmptyPoll.getCount() > 0) {
+                        throw new AssertionError("interrupted holding leftover empty-poll", e);
+                    }
                 }
             };
-            pool.execute(parserTasks.remove(0));
-            assertTrue("leftover parser never incremented tasksOutstanding", leftoverCounted.await(30, TimeUnit.SECONDS));
-            assertFalse("in-flight leftover empty-poll is not EOF", iter.isExhausted());
-            iter.afterConsumeChunkCount = null;
-            leftoverHold.countDown();
-            assertBusy(() -> assertTrue("leftover empty-poll finished so the iterator must be exhausted", iter.isExhausted()));
+            leftoverEmptyPoll = pool.submit(parserTasks.remove(0));
+            assertTrue("leftover empty-poll never entered consumeChunk", emptyPollReached.await(30, TimeUnit.SECONDS));
+            assertTrue("in-flight leftover empty-poll must not flip EOF", iter.isExhausted());
+            iter.afterEmptyPoll = null;
+            releaseEmptyPoll.countDown();
+            leftoverEmptyPoll.get(30, TimeUnit.SECONDS);
+            leftoverEmptyPoll = null;
+            for (Runnable leftover : parserTasks) {
+                leftover.run();
+            }
+            assertTrue("empty-poll must not revive outstanding work", iter.isExhausted());
         } finally {
-            leftoverHold.countDown();
+            releaseEmptyPoll.countDown();
+            if (leftoverEmptyPoll != null) {
+                try {
+                    leftoverEmptyPoll.get(10, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                    // teardown: the hook already failed or the latch timed out
+                }
+            }
             if (it != null) {
-                it.afterConsumeChunkCount = null;
+                it.afterEmptyPoll = null;
                 try {
                     it.close();
                 } catch (IOException ignored) {}

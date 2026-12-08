@@ -20,6 +20,7 @@ import org.apache.lucene.util.quantization.LegacyQuantizedByteVectorValues;
 import org.apache.lucene.util.quantization.QuantizedByteVectorValues;
 import org.elasticsearch.simdvec.internal.ESDefaultFlatVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.AshFastScanScorer;
+import org.elasticsearch.simdvec.internal.vectorization.AshInt4RowScorer;
 import org.elasticsearch.simdvec.internal.vectorization.BBQDotProduct;
 import org.elasticsearch.simdvec.internal.vectorization.DefaultES93BinaryQuantizedVectorScorer;
 import org.elasticsearch.simdvec.internal.vectorization.ESNextAshBBQVectorsScorer;
@@ -69,6 +70,11 @@ final class DefaultVectorScorerFactory implements VectorScorerFactory {
     @Override
     public AshBlockScorer newAshFastScanScorer(IndexInput input, int nDims, int bitsPerDim) {
         return new AshFastScanScorer(input, nDims, bitsPerDim);
+    }
+
+    @Override
+    public AshBlockScorer newAshInt4RowScorer(IndexInput input, int nDims) {
+        return new AshInt4RowScorer(input, nDims);
     }
 
     @Override

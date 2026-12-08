@@ -134,6 +134,10 @@ public class WildcardFieldMapper extends FieldMapper {
     public static final String CONTENT_TYPE = "wildcard";
     public static final short MAX_CLAUSES_IN_APPROXIMATION_QUERY = 10;
     /**
+     * Maximum ngrams to use when building an approximation query
+     */
+    static final int MAX_NGRAMS_PER_VALUE = 8;
+    /**
      * The most indexed forms a single ngram of a case-insensitive query is looked up under before it is left unconstrained. This is a
      * safety net. The index stores ngrams of {@link #NGRAM_SIZE} (3) characters, and no character currently has more than three
      * case variants that are indexed differently, so an ngram has at most 3 * 3 * 3 = 27 forms. 64 = 4 * 4 * 4 leaves room for
@@ -452,14 +456,36 @@ public class WildcardFieldMapper extends FieldMapper {
                 return null;
             }
             int clauseCount = 0;
-            for (QueryNgram ngram : tokens) {
-                if (clauseCount >= MAX_CLAUSES_IN_APPROXIMATION_QUERY) {
-                    break;
-                }
+            for (QueryNgram ngram : selectNgrams(tokens)) {
                 addFormsClause(ngram, rewritten, Occur.MUST);
                 clauseCount++;
             }
             return clauseCount;
+        }
+
+        /**
+         * Picks the ngrams that a value is looked up by. Every one of them must be present in a
+         * matching document, so any subset still finds every match.
+         * <p>
+         * Up to {@link #MAX_NGRAMS_PER_VALUE} ngrams are all used. When there are more, they are
+         * spread evenly over the value, always including its first and last. Ngrams that leave their
+         * text unconstrained add nothing to a spread, so they are only used when there is nothing else.
+         */
+        static List<QueryNgram> selectNgrams(Set<QueryNgram> ngrams) {
+            if (ngrams.size() <= MAX_NGRAMS_PER_VALUE) {
+                return List.copyOf(ngrams);
+            }
+            List<QueryNgram> constrained = ngrams.stream().filter(ngram -> ngram.forms().isEmpty() == false).toList();
+            List<QueryNgram> candidates = constrained.isEmpty() ? List.copyOf(ngrams) : constrained;
+            int wanted = MAX_NGRAMS_PER_VALUE;
+            if (candidates.size() <= wanted) {
+                return candidates;
+            }
+            List<QueryNgram> selected = new ArrayList<>(wanted);
+            for (int i = 0; i < wanted; i++) {
+                selected.add(candidates.get((int) Math.round((double) i * (candidates.size() - 1) / (wanted - 1))));
+            }
+            return selected;
         }
 
         private <T> boolean breakIntoTokens(String wildcardPattern, Set<T> tokens, BiConsumer<Set<T>, String> tokenizer) {
@@ -806,7 +832,7 @@ public class WildcardFieldMapper extends FieldMapper {
                 Set<QueryNgram> tokens = new LinkedHashSet<>();
                 ngrams.addTokens(tokens, s);
                 BooleanQuery.Builder rewritten = new BooleanQuery.Builder();
-                for (QueryNgram ngram : tokens) {
+                for (QueryNgram ngram : selectNgrams(tokens)) {
                     addFormsClause(ngram, rewritten, Occur.FILTER);
                 }
                 return rewritten.build();

@@ -2,67 +2,6 @@ version: 9.6.0
 released: true
 generated: 2026-12-07T14:04:38.024942816Z
 changelogs:
-  - pr: 2841
-    summary: Better messaging regarding OOM process termination
-    area: Machine Learning
-    type: enhancement
-    issues: []
-    source_repo: elastic/ml-cpp
-  - pr: 2846
-    summary: Report the actual memory usage of the autodetect process
-    area: Machine Learning
-    type: enhancement
-    issues: []
-    source_repo: elastic/ml-cpp
-  - pr: 2848
-    summary: Improve adherence to memory limits for the bucket gatherer
-    area: Machine Learning
-    type: enhancement
-    issues: []
-    source_repo: elastic/ml-cpp
-  - pr: 2863
-    summary: Update the PyTorch library to version 2.7.1
-    area: Machine Learning
-    type: upgrade
-    issues: []
-    source_repo: elastic/ml-cpp
-  - pr: 2889
-    summary: Downgrade log severity for a batch of recoverable errors
-    area: Machine Learning
-    type: enhancement
-    issues: []
-    source_repo: elastic/ml-cpp
-  - pr: 2894
-    summary: Better error handling regarding quantiles state documents
-    area: Machine Learning
-    type: enhancement
-    issues: []
-    source_repo: elastic/ml-cpp
-  - pr: 2895
-    summary: Better handling of invalid JSON state documents
-    area: Machine Learning
-    type: enhancement
-    issues: []
-    source_repo: elastic/ml-cpp
-  - pr: 3008
-    summary: Harden pytorch_inference with TorchScript model graph validation
-    area: Machine Learning
-    type: enhancement
-    issues:
-      - 2890
-    source_repo: elastic/ml-cpp
-  - pr: 3015
-    summary: Add EuroBERT and Jina v5 ops to graph validation allowlist
-    area: Machine Learning
-    type: enhancement
-    issues: []
-    source_repo: elastic/ml-cpp
-  - pr: 3017
-    summary: Fix flaky CIoManagerTest/testFileIoGood test
-    area: Machine Learning
-    type: bug
-    issues: []
-    source_repo: elastic/ml-cpp
   - pr: 3078
     summary: Reject TorchScript custom state hooks before load and forbid inductor::_reinterpret_tensor
     area: Machine Learning
@@ -120,19 +59,6 @@ changelogs:
     issues:
       - 2730
     source_repo: elastic/ml-cpp
-  - pr: 3210
-    summary: Learn a linear trend at long bucket spans
-    area: Machine Learning
-    type: bug
-    issues:
-      - 2740
-    source_repo: elastic/ml-cpp
-  - pr: 3287
-    summary: Fix a lost shutdown wakeup that could hang the controller's spawned process tracker thread
-    area: Machine Learning
-    type: bug
-    issues: []
-    source_repo: elastic/ml-cpp
   - pr: 141348
     summary: Fork API key hash computation only when expensive hash algorithm is used
     area: Authentication
@@ -148,23 +74,6 @@ changelogs:
     area: Ingest Node
     type: upgrade
     issues: []
-  - pr: 144967
-    summary: "Add the ES|QL `TSTEP` grouping function to group time-series data into stable, fixed-interval buckets for consistent chart steps across time zones and daylight saving time changes"
-    area: ES|QL
-    type: feature
-    issues: []
-    highlight:
-      notable: true
-      title: "Introducing `TSTEP` - Prometheus-like, fixed-interval, step-aligned time buckets in ES|QL"
-      body: |-
-        ES|QL introduces `TSTEP`, a step-based time grouping function that creates fixed-interval buckets
-        aligned to the end of the query range (or `now()`), instead of truncating timestamps like `TBUCKET`.
-
-        For example, `TS metrics | STATS AVG(rate(requests)) BY TSTEP(5m)` emits one bucket per 5‑minute
-        step, aligned to the query end, providing a consistent time grid for visualizations.
-
-        Read more about these changes in the [PromQL in Elasticsearch](https://www.elastic.co/search-labs/blog/promql-elasticsearch-compute-engine) {{es-labs}} blog.
-      pr: 144967
   - pr: 147289
     summary: "Change ES|QL time-series aggregate windows from future-looking to past-looking samples, matching common analytics behavior and helping visualization tools avoid cutoffs at the end of charts"
     area: ES|QL
@@ -1062,7 +971,7 @@ changelogs:
     issues:
       - 154463
   - pr: 156690
-    summary: Support `STATS` command for `SET_UNMAPPED_FIELDS`="LOAD_ALL"
+    summary: 'Support `STATS` command for `SET unmapped_fields="LOAD_ALL"`'
     area: ES|QL
     type: feature
     issues:
@@ -2182,7 +2091,7 @@ changelogs:
     type: enhancement
     issues: []
   - pr: 159610
-    summary: Fix `TS` queries with `TBUCKET` or `TSTEP` returning no columns instead of an error when timestamp bounds are missing
+    summary: Fix `TS` queries with `TBUCKET` returning no columns instead of an error when timestamp bounds are missing
     area: ES|QL
     type: bug
     issues:
@@ -2656,7 +2565,7 @@ changelogs:
     type: enhancement
     issues: []
   - pr: 160683
-    summary: "[datasets] Delimiter, quote, and escape settings - remove \\n and \\r from error message since they're invalid values"
+    summary: "[datasets] Delimiter, quote, and escape settings - remove newline and carriage return from error message since they're invalid values"
     area: ES|QL
     type: bug
     issues: []
@@ -3195,15 +3104,15 @@ changelogs:
     type: enhancement
     issues: []
   - pr: 161501
-    summary: "New backing indices of time series data streams that use the unmodified deprecated `metrics` policy are managed by data stream lifecycle instead of index lifecycle management. Refer to [troubleshooting documentation](docs-content://troubleshoot/elasticsearch/metrics-policy-not-managed-by-ilm.md)."
+    summary: Migrate metrics data streams' default lifecycle management to DLM
     area: TSDB
     type: breaking
     issues: []
     breaking:
       area: TSDB
-      title: New TSDS backing indices on the unmodified deprecated `metrics` policy prefer the data stream lifecycle
-      details: "New backing indices of a time series data stream (TSDS) that still uses the unmodified deprecated `metrics` index lifecycle policy now prefer the data stream lifecycle over index lifecycle management (ILM). Elasticsearch defaults `index.lifecycle.prefer_ilm` to `false` on those indices at creation time only when all of the following are true: the index is a TSDS backing index; the template resolves `index.lifecycle.name` to `metrics`; that policy is still the pre-installed one (the first version that consists solely of a hot phase with a rollover action); nothing in the index template, the data stream settings, or the create index request sets `index.lifecycle.prefer_ilm`; and `data_streams.lifecycle.prefer_by_default.metrics_enabled` is `true`. An explicit `index.lifecycle.prefer_ilm` value always takes precedence. Existing backing indices stay under ILM. The switch happens the next time Elasticsearch creates a backing index, which is the next rollover after the upgrade. If the data stream already has its own data stream lifecycle, that lifecycle manages the new index. If it doesn't, the minimum data stream lifecycle does."
-      impact: "ILM stops managing new backing indices of time series data streams that still use the unmodified deprecated `metrics` policy. The unmodified policy only rolled the write index over; it did not delete or downsample data. The data stream lifecycle takes over rollover, and tail merging starts. If the data stream already has its own data stream lifecycle, that lifecycle manages the new index; otherwise the minimum data stream lifecycle does. To keep ILM managing new backing indices cluster-wide, set the dynamic cluster setting `data_streams.lifecycle.prefer_by_default.metrics_enabled` to `false`. That cluster setting does not change backing indices that already have `index.lifecycle.prefer_ilm` set to `false`. To keep ILM for new backing indices of specific data streams, set `index.lifecycle.prefer_ilm` to `true` in the component or index template. To put existing backing indices of a data stream back under ILM, update the data stream settings with `PUT /_data_stream/my-time-series/_settings { \"index.lifecycle.prefer_ilm\": true }`."
+      title: Time series data streams on the default `metrics` policy now prefer the data stream lifecycle
+      details: "New backing indices of time series data streams (TSDS) that use the pre-installed `metrics` index lifecycle policy now prefer the data stream lifecycle over index lifecycle management (ILM). This applies only when the `metrics` policy is unmodified, meaning it is still on its first version and consists solely of a hot phase with a rollover action. It is achieved by defaulting `index.lifecycle.prefer_ilm` to `false` on these indices at creation time. An explicit `index.lifecycle.prefer_ilm` value in the index template or create index request always takes precedence. Existing backing indices are not affected."
+      impact: "Time series data streams that use the default `metrics` ILM policy have their new backing indices rolled over and managed according to the data stream lifecycle, not the ILM policy. To keep ILM management, set `index.lifecycle.prefer_ilm` to `true` in the respective component template, or set the dynamic cluster setting `data_streams.lifecycle.prefer_by_default.metrics_enabled` to `false`. Backing indices already created with `prefer_ilm: false` after upgrading stay under DLM until you change this index setting via `PUT /_data_stream/my-time-series/_settings { \"index.lifecycle.prefer_ilm\": true}`."
       notable: false
       essSettingChange: false
   - pr: 161502
@@ -3659,7 +3568,7 @@ changelogs:
     type: enhancement
     issues: []
   - pr: 162471
-    summary: Make delta() independent of partial-state merge order
+    summary: Make `DELTA` results independent of the order in which partial results are merged
     area: ES|QL
     type: bug
     issues:
@@ -3779,7 +3688,7 @@ changelogs:
     issues:
       - 163537
   - pr: 163615
-    summary: Approximate `ts_info`
+    summary: Apply the `LIMIT` to `TS_INFO` early to speed up queries and reduce memory use
     area: ES|QL
     type: enhancement
     issues: []
@@ -3814,7 +3723,7 @@ changelogs:
       title: ES|QL Data Federation is enabled by default in technical preview
       body: |-
         [{{esql}} Data Federation](/reference/query-languages/esql/esql-data-federation.md)
-        is now enabled by default in technical preview on non-serverless deployments.
+        is now enabled by default in technical preview.
         To turn it off, set `esql.federation.enabled` to `false`. It requires an
         Enterprise or trial license.
 
@@ -3837,12 +3746,12 @@ changelogs:
     issues:
       - 163402
   - pr: 163934
-    summary: Read METRICS_INFO fields from doc values
+    summary: Read `METRICS_INFO` fields from doc values
     area: ES|QL
     type: enhancement
     issues: []
   - pr: 163965
-    summary: Dedup info commands' series per shard
+    summary: Fix `TS_INFO` and `METRICS_INFO` missing time series from some shards
     area: ES|QL
     type: bug
     issues: []
@@ -3895,7 +3804,7 @@ changelogs:
     issues:
       - 164372
   - pr: 164470
-    summary: Fix TS_INFO and METRICS_INFO memory accounting
+    summary: Improve memory accounting for `TS_INFO` and `METRICS_INFO`
     area: ES|QL
     type: enhancement
     issues: []
@@ -3915,7 +3824,7 @@ changelogs:
       - 164556
       - 164558
   - pr: 164741
-    summary: Fix case-insensitive queries on wildcard fields
+    summary: Fix case-insensitive queries on `wildcard` fields
     area: Search
     type: bug
     issues:
@@ -3937,7 +3846,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 164881
-    summary: Use METRICS_INFO instead TS_INFO when possible
+    summary: Rewrite `TS_INFO` queries to use `METRICS_INFO` when possible
     area: ES|QL
     type: enhancement
     issues: []
@@ -4081,7 +3990,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 165894
-    summary: Make MIN and MAX skip NaN on statistics and scan paths
+    summary: Make `MIN` and `MAX` skip `NaN` values
     area: ES|QL
     type: bug
     issues: []
@@ -4211,7 +4120,7 @@ changelogs:
     issues:
       - 166510
   - pr: 166666
-    summary: Fix `t_test` losing values of sample b when used as a sub-aggregation
+    summary: Fix `t_test` aggregation losing values of sample B when used as a sub-aggregation
     area: Search
     type: bug
     issues:
@@ -4238,7 +4147,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 166747
-    summary: Detect re-election without no-master state
+    summary: Fix master election detection when a node is re-elected before it applies a no-master state
     area: Cluster Coordination
     type: bug
     issues:
@@ -4249,7 +4158,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 166786
-    summary: "Resolve a reference to a repeated STATS grouping alias to the last grouping of that name, also when that grouping is an unmapped field"
+    summary: Resolve references to a repeated `STATS` grouping alias to the last grouping with that name, including when it's an unmapped field
     area: ES|QL
     type: bug
     issues:
@@ -4267,12 +4176,12 @@ changelogs:
     issues:
       - 166709
   - pr: 166903
-    summary: Verify full-text functions in STATS filters
+    summary: Verify full-text functions in `STATS` filters
     area: ES|QL
     type: bug
     issues: []
   - pr: 166907
-    summary: "[Inference API] Fix Vertex AI tool result merged with user text"
+    summary: Fix Vertex AI tool results being merged with user text
     area: Inference
     type: bug
     issues:
@@ -4289,7 +4198,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 166985
-    summary: Fix case conversion comparisons with multi-valued constants
+    summary: Fix `TO_LOWER` and `TO_UPPER` comparisons with multi-valued constants
     area: ES|QL
     type: bug
     issues:
@@ -4300,7 +4209,7 @@ changelogs:
     type: bug
     issues: []
   - pr: 167044
-    summary: Fix final reduce when batched node responses have no aggregations
+    summary: Fix the final reduce when batched node responses have no aggregations
     area: Search
     type: bug
     issues:
@@ -4312,45 +4221,45 @@ changelogs:
     issues:
       - 163057
   - pr: 167474
-    summary: "Return empty when exclusions cancel every concrete index in FROM, such as `FROM x,-x` and `FROM nomatch*,-x`"
+    summary: Return an empty result when exclusions cancel out every concrete index in `FROM`, such as `FROM x,-x` and `FROM nomatch*,-x`
     area: ES|QL
     type: bug
     issues:
       - 147862
   - pr: 167494
-    summary: "Keep and validate the other arguments of TO_LONG, TO_INTEGER and TO_IP on union types"
+    summary: Keep and validate the other arguments of `TO_LONG`, `TO_INTEGER` and `TO_IP` on union types
     area: ES|QL
     type: bug
     issues: []
   - pr: 167512
-    summary: Fix index count of partially unmapped types
+    summary: Fix the index count in type conflict errors for partially unmapped fields
     area: ES|QL
     type: bug
     issues: []
   - pr: 167534
-    summary: "[Inference] Don't retry 413s for EIS document extraction"
+    summary: Stop retrying HTTP 413 errors for EIS document extraction
     area: Inference
     type: bug
     issues: []
   - pr: 167564
-    summary: "Convert epoch_second/epoch_millis declared dates arithmetically. Out-of-range values now report \"epoch value [x] is out of range for the declared date type\"."
+    summary: Convert `epoch_second` and `epoch_millis` dates arithmetically, and report a clear error for out-of-range values
     area: ES|QL
     type: bug
     issues: []
   - pr: 167697
-    summary: Stop no-op ILM step-info updates for indices on a missing policy from publishing unchanged cluster states and keeping the master queue busy
+    summary: Stop no-op ILM step-info updates for indices with a missing policy from publishing unchanged cluster states
     area: Data streams
     type: bug
     issues:
       - 165096
   - pr: 167847
-    summary: Handle unwrapped stream size error when inflating models
+    summary: Return a circuit breaker error when a model definition exceeds the maximum stream size
     area: Machine Learning
     type: bug
     issues:
       - 159563
   - pr: 168029
-    summary: Memory-map the doc values skip files
+    summary: Memory-map the doc values skip index files
     area: Codec
     type: bug
     issues: []

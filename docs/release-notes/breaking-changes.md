@@ -25,7 +25,7 @@ Search:
 
 TSDB:
 * Introduce the setting to enable minimum lifecycle [#161049](https://github.com/elastic/elasticsearch/pull/161049)
-* New backing indices of time series data streams that use the unmodified deprecated `metrics` policy are managed by data stream lifecycle instead of index lifecycle management. Refer to [troubleshooting documentation](docs-content://troubleshoot/elasticsearch/metrics-policy-not-managed-by-ilm.md). [#161501](https://github.com/elastic/elasticsearch/pull/161501)
+* Migrate metrics data streams' default lifecycle management to DLM [#161501](https://github.com/elastic/elasticsearch/pull/161501)
 
 
 

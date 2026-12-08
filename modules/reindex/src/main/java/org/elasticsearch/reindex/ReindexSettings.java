@@ -238,12 +238,7 @@ public final class ReindexSettings {
                 return Long.MAX_VALUE;
             }
             if (configured > ceilingInBytes) {
-                logger.debug(
-                    "[{}] of [{}] bytes is capped at [{}] bytes",
-                    REINDEX_BULK_MAX_SIZE_SETTING.getKey(),
-                    configured,
-                    ceilingInBytes
-                );
+                logger.debug("bulk size of [{}] bytes is capped at [{}] bytes", configured, ceilingInBytes);
                 return ceilingInBytes;
             }
             return configured;

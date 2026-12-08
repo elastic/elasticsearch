@@ -204,7 +204,7 @@
       },
       "bulk_max_size": {
         "type": "string",
-        "description": "The most bytes each worker puts into one bulk request, for example 4mb. A page that would build a larger bulk is split into several bulks. Overrides the cluster.reindex.bulk_max_size setting for this request, and is capped at half of the coordinating indexing pressure limit of the node that runs it. Must be at least 1b. Best-effort during a rolling upgrade, because a node on an older version ignores it."
+        "description": "The most bytes each worker puts into one bulk request, for example 4mb. A page that would build a larger bulk is split into several bulks. Overrides the cluster.reindex.bulk_max_size setting for this request, and is capped at half of the coordinating indexing pressure limit of the node that runs it. Must be at least 1b. Best-effort during a rolling upgrade, because a node on an older version rejects the parameter and a task that relocates onto an older node continues with that node's setting."
       },
       "slices": {
         "type": "number|string",

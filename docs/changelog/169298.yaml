@@ -1,0 +1,5 @@
+area: Aggregations
+issues: []
+pr: 169298
+summary: "[Aggs] Stop copying shared buckets in pipeline reduce"
+type: bug

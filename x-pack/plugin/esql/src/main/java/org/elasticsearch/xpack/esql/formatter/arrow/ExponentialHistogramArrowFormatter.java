@@ -221,7 +221,7 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         nodes.add(new ArrowFieldNode(buckets, 0)); // counts
     }
 
-    private static void addBucketBuffers(
+    private void addBucketBuffers(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
         IntVector offsets,
@@ -252,7 +252,7 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         return count;
     }
 
-    private static void addDoubleSubBlockChild(
+    private void addDoubleSubBlockChild(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
         Block block,
@@ -264,7 +264,7 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         if (absentCount == 0) {
             addEmptyValidity(bufs, bufWriters);
         } else {
-            bufs.add(dummyArrowBuf(bitSetLength(items)));
+            bufs.add(sizeHandle(bitSetLength(items)));
             bufWriters.add(out -> {
                 if (subBlock.areAllValuesNull()) {
                     return writeAllFalseValidity(out, items);
@@ -279,7 +279,7 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
             });
         }
         long bytes = (long) items * Double.BYTES;
-        bufs.add(dummyArrowBuf(bytes));
+        bufs.add(sizeHandle(bytes));
         bufWriters.add(out -> {
             if (subBlock.areAllValuesNull()) {
                 return writeZeroes(out, bytes);
@@ -297,11 +297,11 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         });
     }
 
-    private static void addIntChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, IntVector values) {
+    private void addIntChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, IntVector values) {
         addEmptyValidity(bufs, bufWriters);
         int count = values.getPositionCount();
         long bytes = (long) count * Integer.BYTES;
-        bufs.add(dummyArrowBuf(bytes));
+        bufs.add(sizeHandle(bytes));
         bufWriters.add(out -> {
             for (int i = 0; i < count; i++) {
                 out.writeIntLE(values.getInt(i));
@@ -310,18 +310,18 @@ class ExponentialHistogramArrowFormatter extends BlockArrowFormatter {
         });
     }
 
-    private static void addLongChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, LongVector values) {
+    private void addLongChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, LongVector values) {
         addEmptyValidity(bufs, bufWriters);
         long bytes = (long) values.getPositionCount() * Long.BYTES;
-        bufs.add(dummyArrowBuf(bytes));
+        bufs.add(sizeHandle(bytes));
         bufWriters.add(out -> writeLongs(out, values));
     }
 
-    private static void addDoubleChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, DoubleVector values) {
+    private void addDoubleChild(List<ArrowBuf> bufs, List<BufWriter> bufWriters, DoubleVector values) {
         addEmptyValidity(bufs, bufWriters);
         int count = values.getPositionCount();
         long bytes = (long) count * Double.BYTES;
-        bufs.add(dummyArrowBuf(bytes));
+        bufs.add(sizeHandle(bytes));
         bufWriters.add(out -> {
             for (int i = 0; i < count; i++) {
                 out.writeDoubleLE(values.getDouble(i));

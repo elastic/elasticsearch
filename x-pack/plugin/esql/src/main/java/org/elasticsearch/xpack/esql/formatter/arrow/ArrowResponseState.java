@@ -19,8 +19,11 @@ import java.util.Arrays;
  * the scratch space they need to write a buffer.
  * <p>
  * Everything here lives on the heap and its size doesn't depend on the number of rows: a scratch array holds at most
- * {@link #SCRATCH_VALUES} values. The heap isn't accounted for by any circuit breaker, so anything that grows with the data
- * must not be kept here. Formatters must not allocate off-heap memory, such as Arrow buffers backed by an allocator, either.
+ * {@link #SCRATCH_VALUES} values. The one exception is the cursor's scratch bytes, which hold a copy of a value stored off-heap
+ * (Arrow-backed strings) and so can keep the largest single such value until {@link #close}.
+ * <p>
+ * The heap isn't accounted for by any circuit breaker, so anything that grows with the data must not be kept here.
+ * Formatters must not allocate off-heap memory, such as Arrow buffers backed by an allocator, either.
  * <p>
  * An instance is not thread safe. Formatters use it while a response encodes a page, one at a time, and a scratch array is
  * only valid until the same kind of array is requested again, which is within a single {@link BlockArrowFormatter.BufWriter}
@@ -40,7 +43,9 @@ final class ArrowResponseState implements Releasable {
     private double[] doubles;
     private PagedBytesCursor cursor;
     private BytesRef chunk;
-    private ArrowBuf[] handles = new ArrowBuf[16];
+    private static final ArrowBuf[] NO_HANDLES = new ArrowBuf[0];
+
+    private ArrowBuf[] handles = NO_HANDLES;
     private int usedHandles;
 
     /**
@@ -98,7 +103,7 @@ final class ArrowResponseState implements Releasable {
      */
     ArrowBuf sizeHandle(long size) {
         if (usedHandles == handles.length) {
-            handles = Arrays.copyOf(handles, handles.length * 2);
+            handles = Arrays.copyOf(handles, Math.max(16, handles.length * 2));
         }
         ArrowBuf handle = handles[usedHandles];
         if (handle == null) {
@@ -126,7 +131,7 @@ final class ArrowResponseState implements Releasable {
         doubles = null;
         cursor = null;
         chunk = null;
-        handles = new ArrowBuf[16];
+        handles = NO_HANDLES;
         usedHandles = 0;
     }
 }

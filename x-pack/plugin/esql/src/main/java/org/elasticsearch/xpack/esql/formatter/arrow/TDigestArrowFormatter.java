@@ -148,7 +148,7 @@ class TDigestArrowFormatter extends BlockArrowFormatter {
     }
 
     /** A nullable float64 child: absent values are null, with a zero placeholder in the values buffer. */
-    private static void addDoubleChild(
+    private void addDoubleChild(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
         TDigestBlock block,
@@ -159,7 +159,7 @@ class TDigestArrowFormatter extends BlockArrowFormatter {
         if (absentCount == 0) {
             addEmptyValidity(bufs, bufWriters);
         } else {
-            bufs.add(dummyArrowBuf(bitSetLength(positions)));
+            bufs.add(sizeHandle(bitSetLength(positions)));
             bufWriters.add(out -> {
                 TDigestHolder scratch = new TDigestHolder();
                 BitPacker bits = new BitPacker(out);
@@ -169,7 +169,7 @@ class TDigestArrowFormatter extends BlockArrowFormatter {
                 return bits.finish();
             });
         }
-        bufs.add(dummyArrowBuf((long) positions * Double.BYTES));
+        bufs.add(sizeHandle((long) positions * Double.BYTES));
         bufWriters.add(out -> {
             TDigestHolder scratch = new TDigestHolder();
             for (int position = 0; position < positions; position++) {
@@ -186,7 +186,7 @@ class TDigestArrowFormatter extends BlockArrowFormatter {
     }
 
     /** A non-nullable list child: no validity buffers (null digests are empty lists), offsets, then the values. */
-    private static void addListChild(
+    private void addListChild(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
         TDigestBlock block,

@@ -149,6 +149,7 @@ final class ScalarArrowFormatters {
                                     out.writeDoubleLE(0);
                                 }
                             } else {
+                                assert block.getFirstValueIndex(position) == position : "single-valued block must be dense";
                                 out.writeDoubleLE(block.getDouble(position));
                             }
                         }
@@ -219,6 +220,7 @@ final class ScalarArrowFormatters {
                                     out.writeIntLE(0);
                                 }
                             } else {
+                                assert block.getFirstValueIndex(position) == position : "single-valued block must be dense";
                                 out.writeIntLE(block.getInt(position));
                             }
                         }
@@ -310,6 +312,7 @@ final class ScalarArrowFormatters {
                                     out.writeLongLE(0);
                                 }
                             } else {
+                                assert block.getFirstValueIndex(position) == position : "single-valued block must be dense";
                                 out.writeLongLE(arrowValue(block.getLong(position)));
                             }
                         }
@@ -405,6 +408,7 @@ final class ScalarArrowFormatters {
                                     bits.add(false);
                                 }
                             } else {
+                                assert block.getFirstValueIndex(position) == position : "single-valued block must be dense";
                                 bits.add(block.getBoolean(position));
                             }
                         }

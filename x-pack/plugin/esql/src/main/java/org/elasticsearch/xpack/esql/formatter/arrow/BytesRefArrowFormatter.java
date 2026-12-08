@@ -89,6 +89,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                 }
                 continue;
             }
+            assert singleValued == false || block.getFirstValueIndex(position) == position : "single-valued block must be dense";
             int start = singleValued ? position : block.getFirstValueIndex(position);
             int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
@@ -108,6 +109,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             if (block.isNull(position)) {
                 continue;
             }
+            assert singleValued == false || block.getFirstValueIndex(position) == position : "single-valued block must be dense";
             int start = singleValued ? position : block.getFirstValueIndex(position);
             int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
@@ -135,6 +137,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
             if (block.isNull(position)) {
                 continue;
             }
+            assert singleValued == false || block.getFirstValueIndex(position) == position : "single-valued block must be dense";
             int start = singleValued ? position : block.getFirstValueIndex(position);
             int end = singleValued ? position + 1 : start + block.getValueCount(position);
             for (int valueIndex = start; valueIndex < end; valueIndex++) {
@@ -227,6 +230,7 @@ class BytesRefArrowFormatter extends BlockArrowFormatter {
                     }
                     continue;
                 }
+                assert singleValued == false || block.getFirstValueIndex(position) == position : "single-valued block must be dense";
                 int start = singleValued ? position : block.getFirstValueIndex(position);
                 int end = singleValued ? position + 1 : start + block.getValueCount(position);
                 for (int valueIndex = start; valueIndex < end; valueIndex++) {

@@ -189,7 +189,7 @@ abstract class BlockArrowFormatter {
      * @param offsets the end offset of every list, preceded by 0. The caller keeps it alive until the buffers are written, and
      *                accounts for it, which is why it is a vector and not an array: it grows with the number of rows.
      */
-    protected static void addNonNullableListBuffers(
+    protected void addNonNullableListBuffers(
         List<ArrowBuf> bufs,
         List<BufWriter> bufWriters,
         IntVector offsets,
@@ -199,7 +199,7 @@ abstract class BlockArrowFormatter {
         addEmptyValidity(bufs, bufWriters);
         int offsetCount = offsets.getPositionCount();
         long offsetsBytes = (long) offsetCount * Integer.BYTES;
-        bufs.add(dummyArrowBuf(offsetsBytes));
+        bufs.add(sizeHandle(offsetsBytes));
         bufWriters.add(out -> {
             for (int i = 0; i < offsetCount; i++) {
                 out.writeIntLE(offsets.getInt(i));
@@ -208,7 +208,7 @@ abstract class BlockArrowFormatter {
         });
         addEmptyValidity(bufs, bufWriters);
         long valuesBytes = (long) offsets.getInt(offsetCount - 1) * itemBytes;
-        bufs.add(dummyArrowBuf(valuesBytes));
+        bufs.add(sizeHandle(valuesBytes));
         bufWriters.add(out -> {
             long written = valuesWriter.write(out);
             assert written == valuesBytes : "Expected " + valuesBytes + " bytes, wrote " + written;

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.common.bytes;
 
+import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.elasticsearch.common.util.ByteArray;
@@ -127,7 +128,7 @@ public class PagedBytesCursor {
      */
     public byte[] scratchBytes(int minLength) {
         if (scratchBytes == null || scratchBytes.length < minLength) {
-            scratchBytes = new byte[minLength];
+            scratchBytes = new byte[ArrayUtil.oversize(minLength, Byte.BYTES)];
         }
         return scratchBytes;
     }

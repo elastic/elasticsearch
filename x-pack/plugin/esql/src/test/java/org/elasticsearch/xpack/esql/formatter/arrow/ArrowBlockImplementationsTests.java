@@ -34,6 +34,7 @@ import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.util.NumericUtils;
 import org.junit.After;
 import org.junit.AfterClass;
 
@@ -172,6 +173,32 @@ public class ArrowBlockImplementationsTests extends ESTestCase {
         @Override
         Object fromArrow(Object value) {
             return ((LocalDateTime) value).toInstant(ZoneOffset.UTC).toEpochMilli();
+        }
+    }, new TypeOps("unsigned_long", DataType.UNSIGNED_LONG) {
+        @Override
+        Object randomValue() {
+            return randomLong();
+        }
+
+        @Override
+        Block.Builder newBuilder(BlockFactory factory, int positions) {
+            return factory.newLongBlockBuilder(positions);
+        }
+
+        @Override
+        void append(Block.Builder builder, Object value) {
+            ((LongBlock.Builder) builder).appendLong((Long) value);
+        }
+
+        @Override
+        Block constant(BlockFactory factory, Object value, int positions) {
+            return factory.newConstantLongBlockWith((Long) value, positions);
+        }
+
+        /** Blocks store unsigned longs with the sign bit flipped, whereas Arrow's {@code UInt64} holds the plain bits. */
+        @Override
+        Object fromArrow(Object value) {
+            return (Long) value ^ NumericUtils.TWOS_COMPLEMENT_BITMASK;
         }
     }, new TypeOps("integer", DataType.INTEGER) {
         @Override

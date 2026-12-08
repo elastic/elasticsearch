@@ -251,6 +251,24 @@ public class ArrowResponseTests extends ESTestCase {
         }
     );
 
+    /**
+     * Expected Arrow value of an IP: IPv4-mapped IPv6 addresses are shortened to their 4 bytes.
+     * See https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2
+     */
+    private static BytesRef shortenIpV4Addresses(BytesRef value) {
+        if (value.length == 16) {
+            boolean isIpV4 = true;
+            for (int i = 0; i < 10; i++) {
+                isIpV4 &= value.bytes[value.offset + i] == 0;
+            }
+            isIpV4 &= value.bytes[value.offset + 10] == (byte) 0xFF && value.bytes[value.offset + 11] == (byte) 0xFF;
+            if (isIpV4) {
+                return new BytesRef(value.bytes, value.offset + 12, 4);
+            }
+        }
+        return value;
+    }
+
     static final ValueType IP_VALUES = new ValueTypeImpl<BytesRefBlock.Builder, BytesRefBlock, VarBinaryVector>(
         "ip",
         factory -> factory.newBytesRefBlockBuilder(0),
@@ -259,7 +277,7 @@ public class ArrowResponseTests extends ESTestCase {
             assertEquals(16, addr.length); // Make sure all is ipv6-mapped
             block.appendBytesRef(new BytesRef(addr));
         },
-        (b, i, s) -> ValueConversions.shortenIpV4Addresses(b.getBytesRef(i, s), new BytesRef()),
+        (b, i, s) -> shortenIpV4Addresses(b.getBytesRef(i, s)),
         (v, i) -> new BytesRef(v.get(i))
     );
 

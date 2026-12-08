@@ -695,6 +695,7 @@ tests:
   - :qa:packaging:destructiveDistroTest.default-docker
   - :qa:packaging:destructiveDistroTest.default-dockerIronBank
   - :qa:packaging:destructiveDistroTest.default-dockerWolfi
+  - :qa:packaging:destructiveDistroTest.default-rpm
   method: test10Install
   issue: https://github.com/elastic/elasticsearch/issues/169155
 - class: org.elasticsearch.packaging.test.DockerTests

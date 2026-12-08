@@ -414,10 +414,13 @@ public final class BulkByPaginatedSearchWireSerializingTestUtils {
     }
 
     /**
-     * A random valid (greater than zero) {@code bulk_max_size}.
+     * A random valid (greater than zero) {@code bulk_max_size}, which is sometimes small and sometimes anywhere up to
+     * {@link Long#MAX_VALUE} bytes.
      */
     public static ByteSizeValue randomBulkMaxSize() {
-        return ByteSizeValue.ofBytes(ESTestCase.randomLongBetween(1, 1L << 30));
+        return ByteSizeValue.ofBytes(
+            ESTestCase.randomBoolean() ? ESTestCase.randomLongBetween(1, 1L << 30) : ESTestCase.randomLongBetween(1, Long.MAX_VALUE)
+        );
     }
 
     /**

@@ -119,7 +119,7 @@ public abstract class AbstractBulkByPaginatedSearchRequestTestCase<R extends Abs
     }
 
     /**
-     * Assert every slice of a five way split gets the parent's full bulk_max_size rather than a share of it. The absent case is
+     * Assert every slice of a split gets the parent's full bulk_max_size rather than a share of it. The absent case is
      * covered by testForSlice.
      */
     public void testForSliceCopiesBulkMaxSizeUndivided() {
@@ -130,7 +130,7 @@ public abstract class AbstractBulkByPaginatedSearchRequestTestCase<R extends Abs
         R original = newRequest();
         original.setBulkMaxSize(bulkMaxSize);
         TaskId slicingTask = new TaskId(randomAlphaOfLength(5), randomLong());
-        int slices = 5;
+        int slices = between(2, 1000);
         for (int sliceId = 0; sliceId < slices; sliceId++) {
             SearchRequest sliceRequest = new SearchRequest(original.getSearchRequest());
             sliceRequest.source(sliceRequest.source().shallowCopy().slice(new SliceBuilder(sliceId, slices)));

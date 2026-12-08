@@ -245,7 +245,7 @@ public class LocalFileAccessTests extends ESTestCase {
         LocalFileAccess.UNRESTRICTED.check((String) null);
     }
 
-    // --- ensureReadable: the check on each path a file:// provider opens ---
+    // --- ensureAccessible: the check on each path a file:// provider opens ---
 
     private static LocalFileAccess allowing(Path... roots) {
         Settings.Builder settings = Settings.builder();
@@ -262,7 +262,7 @@ public class LocalFileAccessTests extends ESTestCase {
             StoragePath.ofLocalPath(allowed.resolve("a.csv")),
             StoragePath.ofLocalPath(allowed.resolve("d").resolve(".hidden"))
         )) {
-            assertThat(path.toString(), access.ensureReadable(path), sameInstance(path));
+            assertThat(path.toString(), access.ensureAccessible(path), sameInstance(path));
         }
     }
 
@@ -271,7 +271,7 @@ public class LocalFileAccessTests extends ESTestCase {
         LocalFileAccess access = allowing(allowed);
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> access.ensureReadable(StoragePath.ofLocalPath(createTempDir().resolve("f.csv")))
+            () -> access.ensureAccessible(StoragePath.ofLocalPath(createTempDir().resolve("f.csv")))
         );
         assertThat(e.getMessage(), containsString("esql.external.local_allowed_paths"));
         assertThat(e.getMessage(), containsString("f.csv"));
@@ -282,14 +282,14 @@ public class LocalFileAccessTests extends ESTestCase {
         Path allowed = createTempDir();
         LocalFileAccess access = allowing(allowed);
         StoragePath sibling = StoragePath.of(StoragePath.fileUri(allowed) + "-sibling/f.csv");
-        expectThrows(IllegalArgumentException.class, () -> access.ensureReadable(sibling));
+        expectThrows(IllegalArgumentException.class, () -> access.ensureAccessible(sibling));
     }
 
     public void testEnsureReadableMatchesTheSecondRoot() {
         Path first = createTempDir();
         Path second = createTempDir();
         StoragePath path = StoragePath.ofLocalPath(second.resolve("f.csv"));
-        assertThat(allowing(first, second).ensureReadable(path), sameInstance(path));
+        assertThat(allowing(first, second).ensureAccessible(path), sameInstance(path));
     }
 
     /** A {@code ..} is resolved before the comparison, and the path returned is the resolved one. */
@@ -297,7 +297,7 @@ public class LocalFileAccessTests extends ESTestCase {
         Path allowed = createTempDir();
         StoragePath dotted = StoragePath.of(StoragePath.fileUri(allowed) + "/a/../b/./f.csv");
         assertThat(
-            allowing(allowed).ensureReadable(dotted).toString(),
+            allowing(allowed).ensureAccessible(dotted).toString(),
             equalTo(StoragePath.ofLocalPath(allowed.resolve("b").resolve("f.csv")).toString())
         );
     }
@@ -305,7 +305,7 @@ public class LocalFileAccessTests extends ESTestCase {
     public void testEnsureReadableRefusesADotDotEscape() {
         Path allowed = createTempDir();
         StoragePath escape = StoragePath.of(StoragePath.fileUri(allowed) + "/../" + allowed.getFileName() + "-x/f.csv");
-        expectThrows(IllegalArgumentException.class, () -> allowing(allowed).ensureReadable(escape));
+        expectThrows(IllegalArgumentException.class, () -> allowing(allowed).ensureAccessible(escape));
     }
 
     /** Glob characters and commas are literal here: the path is the one about to be opened, not a query location. */
@@ -314,33 +314,33 @@ public class LocalFileAccessTests extends ESTestCase {
         LocalFileAccess access = allowing(allowed);
         for (String name : List.of("*.csv", "{a,b}.csv", "a,b.csv", "[x].csv")) {
             StoragePath path = StoragePath.of(StoragePath.fileUri(allowed) + "/" + name);
-            assertThat(name, access.ensureReadable(path), sameInstance(path));
+            assertThat(name, access.ensureAccessible(path), sameInstance(path));
         }
         StoragePath escapeAfterGlob = StoragePath.of(StoragePath.fileUri(allowed) + "/*/../../" + allowed.getFileName() + "-x/f.csv");
-        expectThrows(IllegalArgumentException.class, () -> access.ensureReadable(escapeAfterGlob));
+        expectThrows(IllegalArgumentException.class, () -> access.ensureAccessible(escapeAfterGlob));
     }
 
     public void testEnsureReadableRefusesWhenDisabled() {
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
-            () -> LocalFileAccess.create(Settings.EMPTY).ensureReadable(StoragePath.of("file:///tmp/f.csv"))
+            () -> LocalFileAccess.create(Settings.EMPTY).ensureAccessible(StoragePath.of("file:///tmp/f.csv"))
         );
         assertThat(e.getMessage(), equalTo(LocalFileAccess.LOCAL_DISK_DISABLED_MESSAGE));
     }
 
     public void testEnsureReadableLeavesOtherSchemesAlone() {
         StoragePath s3 = StoragePath.of("s3://bucket/../key.csv");
-        assertThat(LocalFileAccess.create(Settings.EMPTY).ensureReadable(s3), sameInstance(s3));
-        assertThat(allowing(createTempDir()).ensureReadable(s3), sameInstance(s3));
+        assertThat(LocalFileAccess.create(Settings.EMPTY).ensureAccessible(s3), sameInstance(s3));
+        assertThat(allowing(createTempDir()).ensureAccessible(s3), sameInstance(s3));
     }
 
     public void testUnrestrictedEnsureReadableReturnsAnyPath() {
         StoragePath path = StoragePath.of("file:///etc/passwd");
-        assertThat(LocalFileAccess.UNRESTRICTED.ensureReadable(path), sameInstance(path));
+        assertThat(LocalFileAccess.UNRESTRICTED.ensureAccessible(path), sameInstance(path));
     }
 
     /**
-     * Whatever {@code ensureReadable} accepts, the path it returns lands under the root when opened the way the
+     * Whatever {@code ensureAccessible} accepts, the path it returns lands under the root when opened the way the
      * {@code file} provider opens it: parsed as a local path and resolved against the process directory. A path with
      * no leading separator after the scheme, such as {@code file:///C:/outside.csv} on Linux, is relative; checking it
      * against the root while the provider opened it against the process directory would read outside the root.
@@ -359,7 +359,7 @@ public class LocalFileAccessTests extends ESTestCase {
         )) {
             StoragePath returned;
             try {
-                returned = access.ensureReadable(StoragePath.of(location));
+                returned = access.ensureAccessible(StoragePath.of(location));
             } catch (IllegalArgumentException e) {
                 continue;
             }
@@ -372,6 +372,6 @@ public class LocalFileAccessTests extends ESTestCase {
         assumeTrue("a / root is POSIX-only", PathUtils.getDefaultFileSystem().getSeparator().equals("/"));
         LocalFileAccess access = LocalFileAccess.create(Settings.builder().putList("esql.external.local_allowed_paths", "/").build());
         StoragePath path = StoragePath.of("file:///etc/passwd");
-        assertThat(access.ensureReadable(path), sameInstance(path));
+        assertThat(access.ensureAccessible(path), sameInstance(path));
     }
 }

@@ -56,7 +56,7 @@ public class LocalFileAccess {
         public void check(String location) { /* unrestricted */ }
 
         @Override
-        public StoragePath ensureReadable(StoragePath path) {
+        public StoragePath ensureAccessible(StoragePath path) {
             return path;
         }
     };
@@ -126,7 +126,7 @@ public class LocalFileAccess {
         // resolving it would throw InvalidPathException on filesystems that reject glob metacharacters
         // (notably the Windows mock FS used in tests). Mirror LocalStorageProvider.toFilePath and validate the
         // longest non-glob prefix directory instead. A ".." after the first glob character is not seen here; each path
-        // the glob expands to is checked when it is opened (ensureReadable).
+        // the glob expands to is checked when it is opened (ensureAccessible).
         String localPath = path.isPattern() ? path.patternPrefix().localPath() : path.localPath();
         Path resolved = PathUtils.get(allowedRoots, localPath);
         if (resolved == null) {
@@ -147,7 +147,7 @@ public class LocalFileAccess {
      * @throws IllegalArgumentException if local-disk access is disabled or the path is outside every allowed root
      */
     @SuppressForbidden(reason = "resolves a file:// path to the Path the local storage provider opens")
-    public StoragePath ensureReadable(StoragePath path) {
+    public StoragePath ensureAccessible(StoragePath path) {
         if ("file".equalsIgnoreCase(path.scheme()) == false) {
             return path;
         }

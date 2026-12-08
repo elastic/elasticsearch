@@ -1774,8 +1774,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * {@link #messageReceived} with the request's wait budget: {@code null} until the request first waits for cluster
-     * state, then the one {@link ReadyDeadline} every later wait of the same request draws on.
+     * {@link #messageReceived} with the request's wait budget: {@code null} until the request waits for this node's first
+     * applied cluster state, then the {@link ReadyDeadline} that wait draws on.
      */
     private void receive(DataNodeRequest request, TransportChannel channel, Task task, @Nullable ReadyDeadline deadline) {
         ActionListener<DataNodeComputeResponse> channelListener = new ChannelActionListener<>(channel);
@@ -2015,8 +2015,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * The one bound on all the waits of a request, taken from {@link ExternalSourceSettings#WORKER_READY_TIMEOUT} when the
-     * request first waits; a later wait of the same request gets what is left.
+     * The bound on a request's wait for this node's first applied cluster state, taken from
+     * {@link ExternalSourceSettings#WORKER_READY_TIMEOUT} when the request starts waiting.
      */
     private final class ReadyDeadline {
         private final TimeValue total = workerReadyTimeout.get();
@@ -2118,15 +2118,15 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 }
             }, state -> task.isCancelled() || ready.test(state));
         } catch (Exception e) {
-            // A node shutting down rejects the scheduling; at the authorizer site a throw would otherwise escape its
-            // listener without answering the channel.
+            // A node shutting down rejects the scheduling; a throw here would otherwise escape the listener without
+            // answering the channel.
             if (first.getAsBoolean()) {
                 failWithoutStarting(request, listener, e);
             }
         }
     }
 
-    /** The retryable refusal of a worker that has not applied the cluster state the query was planned from. */
+    /** The retryable refusal of a worker that has not yet applied its first cluster state. */
     static ExternalUnavailableException workerNotReady(String detail) {
         return new ExternalUnavailableException(ExternalException.Condition.WORKER_NOT_READY, detail, "");
     }

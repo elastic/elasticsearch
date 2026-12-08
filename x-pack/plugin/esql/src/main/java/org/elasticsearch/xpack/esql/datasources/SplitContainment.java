@@ -23,10 +23,11 @@ import java.util.Objects;
 import java.util.function.Predicate;
 
 /**
- * The one check a data node applies to an external read it is sent: every split it is handed must lie within the
- * resource the read names. A node executes the read the coordinator planned (resource, format and config as carried in
- * the plan) without looking the dataset up in its own cluster state, and the splits travel beside that read, so this is
- * what keeps a plan from pairing a dataset's credentials with files outside its resource.
+ * Checks that every split a data node is handed for a dataset read lies within the resource the read names. A node
+ * executes the read the coordinator planned (resource, format and config as carried in the plan) without looking the
+ * dataset up in its own cluster state. The resource and the splits arrive in the same plan from a sender the node
+ * already trusts, so this is not an access control: it catches a planning mistake that would read a dataset's files
+ * under the wrong resource before anything is read.
  */
 public final class SplitContainment {
 

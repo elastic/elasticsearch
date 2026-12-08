@@ -767,3 +767,8 @@ tests:
   - :x-pack:plugin:yamlRestTest
   method: test {yaml=esql/281_unmapped_load_subqueries_views/load warns when a view's output null-fills a field the view would have loaded}
   issue: https://github.com/elastic/elasticsearch/issues/169200
+- class: org.elasticsearch.xpack.esql.action.StoredStreamPageProducerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testAFailedStreamIsNotReportedAsFailedBeforeItsRowsAreReadable
+  issue: https://github.com/elastic/elasticsearch/issues/169130

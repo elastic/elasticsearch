@@ -738,3 +738,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
   issue: https://github.com/elastic/elasticsearch/issues/169324
+- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
+  tasks:
+  - :qa:rolling-upgrade:v9.5.8#bwcTest
+  method: testNullElements {upgradedNodes=3}
+  issue: https://github.com/elastic/elasticsearch/issues/169327

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.support.IndicesOptions;
@@ -38,7 +37,6 @@ import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.junit.AfterClass;
-import org.junit.Before;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -70,13 +68,6 @@ public class DataNodeSplitLocalPathIT extends AbstractExternalDataSourceIT {
     @AfterClass
     public static void clearAllowedRoot() {
         allowedRoot = null;
-    }
-
-    @Before
-    public void requireSnapshotBuild() {
-        // The exec carries no dataset name, which a data node accepts only on a snapshot build; a release build refuses
-        // the request before reading anything, so neither case would exercise the file check there.
-        assumeTrue("a data node reads a source with no dataset name only on snapshot builds", Build.current().isSnapshot());
     }
 
     @Override

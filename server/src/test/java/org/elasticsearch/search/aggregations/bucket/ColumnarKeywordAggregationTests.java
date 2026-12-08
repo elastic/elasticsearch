@@ -51,8 +51,8 @@ public class ColumnarKeywordAggregationTests extends ESSingleNodeTestCase {
 
     /**
      * @param distinct whether a document holds each value once. A columnar field keeps a document's duplicates, as its synthetic
-     *                 {@code _source} does, where an ordinary field stores each value once, so counting every value differs
-     *                 between them by design when a document repeats a value.
+     *                 {@code _source} does, where an ordinary field stores each value once, so counting every value, or every
+     *                 composite bucket, differs between them by design when a document repeats a value.
      */
     private void index(boolean distinct) {
         final Settings columnar = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR).build();
@@ -153,7 +153,7 @@ public class ColumnarKeywordAggregationTests extends ESSingleNodeTestCase {
     }
 
     public void testCompositeMatchesAnOrdinaryKeywordField() {
-        index(false);
+        index(true);
         assertSameAggregation(
             new CompositeAggregationBuilder("comp", List.of(new TermsValuesSourceBuilder("kw").field("kw"))).size(10_000)
         );

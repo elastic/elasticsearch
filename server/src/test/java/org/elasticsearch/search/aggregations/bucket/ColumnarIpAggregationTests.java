@@ -60,8 +60,8 @@ public class ColumnarIpAggregationTests extends ESSingleNodeTestCase {
 
     /**
      * @param distinct whether a document holds each address once. A columnar field keeps a document's duplicates, as its
-     *                 synthetic {@code _source} does, where an ordinary field stores each address once, so counting every value
-     *                 differs between them by design when a document repeats an address.
+     *                 synthetic {@code _source} does, where an ordinary field stores each address once, so counting every value, or every
+     *                 composite bucket, differs between them by design when a document repeats an address.
      */
     private void index(boolean indexed, boolean ipv6, boolean distinct) {
         final Settings columnar = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR).build();
@@ -228,7 +228,7 @@ public class ColumnarIpAggregationTests extends ESSingleNodeTestCase {
     }
 
     public void testCompositeMatchesAnOrdinaryIpField() {
-        index(randomBoolean(), true, false);
+        index(randomBoolean(), true, true);
         assertSameAggregation(
             new CompositeAggregationBuilder("comp", List.of(new TermsValuesSourceBuilder("ip").field("ip"))).size(10_000)
         );

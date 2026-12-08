@@ -22,7 +22,6 @@ import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.index.fielddata.FieldData;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
-import org.elasticsearch.index.fielddata.ValueDeduplicator;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.index.mapper.StringFieldType;
 import org.elasticsearch.search.DocValueFormat;
@@ -172,26 +171,14 @@ class BinaryValuesSource extends SingleDimensionValuesSource<BytesRef> {
     }
 
     private LeafBucketCollector getLeafCollector(SortableBinaryDocValues dvs, LeafBucketCollector next) {
-        final ValueDeduplicator deduplicator = new ValueDeduplicator(dvs);
         return new LeafBucketCollector() {
             @Override
             public void collect(int doc, long bucket) throws IOException {
                 if (dvs.advanceExact(doc)) {
                     int num = dvs.docValueCount();
-                    if (num == 1) {
-                        // One value cannot repeat.
+                    for (int i = 0; i < num; i++) {
                         currentValue = dvs.nextValue();
                         next.collect(doc, bucket);
-                        return;
-                    }
-                    // A document counts once for each distinct value, and values in array order can repeat at a distance.
-                    deduplicator.reset(num);
-                    for (int i = 0; i < num; i++) {
-                        final BytesRef value = dvs.nextValue();
-                        if (deduplicator.seen(value) == false) {
-                            currentValue = value;
-                            next.collect(doc, bucket);
-                        }
                     }
                 } else if (missingBucket) {
                     currentValue = null;

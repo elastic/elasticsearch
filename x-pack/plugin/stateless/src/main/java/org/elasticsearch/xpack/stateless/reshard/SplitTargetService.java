@@ -708,16 +708,16 @@ public class SplitTargetService {
             }
         }
 
-        private boolean isExpectedHandoffRequest(
+        static boolean isExpectedHandoffRequest(
             SplitMetadata splitMetadata,
             ActiveSourceShard activeSourceShard,
             TransportReshardSplitAction.Request handoffRequest
         ) {
             return handoffRequest.shardId().equals(splitMetadata.shardId)
-                || handoffRequest.targetNode().equals(splitMetadata.localNode)
-                || handoffRequest.targetPrimaryTerm() != splitMetadata.targetPrimaryTerm
-                || handoffRequest.sourceNode().equals(activeSourceShard.sourceShardNode)
-                || handoffRequest.sourcePrimaryTerm() != activeSourceShard.sourcePrimaryTerm;
+                && handoffRequest.targetNode().equals(splitMetadata.localNode)
+                && handoffRequest.targetPrimaryTerm() == splitMetadata.targetPrimaryTerm
+                && handoffRequest.sourceNode().equals(activeSourceShard.sourceShardNode)
+                && handoffRequest.sourcePrimaryTerm() == activeSourceShard.sourcePrimaryTerm;
         }
 
         private void resolveSourceShard(StartSplitRetryState retryState, ActionListener<ActiveSourceShard> listener) {

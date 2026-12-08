@@ -51,12 +51,12 @@ for branch in "${branches[@]}"; do
 
   source "$CI_DIR/java-versions.properties"
   export JAVA_HOME="$HOME/.java/$ES_BUILD_JAVA"
-  export PATH="$JAVA_HOME/bin:$PATH"
 
   # Like windows-run-gradle.sh
   resolve_toolchains "$branch" check "$@"
   # Like packaging-test.ps1
   (
+    export PATH="$JAVA_HOME/bin:$PATH"
     unset JAVA_HOME
     resolve_toolchains "$branch" destructiveDistroTest "$@"
   )

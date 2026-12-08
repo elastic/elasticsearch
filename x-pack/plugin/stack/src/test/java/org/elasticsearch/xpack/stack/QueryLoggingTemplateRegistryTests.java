@@ -153,12 +153,13 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
      * names a release wrote at the root before they moved under a namespace, which stay mapped because readers query them.
      */
     public void testQueryLogRootHoldsExactlyRootFieldsNamespacesAndShippedNames() throws IOException {
+        Map<String, Object> root = castMap(queryLogMapping().get("properties"));
         Set<String> expected = new HashSet<>(SHIPPED_ROOT_NAMES.keySet());
         for (var field : QueryLogging.ROOT_FIELDS) {
             expected.add(field.name().substring(QueryLogging.ES_QUERY_FIELDS_PREFIX.length()));
         }
         for (Namespace namespace : Namespace.values()) {
-            if (castMap(queryLogMapping().get("properties")).containsKey(namespace.key())) {
+            if (root.containsKey(namespace.key())) {
                 expected.add(namespace.key());
             }
         }
@@ -166,7 +167,7 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
             "the root of the query log holds the root fields declared in QueryLogging.ROOT_FIELDS, the producer namespaces and the names a"
                 + " release shipped there; a field for something only one producer has goes under its namespace",
             expected,
-            castMap(queryLogMapping().get("properties")).keySet()
+            root.keySet()
         );
     }
 
@@ -175,7 +176,8 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
      * way, and nothing in the query log is mapped with {@code copy_to}: the producer writes both names, so neither depends on the other.
      */
     public void testShippedRootNamesKeepTheirMappingAndHaveANamespacedTwin() throws IOException {
-        Map<String, Object> root = castMap(queryLogMapping().get("properties"));
+        Map<String, Object> querylog = queryLogMapping();
+        Map<String, Object> root = castMap(querylog.get("properties"));
         for (var shipped : SHIPPED_ROOT_NAMES.entrySet()) {
             String name = shipped.getKey();
             String[] moved = shipped.getValue().split("\\.");
@@ -184,7 +186,7 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
             Map<String, Object> namespaced = castMap(castMap(castMap(root.get(moved[0])).get("properties")).get(moved[1]));
             assertEquals("[" + shipped.getValue() + "] is not mapped like the root name it moved from", expected, namespaced);
         }
-        assertNoCopyTo("elasticsearch.querylog", queryLogMapping());
+        assertNoCopyTo("elasticsearch.querylog", querylog);
     }
 
     private static void assertNoCopyTo(String path, Map<String, Object> mapping) {

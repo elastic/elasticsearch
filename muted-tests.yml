@@ -366,11 +366,6 @@ tests:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
   method: "test {yaml=multi_cluster/40_text_expansion/*}"
   issue: https://github.com/elastic/elasticsearch/issues/164050
-- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
-  tasks:
-  - :test:test-clusters:test
-  method: testNeverLosesOrDuplicatesLinesDuringRepeatedRollovers
-  issue: https://github.com/elastic/elasticsearch/issues/163277
 - class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
   tasks:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
@@ -396,11 +391,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testGetVirtualBatchedCompoundCommitChunkFailureWhenIndexCloses
   issue: https://github.com/elastic/elasticsearch/issues/164538
-- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
-  tasks:
-  - :test:test-clusters:test
-  method: testWaitsForLiveFileRecreatedAfterRename
-  issue: https://github.com/elastic/elasticsearch/issues/164549
 - class: org.elasticsearch.xpack.esql.qa.single_node.PushQueriesStringIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest

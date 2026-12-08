@@ -12,14 +12,18 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.ShardBatchIndexer;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesFailure;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
 import org.elasticsearch.action.search.ShardSearchFailure;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.metadata.DatasetMapping;
+import org.elasticsearch.cluster.metadata.DatasetMetadata;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -62,6 +66,7 @@ import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.RemoteClusterAware;
@@ -69,8 +74,10 @@ import org.elasticsearch.transport.RemoteClusterService;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
+import org.elasticsearch.xpack.esql.action.EsqlQueryAction;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
+import org.elasticsearch.xpack.esql.action.PreparedEsqlQueryRequest;
 import org.elasticsearch.xpack.esql.action.TimeSpanMarker;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
@@ -142,9 +149,11 @@ import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.EsqlParser;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.LetBinding;
 import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QuerySetting;
+import org.elasticsearch.xpack.esql.plan.QuerySettingDef;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.ResolvedSettings;
 import org.elasticsearch.xpack.esql.plan.SettingsValidationContext;
@@ -172,7 +181,6 @@ import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.MarkJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
-import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -210,6 +218,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -218,9 +227,13 @@ import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.LongFunction;
 
 import static java.util.stream.Collectors.toSet;
 import static org.elasticsearch.xpack.esql.session.SessionUtils.checkPagesBelowSize;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPages;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.fromPagesBelowSize;
+import static org.elasticsearch.xpack.esql.session.SessionUtils.sendableBlockFactory;
 
 /**
  * Combines all components necessary for the coordinating node to plan and execute an ESQL query,
@@ -324,6 +337,7 @@ public class EsqlSession {
     private final TransportService transportService;
     private final BlockFactory blockFactory;
     private final ThreadPool threadPool;
+    private final Client client;
     private final PlannerSettings plannerSettings;
     private final EsqlFlags flags;
     private final ClusterService clusterService;
@@ -489,6 +503,7 @@ public class EsqlSession {
         this.transportService = services.transportService();
         this.blockFactory = services.blockFactoryProvider().blockFactory();
         this.threadPool = services.transportService().getThreadPool();
+        this.client = services.client();
         this.plannerSettings = plannerSettings;
         this.flags = new EsqlFlags(services.clusterService().getClusterSettings());
         this.clusterService = services.clusterService();
@@ -592,7 +607,19 @@ public class EsqlSession {
         // requires no cluster state — it simply substitutes named subquery bodies for their names.
         // Performing it before replaceViews ensures that LET names never reach field-caps and that
         // view bodies never see the caller's LET scope (parseView is invoked inside replaceViews).
-        parsedPlan = LetResolver.resolve(parsedPlan, statement.letBindings(), maxCommandCount, maxCommandCountSource);
+        LetResolver.Resolution letResolution = LetResolver.resolve(
+            parsedPlan,
+            statement.letBindings(),
+            maxCommandCount,
+            maxCommandCountSource
+        );
+        parsedPlan = letResolution.plan();
+        // Named subqueries that nothing references are not part of the plan. They are analyzed on their own once the views are
+        // resolved, see analyzeUnreferencedSubqueries. A view that is read several times is parsed several times, hence the keys.
+        Map<String, UnreferencedSubquery> unreferencedSubqueries = Collections.synchronizedMap(new LinkedHashMap<>());
+        for (LetBinding unreferenced : letResolution.unreferenced()) {
+            unreferencedSubqueries.put(unreferenced.name(), new UnreferencedSubquery(unreferenced, statement.settings(), false));
+        }
 
         LOGGER.debug("ESQL resolved settings:\n{}", resolved);
         planSnapshot = planSnapshot.withSettings(resolved);
@@ -635,25 +662,131 @@ public class EsqlSession {
                     request.pragmas(),
                     flags
                 );
-                return new EsqlStatement(
-                    LetResolver.resolve(viewStmt.plan(), viewStmt.letBindings(), maxCommandCount, maxCommandCountSource),
-                    viewStmt.settings(),
-                    List.of()
+                LetResolver.Resolution viewLetResolution = LetResolver.resolve(
+                    viewStmt.plan(),
+                    viewStmt.letBindings(),
+                    maxCommandCount,
+                    maxCommandCountSource
                 );
+                // An analyze-only request is itself a check of a view definition or of an unreferenced named subquery. It
+                // leaves the unreferenced named subqueries of the views it reads alone, or a view whose unreferenced named
+                // subquery reads that same view would be analyzed without end.
+                if (request.analyzeOnly() == false) {
+                    for (LetBinding unreferenced : viewLetResolution.unreferenced()) {
+                        unreferencedSubqueries.putIfAbsent(
+                            viewName + "/" + unreferenced.name(),
+                            new UnreferencedSubquery(unreferenced, viewStmt.settings(), true)
+                        );
+                    }
+                }
+                return new EsqlStatement(viewLetResolution.plan(), viewStmt.settings(), List.of());
             }),
             boundaryPreservation,
             maxCommandCount,
             maxCommandCountSource,
             planningCpu.meteredCpu(listener.delegateFailureAndWrap((l, viewResolution) -> {
+                // Before the checks below, so that a query they reject still logs the views it resolved.
+                request.setViewSettings(viewResolution.viewSettings());
                 // Validate: no InSubquery expressions should survive view and subquery resolution.
                 InSubqueryResolver.verify(viewResolution.plan());
                 if (QuerySettings.EXEMPLARS.get(resolved).enabled()) {
                     verifyExemplarsQuery(viewResolution);
                 }
                 viewResolutionProfile.stop();
-                request.setViewSettings(viewResolution.viewSettings());
-                analyseAndExecute(request, executionInfo, planRunner, queryTask, statement, resolved, viewResolution, l);
+                analyzeUnreferencedSubqueries(
+                    request,
+                    List.copyOf(unreferencedSubqueries.values()),
+                    queryTask,
+                    l,
+                    () -> analyseAndExecute(request, executionInfo, planRunner, queryTask, statement, resolved, viewResolution, l)
+                );
             }))
+        );
+    }
+
+    /**
+     * A named subquery that neither the query nor another named subquery references, declared by the query or by the definition
+     * of a view that the query reads.
+     *
+     * @param binding  the named subquery, its body already has the named subqueries declared before it substituted
+     * @param settings the {@code SET} settings of the statement that declares it
+     * @param inView   whether a view definition declares it, rather than the query
+     */
+    private record UnreferencedSubquery(LetBinding binding, List<QuerySetting> settings, boolean inView) {}
+
+    /**
+     * Analyzes the named subqueries that nothing references, then runs {@code next}.
+     * <p>
+     * Such a subquery is not part of the plan, so view resolution, field-caps, the analyzer and the verifier would never see it,
+     * and a mistake in it, like an unknown index or function, would go unnoticed. Each one is analyzed as a query of its own
+     * that stops after analysis, which keeps what it resolves (clusters, indices, enrich policies) apart from the state of this
+     * query. A failure fails this query, as it would if the subquery were referenced. If they all pass, each gets a warning,
+     * because declaring a named subquery without using it is most likely a mistake.
+     * <p>
+     * The analyses run one after the other, and none is started once the query is cancelled.
+     */
+    private void analyzeUnreferencedSubqueries(
+        EsqlQueryRequest request,
+        List<UnreferencedSubquery> unreferenced,
+        CancellableTask queryTask,
+        ActionListener<Versioned<Result>> listener,
+        Runnable next
+    ) {
+        if (unreferenced.isEmpty()) {
+            next.run();
+            return;
+        }
+        // The analyses complete on their own threads, in their own contexts. Go back to the context of this request, which also
+        // drops the warnings of the analyses themselves, and to a search thread, where planning continues.
+        ActionListener<Void> analyzed = new ContextPreservingActionListener<>(
+            threadPool.getThreadContext().newRestorableContext(false),
+            listener.delegateFailureAndWrap(
+                (l, ignored) -> threadPool.executor(ThreadPool.Names.SEARCH)
+                    .execute(ActionRunnable.wrap(l, ll -> planningCpu.meteredCpu(() -> {
+                        for (UnreferencedSubquery subquery : unreferenced) {
+                            HeaderWarning.addWarning("{}", LetResolver.unreferencedWarning(subquery.binding()));
+                        }
+                        next.run();
+                    })))
+            )
+        );
+        analyzeUnreferencedSubqueries(request, unreferenced.iterator(), queryTask, analyzed);
+    }
+
+    private void analyzeUnreferencedSubqueries(
+        EsqlQueryRequest request,
+        Iterator<UnreferencedSubquery> remaining,
+        CancellableTask queryTask,
+        ActionListener<Void> listener
+    ) {
+        if (remaining.hasNext() == false) {
+            listener.onResponse(null);
+            return;
+        }
+        if (queryTask.isCancelled()) {
+            listener.onFailure(new TaskCancelledException("cancelled"));
+            return;
+        }
+        UnreferencedSubquery subquery = remaining.next();
+        PreparedEsqlQueryRequest analysis = PreparedEsqlQueryRequest.analyzeOnly(
+            request,
+            new EsqlStatement(subquery.binding().plan(), subquery.settings(), List.of()),
+            "LET subquery [" + subquery.binding().name() + "]"
+        );
+        if (subquery.inView()) {
+            // The caller's settings stop at view boundaries, see ViewQuerySettings. The body of a view runs with what the
+            // definition SETs, which is on the statement, and so does a named subquery that the definition declares.
+            for (QuerySettingDef<?> setting : ViewQuerySettings.SETTINGS) {
+                analysis.set(setting, null);
+            }
+            // The caller's filter applies to the rows the view returns. Here it would narrow the indices the body is analyzed
+            // against, and a mistake in the body could go unnoticed.
+            analysis.filter(null);
+        }
+        client.execute(
+            EsqlQueryAction.INSTANCE,
+            analysis,
+            listener.delegateFailureAndWrap((l, response) -> analyzeUnreferencedSubqueries(request, remaining, queryTask, l))
         );
     }
 
@@ -759,6 +892,13 @@ public class EsqlSession {
         request.setRequestedTimeRange(
             QueryTimeRangeExtractor.requestedTimeRange(plan, timestampBounds, finalConfiguration, functionRegistry)
         );
+        // The time range of a WHERE ahead of each METRICS_INFO and TS_INFO, which is read from the plan before it is analyzed
+        final MetricsInfoTimeRangeRewriter.QueryTimeRanges infoCommandsTimeRanges = MetricsInfoTimeRangeRewriter.queryTimeRanges(
+            plan,
+            flags.metricsInfoMaxTimeRange(),
+            finalConfiguration,
+            functionRegistry
+        );
 
         analyzedPlan(
             plan,
@@ -839,6 +979,7 @@ public class EsqlSession {
                             afterViewFilter,
                             flags.metricsInfoMaxTimeRange(),
                             request.filter(),
+                            infoCommandsTimeRanges,
                             finalConfiguration.now()
                         );
                     } catch (Exception e) {
@@ -848,12 +989,6 @@ public class EsqlSession {
                     // Capture the analyzed plan for failure-path logging: schema-resolved,
                     // PROMQL→TS conversion done, but surrogate rewrites haven't fired yet.
                     planSnapshot = planSnapshot.withAnalyzed(plan);
-                    try {
-                        SubqueryJoin.rejectUntilSupported(plan);
-                    } catch (Exception e) {
-                        listener.onFailure(e);
-                        return;
-                    }
                     // Flag external-source usage on the execution info so the coordinator emits external-source-scoped
                     // operational metrics and query metering for any query whose analyzed plan references one, even if
                     // nothing ends up being scanned.
@@ -933,6 +1068,8 @@ public class EsqlSession {
                                 approximationApplied,
                                 minimumVersion
                             );
+                            // The completion info is the query total, rolled up on every node whether or not profiles are kept.
+                            executionInfo.queryProfile().bytesScanned(withAdditionalData.inner().completionInfo().externalBytesRead());
                             l.onResponse(withAdditionalData);
                         })
                         .addListener(listener);
@@ -1371,6 +1508,24 @@ public class EsqlSession {
         );
     }
 
+    /**
+     * Records the names of the datasets a query resolved, and of their data sources, for the query log. Called once the datasets are
+     * resolved, and so before analysis, so that a query that fails later in planning still has them.
+     */
+    static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
+        plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
+            String name = relation.datasetName();
+            // null for a relation that was not resolved from a dataset
+            if (name != null) {
+                recordDatasetName(name, projectMetadata, executionInfo);
+            }
+        });
+    }
+
+    private static void recordDatasetName(String name, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
+        executionInfo.addDataset(name, DatasetMetadata.get(projectMetadata).get(name).dataSource().getName());
+    }
+
     static void collectPinnedReads(ExternalRelation relation, boolean dropRowCount, Map<String, PinnedColumns> into) {
         boolean anchorPinnedFirstFileWins = ExternalSourceResolver.isAnchorPinnedFirstFileWins(
             relation.sourcePath(),
@@ -1563,12 +1718,15 @@ public class EsqlSession {
                     plannerSettings.intermediateLocalRelationMaxSize()
                 );
             }
-        } else if (firstJoin instanceof HashJoin) {
+        } else if (firstJoin instanceof HashJoin hashJoin) {
             HashJoin.LogicalPlanTuple subPlans = HashJoin.firstSubPlan(mainPlan, subPlansResults);
             if (subPlans != null) {
                 AtomicReference<Page> localRelationPage = new AtomicReference<>();
                 subPlanAndCallback = new SubPlanAndCallback(subPlans.subPlan(), result -> {
-                    LocalRelation resultWrapper = resultToPlan(subPlans.subPlan().source(), result);
+                    // A join that may run on the data nodes sends its build side's data along with it.
+                    LocalRelation resultWrapper = hashJoin.executesOn() == ExecutesOn.ExecuteLocation.COORDINATOR
+                        ? resultToPlan(subPlans.subPlan().source(), result)
+                        : resultToPlan(subPlans.subPlan().source(), result, sendableBlockFactory(blockFactory), true);
                     localRelationPage.set(resultWrapper.supplier().get());
                     subPlansResults.add(resultWrapper);
                     return HashJoin.newMainPlan(mainPlan, subPlans, resultWrapper);
@@ -1794,29 +1952,39 @@ public class EsqlSession {
     }
 
     private LocalRelation resultToPlan(Source planSource, Result result) {
-        List<Page> pages = result.pages();
-        long size = checkPagesBelowSize(
-            pages,
-            plannerSettings.intermediateLocalRelationMaxSize(),
-            actual -> "sub-plan execution results too large ["
-                + ByteSizeValue.ofBytes(actual)
-                + "] > "
-                + plannerSettings.intermediateLocalRelationMaxSize()
-        );
+        return resultToPlan(planSource, result, blockFactory, false);
+    }
+
+    /**
+     * Turns a sub-plan's result into a {@link LocalRelation}, building its blocks with {@code factory}. The result pages are always
+     * checked against {@link PlannerSettings#INTERMEDIATE_LOCAL_RELATION_MAX_SIZE}. With {@code checkCopiedSize} the copied blocks are
+     * checked too: copying expands ordinal and constant blocks, and a relation sent to every data node must stay within the limit.
+     */
+    private LocalRelation resultToPlan(Source planSource, Result result, BlockFactory factory, boolean checkCopiedSize) {
+        List<Attribute> schema = result.schema();
+        ByteSizeValue maxSize = plannerSettings.intermediateLocalRelationMaxSize();
+        LongFunction<String> tooLarge = actual -> "sub-plan execution results too large ["
+            + ByteSizeValue.ofBytes(actual)
+            + "] > "
+            + maxSize;
+        Block[] blocks;
+        if (checkCopiedSize) {
+            blocks = fromPagesBelowSize(schema, result.pages(), factory, maxSize, tooLarge);
+        } else {
+            checkPagesBelowSize(result.pages(), maxSize, tooLarge);
+            blocks = fromPages(schema, result.pages(), factory);
+        }
+        Page page = blocks.length == 0 ? new Page(0) : new Page(blocks);
         if (LOGGER.isDebugEnabled()) {
             LOGGER.debug(
                 "Sub-plan results for [{}]: [{}] rows, [{}] of the [{}] allowed by [{}]",
                 planSource,
-                pages.stream().mapToLong(Page::getPositionCount).sum(),
-                ByteSizeValue.ofBytes(size),
+                page.getPositionCount(),
+                ByteSizeValue.ofBytes(page.ramBytesUsedByBlocks()),
                 plannerSettings.intermediateLocalRelationMaxSize(),
                 PlannerSettings.INTERMEDIATE_LOCAL_RELATION_MAX_SIZE.getKey()
             );
         }
-        List<Attribute> schema = result.schema();
-
-        Block[] blocks = SessionUtils.fromPages(schema, pages, blockFactory);
-        Page page = blocks.length == 0 ? new Page(0) : new Page(blocks);
         // Plans sent to this node's data-node handler are not serialized, so concurrently planned branches can share
         // this page, and building a hash join table from it changes its ref counts.
         page.allowPassingToDifferentDriver();
@@ -2106,8 +2274,9 @@ public class EsqlSession {
             configuration.pragmas(),
             flags,
             planningCpu.meteredCpu(
-                markExternalSourceOnClosedRefusal(logicalPlanListener, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
+                recordClosedRefusal(logicalPlanListener, projectMetadata, executionInfo).delegateFailureAndWrap((delegate, rewritten) -> {
                     datasetResolutionProfile.stop();
+                    recordDatasetNames(rewritten, projectMetadata, executionInfo);
                     // Once per query: index resolution may be retried without the filter, but the destination does not change.
                     // Nothing reads the destination before this, since the checks that do read cluster state, which security does not
                     // filter, and a ROW source needs no index privilege that would stop the caller first.
@@ -2139,14 +2308,22 @@ public class EsqlSession {
 
     /**
      * A query refused because the dataset it names is closed fails in dataset resolution, before the analyzed plan could flag it as
-     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category.
+     * an external-source query. Flag it here, or its failure would be recorded nowhere, not even under the {@code closed} category,
+     * and record the dataset for the query log.
      */
-    static <T> ActionListener<T> markExternalSourceOnClosedRefusal(ActionListener<T> listener, EsqlExecutionInfo executionInfo) {
+    static <T> ActionListener<T> recordClosedRefusal(
+        ActionListener<T> listener,
+        ProjectMetadata projectMetadata,
+        EsqlExecutionInfo executionInfo
+    ) {
         // delegateResponse only intercepts failures. ActionListener.wrap would also catch an exception thrown by the response
         // handler, which here is the whole analysis pipeline, and complete the listener a second time with it.
         return listener.delegateResponse((l, e) -> {
             if (DatasetClosedException.isClosedRefusal(e)) {
                 executionInfo.markExternalSource();
+            }
+            if (e instanceof DatasetClosedException closed) {
+                recordDatasetName(closed.dataset(), projectMetadata, executionInfo);
             }
             l.onFailure(e);
         });
@@ -2649,7 +2826,7 @@ public class EsqlSession {
      * For any {@link IndependentSubqueryJoin}, the right child is a separate query that the coordinator runs and replaces with its
      * result, so only the left child contributes source clusters to this join. That covers the SEMI/ANTI/MARK joins that
      * {@code InSubqueryResolver} produces for {@code field IN (subquery)} and the {@code SubqueryJoin} of
-     * {@code LEFT OUTER JOIN (subquery)}.
+     * {@code LEFT OUTER JOIN (subquery)} and {@code INNER JOIN (subquery)}.
      * So {@code ... | WHERE x IN (FROM remote:idx) | LOOKUP JOIN ...} scopes the lookup to the outer source only, not to {@code remote}.
      * A {@code FROM a, b} union ({@code Fork}/{@code UnionAll}) instead reads from every branch, so all of its children are followed.
      * The behavior is validated by {@code CrossClusterInSubqueryIT.testMissingLookupIndexAfterWhereInSubquery}
@@ -3655,6 +3832,7 @@ public class EsqlSession {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
             if (usedFilter == false) {
                 // if the initial request didn't have a filter, then just pass the exception back to the user
+                verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
                 // Retrying the index resolution with less index filtering. The time range of the query goes first: the request
@@ -3842,9 +4020,10 @@ public class EsqlSession {
             Into.class,
             into -> into.withDestination(IndexNameExpressionResolver.resolveDateMathExpression(into.destination()))
         );
-        String target = resolved.collect(Into.class).getFirst().destination();
+        Into into = resolved.collect(Into.class).getFirst();
+        String target = into.destination();
         boolean exists = isWritableDestination(project.getIndicesLookup().get(target));
-        authorizer.authorize(target, listener.map(ignored -> {
+        authorizer.authorize(target, into.options().collisions().opType(), listener.map(ignored -> {
             // TODO: the design allows a destination that a composable template matches, which the first bulk creates. Let it through
             // here once that is supported, and have the authorizer ask for the privileges that create it.
             if (requireExisting && exists == false) {

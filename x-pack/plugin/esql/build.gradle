@@ -22,6 +22,7 @@ apply plugin: 'elasticsearch.string-templates'
 apply plugin: 'elasticsearch.publish'
 apply plugin: 'elasticsearch.esql-function'
 apply plugin: 'elasticsearch.esql-release'
+apply plugin: 'elasticsearch.benchmark'
 
 versions << [
   'hadoop': '3.4.3',
@@ -97,7 +98,10 @@ dependencies {
   api project(":libs:h3")
   implementation "org.apache.commons:commons-math3:${versions.commons_math3}"
   implementation 'com.carrotsearch:hppc:0.8.1'
-  implementation 'com.google.re2j:re2j:1.8'
+  implementation('com.google.re2j:re2j:1.9') {
+    // annotation-only runtime dependency of RE2/J, not needed on the plugin classpath
+    exclude group: 'org.jspecify', module: 'jspecify'
+  }
 
   testImplementation(project('qa:testFixtures')) {
     exclude(group: "org.elasticsearch.plugin", module: "esql")
@@ -109,6 +113,8 @@ dependencies {
   testImplementation project(path: xpackModule('inference'))
   testImplementation project(path: xpackModule('kql'))
   testImplementation project(path: xpackModule('mapper-unsigned-long'))
+  // Re2LikeShardQueryTests builds the match on a wildcard field
+  testImplementation project(path: xpackModule('wildcard'))
   // Unit tests reference the mapper-version Version type directly; provide it on the (flat) test classpath.
   testImplementation project(path: xpackModule('mapper-version'))
   // Unit tests run on a flat classpath (no plugin classloader chain), so the EQL command's compileOnly
@@ -198,6 +204,24 @@ dependencies {
   // JarHell check aborts boot. There is no Gradle exclusion that strips a class from inside a
   // module's own jar, so the ORC reader cannot share this classpath; ORC is therefore omitted
   // from AbstractExternalMetadataMatrixIT's per-format subclasses.
+
+  benchmarkImplementation(project('qa:testFixtures')) {
+    exclude(group: "org.elasticsearch.plugin", module: "esql")
+  }
+  benchmarkImplementation project(path: xpackModule('esql-datasource-csv'))
+  benchmarkImplementation project(path: xpackModule('esql-datasource-parquet'))
+  benchmarkImplementation project(path: xpackModule('esql-datasource-orc'))
+  benchmarkImplementation project(path: xpackModule('esql-datasource-ndjson'))
+  benchmarkImplementation project(path: xpackModule('esql-datasource-gzip'))
+  // The benchmark tests run the benchmarks, which use the classes of this module. benchmarkTest extends the benchmark source set, which has
+  // main's output, but not main itself. This is not done in BenchmarkPlugin, as for a module whose benchmarkTest classpath already has its
+  // jar (libs:simdvec) it puts every class of main on the classpath twice, which is jar hell.
+  benchmarkTestImplementation sourceSets.main.output
+  // Writer-side dependencies for the in-memory Parquet/ORC fixtures; the datasource plugins expose only readers.
+  benchmarkImplementation "org.apache.parquet:parquet-hadoop-bundle:${versions.parquet}"
+  benchmarkImplementation "org.apache.orc:orc-core:${versions.orc}"
+  benchmarkImplementation 'org.apache.hive:hive-storage-api:2.8.1'
+  benchmarkImplementation("org.apache.hadoop:hadoop-common:${versions.hadoop}") { transitive = false }
 }
 
 def checkedInProfileSchema = rootProject.layout.projectDirectory.file(
@@ -216,7 +240,9 @@ tasks.named('splitPackagesAudit').configure {
   ignoreClasses(
     "org.elasticsearch.xpack.esql.core.util.*",
     "org.elasticsearch.xpack.esql.core.plugin.AbstractTransportQlAsyncGetResultsAction",
-    "org.elasticsearch.xpack.esql.core.package-info"
+    "org.elasticsearch.xpack.esql.core.package-info",
+    // reads RE2/J's package-private parser and compiler, so it sits in RE2/J's package
+    "com.google.re2j.Re2Programs"
   )
 }
 
@@ -967,4 +993,30 @@ tasks.withType(Javadoc).configureEach {
 <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js"></script>
 <script src="https://cdn.jsdelivr.net/gh/elastic/highlightjs-esql@1.2.2/dist/esql.min.js"></script>
 <script>hljs.highlightAll();</script>''').replaceAll(/[\r\n]+/, ''))
+}
+
+tasks.named('benchmark').configure {
+  jvmArgs '--add-opens=java.base/java.nio=ALL-UNNAMED', '--enable-native-access=ALL-UNNAMED', '--add-modules=jdk.incubator.vector'
+  // Forward the same flags to JMH forked VMs, where the benchmark bodies execute.
+  args '-jvmArgsAppend', '--add-opens=java.base/java.nio=ALL-UNNAMED --enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector'
+}
+
+// Benchmarks are developer tools, not production code. They were not checked when they lived in :benchmarks.
+['forbiddenApisBenchmark', 'forbiddenApisBenchmarkTest'].each { name ->
+  tasks.named(name).configure { enabled = false }
+}
+
+// parquet-hadoop-bundle brings hadoop-client-api/runtime, which ship the same classes as hadoop-common and trigger
+// jar hell in ESTestCase. They are still needed at compile time (InterfaceAudience), so exclude them from runtime only.
+['benchmarkRuntimeClasspath', 'benchmarkTestRuntimeClasspath'].each { name ->
+  configurations.named(name).configure {
+    exclude group: 'org.apache.hadoop', module: 'hadoop-client-api'
+    exclude group: 'org.apache.hadoop', module: 'hadoop-client-runtime'
+  }
+}
+
+// benchmarkTest inherits the inference test dependencies, which bring in the real commons-lang3. The ORC datasource jar
+// ships a same-FQN StringUtils stub, so the two collide in the JarHell check. Keep the stub, as the ORC reader does.
+configurations.named('benchmarkTestRuntimeClasspath').configure {
+  exclude group: 'org.apache.commons', module: 'commons-lang3'
 }

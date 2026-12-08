@@ -39,7 +39,7 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
     private final List<Expression> keys;
 
     public Dedup(Source source, LogicalPlan child) {
-        this(source, child, visibleColumns(child));
+        this(source, child, visibleColumns(source, child));
     }
 
     public Dedup(Source source, LogicalPlan child, List<Expression> keys) {
@@ -51,10 +51,10 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
      * The columns of {@code child} that can tell two rows apart. Synthetic attributes (e.g. union-type conversions pushed into
      * UnionAll branches) are dropped before the final output, {@code _doc} is internal, and an
      * {@link UnsupportedAttribute#isAlwaysNull() always null} column is {@code null} in every row. Every other column is a key,
-     * whatever its type: the verifier checks it as it checks a {@code LIMIT BY} key. While {@code child} is unresolved its output
-     * is not known yet, so there are none.
+     * whatever its type: the verifier checks it as it checks a {@code LIMIT BY} key, and reports it at {@code source}, the
+     * position of the command. While {@code child} is unresolved its output is not known yet, so there are none.
      */
-    private static List<Expression> visibleColumns(LogicalPlan child) {
+    private static List<Expression> visibleColumns(Source source, LogicalPlan child) {
         if (child.resolved() == false) {
             return List.of();
         }
@@ -62,7 +62,7 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
         for (Attribute attr : child.output()) {
             boolean alwaysNull = attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull();
             if (attr.dataType() != DataType.DOC_DATA_TYPE && attr.synthetic() == false && alwaysNull == false) {
-                columns.add(attr);
+                columns.add(attr.withLocation(source));
             }
         }
         return columns;

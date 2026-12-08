@@ -81,6 +81,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
 import static org.hamcrest.Matchers.allOf;
+import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -5583,6 +5584,24 @@ public class VerifierTests extends AnalyzerTestCase {
         assertDedupRejectsLikeLimitBy(dedupUnionTypesAnalyzer(), "FROM test* | KEEP multi_typed", "multi_typed");
     }
 
+    public void testDedupReportsRejectedKeysAtDedup() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        dedupUnionTypesAnalyzer().error(
+            "FROM test* | KEEP multi_typed | DEDUP",
+            equalTo(
+                "1:33: Cannot use field [multi_typed] due to ambiguities being mapped as [2] incompatible types:"
+                    + " [integer] in [test1], [long] in [test2]"
+            )
+        );
+        k8sDownsampled().error(
+            "FROM k8s | KEEP network.eth0.tx | DEDUP",
+            equalTo(
+                "1:35: cannot group by on [aggregate_metric_double] type for grouping [network.eth0.tx];"
+                    + " use a groupable type or drop it"
+            )
+        );
+    }
+
     public void testDedupRejectsEveryUnionTypeColumnInScope() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         dedupUnionTypesAnalyzer().error(
@@ -5896,12 +5915,13 @@ public class VerifierTests extends AnalyzerTestCase {
 
     /**
      * DEDUP's keys go through the same checks as {@code LIMIT 1 BY} keys, so it rejects {@code column} with the error
-     * {@code LIMIT 1 BY column} gives, apart from the location.
+     * {@code LIMIT 1 BY column} gives. An error on the key is reported at the position of {@code DEDUP}; one raised inside a
+     * subquery is reported there for both commands.
      */
     private static void assertDedupRejectsLikeLimitBy(TestAnalyzer analyzer, String query, String column) {
         String limitBy = analyzer.error(query + " | LIMIT 1 BY " + column, containsString("[" + column + "]"));
-        String withoutLocation = limitBy.substring(limitBy.indexOf(": ") + 2);
-        analyzer.error(query + " | DEDUP", allOf(startsWith("1:"), containsString(": " + withoutLocation)));
+        String onDedup = "1:" + ((query + " | ").length() + 1) + limitBy.substring(limitBy.indexOf(": "));
+        analyzer.error(query + " | DEDUP", anyOf(equalTo(onDedup), equalTo(limitBy)));
     }
 
     /**

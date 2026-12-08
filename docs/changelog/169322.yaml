@@ -1,5 +1,6 @@
 area: Searchable Snapshots
-issues: []
+issues:
+ - 164203
 pr: 169322
 summary: Fix dropped searchable snapshot cache evictions
 type: bug

@@ -30,6 +30,7 @@ import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude.OrdinalsFilter;
 import org.elasticsearch.search.aggregations.bucket.terms.IncludeExclude.StringFilter;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.xcontent.ParseField;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -50,6 +51,12 @@ import java.util.function.LongConsumer;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 public class IncludeExcludeTests extends ESTestCase {
 
@@ -240,6 +247,46 @@ public class IncludeExcludeTests extends ESTestCase {
             ).acceptedGlobalOrdinals(ords)
         );
         assertEquals(0L, breaker.getUsed());
+    }
+
+    /**
+     * The {@link AggregationContext} variant charges the kept set to the context under {@link IncludeExclude#ACCEPTED_ORDINALS_LABEL},
+     * for the search context to release when it closes, before the set is allocated, so a breaker that refuses that label fails the
+     * build. The context is a mock: the real one charges
+     * through its {@code SearchExecutionContext}, which needs a whole search context with a request breaker to build, and
+     * {@code AggregatorTestCase} builds one without a breaker. The size of the charge is covered by the tests above.
+     */
+    public void testContextChargesAcceptedOrdinalsUnderTheLabel() throws IOException {
+        int valueCount = 1_000_000;
+        SortedSetDocValues ords = termDictionary(valueCount);
+        IncludeExclude inexcl = new IncludeExclude(null, null, new TreeSet<>(Set.of(term(1))), null);
+
+        AggregationContext context = mockContext();
+        LongBitSet accepted = inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, context).acceptedGlobalOrdinals(ords);
+        assertTrue(accepted.get(1));
+        verify(context).addCircuitBreakerMemory(anyLong(), anyString());
+        verify(context).addCircuitBreakerMemory(LongBitSetCost.bytes(valueCount), IncludeExclude.ACCEPTED_ORDINALS_LABEL);
+
+        AcceptedOrdinalsBreaker refusing = new AcceptedOrdinalsBreaker(true);
+        AggregationContext full = mockContext();
+        doAnswer(invocation -> {
+            refusing.addEstimateBytesAndMaybeBreak(invocation.getArgument(0), invocation.getArgument(1));
+            return null;
+        }).when(full).addCircuitBreakerMemory(anyLong(), anyString());
+        CircuitBreakingException e = expectThrows(
+            CircuitBreakingException.class,
+            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, full).acceptedGlobalOrdinals(ords)
+        );
+        assertThat(e.getMessage(), containsString("[" + IncludeExclude.ACCEPTED_ORDINALS_LABEL + "]"));
+        assertEquals("the refused charge is the kept set", LongBitSetCost.bytes(valueCount), refusing.reserved);
+        assertEquals("nothing is held after the refusal", 0L, refusing.held);
+    }
+
+    private static AggregationContext mockContext() {
+        AggregationContext context = mock(AggregationContext.class);
+        when(context.getIndexSettings()).thenReturn(IndexSettingsModule.newIndexSettings("test", Settings.EMPTY));
+        when(context.breaker()).thenReturn(BREAKER);
+        return context;
     }
 
     /**
@@ -653,6 +700,26 @@ public class IncludeExcludeTests extends ESTestCase {
             () -> inexcl.convertToStringFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, limited)
         );
         assertEquals("the reservation is released on failure", 0L, limited.getUsed());
+    }
+
+    /**
+     * The ordinals filter compiles its pattern into a {@code CompiledAutomaton}, whose peak is reserved on the breaker while it is
+     * built, as the string filter's run automaton is. That reservation is at least {@code AutomatonQueryCostEstimator}'s floor of
+     * 128 KiB, while this short pattern's parse and determinize steps take a few KiB, so a 64 KiB limit trips on that reservation
+     * alone. Nothing is held after the build, whether it fails or succeeds.
+     */
+    public void testOrdinalsFilterCompileTripsTheBreaker() {
+        IncludeExclude inexcl = new IncludeExclude("t-00000.*", null, null, null);
+        CircuitBreaker small = newLimitedBreaker(ByteSizeValue.ofKb(64));
+        expectThrows(
+            CircuitBreakingException.class,
+            () -> inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, small, DO_NOTHING)
+        );
+        assertEquals("the reservation is released on failure", 0L, small.getUsed());
+
+        CircuitBreaker roomy = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        inexcl.convertToOrdinalsFilter(DocValueFormat.RAW, DEFAULT_MAX_REGEX_LENGTH, roomy, DO_NOTHING);
+        assertEquals("the reservation is released after the build", 0L, roomy.getUsed());
     }
 
     /**

@@ -43,8 +43,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-import static org.elasticsearch.xpack.esql.plan.logical.promql.TranslationSchema.finite;
-
 /**
  * PromQL {@code absent(v)}: a single series with the value {@code 1} at every evaluation step where {@code v} has no
  * element, and nothing at the other steps.
@@ -177,17 +175,9 @@ public final class AbsentFunction extends PromqlFunctionCall {
         PromqlCommand cmd = context.cmd();
         Source source = source();
         if (readsSource(child()) == false) {
-            List<Attribute> columns = new ArrayList<>(List.of(cmd.valueAttribute(), cmd.stepAttribute()));
-            columns.addAll(labels);
+            List<Attribute> columns = List.of(cmd.valueAttribute(), cmd.stepAttribute());
             var empty = new LocalRelation(cmd.source(), columns, EmptyLocalSupplier.EMPTY);
-            return new IntermediateResult(
-                empty,
-                finite(TranslationContext.mapFinite(labels)),
-                Literal.NULL,
-                cmd.stepAttribute(),
-                null,
-                Kind.CONSTANT
-            );
+            return new IntermediateResult(empty, labels(context), Literal.NULL, cmd.stepAttribute(), null, Kind.CONSTANT);
         }
 
         var count = new AcrossSeriesAggregate(
@@ -198,8 +188,7 @@ public final class AbsentFunction extends PromqlFunctionCall {
             AcrossSeriesAggregate.Grouping.NONE,
             List.of()
         );
-        IntermediateResult presence = context.withRequired(TranslationSchema.EMPTY)
-            .translateIntermediate(count, new NameId(), new NameId());
+        IntermediateResult presence = context.translateIntermediate(count, new NameId(), new NameId());
         Attribute presenceValue = presence.valueColumn();
         Attribute presenceStep = presence.step();
         // The anti join empties its whole result on any null key on the right side, so a step without a value must not reach it.
@@ -218,25 +207,23 @@ public final class AbsentFunction extends PromqlFunctionCall {
 
         Alias value = new Alias(source, cmd.valueColumnName(), Literal.fromDouble(source, 1.0));
         Alias step = new Alias(source, cmd.stepColumnName(), stepsKey, context.stepAttr().id());
-        List<Alias> definitions = new ArrayList<>(List.of(value, step));
-        for (int i = 0; i < labels.size(); i++) {
-            Attribute label = labels.get(i);
-            definitions.add(new Alias(source, label.name(), Literal.keyword(source, labelValues.get(i)), label.id()));
-        }
+        List<Alias> definitions = List.of(value, step);
         plan = new Eval(cmd.source(), plan, definitions);
         List<NamedExpression> projections = new ArrayList<>(definitions.size());
         for (Alias definition : definitions) {
             projections.add(definition.toAttribute());
         }
         plan = new Project(cmd.source(), plan, projections);
-        return new IntermediateResult(
-            plan,
-            finite(TranslationContext.mapFinite(labels)),
-            value.toAttribute(),
-            step.toAttribute(),
-            null,
-            Kind.AFTER_INITIAL_AGGREGATE
-        );
+        return new IntermediateResult(plan, labels(context), value.toAttribute(), step.toAttribute(), null, Kind.AFTER_INITIAL_AGGREGATE);
+    }
+
+    /** The label container of the result: the labels the argument's matchers fix, each with the value it equals. */
+    private Expression labels(TranslationContext context) {
+        Expression container = null;
+        for (int i = 0; i < labels.size(); i++) {
+            container = context.set(container, TranslationContext.mapFinite(labels.get(i)), Literal.keyword(source(), labelValues.get(i)));
+        }
+        return container;
     }
 
     /**

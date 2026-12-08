@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
-import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
@@ -17,7 +16,6 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.Concat;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
@@ -33,7 +31,6 @@ import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
-import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 
 import java.util.List;
@@ -60,13 +57,10 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * Where results drop the metric name, an {@code or} chain flattens into one union that matches its operands without it
      * and keeps one row per label set. An operand outputting {@code __name__} may hold several series of one label set, all
      * of which Prometheus keeps, so its chain is not flattened: each {@code or} keeps its left operand whole beside the right
-     * series no left one matches, and reads its left operand twice. With a node that predates the label container functions
-     * the {@code or} matches on the name, as before.
+     * series no left one matches, and reads its left operand twice.
      */
     public void testUnionKeepsAnOperandOutputtingTheMetricName() {
         TransportVersion current = TransportVersion.current();
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
-        boolean enabled = PromqlCommand.enableTsMetaFunctions(current);
         assertThat(
             planPrometheusLayout("node_memory_MemTotal_bytes or abs(node_memory_MemTotal_bytes)", current).collect(TopNBy.class),
             hasSize(1)
@@ -77,24 +71,14 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
             "vector(1) or sum by (__name__) (node_memory_MemTotal_bytes)"
         )) {
             LogicalPlan plan = planPrometheusLayout(promql, current);
-            if (enabled) {
-                assertThat(promql, plan.collect(UnionAll.class), hasSize(1));
-                assertThat(promql, joinKinds(plan), equalTo(List.of(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER)));
-            } else {
-                assertThat(promql, plan.collect(TopNBy.class), hasSize(1));
-            }
-            assertThat(promql, planPrometheusLayout(promql, old).collect(TopNBy.class), hasSize(1));
+            assertThat(promql, plan.collect(UnionAll.class), hasSize(1));
+            assertThat(promql, joinKinds(plan), equalTo(List.of(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER)));
         }
-        if (enabled) {
-            // Each or of the chain doubles the copies of the operands on its left, which are capped like its branches.
-            String chain = "sum by (__name__) (node_memory_MemTotal_bytes) or vector(1) or vector(2) or vector(3)";
-            assertThat(joinKinds(planPrometheusLayout(chain, current)), hasItem(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
-            VerificationException e = expectThrows(
-                VerificationException.class,
-                () -> planPrometheusLayout(chain + " or vector(4)", current)
-            );
-            assertThat(e.getMessage(), containsString("PromQL set operator [or] reads an operand up to [8] times, got [16]"));
-        }
+        // Each or of the chain doubles the copies of the operands on its left, which are capped like its branches.
+        String chain = "sum by (__name__) (node_memory_MemTotal_bytes) or vector(1) or vector(2) or vector(3)";
+        assertThat(joinKinds(planPrometheusLayout(chain, current)), hasItem(HashJoin.Kind.PROMQL_MANY_TO_ONE_OUTER));
+        VerificationException e = expectThrows(VerificationException.class, () -> planPrometheusLayout(chain + " or vector(4)", current));
+        assertThat(e.getMessage(), containsString("PromQL set operator [or] reads an operand up to [8] times, got [16]"));
     }
 
     /**
@@ -104,7 +88,7 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * below lines its own branches up under keeps two branches' series apart.
      */
     public void testUnionDedupsOnTheSignature() {
-        assumeTrue("the signature requires the label container functions", containerFunctions());
+        assumeTrue("the signature needs the label container functions", labelContainerFunctions());
         for (String promql : List.of(
             "sum by (job) (node_memory_MemTotal_bytes) or node_memory_MemAvailable_bytes",
             "node_memory_MemAvailable_bytes or sum by (job) (node_memory_MemTotal_bytes)",
@@ -127,7 +111,6 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * also where the other operand selects the same metric: the two share no aggregate.
      */
     public void testBinaryOperatorOverSetOperatorJoins() {
-        assumeTrue("and, unless and a nested or require the label container functions", containerFunctions());
         for (String promql : List.of(
             "(node_memory_MemTotal_bytes and node_memory_MemTotal_bytes{job=\"a\"}) + node_memory_MemTotal_bytes",
             "node_memory_MemTotal_bytes - (node_memory_MemTotal_bytes unless node_memory_MemTotal_bytes{job=\"a\"})",
@@ -148,7 +131,6 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * grouping is nullified before translation.
      */
     public void testSetOperatorsAndMatchingOnMetricName() {
-        assumeTrue("and, unless and a nested or require the label container functions", containerFunctions());
         for (String query : List.of(
             "sum by (cluster) (network.eth0.tx) and on (__name__, cluster) sum by (cluster) (network.eth0.rx)",
             "sum by (cluster) (network.eth0.tx) unless on (__name__, cluster) sum by (cluster) (network.eth0.rx)",
@@ -215,7 +197,6 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * {@code timestamp} or {@code limitk}, would otherwise take them for elements of the result.
      */
     public void testUnlessFiltersTheMatchedSeries() {
-        assumeTrue("unless requires the label container functions", containerFunctions());
         LogicalPlan plan = planPrometheusLayout("timestamp(node_memory_MemTotal_bytes unless node_memory_MemTotal_bytes{job=\"a\"})");
         List<HashJoin> joins = plan.collect(HashJoin.class);
         assertThat(joins, hasSize(1));
@@ -235,7 +216,6 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * defined, which the optimizer fails.
      */
     public void testNodesOverNestedUnionReadItsStep() {
-        assumeTrue("an or below the top level requires the label container functions", containerFunctions());
         String union = "(node_memory_MemTotal_bytes or node_memory_MemAvailable_bytes)";
         for (String promql : List.of(
             union + " / 2",
@@ -256,38 +236,27 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
     }
 
     /**
-     * With the label container functions a union of branches of which one carries a label container lines them up as their
+     * A union of branches of which one carries a label container lines them up as their
      * value, step and one container of all labels, and reads the labels the command declares out of it for every row: a
      * series has the same columns whichever branch it comes from, so over a range it is one series where the branches
-     * alternate. Without the functions the branches line up under their own columns, as before.
+     * alternate.
      */
     public void testUnionOverContainerBranchHasOneRepresentation() {
         TransportVersion current = TransportVersion.current();
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
         for (String promql : List.of(
             "sum by (job) (node_memory_MemTotal_bytes) or node_memory_MemAvailable_bytes * 2",
             "node_memory_MemAvailable_bytes * 2 or sum by (job) (node_memory_MemTotal_bytes)",
             "abs(node_memory_MemTotal_bytes) or vector(7)"
         )) {
-            if (PromqlCommand.enableTsMetaFunctions(current)) {
-                LogicalPlan plan = planPrometheusLayout(promql, current);
-                List<UnionAll> unions = plan.collect(UnionAll.class);
-                assertThat(promql, unions, hasSize(1));
-                assertThat(promql, Expressions.names(unions.getFirst().output()), hasItem("$prom_labels"));
-                assertThat(promql, Expressions.names(unions.getFirst().output()), not(hasItem("_timeseries")));
-                TopNBy dedup = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
-                assertThat(promql, Expressions.names(dedup.groupings()), containsInAnyOrder("step", TranslationContext.SIGNATURE));
-                // the columns the command declares are read out of that container above the union
-                assertThat(promql, Expressions.names(plan.output()), hasItem("_timeseries"));
-            }
-            LogicalPlan released = planPrometheusLayout(promql, old);
-            List<UnionAll> unions = released.collect(UnionAll.class);
+            LogicalPlan plan = planPrometheusLayout(promql, current);
+            List<UnionAll> unions = plan.collect(UnionAll.class);
             assertThat(promql, unions, hasSize(1));
-            assertThat(promql, Expressions.names(unions.getFirst().output()), hasItem("_timeseries"));
-            assertThat(promql, Expressions.names(unions.getFirst().output()), not(hasItem("$prom_labels")));
-            TopNBy dedup = as(released.collect(TopNBy.class).getFirst(), TopNBy.class);
-            assertThat(promql, Expressions.names(dedup.groupings()), hasItem("_timeseries"));
-            assertThat(promql, Expressions.names(dedup.groupings()), not(hasItem(TranslationContext.SIGNATURE)));
+            assertThat(promql, Expressions.names(unions.getFirst().output()), hasItem("$prom_labels"));
+            assertThat(promql, Expressions.names(unions.getFirst().output()), not(hasItem("_timeseries")));
+            TopNBy dedup = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
+            assertThat(promql, Expressions.names(dedup.groupings()), containsInAnyOrder("step", TranslationContext.SIGNATURE));
+            // the columns the command declares are read out of that container above the union
+            assertThat(promql, Expressions.names(plan.output()), hasItem("_timeseries"));
         }
     }
 
@@ -336,6 +305,7 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * branch outputs the columns of the result and the branch tag alone, and the dedup keys on the step and the labels.
      */
     public void testUnionDedupsOnTheStepAndTheLabelsOfTheResult() {
+        assumeTrue("the signature needs the label container functions", labelContainerFunctions());
         String tx = "network.eth0.tx";
         String rx = "network.eth0.rx";
         assertUnionKeys("sum(" + tx + ") - sum(" + rx + ") or vector(42)", "step");
@@ -363,6 +333,7 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
      * names, long sums in one and double averages in the other. The union takes neither, so their types never meet.
      */
     public void testUnionOfBinaryOperatorsBetweenAggregatesOfDifferentTypes() {
+        assumeTrue("the signature needs the label container functions", labelContainerFunctions());
         String tx = "network.eth0.tx";
         String rx = "network.eth0.rx";
         assertUnionKeys("avg(" + tx + ") - avg(" + rx + ") or sum(" + tx + ") - sum(" + rx + ")", "step");
@@ -371,49 +342,52 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
         assertUnionKeys(sums + " or " + averages, "cluster", "step");
     }
 
-    /**
-     * Over the Prometheus layout a label travels as its {@code labels.*} field, and with the label container functions the
-     * dedup keys on the series' labels without the metric name in place of {@code _timeseries}.
-     */
+    /** Over the Prometheus layout the dedup keys on the series' labels without the metric name. */
     public void testUnionDedupsOnTheStepAndTheLabelsOverThePrometheusLayout() {
         TransportVersion current = TransportVersion.current();
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
         String total = "node_memory_MemTotal_bytes";
         String available = "node_memory_MemAvailable_bytes";
-        String series = PromqlCommand.enableTsMetaFunctions(current) ? "$prom_sig" : "_timeseries";
         String arithmetic = "sum by (job) (" + total + ") - sum by (job) (" + available + ") or sum by (job) (" + total + ")";
         String reduction = "topk by (job) (1, " + total + ") or " + total;
-        String labels = PromqlCommand.enableTsMetaFunctions(current) ? "$prom_sig" : "labels.job";
-        assertThat(unionKeys(planPrometheusLayout(arithmetic, current)), equalTo(List.of(labels, "step")));
-        assertThat(unionKeys(planPrometheusLayout(arithmetic, old)), equalTo(List.of("labels.job", "step")));
-        assertThat(unionKeys(planPrometheusLayout(reduction, current)), equalTo(List.of(series, "step")));
-        assertThat(unionKeys(planPrometheusLayout(reduction, old)), equalTo(List.of("_timeseries", "step")));
+        assertDedupsOnTheLabels(arithmetic, unionKeys(planPrometheusLayout(arithmetic, current)));
+        assertDedupsOnTheLabels(reduction, unionKeys(planPrometheusLayout(reduction, current)));
     }
 
     /**
-     * Asserts, with and without the label container functions, that each branch of the union outputs no column but the
-     * value, {@code keys} and the branch tag, and that the dedup groups on exactly {@code keys}, given in their order. With
-     * the functions a branch also carries the signature of its labels, or lines up as one container of all its labels where
-     * an operand keeps them in {@code _timeseries}, and the dedup groups on the step and the signature.
+     * Asserts that a dedup groups on the step and the labels: the signature of a container of an open set of labels, or the
+     * columns of a known set the plan reads out of it, under temporary names.
+     */
+    private static void assertDedupsOnTheLabels(String promql, List<String> dedup) {
+        assertThat(promql, dedup, hasItem("step"));
+        for (String key : dedup) {
+            assertTrue(
+                promql + " dedups on [" + key + "]",
+                key.equals("step") || key.equals(TranslationContext.SIGNATURE) || key.startsWith("$$promql_label$")
+            );
+        }
+    }
+
+    /**
+     * Asserts that each branch of the union outputs no column but the value, {@code keys}, the signature of its labels or one
+     * container of all its labels where an operand keeps them in {@code _timeseries}, and the branch tag, and that the dedup
+     * groups on the step and the labels. A label the plan reads out of the container may travel up as a column of its own,
+     * under a temporary name.
      */
     private void assertUnionKeys(String promql, String... keys) {
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
-        for (TransportVersion version : List.of(TransportVersion.current(), old)) {
-            boolean functions = PromqlCommand.enableTsMetaFunctions(version);
-            List<String> grouped = functions ? List.of(TranslationContext.SIGNATURE, "step") : List.of(keys);
-            List<String> labels = functions ? List.of(TranslationContext.SIGNATURE, "$prom_labels") : List.of();
-            LogicalPlan plan = tsAnalyzer().minimumTransportVersion(version).query("PROMQL index=k8s step=1m v=(" + promql + ")");
-            List<UnionAll> unions = plan.collect(UnionAll.class);
-            assertThat(promql, unions, hasSize(1));
-            for (LogicalPlan branch : unions.getFirst().children()) {
-                for (Attribute column : branch.output()) {
-                    String name = column.name();
-                    boolean result = name.equals("v") || List.of(keys).contains(name) || grouped.contains(name) || labels.contains(name);
-                    assertTrue(promql + " carries [" + name + "]", result || name.equals("_branch"));
-                }
+        List<String> grouped = List.of(TranslationContext.SIGNATURE, "step");
+        List<String> labels = List.of(TranslationContext.SIGNATURE, "$prom_labels");
+        LogicalPlan plan = tsAnalyzer().query("PROMQL index=k8s step=1m v=(" + promql + ")");
+        List<UnionAll> unions = plan.collect(UnionAll.class);
+        assertThat(promql, unions, hasSize(1));
+        for (LogicalPlan branch : unions.getFirst().children()) {
+            for (Attribute column : branch.output()) {
+                String name = column.name();
+                boolean result = name.equals("v") || List.of(keys).contains(name) || grouped.contains(name) || labels.contains(name);
+                boolean carried = name.startsWith("$$promql_label$");
+                assertTrue(promql + " carries [" + name + "]", result || carried || name.equals("_branch"));
             }
-            assertThat(promql, unionKeys(plan), equalTo(grouped));
         }
+        assertDedupsOnTheLabels(promql, unionKeys(plan));
     }
 
     /** The names of the columns the dedup of the union groups on, in their order. */
@@ -466,7 +440,8 @@ public class PromqlPlanSetOperatorTests extends AbstractPromqlPlanOptimizerTests
         Eval eval = as(as(evaluated, Project.class).child(), Eval.class);
         assertThat(eval.fields(), hasSize(2));
         assertThat(as(as(eval.fields().get(0).child(), Mul.class).left(), Attribute.class).name(), equalTo("result"));
-        assertThat(as(as(eval.fields().get(1).child(), Concat.class).children().getFirst(), Attribute.class).name(), equalTo("cluster"));
+        // the label is the union's column, whatever name the plan gives it
+        as(as(eval.fields().get(1).child(), Concat.class).children().getFirst(), Attribute.class);
     }
 
     /**

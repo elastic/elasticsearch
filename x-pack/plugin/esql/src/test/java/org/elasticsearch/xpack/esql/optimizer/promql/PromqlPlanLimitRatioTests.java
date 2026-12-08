@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.plan.logical.MvExpand;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 import org.junit.Before;
 
 import java.util.List;
@@ -173,7 +174,6 @@ public class PromqlPlanLimitRatioTests extends AbstractPromqlPlanOptimizerTests 
      * grain, its finest packing, so it keeps the series it keeps on its own whatever regroups it.
      */
     public void testLimitRatioUnderOuterWithoutHashesItsGrain() {
-        assumeTrue("Nested without requires the label container functions", containerFunctions());
         var bare = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, sum without (pod) (network.bytes_in)))");
         var nested = hashOffset(
             "PROMQL index=k8s step=1h result=(sum without (region) (limit_ratio(0.5, sum without (pod) (network.bytes_in))))"
@@ -188,7 +188,6 @@ public class PromqlPlanLimitRatioTests extends AbstractPromqlPlanOptimizerTests 
      * so a topk keeping every series keeps the sample {@code limit_ratio} takes on its own.
      */
     public void testLimitRatioUnderTopkWithoutHashesItsGrain() {
-        assumeTrue("topk without requires the label container functions", containerFunctions());
         var bare = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, sum without (region) (network.bytes_in)))");
         var ranked = hashOffset(
             "PROMQL index=k8s step=1h result=(topk without (pod) (100, limit_ratio(0.5, sum without (region) (network.bytes_in))))"
@@ -400,20 +399,16 @@ public class PromqlPlanLimitRatioTests extends AbstractPromqlPlanOptimizerTests 
         return comparisons.get(0);
     }
 
-    /** The sampling key names carried by the offset function. */
     /**
-     * A match outputs the labels it declares as columns beside a label container that leaves them out. Every label container
-     * is named {@code _timeseries}, so the sample is keyed by the container and the labels beside it, not by the name alone:
-     * else every series of a cluster would share one key. A match naming every label of its result, as
-     * {@code on (cluster, pod)} does, carries no label container, and its label columns are the key.
+     * A match outputs the labels of its result in one label container, so the sample is keyed by that container, whose
+     * labels tell every series apart; a match naming every label of its result keys by those labels.
      */
     public void testLimitRatioOverAMatchSamplesByTheLabelsBesideTheContainer() {
-        assumeTrue("a match over raw operands requires the label container functions", containerFunctions());
         var offset = hashOffset(
             "PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.eth0.tx / on (cluster) group_left () "
                 + "sum by (cluster) (network.eth0.rx)))"
         );
-        assertThat(samplingKeyNames(offset), equalTo(List.of(MetadataAttribute.TIMESERIES, "cluster")));
+        assertThat(samplingKeyNames(offset), equalTo(List.of(TranslationContext.LABELS)));
         offset = hashOffset("PROMQL index=k8s step=1h result=(limit_ratio(0.5, network.eth0.tx / on (cluster, pod) network.eth0.rx))");
         assertThat(samplingKeyNames(offset), equalTo(List.of("cluster", "pod")));
     }

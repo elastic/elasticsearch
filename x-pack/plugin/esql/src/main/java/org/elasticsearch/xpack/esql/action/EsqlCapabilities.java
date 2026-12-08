@@ -18,7 +18,6 @@ import org.elasticsearch.rest.action.admin.cluster.RestNodesCapabilitiesAction;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.FunctionDefinition;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ReplaceStatsFilteredOrNullAggWithEval;
-import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plugin.EsqlFeatures;
 import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.EsqlPlugin;
@@ -2869,10 +2868,10 @@ public class EsqlCapabilities {
         FIX_PROMQL_OFFSET_PRECEDENCE(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
-         * Gates the tests of PromQL plans that read and rewrite labels in {@code _timeseries} with the label container functions.
-         * Follows {@link PromqlCommand#TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG}, which the translation checks.
+         * PromQL plans read and rewrite labels in {@code _timeseries} with the label container functions. Nodes without it
+         * cannot run such a plan, so a cluster that has one rejects a PromQL query.
          */
-        PROMQL_TIMESERIES_METADATA_FUNCTIONS(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+        PROMQL_TIMESERIES_METADATA_FUNCTIONS(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * Support for the {@code TS_COLLAPSE} pipe command, which collapses PromQL results
@@ -4417,10 +4416,10 @@ public class EsqlCapabilities {
 
         /**
          * Gates the tests of PromQL value transforms, range functions other than {@code first_over_time}/{@code last_over_time},
-         * and arithmetic dropping a {@code __name__} stored as a label, as Prometheus does. Only with the label container
-         * functions: an {@code or} matches its branches on the labels without the name, which only they derive.
+         * and arithmetic dropping a {@code __name__} stored as a label, as Prometheus does: an {@code or} matches its
+         * branches on the labels without the name.
          */
-        FIX_PROMQL_DROP_STORED_METRIC_NAME(PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG),
+        FIX_PROMQL_DROP_STORED_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * A PromQL {@code without} drops the metric name, as Prometheus does: a {@code __name__} the source stores and one a
@@ -4432,7 +4431,7 @@ public class EsqlCapabilities {
          * PromQL comparisons below the top level and between two vectors, and a filter comparison against a scalar on either
          * side, such as {@code 100 < x} or {@code x > scalar(sum(y))}, which keeps the vector's value.
          */
-        PROMQL_COMPARISONS_ANYWHERE(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_COMPARISONS_ANYWHERE(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * PromQL arithmetic/comparison binaries join independent operand pipelines when they cannot share one aggregation:
@@ -4441,7 +4440,7 @@ public class EsqlCapabilities {
          * and {@code scalar()} x labeled (step-broadcast, NaN where the vector of the scalar has no element). Gates csv-spec
          * coverage of those shapes.
          */
-        PROMQL_BINARY_INDEPENDENT_JOIN(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_BINARY_INDEPENDENT_JOIN(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * PromQL vector matching no longer needs both operands to name their labels: {@code on(...)} and {@code ignoring(...)}
@@ -4449,7 +4448,7 @@ public class EsqlCapabilities {
          * label container without {@code __name__} and a side without one by the empty signature, as Prometheus signatures do.
          * Gates csv-spec coverage of those shapes.
          */
-        PROMQL_BINARY_OPAQUE_SIGNATURE_MATCH(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_BINARY_OPAQUE_SIGNATURE_MATCH(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * Support for the PromQL {@code sort} and {@code sort_desc} functions, which order an instant vector by sample value.
@@ -4502,40 +4501,37 @@ public class EsqlCapabilities {
          * PromQL {@code sort} and {@code sort_desc} below the top level. They pass their input through, and the result keeps
          * their order through steps that pass the values through unchanged.
          */
-        PROMQL_SORT_BELOW_TOP_LEVEL(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_SORT_BELOW_TOP_LEVEL(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * PromQL {@code histogram_quantile} and {@code histogram_fraction} over {@code topk}, {@code bottomk}, {@code limitk},
          * {@code limit_ratio} or a {@code without(...)} aggregate: the buckets regroup by the label container without {@code le}.
-         * It takes the label container functions, so it is on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
          */
-        PROMQL_HISTOGRAM_OVER_REDUCTION_OR_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_HISTOGRAM_OVER_REDUCTION_OR_WITHOUT(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * PromQL {@code topk}, {@code bottomk}, {@code limitk} and {@code limit_ratio} with {@code without(...)}: they partition
-         * by every label of a series but the listed ones and the metric name. It takes the label container functions, so it is
-         * on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS} is.
+         * by every label of a series but the listed ones and the metric name.
          */
-        PROMQL_REDUCTION_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_REDUCTION_WITHOUT(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * PromQL {@code without(...)} over another {@code without(...)}: each level leaves out its own labels from what the level
-         * below kept. It takes the label container functions, so it is on only where {@link #PROMQL_TIMESERIES_METADATA_FUNCTIONS}
-         * is.
+         * below kept.
          */
-        PROMQL_NESTED_WITHOUT(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_NESTED_WITHOUT(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * PromQL {@code label_replace} and {@code label_join} anywhere, over any expression, and overwriting a label. Two series
          * left with one label set fail the query, as in Prometheus.
          */
-        PROMQL_LABEL_FUNCTIONS_ANYWHERE(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_LABEL_FUNCTIONS_ANYWHERE(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * PromQL {@code and} and {@code unless}, and {@code or} with {@code on(...)}/{@code ignoring(...)} or below the top
          * level: {@code or} keeps every left series and the right series no left series matches.
          */
-        PROMQL_SET_OPERATOR_MATCHING(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+        PROMQL_SET_OPERATOR_MATCHING(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
          * Fix PromQL {@code count_over_time} and {@code present_over_time} over a series without a sample in the window,

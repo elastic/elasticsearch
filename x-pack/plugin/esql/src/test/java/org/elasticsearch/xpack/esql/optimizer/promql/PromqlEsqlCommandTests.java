@@ -23,8 +23,10 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Rate;
 import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Add;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.GreaterThanOrEqual;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.ParsingException;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
+import org.elasticsearch.xpack.esql.plan.logical.DistinctBy;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
@@ -35,18 +37,22 @@ import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
 import org.elasticsearch.xpack.esql.plan.logical.TopN;
+import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
 import org.elasticsearch.xpack.esql.plan.logical.UnpackDims;
 import org.elasticsearch.xpack.esql.plan.logical.local.EmptyLocalSupplier;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
-import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.logicalOptimizerContext;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -78,21 +84,73 @@ public class PromqlEsqlCommandTests extends AbstractPromqlPlanOptimizerTests {
     }
 
     /**
-     * The translation names the columns it derives with the label container functions under a prefix of its own. An output
-     * column of such a name would take the place of one while a node works, so it is rejected; a node without the functions
-     * derives none and keeps the name.
+     * The translation names the columns it derives under a prefix of its own. An output column of such a name would take the
+     * place of one while a node works, so it is rejected.
      */
     public void testOutputNameReservedForTheTranslation() {
         String query = "PROMQL index=k8s step=1h `$prom_sig`=(max(network.bytes_in))";
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
-        assertThat(tsAnalyzer().minimumTransportVersion(old).query(query).output().getFirst().name(), equalTo("$prom_sig"));
-        TransportVersion current = TransportVersion.current();
-        if (PromqlCommand.enableTsMetaFunctions(current)) {
-            var e = expectThrows(VerificationException.class, () -> tsAnalyzer().minimumTransportVersion(current).query(query));
-            assertThat(e.getMessage(), containsString("column name [$prom_sig] is reserved"));
-        } else {
-            assertThat(tsAnalyzer().minimumTransportVersion(current).query(query).output().getFirst().name(), equalTo("$prom_sig"));
-        }
+        var e = expectThrows(VerificationException.class, () -> tsAnalyzer().query(query));
+        assertThat(e.getMessage(), containsString("column name [$prom_sig] is reserved"));
+    }
+
+    /**
+     * A query older nodes answer holds no label container function once the scalarize rule has lowered its reads to direct column
+     * access, so a cluster with a node below {@code enable_tsmetadata_fn} plans it as before.
+     */
+    public void testQueryOlderNodesAnswerNeedsNoLabelContainerFunction() {
+        LogicalPlan plan = optimizeBelowLabelContainerFunctions("PROMQL index=k8s step=1h sum by (pod) (network.bytes_in)");
+        plan.forEachExpressionDown(AbstractTimeSeriesMetadataFunction.class, function -> fail("left [" + function + "] in " + plan));
+    }
+
+    /** A shape no older node answers keeps a label container function, which such a node cannot run: it is rejected up front. */
+    public void testShapeOlderNodesDoNotAnswerIsRejectedBelowTheLabelContainerFunctions() {
+        String query = "PROMQL index=k8s step=1h (network.bytes_in and network.cost)";
+        var e = expectThrows(VerificationException.class, () -> optimizeBelowLabelContainerFunctions(query));
+        assertThat(e.getMessage(), containsString("PromQL query is not supported on every participating node"));
+        assertNotNull(optimizeAt(TransportVersion.current(), query));
+    }
+
+    /** Below the label container functions a union dedups on a pack of the label columns. */
+    public void testUnionBelowTheLabelContainerFunctionsDedupsOnTheLabelColumns() {
+        String query = "PROMQL index=k8s step=1h (sum by (cluster) (network.bytes_in) or sum by (cluster) (network.cost))";
+        LogicalPlan old = optimizeBelowLabelContainerFunctions(query);
+        TopNBy dedup = as(old.collect(TopNBy.class).getFirst(), TopNBy.class);
+        assertThat(Expressions.names(dedup.groupings()), containsInAnyOrder(PackDims.PACKED_FIELD_NAME, "step"));
+        assertThat(old.collect(PackDims.class).getFirst().dims(), hasSize(1));
+        assertThat(
+            Expressions.names(as(optimizeAt(TransportVersion.current(), query).collect(TopNBy.class).getFirst(), TopNBy.class).groupings()),
+            not(hasItem(PackDims.PACKED_FIELD_NAME))
+        );
+    }
+
+    /** The duplicate-labelset check of a group match reads the label container: a cluster below the functions answers without it. */
+    public void testGroupMatchBelowTheLabelContainerFunctionsHasNoDuplicateCheck() {
+        String query = "PROMQL index=k8s step=1h (sum by (cluster, pod) (network.eth0.tx) > on (cluster) group_left "
+            + "sum by (cluster) (network.eth0.rx))";
+        assertThat(optimizeBelowLabelContainerFunctions(query).collect(DistinctBy.class), empty());
+        assertThat(optimizeAt(TransportVersion.current(), query).collect(DistinctBy.class), hasSize(1));
+    }
+
+    /**
+     * A match on the metric name between aggregates that group by it is planned on the grouping columns below the label container
+     * functions, as before them: older nodes answer it.
+     */
+    public void testMatchOnMetricNameBetweenAggregatesBelowTheLabelContainerFunctions() {
+        String query = "sum by (__name__) (node_memory_MemTotal_bytes) / on (__name__) sum by (__name__) (node_memory_MemTotal_bytes)";
+        LogicalPlan plan = planPrometheusLayout(
+            query,
+            TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN)
+        );
+        plan.forEachExpressionDown(AbstractTimeSeriesMetadataFunction.class, function -> fail("left [" + function + "] in " + plan));
+    }
+
+    private LogicalPlan optimizeBelowLabelContainerFunctions(String query) {
+        return optimizeAt(TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN), query);
+    }
+
+    private LogicalPlan optimizeAt(TransportVersion version, String query) {
+        LogicalPlan analyzed = tsAnalyzer().minimumTransportVersion(version).query(query);
+        return new LogicalPlanOptimizer(logicalOptimizerContext(TEST_CFG, FoldContext.small(), version)).optimize(analyzed);
     }
 
     public void testSort() {

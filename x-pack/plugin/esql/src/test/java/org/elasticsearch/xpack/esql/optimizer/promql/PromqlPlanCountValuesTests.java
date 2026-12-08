@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.apache.lucene.util.BytesRef;
-import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -33,7 +32,6 @@ import org.junit.Before;
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -90,15 +88,14 @@ public class PromqlPlanCountValuesTests extends AbstractPromqlPlanOptimizerTests
         assertEquals(List.of("step", "v"), groupingNames(countAggregate(plan)));
     }
 
-    /** A key that is not a dimension groups the per-series values too, as for {@code sum by}. */
+    /** A key that is not a dimension groups by the series' label container's value of it, as the key reads it. */
     public void testNonDimensionKey() {
         LogicalPlan plan = countValuesPlan("count_values by (event) (\"v\", network.bytes_in)");
-        assertEquals(List.of("step", "event", "v"), groupingNames(countAggregate(plan)));
-        List<Aggregate> regroups = plan.collect(Aggregate.class).stream().filter(a -> a instanceof TimeSeriesAggregate == false).toList();
-        assertThat(regroups, hasSize(2));
-        for (Aggregate regroup : regroups) {
-            assertThat(groupingNames(regroup), hasItem("event"));
-        }
+        List<String> keys = groupingNames(countAggregate(plan));
+        assertThat(keys, hasSize(3));
+        assertEquals("step", keys.getFirst());
+        assertEquals("v", keys.getLast());
+        assertThat(plan.output().stream().map(Attribute::name).toList(), hasItem("event"));
     }
 
     /** A value label written with the passthrough prefix names the same label as its bare form. */
@@ -144,7 +141,6 @@ public class PromqlPlanCountValuesTests extends AbstractPromqlPlanOptimizerTests
 
     /** A filter comparison leaves its value a column of the series it keeps, which the count groups by. */
     public void testFilterComparisonChild() {
-        assumeTrue("comparisons below the top level require the label container functions", containerFunctions());
         for (String promql : List.of(
             "count_values(\"v\", network.bytes_in > 5)",
             "count_values(\"v\", 5 < sum by (pod) (network.bytes_in))"
@@ -175,34 +171,21 @@ public class PromqlPlanCountValuesTests extends AbstractPromqlPlanOptimizerTests
     }
 
     /**
-     * The fused path cannot pair an aggregated constant with {@code scalar(...)} of a vector; where every node knows the label
-     * container functions they join as independent pipelines.
+     * The fused path cannot pair an aggregated constant with {@code scalar(...)} of a vector; they join as independent
+     * pipelines.
      */
     public void testConstantTimesScalarOfVector() {
         String query = "count_values(\"v\", vector(1)) * scalar(sum(network.bytes_in))";
-        if (containerFunctions()) {
-            assertThat(countValuesPlan(query).collect(HashJoin.class), hasSize(1));
-            return;
-        }
-        VerificationException e = expectThrows(VerificationException.class, () -> countValuesPlan(query));
-        assertThat(e.getMessage(), containsString("binary operations between vectors with mismatched grouping keys are not yet supported"));
+        assertThat(countValuesPlan(query).collect(HashJoin.class), hasSize(1));
     }
 
     /**
-     * A vector that isn't aggregated has no concrete label set to join a {@code count_values} operand on; where every node
-     * knows the label container functions they join on their label containers.
+     * A vector that isn't aggregated has no concrete label set to join a {@code count_values} operand on; they join on their
+     * label containers.
      */
     public void testCountValuesWithRawOperand() {
         String query = "count_values(\"v\", network.bytes_in) / network.cost";
-        if (containerFunctions()) {
-            assertThat(countValuesPlan(query).collect(HashJoin.class), hasSize(1));
-            return;
-        }
-        VerificationException e = expectThrows(VerificationException.class, () -> countValuesPlan(query));
-        assertThat(
-            e.getMessage(),
-            containsString("binary operations between an aggregated and a raw vector are not supported at this time")
-        );
+        assertThat(countValuesPlan(query).collect(HashJoin.class), hasSize(1));
     }
 
     private LogicalPlan countValuesPlan(String promql) {

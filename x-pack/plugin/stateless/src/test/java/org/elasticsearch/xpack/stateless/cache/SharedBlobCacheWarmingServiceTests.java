@@ -1477,6 +1477,14 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(queuedRegions(meterRegistry), equalTo(0L));
                 // the slot of the last region is released after the listener of its blob is completed, so it may not be released yet
                 assertBusy(() -> assertThat(runningRegions(meterRegistry), equalTo(0L)));
+                assertThat(
+                    meterRegistry.getRecorder()
+                        .getMeasurements(
+                            InstrumentType.LONG_HISTOGRAM,
+                            "es.throttled_task_runner.warm_byte_range_ordered.tasks.queue.latency.histogram"
+                        ),
+                    not(empty())
+                );
             } finally {
                 releaseFirstBlobRegion0Read.countDown();
                 releaseThirdBlobRead.countDown();

@@ -10,15 +10,21 @@
 package org.elasticsearch.gateway;
 
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.mockfile.FilterFileSystemProvider;
 import org.apache.lucene.tests.store.MockDirectoryWrapper;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.coordination.ApplyCommitRequest;
 import org.elasticsearch.cluster.coordination.CoordinationMetadata;
 import org.elasticsearch.cluster.coordination.CoordinationMetadata.VotingConfigExclusion;
 import org.elasticsearch.cluster.coordination.CoordinationState;
+import org.elasticsearch.cluster.coordination.CoordinationStateRejectedException;
+import org.elasticsearch.cluster.coordination.ElectionStrategy;
+import org.elasticsearch.cluster.coordination.PublishRequest;
+import org.elasticsearch.cluster.coordination.StartJoinRequest;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Manifest;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -40,13 +46,16 @@ import org.elasticsearch.core.PathUtilsForTesting;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.env.Environment;
 import org.elasticsearch.env.NodeEnvironment;
+import org.elasticsearch.env.NodeMetadata;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.NodeRoles;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.junit.After;
 import org.junit.Before;
 
@@ -54,10 +63,12 @@ import java.io.Closeable;
 import java.io.IOError;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.Files;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -374,6 +385,246 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
         }
     }
 
+    /**
+     * A master-eligible node that restarts without master or data roles uses an in-memory persisted state, but must leave its on-disk state
+     * alone before it sees a fresher commit, so that it still has it if it is restarted as master-eligible before then.
+     */
+    public void testCoordinatingOnlyRestartRetainsOnDiskState() throws IOException {
+        final long term = randomLongBetween(1, 1000);
+        final CoordinationMetadata coordinationMetadata = createCoordinationMetadata(term);
+        final ClusterState state = createClusterState(
+            randomLongBetween(1, 1000),
+            Metadata.builder().coordinationMetadata(coordinationMetadata).clusterUUID(randomAlphaOfLength(10)).build()
+        );
+
+        try (var persistedState = newGatewayPersistedState()) {
+            persistedState.setCurrentTerm(term);
+            persistedState.setLastAcceptedState(state);
+        }
+
+        final DiscoveryNode coordinatingOnlyNode = DiscoveryNodeUtils.builder(localNode.getId()).roles(Set.of()).build();
+        final MockGatewayMetaState coordinatingOnlyGateway = new MockGatewayMetaState(coordinatingOnlyNode, null);
+        coordinatingOnlyGateway.start(
+            Settings.builder().put(settings).put(NodeRoles.noRoles()).build(),
+            nodeEnvironment,
+            xContentRegistry()
+        );
+        try (var coordinatingOnlyState = coordinatingOnlyGateway.getPersistedState()) {
+            assertThat(coordinatingOnlyState.getCurrentTerm(), equalTo(term));
+            assertClusterStateEqual(state, coordinatingOnlyState.getLastAcceptedState());
+        }
+
+        try (var restartedState = newGatewayPersistedState()) {
+            assertThat(restartedState.getCurrentTerm(), equalTo(term));
+            assertThat(restartedState.getLastAcceptedState().version(), equalTo(state.version()));
+            assertThat(restartedState.getLastAcceptedState().metadata().coordinationMetadata(), equalTo(coordinationMetadata));
+            assertThat(restartedState.getLastAcceptedState().metadata().clusterUUID(), equalTo(state.metadata().clusterUUID()));
+        }
+    }
+
+    public void testCoordinatingOnlyStartupDoesNotCopyNodeIdToEmptyDataPath() throws IOException {
+        final Path originalPath = createTempDir();
+        final Path newPath = createTempDir();
+        final Settings masterSettings = NodeRoles.masterOnlyNode(
+            Settings.builder()
+                .put(settings)
+                .put(Environment.PATH_HOME_SETTING.getKey(), createTempDir())
+                .put(Environment.PATH_DATA_SETTING.getKey(), originalPath)
+                .put(NodeEnvironment.NODE_ID_SEED_SETTING.getKey(), 0L)
+                .build()
+        );
+        final String nodeId;
+        try (var environment = new NodeEnvironment(masterSettings, TestEnvironment.newEnvironment(masterSettings))) {
+            nodeId = environment.nodeId();
+            final var masterNode = DiscoveryNodeUtils.builder(nodeId).roles(Set.of(DiscoveryNodeRole.MASTER_ROLE)).build();
+            try (var gateway = new MockGatewayMetaState(masterNode, null)) {
+                gateway.start(masterSettings, environment, xContentRegistry());
+                gateway.getPersistedState().setCurrentTerm(1L);
+            }
+        }
+
+        final Settings coordinatingOnlySettings = NodeRoles.noRoles(
+            Settings.builder()
+                .put(masterSettings)
+                .putList(Environment.PATH_DATA_SETTING.getKey(), originalPath.toString(), newPath.toString())
+                .build()
+        );
+        final var coordinatingOnlyNode = DiscoveryNodeUtils.builder(nodeId).roles(Set.of()).build();
+        try (
+            var environment = new NodeEnvironment(coordinatingOnlySettings, TestEnvironment.newEnvironment(coordinatingOnlySettings));
+            var gateway = new MockGatewayMetaState(coordinatingOnlyNode, null)
+        ) {
+            assertEquals(nodeId, environment.nodeId());
+            gateway.start(coordinatingOnlySettings, environment, xContentRegistry());
+            assertEquals(1L, gateway.getPersistedState().getCurrentTerm());
+        }
+
+        final Settings newPathOnlySettings = Settings.builder()
+            .put(masterSettings)
+            .put(Environment.PATH_DATA_SETTING.getKey(), newPath)
+            .put(NodeEnvironment.NODE_ID_SEED_SETTING.getKey(), 1L)
+            .build();
+        try (var environment = new NodeEnvironment(newPathOnlySettings, TestEnvironment.newEnvironment(newPathOnlySettings))) {
+            assertNotEquals(nodeId, environment.nodeId());
+        }
+    }
+
+    public void testCoordinatingOnlyNodeCompactsOnCommitInSameTerm() throws IOException {
+        final long term = randomLongBetween(1, 1000);
+        assertCoordinatingOnlyNodeCompactsOnCommit(term, term, term);
+    }
+
+    public void testCoordinatingOnlyNodeCompactsOnCommitInNewTerm() throws IOException {
+        final long term = randomLongBetween(1, 1000);
+        assertCoordinatingOnlyNodeCompactsOnCommit(term, term + 1, term + 2);
+    }
+
+    public void testCoordinatingOnlyNodeRetainsTermZeroStateUntilCommit() throws IOException {
+        assertCoordinatingOnlyNodeCompactsOnCommit(0L, 0L, 1L);
+    }
+
+    public void testFreshCoordinatingOnlyNodePersistsNodeIdWithoutBindingClusterUuid() throws IOException {
+        for (final Path path : nodeEnvironment.nodeDataPaths()) {
+            Files.createDirectories(path.resolve(PersistedClusterStateService.METADATA_DIRECTORY_NAME));
+        }
+        final var coordinatingOnlyNode = DiscoveryNodeUtils.builder(nodeEnvironment.nodeId()).roles(Set.of()).build();
+        final var coordinatingOnlySettings = Settings.builder().put(settings).put(NodeRoles.noRoles()).build();
+        final String clusterUuid = randomAlphaOfLength(10);
+        try (var gateway = new MockGatewayMetaState(coordinatingOnlyNode, null)) {
+            gateway.start(coordinatingOnlySettings, nodeEnvironment, xContentRegistry());
+            assertThat(gateway.getPersistedState().getCurrentTerm(), equalTo(0L));
+            assertThat(
+                PersistedClusterStateService.nodeMetadata(nodeEnvironment.nodeDataPaths()).nodeId(),
+                equalTo(coordinatingOnlyNode.getId())
+            );
+            assertEquals(
+                coordinatingOnlyNode.getId(),
+                NodeMetadata.FORMAT.loadLatestState(logger, NamedXContentRegistry.EMPTY, nodeEnvironment.nodeDataPaths()).nodeId()
+            );
+            final var coordinationState = new CoordinationState(
+                coordinatingOnlyNode,
+                gateway.getPersistedState(),
+                ElectionStrategy.DEFAULT_INSTANCE
+            );
+            final var leader = DiscoveryNodeUtils.create("leader");
+            coordinationState.handleStartJoin(new StartJoinRequest(leader, 1L));
+            coordinationState.handlePublishRequest(
+                new PublishRequest(
+                    createClusterState(
+                        1L,
+                        Metadata.builder().coordinationMetadata(createCoordinationMetadata(1L)).clusterUUID(clusterUuid).build()
+                    )
+                )
+            );
+            coordinationState.handleCommit(new ApplyCommitRequest(leader, 1L, 1L));
+            final var committedMetadata = coordinationState.getLastAcceptedState().metadata();
+            assertTrue(committedMetadata.clusterUUIDCommitted());
+            assertEquals(clusterUuid, committedMetadata.clusterUUID());
+        }
+        try (var gateway = new MockGatewayMetaState(coordinatingOnlyNode, null)) {
+            gateway.start(coordinatingOnlySettings, nodeEnvironment, xContentRegistry());
+            final var persistedState = gateway.getPersistedState().getLastAcceptedState();
+            assertThat(persistedState.metadata().clusterUUID(), equalTo(Metadata.UNKNOWN_CLUSTER_UUID));
+            assertFalse(persistedState.metadata().clusterUUIDCommitted());
+            assertThat(persistedState.term(), equalTo(0L));
+            assertThat(persistedState.version(), equalTo(0L));
+        }
+    }
+
+    private void assertCoordinatingOnlyNodeCompactsOnCommit(long acceptedTerm, long startupTerm, long commitTerm) throws IOException {
+        final boolean newTerm = commitTerm > acceptedTerm;
+        final long version = randomLongBetween(2, 1000);
+        final var startupState = createClusterState(
+            version,
+            Metadata.builder()
+                .coordinationMetadata(createCoordinationMetadata(acceptedTerm))
+                .clusterUUID(randomAlphaOfLength(10))
+                .clusterUUIDCommitted(newTerm == false)
+                .put(createIndexMetadata("test", 1, 1L), false)
+                .build()
+        );
+        try (var persistedState = newGatewayPersistedState()) {
+            persistedState.setCurrentTerm(startupTerm);
+            persistedState.setLastAcceptedState(startupState);
+        }
+
+        final var disk = new PersistedClusterStateService(
+            nodeEnvironment,
+            xContentRegistry(),
+            new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS),
+            () -> 0L,
+            ESTestCase::randomBoolean
+        );
+        final Path statePath = disk.getDataPaths()[0].resolve(PersistedClusterStateService.METADATA_DIRECTORY_NAME);
+        final long startupGeneration;
+        try (var directory = disk.createDirectory(statePath)) {
+            startupGeneration = SegmentInfos.getLastCommitGeneration(directory);
+        }
+        final var coordinatingOnlyNode = DiscoveryNodeUtils.builder(localNode.getId()).roles(Set.of()).build();
+        try (var gateway = new MockGatewayMetaState(coordinatingOnlyNode, null)) {
+            gateway.start(Settings.builder().put(settings).put(NodeRoles.noRoles()).build(), nodeEnvironment, xContentRegistry());
+            final var coordinationState = new CoordinationState(
+                coordinatingOnlyNode,
+                gateway.getPersistedState(),
+                ElectionStrategy.DEFAULT_INSTANCE
+            );
+            final var leader = DiscoveryNodeUtils.create("leader");
+            if (newTerm) {
+                coordinationState.handleStartJoin(new StartJoinRequest(leader, commitTerm));
+            }
+
+            final var publishedCoordinationMetadata = CoordinationMetadata.builder(startupState.coordinationMetadata())
+                .term(coordinationState.getCurrentTerm());
+            if (newTerm) {
+                // Compaction must also run when handling the commit requires no update to the in-memory state.
+                publishedCoordinationMetadata.lastCommittedConfiguration(startupState.getLastAcceptedConfiguration());
+            }
+            final var publishedState = ClusterState.builder(startupState)
+                .version(newTerm ? version - 1 : version + 1)
+                .metadata(
+                    Metadata.builder(startupState.metadata())
+                        .clusterUUIDCommitted(true)
+                        .coordinationMetadata(publishedCoordinationMetadata.build())
+                )
+                .build();
+            coordinationState.handlePublishRequest(new PublishRequest(publishedState));
+            expectThrows(
+                CoordinationStateRejectedException.class,
+                () -> coordinationState.handleCommit(new ApplyCommitRequest(leader, publishedState.term(), publishedState.version() + 1))
+            );
+            final var beforeCommit = disk.loadBestOnDiskState();
+            assertThat(beforeCommit.currentTerm, equalTo(startupTerm));
+            assertThat(beforeCommit.lastAcceptedVersion, equalTo(version));
+            assertTrue(Metadata.isGlobalStateEquals(beforeCommit.metadata, startupState.metadata()));
+            assertNotNull(beforeCommit.metadata.getProject().index("test"));
+            try (var directory = disk.createDirectory(statePath)) {
+                assertThat(SegmentInfos.getLastCommitGeneration(directory), equalTo(startupGeneration));
+            }
+
+            coordinationState.handleCommit(new ApplyCommitRequest(leader, publishedState.term(), publishedState.version()));
+            assertThat(coordinationState.getLastAcceptedState().version(), equalTo(publishedState.version()));
+            assertThat(coordinationState.getLastCommittedConfiguration(), equalTo(publishedState.getLastAcceptedConfiguration()));
+            assertNotNull(coordinationState.getLastAcceptedState().metadata().getProject().index("test"));
+        }
+
+        try (var restartedState = newGatewayPersistedState()) {
+            assertThat(restartedState.getCurrentTerm(), equalTo(startupTerm));
+            final var compacted = restartedState.getLastAcceptedState();
+            assertThat(compacted.term(), equalTo(acceptedTerm));
+            assertThat(compacted.version(), equalTo(version));
+            assertThat(compacted.getLastAcceptedConfiguration(), equalTo(GatewayMetaState.STALE_STATE_CONFIGURATION));
+            assertThat(compacted.getLastCommittedConfiguration(), equalTo(GatewayMetaState.STALE_STATE_CONFIGURATION));
+            final boolean hasNonzeroStartupTerm = startupTerm != 0L;
+            assertEquals(hasNonzeroStartupTerm, compacted.metadata().clusterUUIDCommitted());
+            assertEquals(
+                hasNonzeroStartupTerm ? startupState.metadata().clusterUUID() : Metadata.UNKNOWN_CLUSTER_UUID,
+                compacted.metadata().clusterUUID()
+            );
+            assertTrue(compacted.metadata().getProject().indices().isEmpty());
+            assertTrue(compacted.coordinationMetadata().getVotingConfigExclusions().isEmpty());
+        }
+    }
+
     public void testDataOnlyNodePersistence() throws Exception {
         final List<Closeable> cleanup = new ArrayList<>(2);
 
@@ -446,14 +697,8 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
             );
             CoordinationMetadata persistedCoordinationMetadata = persistedClusterStateService.loadBestOnDiskState(false).metadata
                 .coordinationMetadata();
-            assertThat(
-                persistedCoordinationMetadata.getLastAcceptedConfiguration(),
-                equalTo(GatewayMetaState.AsyncPersistedState.staleStateConfiguration)
-            );
-            assertThat(
-                persistedCoordinationMetadata.getLastCommittedConfiguration(),
-                equalTo(GatewayMetaState.AsyncPersistedState.staleStateConfiguration)
-            );
+            assertThat(persistedCoordinationMetadata.getLastAcceptedConfiguration(), equalTo(GatewayMetaState.STALE_STATE_CONFIGURATION));
+            assertThat(persistedCoordinationMetadata.getLastCommittedConfiguration(), equalTo(GatewayMetaState.STALE_STATE_CONFIGURATION));
 
             persistedState.markLastAcceptedStateAsCommitted();
             trackingExecutor.awaitAllTasksComplete();
@@ -473,14 +718,8 @@ public class GatewayMetaStatePersistedStateTests extends ESTestCase {
 
             assertClusterStateEqual(expectedClusterState, persistedState.getLastAcceptedState());
             persistedCoordinationMetadata = persistedClusterStateService.loadBestOnDiskState(false).metadata.coordinationMetadata();
-            assertThat(
-                persistedCoordinationMetadata.getLastAcceptedConfiguration(),
-                equalTo(GatewayMetaState.AsyncPersistedState.staleStateConfiguration)
-            );
-            assertThat(
-                persistedCoordinationMetadata.getLastCommittedConfiguration(),
-                equalTo(GatewayMetaState.AsyncPersistedState.staleStateConfiguration)
-            );
+            assertThat(persistedCoordinationMetadata.getLastAcceptedConfiguration(), equalTo(GatewayMetaState.STALE_STATE_CONFIGURATION));
+            assertThat(persistedCoordinationMetadata.getLastCommittedConfiguration(), equalTo(GatewayMetaState.STALE_STATE_CONFIGURATION));
             assertTrue(persistedClusterStateService.loadBestOnDiskState(false).metadata.clusterUUIDCommitted());
 
             // generate a series of updates and check if batching works

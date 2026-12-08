@@ -97,6 +97,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -2885,6 +2886,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             parserTasks.add(command);
         };
         StreamingParallelParsingCoordinator.StreamingParallelIterator it = null;
+        Future<?> leftoverEmptyPoll = null;
         try {
             it = (StreamingParallelParsingCoordinator.StreamingParallelIterator) StreamingParallelParsingCoordinator.parallelRead(
                 new LineFormatReader(chunkSize),
@@ -2909,20 +2911,33 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                     }
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
-                    throw new AssertionError("interrupted holding leftover empty-poll", e);
+                    // CountDownLatch.await throws on a pre-set interrupt even when the latch is
+                    // already 0. finally's shutdownNow races the parked leftover after release.
+                    if (releaseEmptyPoll.getCount() > 0) {
+                        throw new AssertionError("interrupted holding leftover empty-poll", e);
+                    }
                 }
             };
-            pool.execute(parserTasks.remove(0));
+            leftoverEmptyPoll = pool.submit(parserTasks.remove(0));
             assertTrue("leftover empty-poll never entered consumeChunk", emptyPollReached.await(30, TimeUnit.SECONDS));
             assertTrue("in-flight leftover empty-poll must not flip EOF", iter.isExhausted());
             iter.afterEmptyPoll = null;
             releaseEmptyPoll.countDown();
+            leftoverEmptyPoll.get(30, TimeUnit.SECONDS);
+            leftoverEmptyPoll = null;
             for (Runnable leftover : parserTasks) {
                 leftover.run();
             }
             assertTrue("empty-poll must not revive outstanding work", iter.isExhausted());
         } finally {
             releaseEmptyPoll.countDown();
+            if (leftoverEmptyPoll != null) {
+                try {
+                    leftoverEmptyPoll.get(10, TimeUnit.SECONDS);
+                } catch (Exception ignored) {
+                    // teardown: the hook already failed or the latch timed out
+                }
+            }
             if (it != null) {
                 it.afterEmptyPoll = null;
                 try {

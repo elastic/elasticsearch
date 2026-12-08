@@ -100,6 +100,40 @@ public class EsqlWindowPlannerTests extends ESTestCase {
         assertTrue(planner.isOverWindowLimit(1, 1));
     }
 
+    public void testDenseSplitBucketShouldKeepTheHalvedLengthInTheNextBucketWithoutTimeSpan() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 2 * SPAN, SPAN, false, 1000 * SPAN, 1);
+        planner.next();
+        planner.splitCurrent();
+        for (SearchInterval half : List.of(new SearchInterval(0, SPAN / 2), new SearchInterval(SPAN / 2, SPAN))) {
+            assertThat(planner.next(), equalTo(half));
+            planner.onWindowRead(half, 6_000, 10_000);
+        }
+        assertThat(planner.next(), equalTo(new SearchInterval(SPAN, SPAN + SPAN / 2)));
+    }
+
+    public void testSparseWindowsAfterASplitShouldGrowBackToMultiBucketWindows() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 1000 * SPAN, 1);
+        planner.next();
+        planner.splitCurrent();
+        for (SearchInterval half : List.of(new SearchInterval(0, SPAN / 2), new SearchInterval(SPAN / 2, SPAN))) {
+            assertThat(planner.next(), equalTo(half));
+            planner.onWindowRead(half, 0, 10_000);
+        }
+        assertThat(planner.next(), equalTo(new SearchInterval(SPAN, 100 * SPAN)));
+    }
+
+    public void testSubBucketWindowShouldEstimateRowsPerBucketFromItsLength() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 100 * SPAN, SPAN, true, 1000 * SPAN, 1);
+        planner.next();
+        planner.splitCurrent();
+        // 2500 rows in half a bucket is 5000 rows per bucket, so a window of half the row limit holds 1 bucket.
+        for (SearchInterval half : List.of(new SearchInterval(0, SPAN / 2), new SearchInterval(SPAN / 2, SPAN))) {
+            assertThat(planner.next(), equalTo(half));
+            planner.onWindowRead(half, 2_500, 10_000);
+        }
+        assertThat(planner.next(), equalTo(new SearchInterval(SPAN, 2 * SPAN)));
+    }
+
     public void testRawTimeSpanBelowBucketSpanShouldCutEachBucket() {
         long timeSpan = SPAN / 3;
         EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 2 * SPAN, SPAN, true, timeSpan, 1);

@@ -875,9 +875,7 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             appendToPage(slot, scratch);
         }
         startPageSlots(escapedInPage);
-        // Equal ordinals next to each other share a slot, so only the first of each run needs a lookup.
-        // An escaped value gets its slot from its bytes. It does not change previousOrdinal or previousSlot,
-        // so a term that returns after an escaped value still reuses its own slot.
+        // If an ordinal is the same as the last one, its slot is the same, so the lookup can be skipped.
         int previousOrdinal = -1;
         int previousSlot = -1;
         for (int i = 0; i < values; i++) {
@@ -954,17 +952,14 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
                 generation = 1;
             }
             int distinct = 0;
-            // A value equal to the one before it names a term already found, so it needs no lookup. An index sort on
-            // the field makes most of a page such values, and a lookup is what a page is otherwise made of.
-            int previous = -1;
+            int previousOrdinal = -1;
             for (int i = 0; i < count; i++) {
                 final int ordinal = pageOrdinals[i];
-                if (ordinal == previous) {
-                    continue;
-                }
-                previous = ordinal;
-                if (ordinal < escapeOrdinal && mark(ordinal)) {
-                    ordinals[distinct++] = ordinal;
+                if (ordinal != previousOrdinal && ordinal < escapeOrdinal) {
+                    previousOrdinal = ordinal;
+                    if (mark(ordinal)) {
+                        ordinals[distinct++] = ordinal;
+                    }
                 }
             }
             Arrays.sort(ordinals, 0, distinct);

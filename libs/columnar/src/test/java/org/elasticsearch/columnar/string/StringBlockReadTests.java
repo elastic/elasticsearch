@@ -470,11 +470,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         });
     }
 
-    /**
-     * A column in term order, the shape an index sort on the field gives: a page is a few runs of one term each, and
-     * each value after the first of a run repeats the one before it. Pages start and end in the middle of runs, and
-     * one page is a single run.
-     */
     public void testSortedPageOfRunsComesBackAsOrdinals() throws IOException {
         final int terms = between(3, 40);
         final BytesRef[] docValues = new BytesRef[between(2000, 6000)];
@@ -488,13 +483,11 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
                 docs[d] = d;
             }
             for (int page : new int[] { 1, 16, 100, 512, 1000, between(1, 3000) }) {
-                // Offset by a random amount so the first page ends part way through a run.
                 for (int from = between(0, 50); from < docs.length; from += page) {
                     final int count = Math.min(page, docs.length - from);
                     assertPage(reader, docValues, docs, from, count, Shape.ANY);
                 }
             }
-            // A page inside one run is a single term, handed over as ordinals.
             final int runLength = docValues.length / terms;
             if (runLength >= 64) {
                 final Rebuilt rebuilt = new Rebuilt();
@@ -504,10 +497,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         });
     }
 
-    /**
-     * Many runs on a page and more terms than a page holds values, so the dictionary is larger than the page and its
-     * terms are found by hashing. Each page's dictionary has one entry a term, however the runs fall on the page.
-     */
     public void testSortedPageWithManyRunsKeepsOneSlotATerm() throws IOException {
         final int terms = between(600, 3000);
         final int run = between(4, 8);
@@ -515,7 +504,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         for (int d = 0; d < docValues.length; d++) {
             docValues[d] = new BytesRef(String.format(Locale.ROOT, "term-%06d", d / run));
         }
-        // Room for every term, so no value escapes and every page is made of terms only.
         final DictionaryPolicy roomForEveryTerm = new DictionaryPolicy(8 << 20, 0.5, 0.9);
         assertDistinctOrdinals("sorted runs", docValues, roomForEveryTerm, 512, new int[] { 100, 1000, 4096 });
         withColumn(
@@ -530,11 +518,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         );
     }
 
-    /**
-     * A column in term order that not every document has a value in, and whose documents hold several. A run
-     * carries across documents, so a value can repeat the last one of the document before it, and the counts say
-     * where each document's values end.
-     */
     public void testSortedPageOfSparseAndMultiValuedDocuments() throws IOException {
         final int terms = between(3, 30);
         final BytesRef[][] docSlots = new BytesRef[between(1500, 5000)][];
@@ -545,7 +528,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
                 totalSlots += docSlots[d].length;
             }
         }
-        // Each term takes an even share of the values, so it is common enough for the dictionary to keep.
         int slotIndex = 0;
         for (BytesRef[] slots : docSlots) {
             if (slots != null) {
@@ -595,11 +577,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         }
     }
 
-    /**
-     * Runs of one term cut by escaped values. A value equal to the one before it takes that one's slot, so a term
-     * that returns after an escape has to keep its own slot, and escapes next to each other are different values
-     * that must not share one. An escape held by two neighbouring documents still has one slot, found by its bytes.
-     */
     public void testRunsCutByEscapesKeepOneSlotATerm() throws IOException {
         final String[] terms = { "alpha", "bravo", "charlie" };
         final BytesRef[] docValues = new BytesRef[between(1500, 4000)];
@@ -607,14 +584,11 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
             docValues[d] = new BytesRef(terms[(d / 400) % terms.length]);
         }
         for (int d = 7; d < docValues.length; d += between(40, 90)) {
-            // Held by one or two neighbouring documents only, so the dictionary leaves it out.
             docValues[d] = new BytesRef("escaped-" + d);
             if (d + 1 < docValues.length && random().nextBoolean()) {
                 docValues[d + 1] = new BytesRef("escaped-" + d);
             }
         }
-        // Three different escapes in a row inside a run, held by one document each so that nothing names them.
-        // Placed after the others so that they are always there, and in the first run, which holds 400 documents.
         docValues[100] = new BytesRef("only-one");
         docValues[101] = new BytesRef("only-two");
         docValues[102] = new BytesRef("only-three");
@@ -633,11 +607,6 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         });
     }
 
-    /**
-     * Every dictionary entry of a page of ordinals is a different value, so a slot is the identity of a value, and
-     * each ordinal names the value its document holds. At least one page has to arrive as ordinals, or there is
-     * nothing to check.
-     */
     private void assertDistinctPageDictionaries(StringColumnReader reader, BytesRef[] docValues, int[] docs, int page) throws IOException {
         final boolean[] sawOrdinals = { false };
         for (int from = 0; from < docs.length; from += page) {
@@ -676,13 +645,7 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         assertTrue("some page was handed over as ordinals", sawOrdinals[0]);
     }
 
-    /**
-     * Pages either side of the point where ordinals stop paying: a page is ordinals when its slots times two are no
-     * more than its values, and values otherwise. An escape takes a slot of its own, and different escapes take one
-     * each, so the page has to count them whichever of the values before them it repeats.
-     */
     public void testPagesAtTheOrdinalsThreshold() throws IOException {
-        // Three runs long enough for a dictionary, then two values nothing names, each held by one document.
         final BytesRef[] docValues = new BytesRef[902];
         for (int d = 0; d < 900; d++) {
             docValues[d] = new BytesRef(new String[] { "alpha", "bravo", "charlie" }[d / 300]);
@@ -691,20 +654,14 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         docValues[901] = new BytesRef("only-two");
         withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
             assertEquals("the two values nothing names escaped", 2L, reader.escapeCount());
-            // alpha alpha bravo bravo: 2 slots for 4 values.
             assertPage(reader, docValues, new int[] { 298, 299, 300, 301 }, 0, 4, Shape.ORDINALS);
-            // alpha alpha bravo bravo charlie: 3 slots for 5 values.
             assertPage(reader, docValues, new int[] { 298, 299, 300, 301, 600 }, 0, 5, Shape.VALUES);
-            // alpha alpha bravo bravo bravo, then an escape: 3 slots for 6 values.
             assertPage(reader, docValues, new int[] { 298, 299, 300, 301, 302, 900 }, 0, 6, Shape.ORDINALS);
-            // alpha alpha bravo bravo, then an escape: 3 slots for 5 values.
             assertPage(reader, docValues, new int[] { 298, 299, 300, 301, 900 }, 0, 5, Shape.VALUES);
-            // alpha alpha bravo bravo, then two different escapes: 4 slots for 6 values.
             assertPage(reader, docValues, new int[] { 298, 299, 300, 301, 900, 901 }, 0, 6, Shape.VALUES);
         });
     }
 
-    /** Random columns in term order, each page checked against the values the documents hold. */
     public void testRandomSortedColumns() throws IOException {
         final int terms = between(1, 2000);
         final BytesRef[] docValues = new BytesRef[between(1, 8000)];

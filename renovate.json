@@ -8,7 +8,6 @@
     "after 1pm on tuesday"
   ],
   "dependencyDashboard": true,
-  "minimumReleaseAge": "1 day",
   "prConcurrentLimit": 10,
   "branchConcurrentLimit": 10,
   "prHourlyLimit": 2,

@@ -16,8 +16,11 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.mapper.MapperService.MergeReason;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 
@@ -25,10 +28,12 @@ import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.not;
 
 public class RootObjectMapperTests extends MapperServiceTestCase {
 
@@ -711,6 +716,103 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
         }
     }
 
+    /**
+     * Strict columnar indices created on or after {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} ignore {@code dynamic: false} on the
+     * root, on sub-objects and in {@code prefix_properties}, whatever the source mode: each one warns and is left out of the mapping.
+     */
+    public void testStrictColumnarModesIgnoreDynamicFalse() throws IOException {
+        Object dynamicFalse = randomBoolean() ? (Object) false : "false";
+        String object = "object_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        String nested = "nested_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        String prefix = "prefix_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        MapperService mapperService = createMapperService(randomStrictColumnarSettings(), topMapping(b -> {
+            b.field("dynamic", dynamicFalse);
+            b.startObject("prefix_properties").startObject(prefix).field("dynamic", "false").endObject().endObject();
+            b.startObject("properties");
+            b.startObject(object).field("dynamic", dynamicFalse);
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+            b.startObject(nested).field("type", "nested").field("dynamic", dynamicFalse);
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+            b.endObject();
+        }));
+        assertWarnings(
+            dynamicFalseIgnoredWarning("_doc"),
+            dynamicFalseIgnoredWarning(object),
+            dynamicFalseIgnoredWarning(nested),
+            dynamicFalseIgnoredWarning(prefix)
+        );
+        assertThat(mapperService.documentMapper().mappingSource().string(), not(containsString("dynamic")));
+    }
+
+    /**
+     * A mapping update that sets {@code dynamic: false} on an existing object of a new strict columnar index is ignored as well, so the
+     * object keeps the {@code dynamic} setting it already has.
+     */
+    public void testStrictColumnarModesIgnoreDynamicFalseOnMappingUpdate() throws IOException {
+        String object = "object_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        ObjectMapper.Dynamic existing = randomFrom(ObjectMapper.Dynamic.STRICT, ObjectMapper.Dynamic.TRUE);
+        MapperService mapperService = createMapperService(randomStrictColumnarSettings(), mapping(b -> {
+            b.startObject(object).field("dynamic", existing.name().toLowerCase(Locale.ROOT));
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+        }));
+        if (randomBoolean()) {
+            merge(mapperService, mapping(b -> b.startObject(object).field("type", "object").field("dynamic", false).endObject()));
+        } else {
+            merge(
+                mapperService,
+                topMapping(b -> b.startObject("prefix_properties").startObject(object).field("dynamic", "false").endObject().endObject())
+            );
+        }
+        assertWarnings(dynamicFalseIgnoredWarning(object));
+        assertEquals(existing, mapperService.documentMapper().mapping().getRoot().getPrefixProperties().get(object).dynamic());
+    }
+
+    static String dynamicFalseIgnoredWarning(String object) {
+        return "[dynamic: false] on object ["
+            + object
+            + "] is ignored in columnar index modes, because unmapped fields can't be kept in _source. "
+            + "The [dynamic] setting the object already has, or inherits, applies instead.";
+    }
+
+    /**
+     * Strict columnar indices created before {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} keep accepting {@code dynamic: false}, so
+     * their stored mappings still load and can still be updated after an upgrade.
+     */
+    public void testStrictColumnarModesAcceptDynamicFalseOnOlderIndices() throws IOException {
+        IndexVersion version = IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE);
+        MapperService mapperService = createMapperService(version, randomStrictColumnarSettings(), topMapping(b -> {
+            b.field("dynamic", false);
+            b.startObject("prefix_properties").startObject("resource").field("dynamic", "false").endObject().endObject();
+            b.startObject("properties");
+            b.startObject("attributes").field("dynamic", false);
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+            b.endObject();
+        }));
+        merge(mapperService, mapping(b -> {
+            b.startObject("labels").field("dynamic", false);
+            b.startObject("properties").startObject("env").field("type", "keyword").endObject().endObject();
+            b.endObject();
+        }));
+        RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
+        assertEquals(ObjectMapper.Dynamic.FALSE, root.dynamic());
+        assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("attributes").dynamic());
+        assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("resource").dynamic());
+        assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("labels").dynamic());
+    }
+
+    private static Settings randomStrictColumnarSettings() {
+        IndexMode mode = randomFrom(Arrays.stream(IndexMode.availableModes()).filter(IndexMode::isStrictColumnar).toList());
+        SourceFieldMapper.Mode sourceMode = randomFrom(SourceFieldMapper.Mode.SYNTHETIC, SourceFieldMapper.Mode.COLUMNAR_STORED);
+        return Settings.builder()
+            .put(IndexSettings.MODE.getKey(), mode.getName())
+            .put(IndexSettings.INDEX_MAPPER_SOURCE_MODE_SETTING.getKey(), sourceMode.toString())
+            .build();
+    }
+
     private Settings sliceEnabledSettings() {
         return Settings.builder()
             .put(getIndexSettings())
@@ -766,7 +868,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "true");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -793,12 +895,12 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             // The stored mapping must contain prefix_properties in the expected prefix-keyed shape
             assertThat(mappingJson1, containsString("prefix_properties"));
             assertThat(mappingJson1, containsString("\"prefix_properties\":{\"attributes\":{"));
-            assertThat(mappingJson1, containsString("\"dynamic\":\"false\""));
+            assertThat(mappingJson1, containsString("\"dynamic\":\"true\""));
             assertThat(mappingJson1, containsString("\"dynamic\":\"strict\""));
 
             // The prefixProperties map must be populated on re-parsed root
             RootObjectMapper root2 = mapperService2.mappingLookup().getMapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root2.getPrefixProperties().get("attributes").dynamic());
+            assertEquals(ObjectMapper.Dynamic.TRUE, root2.getPrefixProperties().get("attributes").dynamic());
             assertEquals(ObjectMapper.Dynamic.STRICT, root2.getPrefixProperties().get("resource").dynamic());
         }
     }
@@ -806,11 +908,11 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testDynamicByPrefixMergeAddNewPrefix() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // Initial mapping: attributes dynamic=false
+            // Initial mapping: attributes dynamic=true
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "true");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -831,7 +933,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             }));
 
             RootObjectMapper root = mapperService.documentMapper().mapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("attributes").dynamic());
+            assertEquals(ObjectMapper.Dynamic.TRUE, root.getPrefixProperties().get("attributes").dynamic());
             assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("resource").dynamic());
         }
     }
@@ -839,11 +941,11 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
     public void testDynamicByPrefixMergeUpdateExistingPrefix() throws Exception {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            // Initial mapping: attributes dynamic=false
+            // Initial mapping: attributes dynamic=true
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "true");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -997,7 +1099,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             MapperService mapperService = createMapperService(settings, mapping(b -> {
                 b.startObject("attributes");
                 {
-                    b.field("dynamic", "false");
+                    b.field("dynamic", "strict");
                     b.startObject("properties");
                     b.startObject("host").field("type", "keyword").endObject();
                     b.endObject();
@@ -1013,7 +1115,7 @@ public class RootObjectMapperTests extends MapperServiceTestCase {
             assertEquals(mappingJson, mapperService2.documentMapper().mappingSource().string());
 
             RootObjectMapper root = mapperService.mappingLookup().getMapping().getRoot();
-            assertEquals(ObjectMapper.Dynamic.FALSE, root.getPrefixProperties().get("attributes").dynamic());
+            assertEquals(ObjectMapper.Dynamic.STRICT, root.getPrefixProperties().get("attributes").dynamic());
             assertEquals(Boolean.FALSE, root.getPrefixProperties().get("disabled").enabled());
             // Facets are independent — dynamic prefix has no enabled entry, disabled prefix has no dynamic entry
             assertNull(root.getPrefixProperties().get("attributes").enabled());

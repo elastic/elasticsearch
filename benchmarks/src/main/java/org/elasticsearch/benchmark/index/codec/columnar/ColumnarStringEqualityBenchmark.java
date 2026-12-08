@@ -32,6 +32,7 @@ import org.elasticsearch.benchmark.internal.BenchmarkLogging;
 import org.elasticsearch.columnar.ColumNARDocValuesFormat;
 import org.elasticsearch.columnar.ColumnarFieldType;
 import org.elasticsearch.columnar.ColumnarStringTermQuery;
+import org.elasticsearch.columnar.ScanBudget;
 import org.elasticsearch.columnar.numeric.NumericPipeline;
 import org.elasticsearch.columnar.string.ColumnarStringBinaryDocValues;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
@@ -158,9 +159,9 @@ public class ColumnarStringEqualityBenchmark {
         if (frequency.containsKey(ABSENT_TERM)) {
             throw new AssertionError("the absent term is present");
         }
-        dictionaryHit = ColumnarStringTermQuery.term(FIELD, new BytesRef(named), false, s -> {});
-        escapedHit = ColumnarStringTermQuery.term(FIELD, new BytesRef(escaped), false, s -> {});
-        miss = ColumnarStringTermQuery.term(FIELD, new BytesRef(ABSENT_TERM), false, s -> {});
+        dictionaryHit = ColumnarStringTermQuery.term(FIELD, new BytesRef(named), false, ScanBudget.UNLIMITED);
+        escapedHit = ColumnarStringTermQuery.term(FIELD, new BytesRef(escaped), false, ScanBudget.UNLIMITED);
+        miss = ColumnarStringTermQuery.term(FIELD, new BytesRef(ABSENT_TERM), false, ScanBudget.UNLIMITED);
         final Set<String> inDictionary = dictionaryTerms(column);
         // NOTE: a plain column names nothing, so this holds only where a dictionary was reached. Without it a
         // change in term selection could move a probe to the other path and leave the method names lying.

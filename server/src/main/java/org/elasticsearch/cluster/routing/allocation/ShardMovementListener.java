@@ -14,6 +14,7 @@ import org.apache.logging.log4j.Logger;
 import org.elasticsearch.cluster.routing.MoveReason;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.UnassignedInfo;
+import org.elasticsearch.plugins.ClusterPlugin;
 
 import java.util.Collection;
 import java.util.Objects;
@@ -21,7 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Receives every change the master makes to the location of a shard copy while computing a new routing table. Plugins register listeners
- * via {@link org.elasticsearch.plugins.ClusterPlugin#getShardMovementListeners()}.
+ * via {@link ClusterPlugin#getShardMovementListeners()}.
  * <p>
  * Events are delivered as they are made, i.e. before the resulting cluster state is published: if publication fails, or a batch of
  * reroute commands is rejected after some of its commands were applied, the change is discarded and a later allocation round may report

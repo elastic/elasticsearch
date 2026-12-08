@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 166724
-summary: "[Nested] Read runtime fields under a nested path as parent columns"
-type: feature

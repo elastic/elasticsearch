@@ -65,7 +65,12 @@ public class BitmapTermsQueryBuilderTests extends AbstractQueryTestCase<BitmapTe
         context.setAllowUnmappedFields(true);
         BitmapTermsQueryBuilder queryBuilder = new BitmapTermsQueryBuilder(UNMAPPED_FIELD_NAME, bitmap(1));
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> queryBuilder.toQuery(context));
-        assertEquals("Rewrite first", e.getMessage());
+        assertEquals(
+            "[bitmap_terms] query on unmapped field ["
+                + UNMAPPED_FIELD_NAME
+                + "] must be rewritten before it is converted to a Lucene query.",
+            e.getMessage()
+        );
         assertThat(queryBuilder.rewrite(createQueryRewriteContext()), instanceOf(MatchNoneQueryBuilder.class));
     }
 

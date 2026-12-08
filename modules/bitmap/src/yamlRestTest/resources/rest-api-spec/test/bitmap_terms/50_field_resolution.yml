@@ -53,27 +53,41 @@ setup:
   - match: { hits.total: 1 }
   - match: { _shards.failed: 0 }
 
+  - do:
+      search:
+        rest_total_hits_as_int: true
+        index: test_bitmap_mapped,test_bitmap_unmapped
+        body:
+          query:
+            bitmap_terms:
+              field: num_terms
+              value: "OzAAAAEAABMAAQABABMA"
+  - match: { hits.total: 1 }
+  - match: { _shards.failed: 0 }
+
 ---
 "bitmap_terms on a field alias queries the target field":
 
   - do:
       search:
         rest_total_hits_as_int: true
-        index: test_bitmap_mapped
+        index: test_bitmap_mapped,test_bitmap_unmapped
         body:
           query:
             bitmap_terms:
               field: num_alias
               value: "OzAAAAEAABMAAQABABMA"
   - match: { hits.total: 1 }
+  - match: { _shards.failed: 0 }
 
   - do:
       search:
         rest_total_hits_as_int: true
-        index: test_bitmap_mapped
+        index: test_bitmap_mapped,test_bitmap_unmapped
         body:
           query:
             bitmap_terms:
               field: num_terms_alias
               value: "OzAAAAEAABMAAQABABMA"
   - match: { hits.total: 1 }
+  - match: { _shards.failed: 0 }

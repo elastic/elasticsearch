@@ -161,7 +161,9 @@ public class BitmapTermsQueryBuilder extends LeafQueryBuilder<BitmapTermsQueryBu
     protected Query doToQuery(SearchExecutionContext context) throws IOException {
         MappedFieldType fieldType = context.getFieldType(fieldName);
         if (fieldType == null) {
-            throw new IllegalStateException("Rewrite first");
+            throw new IllegalStateException(
+                "[bitmap_terms] query on unmapped field [" + fieldName + "] must be rewritten before it is converted to a Lucene query."
+            );
         }
         if (!(fieldType instanceof NumberFieldMapper.NumberFieldType numberFieldType)
             || (numberFieldType.numberType() != NumberFieldMapper.NumberType.INTEGER

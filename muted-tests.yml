@@ -315,9 +315,6 @@ tests:
 - class: org.elasticsearch.xpack.downsample.DownsampleResilienceIT
   method: testInterruptedRunResumesFromLastTimeSeries
   issue: https://github.com/elastic/elasticsearch/issues/164609
-- class: org.elasticsearch.xpack.downsample.DownsampleResilienceIT
-  method: testSecondRequestDoesNotRetryCompletedShards
-  issue: https://github.com/elastic/elasticsearch/issues/164609
 - class: org.elasticsearch.xpack.stateless.StatelessResizeIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -716,3 +713,18 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testStopWhileParkedOnFilteredRefill
   issue: https://github.com/elastic/elasticsearch/issues/169207
+- class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
+  tasks:
+  - :qa:smoke-test-multinode:yamlRestTest
+  method: test {yaml=search/612_columnar_null_only_documents/exists matches only documents with a non-null value on a keyword field after a merge}
+  issue: https://github.com/elastic/elasticsearch/issues/169273
+- class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
+  tasks:
+  - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
+  method: test {yaml=search/612_columnar_null_only_documents/exists matches only documents with a non-null value on a keyword field after a merge}
+  issue: https://github.com/elastic/elasticsearch/issues/169275
+- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
+  tasks:
+  - :qa:rolling-upgrade:v9.5.8#bwcTest
+  method: testNullElements {upgradedNodes=1}
+  issue: https://github.com/elastic/elasticsearch/issues/169296

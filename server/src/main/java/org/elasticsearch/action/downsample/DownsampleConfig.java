@@ -64,6 +64,7 @@ import static org.elasticsearch.xcontent.ConstructingObjectParser.optionalConstr
  */
 public class DownsampleConfig implements NamedWriteable, ToXContentObject {
     public static final TransportVersion ADD_LAST_VALUE_DOWNSAMPLE_API = TransportVersion.fromName("add_last_value_downsample_api");
+    public static final String DOWNSAMPLED_INDEX_PREFIX = "downsample-";
 
     private static final String NAME = "downsample/action/config";
     public static final String FIXED_INTERVAL = "fixed_interval";

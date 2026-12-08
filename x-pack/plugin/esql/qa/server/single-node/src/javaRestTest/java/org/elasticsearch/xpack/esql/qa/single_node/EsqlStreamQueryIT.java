@@ -23,6 +23,7 @@ import org.elasticsearch.test.TestClustersThreadFilter;
 import org.elasticsearch.test.cluster.ElasticsearchCluster;
 import org.elasticsearch.test.rest.ESRestTestCase;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.CsvTestsDataLoader;
 import org.elasticsearch.xpack.esql.EsqlStreamTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.qa.rest.EsqlSpecTestCase;
@@ -51,6 +52,7 @@ import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.startsWith;
@@ -60,7 +62,7 @@ import static org.junit.Assume.assumeTrue;
 public class EsqlStreamQueryIT extends ESRestTestCase {
 
     @ClassRule
-    public static ElasticsearchCluster cluster = Clusters.testCluster();
+    public static ElasticsearchCluster cluster = Clusters.testCluster(spec -> spec.plugin("inference-service-test"));
 
     @BeforeClass
     public static void disableForReleaseBuilds() {
@@ -582,8 +584,47 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     public void testStoreNoneRejectsAnUnboundedSort() {
         assertStreamRejected(
             "{\"query\": \"FROM stream-test | SORT value\"}",
-            "SORT [SORT value] without a LIMIT is not supported by [_query/stream] with [store] set to [none]"
+            "SORT [SORT value] without a LIMIT is not supported by [_query/stream] with [store] set to [none]: "
+                + "add a LIMIT after the SORT, or remove the SORT"
         );
+    }
+
+    /** A SORT whose input is capped by a LIMIT is bounded by it, so it is accepted as it is by {@code _query}. */
+    public void testStoreNoneAcceptsASortBoundedByALimit() throws IOException {
+        Streamed streamed = stream("{\"query\": \"FROM stream-test | LIMIT 2 | SORT value | KEEP value\"}");
+        List<List<Object>> rows = streamed.rows();
+        assertThat(rows, hasSize(2));
+        // Which two rows the LIMIT lets through is not defined, but they come out in the order of the SORT.
+        assertThat((Integer) rows.get(0).get(0), lessThanOrEqualTo((Integer) rows.get(1).get(0)));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+    }
+
+    /** An unresolved column is reported instead of the unbounded SORT, as it is by {@code _query}. */
+    public void testStoreNoneReportsAnUnknownColumnInAnUnboundedSort() {
+        assertStreamRejected("{\"query\": \"FROM stream-test | SORT nonexistent\"}", "Unknown column [nonexistent]");
+    }
+
+    /**
+     * RERANK and COMPLETION limit the rows they process to their row limit, which bounds a SORT before them, so the SORT is accepted
+     * as it is by {@code _query}.
+     */
+    public void testStoreNoneAcceptsASortBoundedByAnInferenceCommand() throws IOException {
+        List<String> endpoints = List.of("test_reranker", "test_completion");
+        CsvTestsDataLoader.createInferenceEndpoints(adminClient(), endpoints);
+        try {
+            for (String command : List.of(
+                "RERANK \\\"number\\\" ON description WITH { \\\"inference_id\\\" : \\\"test_reranker\\\" }",
+                "COMPLETION description WITH { \\\"inference_id\\\" : \\\"test_completion\\\" }"
+            )) {
+                Streamed streamed = stream("{\"query\": \"FROM stream-test | SORT value DESC | " + command + "\"}");
+                assertThat(command, streamed.rows(), hasSize(4));
+                assertThat(command, streamed.footer().get("complete"), equalTo(true));
+            }
+        } finally {
+            for (String endpoint : endpoints) {
+                CsvTestsDataLoader.deleteInferenceEndpoint(adminClient(), endpoint);
+            }
+        }
     }
 
     /**

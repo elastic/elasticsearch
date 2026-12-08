@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.plan.logical.inference.InferencePlan;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -179,8 +180,9 @@ public class Into extends UnaryPlan
     /**
      * The SORT that reaches this INTO without a LIMIT after it, which the optimizer could not turn into a TopN. It walks through the
      * commands that keep the order of the rows like {@code PruneRedundantOrderBy} does, and stops at an aggregation, which makes a SORT
-     * before it redundant. This is checked here, as the generic check for an unbounded SORT runs after optimization, says it is
-     * "not supported yet", and an index will never keep the order it is written in.
+     * before it redundant, and at an inference command (RERANK, COMPLETION, ...), whose surrogate puts a LIMIT of its row limit directly
+     * under it, so that a SORT before it becomes a TopN. This is checked here, as the generic check for an unbounded SORT runs after
+     * optimization, says it is "not supported yet", and an index will never keep the order it is written in.
      */
     @Nullable
     public static OrderBy unboundedSort(LogicalPlan child) {
@@ -191,7 +193,7 @@ public class Into extends UnaryPlan
             if (plan instanceof OrderBy sort) {
                 return sort;
             }
-            if (plan instanceof SortAgnostic && plan instanceof Aggregate == false) {
+            if (plan instanceof SortAgnostic && plan instanceof Aggregate == false && plan instanceof InferencePlan == false) {
                 plan.children().forEach(toCheck::push);
             }
         }

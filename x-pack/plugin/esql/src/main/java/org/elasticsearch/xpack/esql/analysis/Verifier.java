@@ -69,6 +69,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
@@ -130,6 +131,9 @@ import static org.elasticsearch.xpack.esql.expression.predicate.operator.compari
  * step does type resolution and fails queries based on invalid type expressions.
  */
 public class Verifier {
+
+    static final String UNBOUNDED_SORT_WITHOUT_LIMIT = "SORT [{}] without a LIMIT is not supported by [_query/stream] with [store] set to "
+        + "[none]: add a LIMIT after the SORT, or remove the SORT";
 
     static final String UNMAPPED_TIMESTAMP_SUFFIX = "; the [unmapped_fields] setting does not apply to the implicit @timestamp reference";
 
@@ -198,6 +202,7 @@ public class Verifier {
             checkLoadAllModeSupportedCommands(plan, failures);
         }
 
+        checkUnboundedSortWithUnlimitedResults(plan, context, failures);
         checkTStepIncompatibleWithTRange(plan, failures);
         checkTimeSeriesCollapseSupported(plan, failures, context.minimumVersion());
         checkHighlightSupported(plan, failures, context.minimumVersion());
@@ -390,6 +395,24 @@ public class Verifier {
                 )
             )
         );
+    }
+
+    /**
+     * A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and max_bytes,
+     * so no implicit limit is added, and a SORT with no LIMIT after it has nothing to bound it. This is a failure of the verification
+     * and not an exception of the analysis, so that unresolved attributes and the other failures are reported first or with it.
+     * A SORT before an inference command (RERANK, COMPLETION, ...) is bounded by that command's row limit, so it is accepted.
+     * A SORT whose input is capped by a LIMIT was already given a LIMIT above it by {@code AddImplicitLimit}.
+     * INTO reports its own failure for an unbounded SORT.
+     */
+    private static void checkUnboundedSortWithUnlimitedResults(LogicalPlan plan, AnalyzerContext context, Failures failures) {
+        if (context.configuration() == null || context.configuration().unlimitedResults() == false || plan instanceof Into) {
+            return;
+        }
+        OrderBy sort = Into.unboundedSort(plan);
+        if (sort != null) {
+            failures.add(fail(sort, UNBOUNDED_SORT_WITHOUT_LIMIT, sort.sourceText()));
+        }
     }
 
     private static void checkTStepIncompatibleWithTRange(LogicalPlan plan, Failures failures) {

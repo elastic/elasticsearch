@@ -99,6 +99,16 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         as(analyzer().addEmployees().query("FROM employees | SORT emp_no | STATS c = COUNT(*) BY gender | INTO dst"), Into.class);
     }
 
+    public void testSortBoundedByAnInferenceCommandIsAnEligibleSource() {
+        String query = """
+            FROM books METADATA _score
+            | SORT _score DESC
+            | RERANK "food" ON title WITH { "inference_id" : "reranking-inference-id" }
+            | INTO dst
+            """;
+        as(analyzer().addIndex("books", "mapping-books.json").addAnalysisTestsInferenceResolution().query(query), Into.class);
+    }
+
     public void testUnsupportedSourcesBelowDescribeAreRejected() {
         String error = Into.UNSUPPORTED_SOURCE;
         analyzer().error("ROW a = 1 | FORK (WHERE true) (WHERE false) | DESCRIBE | INTO dst", containsString(error));

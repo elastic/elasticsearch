@@ -87,9 +87,9 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         try {
             long rows = 0;
             for (int i = 0; i < pages.length; i++) {
-                int positions = randomIntBetween(1, 5);
-                pages[i] = new TestPage(i + 1, rows, positions);
-                rows += positions;
+                int size = randomIntBetween(1, 5);
+                pages[i] = new TestPage(i + 1, rows, size);
+                rows += size;
             }
             var complete = new CountDownLatch(1);
             appendPages(writer, pages, 0, rows, complete);
@@ -100,7 +100,39 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
                 StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings)
                     .complete(false, 10, pages.length, rows)
             );
-            assertPages(streamId, pages, version);
+            assertPagesRead(streamId, pages, version, true);
+        } finally {
+            Releasables.close(pages);
+        }
+    }
+
+    public void testReadPagesOfIncompleteStream() throws Exception {
+        TransportVersion version = TransportVersion.current();
+        var writer = newWriter(version);
+        TaskId taskId = new TaskId(randomIdentifier(), randomNonNegativeLong());
+        Instant expiration = Instant.ofEpochMilli(System.currentTimeMillis()).plusSeconds(randomIntBetween(30, 3600));
+        List<ColumnInfo> columns = List.of(new ColumnInfoImpl("value", "integer", null));
+        Map<String, String> headers = Map.of(randomIdentifier(), randomIdentifier());
+        List<String> warnings = List.of(randomAlphaOfLengthBetween(5, 30));
+        ZoneId zoneId = randomZone();
+
+        String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
+        awaitCapacity(writer);
+
+        TestPage[] pages = new TestPage[randomIntBetween(1, 8)];
+        try {
+            long rows = 0;
+            for (int i = 0; i < pages.length; i++) {
+                int size = randomIntBetween(1, 5);
+                pages[i] = new TestPage(i + 1, rows, size);
+                rows += size;
+                writer.appendPage(pages[i].seq(), pages[i].offset(), pages[i].page());
+                awaitCapacity(writer);
+            }
+
+            assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings));
+            // the index is not refreshed while the stream runs, so the read has to make the pages visible
+            assertPagesRead(streamId, pages, version, false);
         } finally {
             Releasables.close(pages);
         }
@@ -278,11 +310,9 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         });
     }
 
-    private void assertPages(String streamId, TestPage[] specs, TransportVersion version) throws IOException {
-        Client systemIndexClient = createSystemIndexClient(client(), ProjectId.DEFAULT);
-        systemIndexClient.admin().indices().prepareRefresh(INDEX).get();
+    private void assertPagesRead(String streamId, TestPage[] specs, TransportVersion version, boolean resultEnded) throws IOException {
         PlainActionFuture<TransportReadStreamPagesAction.Response> future = new PlainActionFuture<>();
-        new SystemIndexStreamReader(systemIndexClient).getStreamPages(
+        new SystemIndexStreamReader(createSystemIndexClient(client(), ProjectId.DEFAULT)).getStreamPages(
             TransportReadStreamPagesAction.Request.fromSeq(streamId, specs[0].seq()),
             future.delegateFailure((l, response) -> {
                 response.incRef();
@@ -302,6 +332,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
                     assertThat(actual, equalTo(specs[i].page()));
                 }
             }
+            assertThat(response.resultEnded(), equalTo(resultEnded));
         } finally {
             response.decRef();
         }

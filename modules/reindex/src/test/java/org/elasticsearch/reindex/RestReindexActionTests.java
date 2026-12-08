@@ -9,14 +9,18 @@
 
 package org.elasticsearch.reindex;
 
+import org.elasticsearch.ElasticsearchParseException;
+import org.elasticsearch.action.ActionRequestValidationException;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexFeatures;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.reindex.AbstractBulkByPaginatedSearchRequest;
 import org.elasticsearch.index.reindex.ReindexRequest;
 import org.elasticsearch.rest.RestRequest;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
 import org.elasticsearch.test.rest.FakeRestRequest;
 import org.elasticsearch.test.rest.RestActionTestCase;
@@ -38,6 +42,7 @@ import static org.hamcrest.Matchers.hasEntry;
 import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
+import static org.hamcrest.Matchers.nullValue;
 
 public class RestReindexActionTests extends RestActionTestCase {
 
@@ -288,6 +293,48 @@ public class RestReindexActionTests extends RestActionTestCase {
         FakeRestRequest restRequest = buildSimpleRequest().withParams(singletonMap("wait_for_completion", "false")).build();
         ReindexRequest reindexRequest = action.buildRequest(restRequest);
         assertThat(reindexRequest.isEligibleForRelocationOnShutdown(), is(false));
+    }
+
+    /**
+     * Assert the bulk_max_size parameter is read as a byte size onto the request.
+     */
+    public void testParsesBulkMaxSize() throws IOException {
+        int megabytes = between(1, 100);
+        FakeRestRequest restRequest = buildSimpleRequest().withParams(singletonMap("bulk_max_size", megabytes + "mb")).build();
+        ReindexRequest request = buildWithCommonOptions(restRequest);
+        assertThat(request.getBulkMaxSize(), equalTo(ByteSizeValue.ofMb(megabytes)));
+    }
+
+    public void testAbsentBulkMaxSizeLeavesNull() throws IOException {
+        ReindexRequest request = buildWithCommonOptions(buildSimpleRequest().build());
+        assertThat(request.getBulkMaxSize(), nullValue());
+    }
+
+    /**
+     * Assert a bulk_max_size that isn't a size is rejected as a bad request when the request is built.
+     */
+    public void testUnparseableBulkMaxSizeIsABadRequest() throws IOException {
+        FakeRestRequest restRequest = buildSimpleRequest().withParams(singletonMap("bulk_max_size", "abc")).build();
+        ElasticsearchParseException e = expectThrows(ElasticsearchParseException.class, () -> buildWithCommonOptions(restRequest));
+        assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
+        assertThat(e.getMessage(), containsString("[bulk_max_size]"));
+        assertThat(e.getMessage(), containsString("[abc]"));
+    }
+
+    /**
+     * Assert zero and -1 are read onto the request but fail its validation, which the transport action turns into a 400.
+     */
+    public void testZeroAndMinusOneBulkMaxSizeFailValidation() throws IOException {
+        String value = randomFrom("0", "-1");
+        FakeRestRequest restRequest = buildSimpleRequest().withParams(singletonMap("bulk_max_size", value)).build();
+        ActionRequestValidationException e = buildWithCommonOptions(restRequest).validate();
+        assertThat(e, notNullValue());
+        assertThat(e.validationErrors().size(), equalTo(1));
+        assertThat(e.validationErrors().get(0), containsString("bulkMaxSize must be greater than 0 if it is set but it was ["));
+    }
+
+    private ReindexRequest buildWithCommonOptions(FakeRestRequest restRequest) throws IOException {
+        return action.setCommonOptions(restRequest, action.buildRequest(restRequest));
     }
 
     private FakeRestRequest.Builder buildSimpleRequest() throws IOException {

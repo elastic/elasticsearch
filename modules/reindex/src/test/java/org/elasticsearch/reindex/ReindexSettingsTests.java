@@ -345,14 +345,14 @@ public class ReindexSettingsTests extends ESTestCase {
             TestProjectResolvers.singleProject(randomUniqueProjectId())
         );
         ReindexSettings.BulkBudget budget = reindexSettings.bulkBudgetForCurrentProject();
-        assertThat(budget.inBytes(), equalTo(Long.MAX_VALUE));
+        assertThat(budget.inBytes(null), equalTo(Long.MAX_VALUE));
 
         long updated = between(1, (int) (limit.getBytes() / 2));
         clusterService.getClusterSettings().applySettings(bulkMaxSize(ByteSizeValue.ofBytes(updated)));
-        assertThat(budget.inBytes(), equalTo(updated));
+        assertThat(budget.inBytes(null), equalTo(updated));
 
         clusterService.getClusterSettings().applySettings(bulkMaxSize(ByteSizeValue.MINUS_ONE));
-        assertThat(budget.inBytes(), equalTo(Long.MAX_VALUE));
+        assertThat(budget.inBytes(null), equalTo(Long.MAX_VALUE));
     }
 
     /**
@@ -508,16 +508,16 @@ public class ReindexSettingsTests extends ESTestCase {
             TestProjectResolvers.singleProject(projectId)
         );
         ReindexSettings.BulkBudget budget = reindexSettings.bulkBudgetForCurrentProject();
-        assertThat(budget.inBytes(), equalTo(clusterValue));
+        assertThat(budget.inBytes(null), equalTo(clusterValue));
 
         setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(first)));
-        assertThat(budget.inBytes(), equalTo(first));
+        assertThat(budget.inBytes(null), equalTo(first));
 
         setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(second)));
-        assertThat(budget.inBytes(), equalTo(second));
+        assertThat(budget.inBytes(null), equalTo(second));
 
         setProjectSettings(projectId, Settings.EMPTY);
-        assertThat(budget.inBytes(), equalTo(clusterValue));
+        assertThat(budget.inBytes(null), equalTo(clusterValue));
     }
 
     /**
@@ -537,8 +537,8 @@ public class ReindexSettingsTests extends ESTestCase {
         ReindexSettings.BulkBudget budget = reindexSettings.bulkBudgetForCurrentProject();
         current.set(other);
 
-        assertThat(budget.inBytes(), equalTo(boundValue));
-        assertThat(reindexSettings.bulkBudgetForCurrentProject().inBytes(), equalTo(otherValue));
+        assertThat(budget.inBytes(null), equalTo(boundValue));
+        assertThat(reindexSettings.bulkBudgetForCurrentProject().inBytes(null), equalTo(otherValue));
     }
 
     /**
@@ -588,7 +588,102 @@ public class ReindexSettingsTests extends ESTestCase {
         assertThat(budgetInBytes(new ReindexSettings(clusterSettings(nodeSettings))), equalTo(fixed));
     }
 
+    /**
+     * Assert a request value is used instead of both a different project value and a different cluster value.
+     */
+    public void testRequestValueWinsOverProjectAndClusterValues() {
+        ByteSizeValue limit = randomCoordinatingLimit();
+        ProjectId projectId = randomUniqueProjectId();
+        long quarter = limit.getBytes() / 4;
+        long requested = between(1, (int) quarter);
+        ReindexSettings reindexSettings = reindexSettings(
+            bulkMaxSize(ByteSizeValue.ofBytes(requested + between(1, (int) quarter))),
+            limit,
+            TestProjectResolvers.singleProject(projectId)
+        );
+        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(requested + between(1, (int) quarter))));
+
+        assertThat(requestBudgetInBytes(reindexSettings, ByteSizeValue.ofBytes(requested)), equalTo(requested));
+    }
+
+    /**
+     * Assert a request value still splits when the project and cluster values are both -1.
+     */
+    public void testRequestValueSplitsWhenSettingIsMinusOne() {
+        ByteSizeValue limit = randomCoordinatingLimit();
+        ProjectId projectId = randomUniqueProjectId();
+        long requested = between(1, (int) (limit.getBytes() / 2));
+        ReindexSettings reindexSettings = reindexSettings(
+            bulkMaxSize(ByteSizeValue.MINUS_ONE),
+            limit,
+            TestProjectResolvers.singleProject(projectId)
+        );
+        if (randomBoolean()) {
+            setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.MINUS_ONE));
+        }
+
+        assertThat(requestBudgetInBytes(reindexSettings, ByteSizeValue.ofBytes(requested)), equalTo(requested));
+    }
+
+    /**
+     * Assert an absent request value falls back to the project value over the cluster value.
+     */
+    public void testAbsentRequestValueFallsBackToProjectValue() {
+        ByteSizeValue limit = randomCoordinatingLimit();
+        ProjectId projectId = randomUniqueProjectId();
+        long quarter = limit.getBytes() / 4;
+        long projectValue = between(1, (int) quarter);
+        ReindexSettings reindexSettings = reindexSettings(
+            bulkMaxSize(ByteSizeValue.ofBytes(projectValue + between(1, (int) quarter))),
+            limit,
+            TestProjectResolvers.singleProject(projectId)
+        );
+        setProjectSettings(projectId, bulkMaxSize(ByteSizeValue.ofBytes(projectValue)));
+
+        assertThat(requestBudgetInBytes(reindexSettings, null), equalTo(projectValue));
+    }
+
+    /**
+     * Assert a request value above half of the coordinating limit is capped at that half and logged at debug.
+     */
+    @TestLogging(value = "org.elasticsearch.reindex.ReindexSettings:DEBUG", reason = "the cap is logged at debug")
+    public void testRequestValueAboveCeilingIsClamped() {
+        long ceiling = ByteSizeValue.of(4, ByteSizeUnit.MB).getBytes();
+        long requested = ceiling + between(1, 1000);
+        ReindexSettings reindexSettings = reindexSettings(
+            Settings.EMPTY,
+            ByteSizeValue.of(8, ByteSizeUnit.MB),
+            TestProjectResolvers.singleProject(randomUniqueProjectId())
+        );
+
+        assertCappedAndLogged(reindexSettings, ByteSizeValue.ofBytes(requested), requested, ceiling);
+    }
+
+    /**
+     * Assert a cluster setting update doesn't change what a request value gives for a budget bound before the update.
+     */
+    public void testClusterValueUpdateDoesNotOverrideRequestValue() {
+        ByteSizeValue limit = randomCoordinatingLimit();
+        long requested = between(1, (int) (limit.getBytes() / 4));
+        ReindexSettings reindexSettings = reindexSettings(
+            Settings.EMPTY,
+            limit,
+            TestProjectResolvers.singleProject(randomUniqueProjectId())
+        );
+        ReindexSettings.BulkBudget budget = reindexSettings.bulkBudgetForCurrentProject();
+
+        long updated = requested + between(1, (int) (limit.getBytes() / 4));
+        clusterService.getClusterSettings().applySettings(bulkMaxSize(ByteSizeValue.ofBytes(updated)));
+
+        assertThat(budget.inBytes(ByteSizeValue.ofBytes(requested)), equalTo(requested));
+        assertThat(budget.inBytes(null), equalTo(updated));
+    }
+
     private void assertCappedAndLogged(ReindexSettings reindexSettings, long configured, long ceiling) {
+        assertCappedAndLogged(reindexSettings, null, configured, ceiling);
+    }
+
+    private void assertCappedAndLogged(ReindexSettings reindexSettings, ByteSizeValue requested, long configured, long ceiling) {
         try (var mockLog = MockLog.capture(ReindexSettings.class)) {
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
@@ -598,13 +693,17 @@ public class ReindexSettingsTests extends ESTestCase {
                     "[cluster.reindex.bulk_max_size] of [" + configured + "] bytes is capped at [" + ceiling + "] bytes"
                 )
             );
-            assertThat(budgetInBytes(reindexSettings), equalTo(ceiling));
+            assertThat(requestBudgetInBytes(reindexSettings, requested), equalTo(ceiling));
             mockLog.assertAllExpectationsMatched();
         }
     }
 
+    private static long requestBudgetInBytes(ReindexSettings reindexSettings, ByteSizeValue requested) {
+        return reindexSettings.bulkBudgetForCurrentProject().inBytes(requested);
+    }
+
     private static long budgetInBytes(ReindexSettings reindexSettings) {
-        return reindexSettings.bulkBudgetForCurrentProject().inBytes();
+        return reindexSettings.bulkBudgetForCurrentProject().inBytes(null);
     }
 
     private static ByteSizeValue randomCoordinatingLimit() {

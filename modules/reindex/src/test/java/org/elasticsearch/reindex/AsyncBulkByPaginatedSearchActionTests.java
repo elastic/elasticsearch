@@ -2813,7 +2813,11 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             int totalSlices,
             int activeSlices
         ) {
-            throw new UnsupportedOperationException();
+            // The constructor resets the source to its defaults, which drops the slice
+            SliceBuilder sliceBuilder = slice.source().slice();
+            DummyAbstractBulkByPaginatedSearchRequest sliced = new DummyAbstractBulkByPaginatedSearchRequest(slice);
+            sliced.getSearchRequest().source().slice(sliceBuilder);
+            return doForSlice(sliced, slicingTask, totalSlices, activeSlices);
         }
 
         @Override
@@ -3282,6 +3286,52 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         safeGet(listener);
         assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3, 1)));
         assertThat(writtenIds(), equalTo(page.ids()));
+    }
+
+    /**
+     * Assert a request value below the setting splits the page into smaller bulks than the setting would.
+     */
+    public void testPageSplitsAtRequestBudgetBelowSetting() {
+        useBulkBudget(THREE_DOC_BUDGET);
+        testRequest.setBulkMaxSize(ByteSizeValue.ofKb(2));
+        final var page = page(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(2, 2, 2, 2, 2)));
+        assertThat(writtenIds(), equalTo(page.ids()));
+    }
+
+    /**
+     * Assert a slice worker splits at the full request value, not at that value divided between the slices.
+     */
+    public void testSliceWorkerUsesFullRequestBudget() {
+        useBulkSettings(Settings.EMPTY, ByteSizeValue.ofGb(1), TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        testRequest.setBulkMaxSize(ByteSizeValue.ofBytes(THREE_DOC_BUDGET));
+        final int totalSlices = between(2, 5);
+        final var sliceSearch = new SearchRequest().source(new SearchSourceBuilder().slice(new SliceBuilder(0, totalSlices)));
+        testRequest = testRequest.forSlice(TaskId.EMPTY_TASK_ID, sliceSearch, totalSlices, totalSlices);
+        final var page = page(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3, 1)));
+    }
+
+    /**
+     * Assert a request value above half of the coordinating limit is clamped to that half, so the page splits at the ceiling.
+     */
+    public void testRequestBudgetIsClampedOnSmallerCeiling() {
+        useBulkSettings(Settings.EMPTY, ByteSizeValue.ofKb(6), TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        testRequest.setBulkMaxSize(ByteSizeValue.ofKb(between(4, 64)));
+        final var page = page(10, DOC_SOURCE_BYTES);
+
+        runPage(new PageAction(), page);
+
+        safeGet(listener);
+        assertThat(bulkEntryCounts(), equalTo(List.of(3, 3, 3, 1)));
     }
 
     /**

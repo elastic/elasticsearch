@@ -87,7 +87,9 @@ final class ParquetNestedMaskBuilder implements Releasable {
         return requestedSchema;
     }
 
-    boolean[] mask(PageReadStore rowGroup, String createdBy) {
+    record Masks(boolean[] survivors, List<boolean[]> columns) {}
+
+    Masks mask(PageReadStore rowGroup, String createdBy) {
         int rows = Math.toIntExact(rowGroup.getRowCount());
         ColumnReadStoreImpl store = new ColumnReadStoreImpl(
             rowGroup,
@@ -121,6 +123,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
         Map<String, LeafRead> reads = new LinkedHashMap<>();
         boolean[] survivors = new boolean[rows];
         Arrays.fill(survivors, true);
+        List<boolean[]> columnValues = new ArrayList<>();
         try {
             for (Map.Entry<String, ColumnDescriptor> column : columns.entrySet()) {
                 String key = column.getKey();
@@ -129,6 +132,14 @@ final class ParquetNestedMaskBuilder implements Releasable {
             for (int c = 0; c < conjuncts.size(); c++) {
                 boolean[] matched = matched(rows, conjuncts.get(c).predicate(), layouts.get(c), evaluators.get(c), reads);
                 boolean negated = conjuncts.get(c).negated();
+                if (conjuncts.get(c).column() != null) {
+                    boolean[] values = new boolean[rows];
+                    for (int r = 0; r < rows; r++) {
+                        values[r] = matched[r] != negated;
+                    }
+                    columnValues.add(values);
+                    continue;
+                }
                 for (int r = 0; r < rows; r++) {
                     survivors[r] &= matched[r] != negated;
                 }
@@ -138,7 +149,7 @@ final class ParquetNestedMaskBuilder implements Releasable {
                 Releasables.close(read.block());
             }
         }
-        return survivors;
+        return new Masks(survivors, columnValues);
     }
 
     private boolean[] matched(

@@ -114,13 +114,14 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     /**
      * A dataset's reader evaluates {@code NESTED_ANY} while it reads, so the predicate has to be a whole condition of a
-     * {@code WHERE}, possibly negated, and no other operator can evaluate it.
+     * {@code WHERE} or the whole value of an {@code EVAL} field, possibly negated, and no other operator can evaluate it.
      */
     private static void checkDatasetPlacement(LogicalPlan bound) {
         if (bound instanceof Eval eval) {
             for (Alias field : eval.fields()) {
-                if (field.anyMatch(NestedPredicate.class::isInstance)) {
-                    throw error(field, "NESTED_ANY over a dataset is supported only in WHERE");
+                Expression value = field.child() instanceof Not not ? not.field() : field.child();
+                if (value instanceof NestedPredicate == false && field.anyMatch(NestedPredicate.class::isInstance)) {
+                    throw error(field, "NESTED_ANY over a dataset must be the whole value of an EVAL field, and may be negated");
                 }
             }
         } else if (bound instanceof Filter filter) {

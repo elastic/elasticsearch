@@ -2997,11 +2997,15 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             throw t;
         }
         try {
+            List<String> nestedColumns = nestedFilter.columns();
+            List<String> baseColumns = projectedColumns == null || nestedColumns.isEmpty()
+                ? projectedColumns
+                : projectedColumns.stream().filter(name -> nestedColumns.contains(name) == false).toList();
             CloseableIterator<Page> inner = buildBaseIterator(
                 object,
                 parquetInputFile,
                 reader,
-                projectedColumns,
+                baseColumns,
                 batchSize,
                 FormatReader.NO_LIMIT,
                 resolvedAttributes,
@@ -3013,7 +3017,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 sharedErrorBudget,
                 counters
             );
-            return new ParquetNestedFilterIterator(inner, nestedFilter, maskReader, blockFactory, rowLimit);
+            return new ParquetNestedFilterIterator(inner, nestedFilter, maskReader, blockFactory, rowLimit, projectedColumns);
         } catch (Throwable t) {
             maskReader.close();
             throw t;

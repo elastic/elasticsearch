@@ -13,34 +13,28 @@ import org.elasticsearch.cluster.metadata.DataSourceReference;
 import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.compute.data.Page;
-import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.indices.TestIndexNameExpressionResolver;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
-import org.elasticsearch.xpack.esql.datasources.spi.FilterPushdownSupport;
-import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
-import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
-import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
-import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
-import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
-import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
-import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.optimizer.ExternalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalOptimizerContext;
 import org.elasticsearch.xpack.esql.optimizer.LocalPhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
+import org.elasticsearch.xpack.esql.optimizer.NestedPredicateStubFormatReader;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.TopN;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.planner.PlannerSettings;
@@ -60,6 +54,8 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.rewriteDatasetsUnsecure
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.elasticsearch.xpack.esql.core.type.DataType.KEYWORD;
 import static org.elasticsearch.xpack.esql.core.type.DataType.LONG;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.instanceOf;
 
 /**
  * PROTOTYPE, THROWAWAY. Stage 2 of the top-down NESTED_ANY over Parquet prototype: analyzed plan, logical optimization,
@@ -89,9 +85,79 @@ public class NestedAnyExternalPushdownPrototypeTests extends ESTestCase {
         probe("with other filter", "FROM dns | WHERE question LIKE \"www*\" AND NESTED_ANY(answers, answers.ttl < 60)", offered);
         probe("not", "FROM dns | WHERE NOT NESTED_ANY(answers, answers.ttl < 60)", offered);
         probe("eval form", "FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit", offered);
+        probe(
+            "eval after where",
+            "FROM dns | WHERE question LIKE \"www*\" | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit",
+            offered
+        );
+        probe("eval not", "FROM dns | EVAL miss = NOT NESTED_ANY(answers, answers.ttl < 60) | KEEP question, miss", offered);
+        probe(
+            "eval then limit",
+            "FROM dns | SORT question | LIMIT 5 | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit",
+            offered
+        );
+        probe(
+            "eval after limit only",
+            "FROM dns | LIMIT 5 | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit",
+            offered
+        );
+        probe(
+            "eval mixed after sort and limit",
+            "FROM dns | SORT question | LIMIT 5 | EVAL hit = NESTED_ANY(answers, answers.ttl < 60), len = LENGTH(question) "
+                + "| KEEP question, hit, len",
+            offered
+        );
+        probe(
+            "eval after sort, limit and keep",
+            "FROM dns | SORT question | LIMIT 5 | KEEP question | EVAL hit = NESTED_ANY(answers, answers.ttl < 60)",
+            offered
+        );
+        probe("eval then stats", "FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | STATS c = COUNT(*) BY hit", offered);
+        probe(
+            "eval and where",
+            "FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60) | EVAL hit = NESTED_ANY(answers, answers.type == \"A\") | KEEP question, hit",
+            offered
+        );
+        probe(
+            "eval nested expression",
+            "FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) AND question == \"x\" | KEEP hit",
+            offered
+        );
         probe("or with plain column", "FROM dns | WHERE question == \"x\" OR NESTED_ANY(answers, answers.ttl < 60)", offered);
         probe("stats", "FROM dns | WHERE NESTED_ANY(answers, answers.ttl < 60) | STATS c = COUNT(*)", offered);
         System.out.println("\nOFFERED TO THE READER: " + offered);
+    }
+
+    public void testOnlyTheNestedFieldIsHoistedBelowTheLimit() {
+        assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        LogicalPlan optimized = optimize(
+            "FROM dns | SORT question | LIMIT 5 | EVAL hit = NESTED_ANY(answers, answers.ttl < 60), len = LENGTH(question) "
+                + "| KEEP question, hit, len"
+        );
+        List<Eval> evals = new ArrayList<>();
+        optimized.forEachDown(Eval.class, evals::add);
+        Eval nested = evals.stream().filter(e -> e.fields().stream().anyMatch(f -> f.child() instanceof NestedPredicate)).findFirst().get();
+        Eval late = evals.stream().filter(e -> e.fields().stream().anyMatch(f -> f.name().equals("len"))).findFirst().get();
+        assertThat(nested.fields().stream().map(Alias::name).toList(), equalTo(List.of("hit")));
+        assertThat(nested.child(), instanceOf(ExternalRelation.class));
+        assertThat(late.fields().stream().map(Alias::name).toList(), equalTo(List.of("len")));
+        assertTrue("len must stay above the top n", late.anyMatch(p -> p instanceof TopN));
+        assertThat(optimized.output().stream().map(Attribute::name).toList(), equalTo(List.of("question", "hit", "len")));
+    }
+
+    public void testHoistLeavesOtherShapesAlone() {
+        assumeTrue("NESTED_ANY is snapshot-only", Build.current().isSnapshot());
+        assumeTrue("requires dataset-in-FROM support", EsqlCapabilities.Cap.DATASET_IN_FROM_COMMAND.isEnabled());
+
+        LogicalPlan plain = optimize("FROM dns | EVAL len = LENGTH(question) | SORT question | LIMIT 5 | KEEP question, len");
+        plain.forEachDown(Eval.class, e -> assertThat(e.fields().stream().map(Alias::name).toList(), equalTo(List.of("len"))));
+    }
+
+    private static LogicalPlan optimize(String query) {
+        return new LogicalPlanOptimizer(logicalOptimizerContext(EsqlTestUtils.TEST_CFG, FoldContext.small(), TransportVersion.current()))
+            .optimize(analyze(query));
     }
 
     private static void probe(String label, String query, List<Expression> offered) {
@@ -110,7 +176,7 @@ public class NestedAnyExternalPushdownPrototypeTests extends ESTestCase {
                     EsqlTestUtils.TEST_CFG,
                     FoldContext.small(),
                     EsqlTestUtils.TEST_SEARCH_STATS,
-                    new ExternalOptimizerContext(registry(offered))
+                    new ExternalOptimizerContext(NestedPredicateStubFormatReader.registry(offered))
                 )
             ).localOptimize(mapped);
             out.append("  physical:\n").append(indent(local.toString()));
@@ -128,13 +194,6 @@ public class NestedAnyExternalPushdownPrototypeTests extends ESTestCase {
 
     private static String indent(String s) {
         return "    " + s.replace("\n", "\n    ") + "\n";
-    }
-
-    private static FormatReaderRegistry registry(List<Expression> offered) {
-        FormatReaderRegistry registry = new FormatReaderRegistry(null);
-        StubReader parquet = new StubReader(offered);
-        registry.registerLazy("parquet", (settings, blockFactory) -> parquet, null, null);
-        return registry;
     }
 
     private static LogicalPlan analyze(String query) {
@@ -165,61 +224,5 @@ public class NestedAnyExternalPushdownPrototypeTests extends ESTestCase {
             .putCustom(DataSourceMetadata.TYPE, new DataSourceMetadata(Map.of("ds_source", dataSource)))
             .datasets(Map.of(DATASET, dataset))
             .build();
-    }
-
-    /** Accepts a {@link NestedPredicate} conjunct, and the same under a {@code NOT}, as an exact push. Everything else stays. */
-    private static class StubReader implements NoConfigFormatReader {
-        private final List<Expression> offered;
-
-        StubReader(List<Expression> offered) {
-            this.offered = offered;
-        }
-
-        @Override
-        public FilterPushdownSupport filterPushdownSupport() {
-            return filters -> {
-                offered.addAll(filters);
-                List<Expression> pushed = filters.stream()
-                    .filter(f -> f instanceof NestedPredicate || f instanceof Not not && not.field() instanceof NestedPredicate)
-                    .toList();
-                List<Expression> remainder = filters.stream().filter(f -> pushed.contains(f) == false).toList();
-                return pushed.isEmpty()
-                    ? FilterPushdownSupport.PushdownResult.none(filters)
-                    : new FilterPushdownSupport.PushdownResult("stub-nested-filter", pushed, remainder);
-            };
-        }
-
-        @Override
-        public boolean dropsRowsUnderPushedFilter() {
-            return true;
-        }
-
-        @Override
-        public RowPositionStrategy rowPositionStrategy() {
-            return PassThroughRowPositionStrategy.INSTANCE;
-        }
-
-        @Override
-        public SourceMetadata metadata(StorageObject object) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public String formatName() {
-            return "parquet";
-        }
-
-        @Override
-        public List<String> fileExtensions() {
-            return List.of(".parquet");
-        }
-
-        @Override
-        public void close() {}
     }
 }

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.parquet.column.page.PageReadStore;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
@@ -17,12 +18,14 @@ import org.elasticsearch.core.Releasables;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.NoSuchElementException;
 
 /**
  * PROTOTYPE, THROWAWAY. Drops the rows of the wrapped iterator that a {@link ParquetNestedFilter} rejects. The survivors of each
  * row group come from a second reader over the same row groups, and the rows of the wrapped iterator are matched to them by
- * their order, so the wrapped iterator must emit every row of every row group.
+ * their order, so the wrapped iterator must emit every row of every row group. Each computed column of the filter becomes a boolean
+ * block of the page, at the place the read projects it, and does not drop rows.
  */
 final class ParquetNestedFilterIterator implements CloseableIterator<Page> {
     private final CloseableIterator<Page> inner;
@@ -30,7 +33,10 @@ final class ParquetNestedFilterIterator implements CloseableIterator<Page> {
     private final ParquetNestedMaskBuilder masks;
     private final String createdBy;
     private final int rowLimit;
-    private boolean[] group;
+    private final BlockFactory blockFactory;
+    private final List<String> columnNames;
+    private final List<String> outputColumns;
+    private ParquetNestedMaskBuilder.Masks group;
     private int groupPosition;
     private long emitted;
     private Page next;
@@ -41,11 +47,18 @@ final class ParquetNestedFilterIterator implements CloseableIterator<Page> {
         ParquetNestedFilter filter,
         ParquetFileReader maskReader,
         BlockFactory blockFactory,
-        int rowLimit
+        int rowLimit,
+        List<String> outputColumns
     ) {
         this.inner = inner;
         this.maskReader = maskReader;
         this.rowLimit = rowLimit;
+        this.blockFactory = blockFactory;
+        this.columnNames = filter.columns();
+        if (columnNames.isEmpty() == false && outputColumns == null) {
+            throw new IllegalStateException("computed nested columns need the projected columns of the read");
+        }
+        this.outputColumns = outputColumns;
         this.masks = new ParquetNestedMaskBuilder(filter, blockFactory);
         try {
             maskReader.setRequestedSchema(masks.bind(maskReader.getFileMetaData().getSchema()));
@@ -86,14 +99,19 @@ final class ParquetNestedFilterIterator implements CloseableIterator<Page> {
         Page page = inner.next();
         int rows = page.getPositionCount();
         int[] positions = new int[rows];
+        boolean[][] columns = new boolean[columnNames.size()][rows];
         int survivors = 0;
+        boolean owned = false;
         try {
             for (int position = 0; position < rows; position++) {
-                while (group == null || groupPosition >= group.length) {
+                while (group == null || groupPosition >= group.survivors().length) {
                     loadGroup();
                 }
-                if (group[groupPosition]) {
+                if (group.survivors()[groupPosition]) {
                     positions[survivors++] = position;
+                }
+                for (int c = 0; c < columns.length; c++) {
+                    columns[c][position] = group.columns().get(c)[groupPosition];
                 }
                 groupPosition++;
             }
@@ -102,19 +120,66 @@ final class ParquetNestedFilterIterator implements CloseableIterator<Page> {
             }
             if (survivors == 0) {
                 page.releaseBlocks();
+                owned = true;
                 return;
             }
+            Page assembled = assemble(page, columns, rows);
+            owned = true;
             if (survivors == rows) {
-                next = page;
+                next = assembled;
             } else {
-                next = page.filter(false, positions, 0, survivors);
-                page.releaseBlocks();
+                try {
+                    next = assembled.filter(false, positions, 0, survivors);
+                } finally {
+                    assembled.releaseBlocks();
+                }
             }
             emitted += survivors;
         } catch (RuntimeException e) {
-            page.releaseBlocks();
+            if (owned == false) {
+                page.releaseBlocks();
+            }
             throw e;
         }
+    }
+
+    private Page assemble(Page page, boolean[][] columns, int rows) {
+        if (columnNames.isEmpty()) {
+            return page;
+        }
+        Block[] output = new Block[outputColumns.size()];
+        try {
+            for (int i = 0; i < output.length; i++) {
+                int column = columnNames.indexOf(outputColumns.get(i));
+                if (column >= 0) {
+                    output[i] = blockFactory.newBooleanArrayVector(columns[column], rows).asBlock();
+                }
+            }
+            int fromData = output.length - columnNames.size();
+            if (fromData == 0) {
+                page.releaseBlocks();
+            } else {
+                if (page.getBlockCount() != fromData) {
+                    throw new IllegalStateException(
+                        "the data reader emitted [" + page.getBlockCount() + "] blocks, expected [" + fromData + "]"
+                    );
+                }
+                int base = 0;
+                for (int i = 0; i < output.length; i++) {
+                    if (output[i] == null) {
+                        output[i] = page.getBlock(base++);
+                    }
+                }
+            }
+        } catch (RuntimeException e) {
+            for (int i = 0; i < output.length; i++) {
+                if (output[i] != null && columnNames.contains(outputColumns.get(i))) {
+                    output[i].close();
+                }
+            }
+            throw e;
+        }
+        return new Page(rows, output);
     }
 
     private void loadGroup() {

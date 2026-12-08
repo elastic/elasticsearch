@@ -17,6 +17,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.BlockFactory;
+import org.elasticsearch.compute.data.BooleanBlock;
 import org.elasticsearch.compute.data.BytesRefBlock;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.CloseableIterator;
@@ -61,6 +62,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.startsWith;
 
 /**
  * PROTOTYPE, THROWAWAY. The whole path of {@code NESTED_ANY} over a Parquet dataset, from the query text to the rows: the real
@@ -146,9 +148,100 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("Unknown column [answers]"));
     }
 
+    public void testEvalEmitsABooleanColumnAndDropsNoRows() throws IOException {
+        Run run = run(
+            "FROM dns | EVAL hit = NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question, hit",
+            docRows()
+        );
+        assertThat(run.questions(), contains("www.example.com", "api.example.com", "nx.example.com", "cdn.example.com"));
+        assertThat(run.column(), contains(true, false, false, false));
+        assertThat(run.sourceOutput().getFirst(), equalTo("question"));
+        assertThat(run.sourceOutput().get(1), startsWith("$$nested_any$"));
+        assertThat(run.pushedFilter(), instanceOf(ParquetNestedFilter.class));
+        assertThat(run.filtersAboveSource(), equalTo(0));
+    }
+
+    public void testEvalColumnAgreesWithWhereAcrossRowGroups() throws IOException {
+        String predicate = "NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60)";
+        List<String> kept = run("FROM dns | WHERE " + predicate + " | KEEP question", allRows()).questions();
+        Run eval = run("FROM dns | EVAL hit = " + predicate + " | KEEP question, hit", allRows());
+        assertThat(eval.questions(), hasSize(ParquetNestedAnyReaderPrototypeTests.rows().size()));
+        List<String> flagged = new ArrayList<>();
+        for (int i = 0; i < eval.questions().size(); i++) {
+            if (eval.column().get(i)) {
+                flagged.add(eval.questions().get(i));
+            }
+        }
+        assertThat(flagged, equalTo(kept));
+    }
+
+    public void testEvalAfterWhereKeepsTheColumnAlignedWithTheSurvivors() throws IOException {
+        String narrow = "NESTED_ANY(answers, answers.ttl < 100)";
+        String wide = "NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60)";
+        List<String> survivors = run("FROM dns | WHERE " + narrow + " | KEEP question", allRows()).questions();
+        List<String> flagged = run("FROM dns | WHERE " + wide + " | KEEP question", allRows()).questions();
+        Run run = run("FROM dns | WHERE " + narrow + " | EVAL hit = " + wide + " | KEEP question, hit", allRows());
+        assertThat(run.questions(), equalTo(survivors));
+        for (int i = 0; i < run.questions().size(); i++) {
+            assertThat(run.questions().get(i), run.column().get(i), equalTo(flagged.contains(run.questions().get(i))));
+        }
+    }
+
+    public void testEvalBesideAFlatFilterLeavesTheFlatFilterAboveTheSource() throws IOException {
+        Run run = run(
+            "FROM dns | WHERE question == \"www.example.com\" | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit",
+            docRows()
+        );
+        assertThat(run.pushedFilter(), instanceOf(ParquetNestedFilter.class));
+        assertThat(run.filtersAboveSource(), equalTo(1));
+        assertThat(run.questions(), contains("www.example.com", "api.example.com", "nx.example.com", "cdn.example.com"));
+    }
+
+    public void testEvalAloneProjectsOnlyTheComputedColumn() throws IOException {
+        Run run = run(
+            "FROM dns | EVAL hit = NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | STATS c = COUNT(*) BY hit",
+            docRows()
+        );
+        assertThat(run.sourceOutput(), hasSize(1));
+        assertThat(run.column(), contains(true, false, false, false));
+    }
+
+    public void testEvalAfterASortAndLimitIsHoistedToTheReader() throws IOException {
+        Run run = run(
+            "FROM dns | SORT question | LIMIT 2 | EVAL hit = NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) "
+                + "| KEEP question, hit",
+            docRows()
+        );
+        assertThat(run.sourceOutput().getFirst(), equalTo("question"));
+        assertThat(run.sourceOutput().get(1), startsWith("$$nested_any$"));
+        assertThat(run.pushedFilter(), instanceOf(ParquetNestedFilter.class));
+        assertThat(run.column(), contains(true, false, false, false));
+    }
+
+    public void testEvalAfterALimitWithoutSortIsHoistedToTheReader() throws IOException {
+        Run run = run(
+            "FROM dns | LIMIT 3 | EVAL hit = NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60) | KEEP question, hit",
+            docRows()
+        );
+        assertThat(run.sourceOutput().get(1), startsWith("$$nested_any$"));
+        assertThat(run.column(), contains(true, false, false, false));
+    }
+
+    public void testOnlyTheNestedFieldMovesBelowTheLimit() throws IOException {
+        Run run = run(
+            "FROM dns | SORT question | LIMIT 2 "
+                + "| EVAL hit = NESTED_ANY(answers, answers.type == \"CNAME\" AND answers.ttl < 60), len = LENGTH(question) "
+                + "| KEEP question, hit, len",
+            docRows()
+        );
+        assertThat(run.sourceOutput(), hasSize(2));
+        assertThat(run.sourceOutput().get(1), startsWith("$$nested_any$"));
+        assertThat(run.column(), contains(true, false, false, false));
+    }
+
     public void testUnsupportedPlacementsFailInAnalysis() {
         for (String query : List.of(
-            "FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit",
+            "FROM dns | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) AND question == \"x\" | KEEP question, hit",
             "FROM dns | WHERE question == \"x\" OR NESTED_ANY(answers, answers.ttl < 60)",
             "FROM dns | NESTED_EXPAND answers"
         )) {
@@ -157,7 +250,13 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
         }
     }
 
-    private record Run(List<String> questions, List<String> sourceOutput, Object pushedFilter, int filtersAboveSource) {}
+    private record Run(
+        List<String> questions,
+        List<String> sourceOutput,
+        Object pushedFilter,
+        int filtersAboveSource,
+        List<Boolean> column
+    ) {}
 
     private static byte[] docRows() throws IOException {
         return ParquetNestedAnyReaderPrototypeTests.write(
@@ -212,6 +311,14 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
         local.forEachDown(FilterExec.class, f -> filters[0]++);
         List<String> output = Expressions.names(source.output());
         List<String> questions = new ArrayList<>();
+        List<Boolean> column = new ArrayList<>();
+        int questionIndex = output.indexOf("question");
+        int columnIndex = -1;
+        for (int i = 0; i < output.size(); i++) {
+            if (output.get(i).startsWith("$$nested_any$")) {
+                columnIndex = i;
+            }
+        }
         int limit = source.pushedLimit();
         ParquetFormatReader reading = source.pushedFilter() == null ? reader : reader.withPushedFilter(source.pushedFilter());
         try (
@@ -223,16 +330,22 @@ public class ParquetNestedAnyEndToEndPrototypeTests extends ESTestCase {
             while (iterator.hasNext()) {
                 Page page = iterator.next();
                 try {
-                    BytesRefBlock block = page.getBlock(0);
                     for (int p = 0; p < page.getPositionCount(); p++) {
-                        questions.add(block.getBytesRef(block.getFirstValueIndex(p), new BytesRef()).utf8ToString());
+                        if (questionIndex >= 0) {
+                            BytesRefBlock block = page.getBlock(questionIndex);
+                            questions.add(block.getBytesRef(block.getFirstValueIndex(p), new BytesRef()).utf8ToString());
+                        }
+                        if (columnIndex >= 0) {
+                            BooleanBlock block = page.getBlock(columnIndex);
+                            column.add(block.getBoolean(block.getFirstValueIndex(p)));
+                        }
                     }
                 } finally {
                     page.releaseBlocks();
                 }
             }
         }
-        return new Run(questions, output, source.pushedFilter(), filters[0]);
+        return new Run(questions, output, source.pushedFilter(), filters[0], column);
     }
 
     private static ProjectMetadata datasetProject() {

@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -128,6 +129,20 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
             remainder.size()
         );
         return new PushdownResult(new ParquetPushedExpressions(pushed), pushed, remainder);
+    }
+
+    @Override
+    public PushdownResult pushFilters(List<Expression> filters, List<Alias> computedColumns) {
+        if (computedColumns.isEmpty()) {
+            return pushFilters(filters);
+        }
+        if (computedColumns.stream().allMatch(ParquetNestedFilter::isEvaluable) == false) {
+            return PushdownResult.none(filters);
+        }
+        List<Expression> pushed = new ArrayList<>(filters.stream().filter(ParquetNestedFilter::isEvaluable).toList());
+        List<Expression> rest = filters.stream().filter(filter -> ParquetNestedFilter.isEvaluable(filter) == false).toList();
+        pushed.addAll(computedColumns);
+        return new PushdownResult(new ParquetNestedFilter(pushed), pushed, rest);
     }
 
     @Override

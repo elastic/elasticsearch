@@ -1,4 +1,5 @@
 ---
+description: Connect Apache Superset and Preset to Elasticsearch with the elasticsearch-dbapi SQLAlchemy driver and the SQL REST API.
 mapped_pages: []
 applies_to:
   stack: ga
@@ -43,7 +44,7 @@ For username and password authentication:
 elasticsearch+https://{username}:{password}@{host}:{port}/
 ```
 
-For [API key](https://www.elastic.co/docs/reference/elasticsearch/rest-apis/create-api-key) authentication:
+For API key authentication (keys can be created using the [Create API key API](docs-content://deploy-manage/api-keys/elasticsearch-api-keys.md)):
 
 ```
 elasticsearch+https://{host}:{port}/?api_key={API_KEY}

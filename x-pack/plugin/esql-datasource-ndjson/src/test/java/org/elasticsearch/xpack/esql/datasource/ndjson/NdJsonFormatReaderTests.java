@@ -161,10 +161,10 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     /**
      * What lifts the width bound is a pinned schema, never where that schema came from. The cap bounds the schema a
      * read resolves; a read carrying a pin resolves none, and samples the file only to locate the pinned schema's
-     * fields, so {@link NdJsonFormatReader#MAX_SETTLED_SCHEMA_FIELDS} bounds the sample instead. The streaming
-     * coordinator samples a first chunk after the planner has pinned a schema, so holding that sample to the cap
-     * refused a file the single-threaded path read - the same file read or not by how it was compressed. An
-     * empty pin settles nothing and is bounded by the cap again.
+     * fields, so {@link NdJsonFormatReader#MAX_SETTLED_SCHEMA_FIELDS} bounds the sample instead. This is the sample
+     * the streaming coordinator takes of a compressed file's first chunk once the planner has pinned a schema, so a
+     * file wider than the cap is read there as on the single-threaded path. An empty pin settles nothing and is
+     * bounded by the cap again.
      */
     public void testAPinnedSchemaSamplesPastTheFieldCap() throws IOException {
         byte[] record = flatRecord(4);

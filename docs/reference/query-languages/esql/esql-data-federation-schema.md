@@ -272,7 +272,7 @@ With a declared schema, a Parquet file with more than 100,000 columns, the highe
 
 {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` CSV, TSV, and NDJSON files wider than 100,000 columns or fields can also fail the query whatever the limit is set to, with or without a declared schema:
 
-- **CSV and TSV:** A file whose header names more than 100,000 columns. A file without a header (`header_row: false`) whose sampled rows have more than 100,000 columns also fails when it's parsed in parallel, which applies to a compressed file and to an uncompressed file with `multi_value_syntax` set to `brackets`.
-- **NDJSON:** A compressed file with more than 100,000 fields, when it's parsed in parallel.
+- **CSV and TSV:** A file whose header names more than 100,000 columns. A file without a header (`header_row: false`) whose sampled rows have more than 100,000 columns also fails when it's parsed in parallel, which applies to a file compressed with gzip or zstd and to an uncompressed file with `multi_value_syntax` set to `brackets`.
+- **NDJSON:** A file compressed with gzip or zstd with more than 100,000 fields, when it's parsed in parallel.
 
-A file isn't parsed in parallel when the query's `LIMIT` is applied while the file is read, so the width of its sampled rows isn't checked then.
+When a file isn't parsed in parallel, the width of its sampled rows isn't checked. That happens, for example, when the query's `LIMIT` is applied while the file is read, or on a node with a single allocated processor.

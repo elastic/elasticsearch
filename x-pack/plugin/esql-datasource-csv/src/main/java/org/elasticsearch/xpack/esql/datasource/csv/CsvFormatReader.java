@@ -473,9 +473,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * resolving one. {@code schema_max_fields} bounds the dataset's schema, and a split that only supplies names to bind
      * against is not resolving that schema, so holding it to the same number would make the file's own width decide
      * whether a narrow schema can be read at all. What is left to bound here is the split: a header of millions of
-     * columns would allocate a name for every one of them before the binding discarded all but a handful. The ceiling
-     * {@code schema_max_fields} itself accepts, since no schema wider than that can be read, so no binding needs to look
-     * past it.
+     * columns would allocate a name for every one of them before the binding discarded all but a handful. This is the
+     * ceiling {@code schema_max_fields} itself accepts. A header wider than it is refused even when the schema names
+     * fewer columns, or names a column past it: a deliberate limit on how far a binding looks, not one that follows
+     * from the schema's width.
      */
     static final int MAX_HEADER_SPLIT_COLUMNS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
 

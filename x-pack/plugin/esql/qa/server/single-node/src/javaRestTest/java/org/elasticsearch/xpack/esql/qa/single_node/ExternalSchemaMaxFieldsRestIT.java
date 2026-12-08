@@ -182,9 +182,10 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
      * columns in it, which is bounded separately. CSV and TSV read it whether or not the dataset declares its columns,
      * so the same glob is readable however it was written down.
      * <p>
-     * {@code COUNT(*)} runs first, before anything has warmed this glob's files, and with every column pruned - the one
-     * shape where the reader is pinned to nothing and so cannot tell a settled schema from none. A {@code KEEP} ahead of
-     * it would warm the file and answer from the cache instead.
+     * {@code COUNT(*)} runs first, before anything has warmed this glob's files, and with every column pruned, so the
+     * reader is configured with no projected columns while the split still carries the anchor's schema as its pin. The
+     * wide file is still read: the pin, not the projection, settles the schema. A {@code KEEP} ahead of it would
+     * warm the file and answer from the cache instead.
      */
     public void testMultiFileFirstFileWinsWithWideLaterFile() throws IOException {
         for (String ext : List.of("csv", "tsv", "ndjson")) {
@@ -202,8 +203,8 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
 
     /**
      * The same glob gzipped. A compressed file is read by the streaming parse coordinator, which resolves the first
-     * chunk's schema after the planner has settled one, so holding that resolve to the cap refused a file the
-     * uncompressed read admitted: one file, two outcomes, decided by how it was compressed.
+     * chunk's schema with the anchor's schema already pinned, so the wide file is read as the uncompressed one is: how
+     * a file is compressed does not decide whether it can be read.
      */
     public void testMultiFileFirstFileWinsWithWideLaterGzippedFile() throws IOException {
         for (String ext : List.of("csv", "tsv", "ndjson")) {

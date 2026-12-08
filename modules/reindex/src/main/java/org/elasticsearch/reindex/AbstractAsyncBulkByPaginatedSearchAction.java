@@ -784,8 +784,8 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             return;
         }
         if (paginatedHitSource.hasMoreBatches() == false) {
-            // In practice only no-scroll mode gets here, because scroll keeps its scroll id and PIT keeps its search_after values until an
-            // empty page, which prepareBulkRequest already finishes before notifyDone runs.
+            // A source with no cursor has nothing to ask for after this page. Scroll and PIT keep a cursor until they return an empty
+            // page, which prepareBulkRequest finishes before this point.
             refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }

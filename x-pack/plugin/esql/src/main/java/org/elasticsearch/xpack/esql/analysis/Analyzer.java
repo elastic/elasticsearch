@@ -6909,10 +6909,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
-         * The child's {@link UnsupportedAttribute} when every child has {@code name} and each is unsupported; otherwise {@code null}.
+         * The first child's {@link UnsupportedAttribute} when every child has {@code name} and each is unsupported; otherwise
+         * {@code null}. It is {@link UnsupportedAttribute#isAlwaysNull() always null} only if every child's is.
          */
         private static UnsupportedAttribute unsupportedIfAllChildrenUnsupported(MergePlan merge, String name) {
             UnsupportedAttribute first = null;
+            boolean alwaysNull = true;
             for (LogicalPlan child : merge.children()) {
                 Attribute childAttr = null;
                 for (Attribute attr : child.output()) {
@@ -6925,11 +6927,12 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     if (first == null) {
                         first = ua;
                     }
+                    alwaysNull &= ua.isAlwaysNull();
                 } else {
                     return null;
                 }
             }
-            return first;
+            return first == null ? null : first.withAlwaysNull(alwaysNull);
         }
 
         /**

@@ -5686,6 +5686,28 @@ public class VerifierTests extends AnalyzerTestCase {
         assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ranges | KEEP x), (FROM ints_longs | KEEP x)", "x");
     }
 
+    public void testDedupRejectsSubqueryConflictForkedAfterLookupOfUnsupportedTypeLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints | KEEP x, name), (FROM kws | KEEP x, name)"
+                + " | FORK (LOOKUP JOIN lookup_ranges ON name | KEEP x, name) (WHERE name == \"a\")",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsSubqueryConflictForkedBeforeLookupOfUnsupportedTypeLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints | KEEP x, name), (FROM kws | KEEP x, name)"
+                + " | FORK (WHERE name == \"a\") (LOOKUP JOIN lookup_ranges ON name | KEEP x, name)",
+            "x"
+        );
+    }
+
     public void testDedupIgnoresColumnEqlCannotExtract() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
@@ -5846,6 +5868,28 @@ public class VerifierTests extends AnalyzerTestCase {
             .addIndex("other_ranges", IndexResolution.valid(EsIndexGenerator.esIndex("other_ranges", otherRanges)))
             .addIndex("ints_longs", IndexResolution.valid(EsIndexGenerator.esIndex("ints_longs", intsLongs)))
             .addIndex("role_conflict", IndexResolution.valid(EsIndexGenerator.esIndex("role_conflict", roleConflict)))
+            .addIndex(
+                "ints",
+                IndexResolution.valid(
+                    EsIndexGenerator.esIndex(
+                        "ints",
+                        Map.of("x", new EsField("x", INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE), "name", name)
+                    )
+                )
+            )
+            .addIndex(
+                "kws",
+                IndexResolution.valid(
+                    EsIndexGenerator.esIndex(
+                        "kws",
+                        Map.of("x", new EsField("x", KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE), "name", name)
+                    )
+                )
+            )
+            .addLookupIndex(
+                "lookup_ranges",
+                IndexResolution.valid(EsIndexGenerator.esIndex("lookup_ranges", ranges, Map.of("lookup_ranges", IndexMode.LOOKUP)))
+            )
             .stripErrorPrefix(true);
     }
 

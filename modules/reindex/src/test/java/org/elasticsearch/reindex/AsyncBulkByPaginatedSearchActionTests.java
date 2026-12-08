@@ -1235,7 +1235,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
 
         if (randomBoolean()) {
             // The next batch takes the rest of the page; its cleanup releases the charge
-            response.consumeRemainingHits();
+            response.consumeHits(response.remainingHits());
             response.releaseChargeIfConsumed();
         } else {
             // The task finishes before the rest of the page is used
@@ -1718,7 +1718,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             final List<? extends Hit> consumedHits;
             if (randomBoolean()) {
                 numberOfHitsToConsume = numberOfHits - totalConsumedHits;
-                consumedHits = response.consumeRemainingHits();
+                consumedHits = response.consumeHits(response.remainingHits());
             } else {
                 numberOfHitsToConsume = randomIntBetween(1, numberOfHits - totalConsumedHits);
                 consumedHits = response.consumeHits(numberOfHitsToConsume);
@@ -1731,7 +1731,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             assertThat(response.remainingHits(), equalTo(numberOfHits - totalConsumedHits));
         }
 
-        assertThat(response.consumeRemainingHits().isEmpty(), equalTo(true));
+        assertThat(response.consumeHits(response.remainingHits()).isEmpty(), equalTo(true));
     }
 
     /**
@@ -1923,7 +1923,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             expectThrows(IllegalArgumentException.class, () -> response.consumeHits(response.remainingHits() + 1));
             response.consumeHits(1);
         } else {
-            response.consumeRemainingHits();
+            response.consumeHits(response.remainingHits());
         }
 
         expectThrows(IllegalArgumentException.class, () -> response.consumeHits(1));

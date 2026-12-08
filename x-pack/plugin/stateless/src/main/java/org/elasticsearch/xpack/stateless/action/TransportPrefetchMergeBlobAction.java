@@ -66,6 +66,7 @@ public class TransportPrefetchMergeBlobAction extends TransportBroadcastUnpromot
             logger.trace("{} completed merge blob prefetch request [{}]", request.shardId(), request);
             listener.onResponse(ActionResponse.Empty.INSTANCE);
         }, e -> {
+            // todo(merge-blobs): log expected exceptions at DEBUG (e.g. `IndexNotFoundException` and `IndexClosedException`)
             logger.info(() -> request.shardId() + " failed merge blob prefetch request [" + request + "]", e);
             listener.onFailure(e);
         });

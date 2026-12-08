@@ -12,6 +12,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.blobcache.shared.SharedBytes;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.ShardRouting;
 import org.elasticsearch.cluster.routing.ShardRoutingState;
@@ -77,7 +78,10 @@ import static org.hamcrest.Matchers.nullValue;
 /// Test the prefetching of merge blobs by search shards, through [TransportPrefetchMergeBlobAction].
 public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
 
-    private static final ByteSizeValue REGION_SIZE = ByteSizeValue.ofMb(1);
+    // page aligned, so that prefetching only pads the last region of a merge blob, see expectedPrefetchedBytes
+    private final ByteSizeValue regionSize = ByteSizeValue.ofBytes((long) between(1, 64) * SharedBytes.PAGE_SIZE);
+    // room for the largest merge blob (3 regions) plus the regions of the index's own commits, so nothing gets evicted
+    private final ByteSizeValue cacheSize = ByteSizeValue.ofBytes(regionSize.getBytes() * between(32, 64));
 
     @Override
     protected boolean addMockFsRepository() {
@@ -96,9 +100,9 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
 
     @Override
     protected Settings.Builder nodeSettings() {
-        return super.nodeSettings().put(SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(32))
-            .put(SHARED_CACHE_REGION_SIZE_SETTING.getKey(), REGION_SIZE)
-            .put(SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), REGION_SIZE)
+        return super.nodeSettings().put(SHARED_CACHE_SIZE_SETTING.getKey(), cacheSize)
+            .put(SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize)
+            .put(SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), regionSize)
             .put(ObjectStoreService.TYPE_SETTING.getKey(), ObjectStoreService.ObjectStoreType.MOCK);
     }
 
@@ -132,7 +136,7 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
         final var searchEngine = getShardEngine(findSearchShard(indexName), SearchEngine.class);
         assertThat(searchEngine.getTotalPrefetchedMergeBlobBytes(), equalTo(expectedPrefetchedBytes(length)));
         // the range size is the region size, so one read per region
-        final int expectedReads = Math.toIntExact(ceilDiv(length, REGION_SIZE.getBytes()));
+        final int expectedReads = Math.toIntExact(ceilDiv(length, regionSize.getBytes()));
         assertThat(searchNodeReads.get(), equalTo(expectedReads));
         // resending prefetch request doesn't refetch
         safeGet(prefetchMergeBlob(indexNode, shardRoutingTableForIndexName(indexName), mergeBlob, length));
@@ -192,35 +196,40 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
         );
     }
 
-    /// Removes the search shard while its prefetch is blocked on an object store read. The shard must go away without waiting for the
-    /// prefetch, and the request must still complete once the read is released, with either outcome, rather than hang.
+    /// Removes the search shards while their prefetches are blocked on an object store read. The shards must go away without waiting for
+    /// the prefetches, and the request must still complete once the reads are released, with either outcome, rather than hang.
     public void testCompletesWhenSearchShardClosesWhilePrefetching() throws Exception {
         final String indexNode = startMasterAndIndexNode();
-        final String searchNode = startSearchNode();
+        final int numReplicas = between(1, 3);
+        final List<String> searchNodes = startSearchNodes(numReplicas);
         final String indexName = randomIdentifier();
-        createIndex(indexName, indexSettings(1, 1).build());
+        createIndex(indexName, indexSettings(1, numReplicas).build());
         ensureGreen(indexName);
 
         final int length = randomMergeBlobLength();
         final MergeBlob mergeBlob = writeMergeBlobOfLengthForIndexName(length, indexName);
-        final var readStarted = new CountDownLatch(1);
+        final var readsStarted = new ArrayList<CountDownLatch>();
         final var unblockRead = new CountDownLatch(1);
-        setNodeRepositoryStrategy(searchNode, new StatelessMockRepositoryStrategy() {
-            @Override
-            public InputStream blobContainerReadBlob(
-                CheckedSupplier<InputStream, IOException> originalSupplier,
-                OperationPurpose purpose,
-                String blobName,
-                long position,
-                long length
-            ) throws IOException {
-                if (blobName.equals(mergeBlob.blobName())) {
-                    readStarted.countDown();
-                    safeAwait(unblockRead);
+        for (String searchNode : searchNodes) {
+            final var readStarted = new CountDownLatch(1);
+            readsStarted.add(readStarted);
+            setNodeRepositoryStrategy(searchNode, new StatelessMockRepositoryStrategy() {
+                @Override
+                public InputStream blobContainerReadBlob(
+                    CheckedSupplier<InputStream, IOException> originalSupplier,
+                    OperationPurpose purpose,
+                    String blobName,
+                    long position,
+                    long length
+                ) throws IOException {
+                    if (blobName.equals(mergeBlob.blobName())) {
+                        readStarted.countDown();
+                        safeAwait(unblockRead);
+                    }
+                    return super.blobContainerReadBlob(originalSupplier, purpose, blobName, position, length);
                 }
-                return super.blobContainerReadBlob(originalSupplier, purpose, blobName, position, length);
-            }
-        });
+            });
+        }
 
         final var completed = new CountDownLatch(1);
         client(indexNode).execute(
@@ -233,11 +242,17 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
             ),
             ActionListener.running(completed::countDown)
         );
-        safeAwait(readStarted);
+        for (CountDownLatch readStarted : readsStarted) {
+            safeAwait(readStarted);
+        }
 
         final var index = resolveIndex(indexName);
         setReplicaCount(0, indexName);
-        assertBusy(() -> assertThat(internalCluster().getInstance(IndicesService.class, searchNode).hasIndex(index), is(false)));
+        assertBusy(() -> {
+            for (String searchNode : searchNodes) {
+                assertThat(internalCluster().getInstance(IndicesService.class, searchNode).hasIndex(index), is(false));
+            }
+        });
 
         unblockRead.countDown();
         safeAwait(completed);
@@ -355,8 +370,8 @@ public class MergeBlobPrefetchIT extends AbstractStatelessPluginIntegTestCase {
             .getSharedBlobCacheWarmingService();
     }
 
-    private static int randomMergeBlobLength() {
-        return between(1, 3 * REGION_SIZE.bytesAsInt());
+    private int randomMergeBlobLength() {
+        return between(1, 3 * regionSize.bytesAsInt());
     }
 
     /// The bytes that prefetching a whole merge blob of the given length writes to the cache. The region size is page aligned, so the

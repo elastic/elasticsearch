@@ -426,7 +426,9 @@ public class SearchCommitPrefetcher {
         // - skip when prefetching is disabled or the shard is search-idle (elasticsearch-team#5711)
         // - decide how merge prefetches share the prefetch executor with commit prefetches (prioritization scheme?)
         // - add metrics for merge blob prefetching (count, duration, bytes) (note: make sure `CachePopulationReason` is correct)
-        // - cancel if shard moves, and/or any scenario where we should abandon warming
+        // - cancel if shard moves, and/or any scenario where we should abandon warming (make sure logging on cancel is handled)
+        // - add a merge blob specific equivalent of FORCE_PREFETCH_SETTING instead of reusing the commit one
+        // - rename and refactor this class, it no longer prefetches commits only (maybe split out merge blob prefetching)
 
         final long prefetchingStarted = threadPool.relativeTimeInMillis();
         // fork, because we might be here on a transport thread, and if the cache needs to evict regions, it acquires a lock
@@ -440,6 +442,14 @@ public class SearchCommitPrefetcher {
             // merge blobs are always uploaded in object store
             final var cacheBlobReader = cacheBlobReaderSupplier.getCacheBlobReaderForPreFetching(mergeBlob, true);
 
+            logger.debug(
+                "{} prefetching merge blob [{}] of length [{}], timestamp range [{}], region timestamp [{}]",
+                shardId,
+                mergeBlob,
+                mergeBlobLengthBytes,
+                timestampFieldValueRange,
+                timestampMillis
+            );
             cacheService.fetchRange(
                 cacheKey,
                 rangeToPrefetch,
@@ -465,20 +475,26 @@ public class SearchCommitPrefetcher {
                     }
 
                     private void onCompletion(@Nullable Exception e) {
-                        totalPrefetchedMergeBlobBytes.addAndGet(prefetchedBytes.get());
-                        logger.log(
-                            e == null ? Level.DEBUG : Level.INFO,
-                            () -> Strings.format(
-                                "%s %s merge blob [%s] of length [%d], took [%d ms] and fetched [%s]",
-                                shardId,
-                                e == null ? "prefetched" : "failed to prefetch",
-                                mergeBlob,
-                                mergeBlobLengthBytes,
-                                threadPool.relativeTimeInMillis() - prefetchingStarted,
-                                ByteSizeValue.ofBytes(prefetchedBytes.get())
-                            ),
-                            e
-                        );
+                        // must not throw, so that the listener is always completed
+                        try {
+                            totalPrefetchedMergeBlobBytes.addAndGet(prefetchedBytes.get());
+                            logger.log(
+                                e == null ? Level.DEBUG : Level.INFO,
+                                () -> Strings.format(
+                                    "%s %s merge blob [%s] of length [%d], took [%d ms] and fetched [%s]",
+                                    shardId,
+                                    e == null ? "prefetched" : "failed to prefetch",
+                                    mergeBlob,
+                                    mergeBlobLengthBytes,
+                                    threadPool.relativeTimeInMillis() - prefetchingStarted,
+                                    ByteSizeValue.ofBytes(prefetchedBytes.get())
+                                ),
+                                e
+                            );
+                        } catch (Exception unexpected) {
+                            assert false : unexpected;
+                            logger.warn("unexpected exception thrown, ignoring", unexpected);
+                        }
                     }
                 }
             );

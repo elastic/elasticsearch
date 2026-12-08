@@ -50,9 +50,10 @@ public final class CompressedFixtureGenerator {
         Path outputRoot = Path.of(args[0]).resolve(FIXTURES_DIR);
         for (int i = 1; i < args.length; i++) {
             Path inputRoot = Path.of(args[i]).resolve(FIXTURES_DIR);
-            if (Files.isDirectory(inputRoot)) {
-                generate(inputRoot, outputRoot);
+            if (Files.isDirectory(inputRoot) == false) {
+                throw new IllegalArgumentException("Input root has no [" + FIXTURES_DIR + "] directory: " + args[i]);
             }
+            generate(inputRoot, outputRoot);
         }
     }
 

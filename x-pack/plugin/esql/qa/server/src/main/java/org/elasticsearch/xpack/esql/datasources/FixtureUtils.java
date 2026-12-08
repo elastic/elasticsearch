@@ -383,6 +383,7 @@ public class FixtureUtils {
      * Gradle generates the variants before the tests run (see {@code compressed-text-fixtures.gradle}), so under Gradle this
      * writes nothing; it only fills them in for runs that skip that task, such as from an IDE. Rewriting an existing variant
      * would change its version under a concurrent test task that shares the directory and is reading it.
+     * Consequently an existing variant is never refreshed here: after editing a source fixture, delete its variants (or clean).
      */
     public static void writeCompressedVariantsToFixturesPath(Path fixturesPath) throws IOException {
         Files.walkFileTree(fixturesPath, new SimpleFileVisitor<>() {

@@ -1,5 +1,5 @@
 pr: 0
-summary: Combine external dataset file statistics by column type, not by whether the column was declared
+summary: Stop answering COUNT, MIN and MAX from file statistics for a column stored under different types across a dataset's files
 area: ES|QL
-type: enhancement
+type: bug
 issues: []

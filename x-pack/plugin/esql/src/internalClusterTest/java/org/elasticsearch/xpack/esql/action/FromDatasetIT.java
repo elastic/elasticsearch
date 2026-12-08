@@ -76,7 +76,6 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -6661,19 +6660,19 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(columnValues("FROM drift_pq_type_ffw | KEEP x | SORT x"), containsInAnyOrder(1, 2, null, null));
         assertThat(firstRowOf("FROM drift_pq_type_ffw | WHERE x IS NOT NULL | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(firstRowOf("FROM drift_pq_type_ffw | STATS c = COUNT(x)"), equalTo(List.of(2L)));
-        assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS c = COUNT(x)"), greaterThan(0L));
+        assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS c = COUNT(x)"), equalTo(4L));
         assertThat(
             firstRowOf("FROM drift_pq_type_ffw | WHERE x IS NOT NULL | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
             equalTo(List.of(1, 2, 2L))
         );
         assertThat(firstRowOf("FROM drift_pq_type_ffw | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(List.of(1, 2, 2L)));
-        assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), greaterThan(0L));
+        assertThat(documentsReadBy("FROM drift_pq_type_ffw | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(4L));
         assertThat(firstRowOf("FROM drift_pq_type_ffw | KEEP x | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(
             firstRowOf("FROM drift_pq_type_ffw | KEEP x | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
             equalTo(List.of(1, 2, 2L))
         );
-        assertThat(documentsReadBy("FROM drift_pq_type_ffw | KEEP x | STATS c = COUNT(x)"), greaterThan(0L));
+        assertThat(documentsReadBy("FROM drift_pq_type_ffw | KEEP x | STATS c = COUNT(x)"), equalTo(4L));
     }
 
     public void testFirstFileWinsColdIsNullCountMatchesTheScanOnDivergentColumnTypes() throws Exception {
@@ -6772,13 +6771,13 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(firstRowOf("FROM drift_pq_type_default | KEEP x | SORT x"), equalTo(List.of(1)));
         assertThat(firstRowOf("FROM drift_pq_type_default | WHERE x IS NOT NULL | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(firstRowOf("FROM drift_pq_type_default | STATS c = COUNT(x)"), equalTo(List.of(2L)));
-        assertThat(documentsReadBy("FROM drift_pq_type_default | STATS c = COUNT(x)"), greaterThan(0L));
+        assertThat(documentsReadBy("FROM drift_pq_type_default | STATS c = COUNT(x)"), equalTo(4L));
         assertThat(
             firstRowOf("FROM drift_pq_type_default | WHERE x IS NOT NULL | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"),
             equalTo(List.of(1, 2, 2L))
         );
         assertThat(firstRowOf("FROM drift_pq_type_default | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(List.of(1, 2, 2L)));
-        assertThat(documentsReadBy("FROM drift_pq_type_default | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), greaterThan(0L));
+        assertThat(documentsReadBy("FROM drift_pq_type_default | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(4L));
     }
 
     public void testOmittedSchemaResolutionWarmAggregateKeepsWideningFileValues() throws Exception {
@@ -6955,6 +6954,42 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(firstRowOf("FROM drift_pq_declared_ffw | STATS c = COUNT(x)"), equalTo(List.of(4L)));
         assertThat(firstRowOf("FROM drift_pq_declared_ffw | STATS mn = MIN(x), mx = MAX(x), c = COUNT(x)"), equalTo(List.of(-10, 20, 4L)));
         assertThat(documentsReadBy("FROM drift_pq_declared_ffw | STATS c = COUNT(x)"), equalTo(4L));
+    }
+
+    /**
+     * A declared integer over a later file storing booleans, which no conversion reads as integers. The reader then
+     * follows the error mode, and an aggregate on the column must do what a read of it does rather than answer from
+     * the files' statistics.
+     */
+    public void testFirstFileWinsDeclaredColumnNothingConvertsFollowsTheErrorMode() throws Exception {
+        assertAcked(client().execute(PutDataSourceAction.INSTANCE, putDataSourceRequest("local_ds", Map.of())));
+        Path dir = createTempDir();
+        writeParquet(dir.resolve("part-a.parquet"), "message m { required int32 x; }", 2, 1024, (g, i) -> g.add("x", i + 1));
+        writeParquet(dir.resolve("part-b.parquet"), "message m { required boolean x; }", 2, 1024, (g, i) -> g.add("x", i == 0));
+        DatasetMapping mapping = new DatasetMapping(
+            new DatasetMapping.Mappings(DatasetMapping.Dynamic.TRUE, Map.of("x", new DatasetFieldMapping("integer", null)))
+        );
+        putFirstFileWinsGlob("bool_declared_fail_fast", dir, "parquet", Map.of("error_mode", "fail_fast"), mapping);
+        putFirstFileWinsGlob("bool_declared_skip_row", dir, "parquet", Map.of("error_mode", "skip_row"), mapping);
+        putFirstFileWinsGlob("bool_declared_null_field", dir, "parquet", Map.of("error_mode", "null_field"), mapping);
+
+        Exception failure = expectThrows(
+            Exception.class,
+            () -> run(syncEsqlQueryRequest("FROM bool_declared_fail_fast | STATS c = COUNT(x)"), TIMEOUT).close()
+        );
+        assertThat(failure.getMessage(), containsString("is [boolean] in the file and cannot be read as its declared type [integer]"));
+
+        List<String> dropWarnings = collectWarningsContaining("FROM bool_declared_skip_row | STATS c = COUNT(x)", "the query");
+        assertThat(dropWarnings, hasItem(containsString("part-b.parquet")));
+        assertThat(dropWarnings, hasItem(containsString("skipping the file's rows")));
+        assertThat(firstRowOf("FROM bool_declared_skip_row | STATS c = COUNT(x)"), equalTo(List.of(2L)));
+        assertThat(firstRowOf("FROM bool_declared_skip_row | STATS mn = MIN(x), mx = MAX(x)"), equalTo(List.of(1, 2)));
+        assertThat(documentsReadBy("FROM bool_declared_skip_row | STATS c = COUNT(x)"), equalTo(4L));
+
+        // Only null_field reads the column as nulls, so only there do the files' statistics answer the count.
+        assertThat(columnValues("FROM bool_declared_null_field | KEEP x"), containsInAnyOrder(1, 2, null, null));
+        assertThat(firstRowOf("FROM bool_declared_null_field | STATS c = COUNT(x)"), equalTo(List.of(2L)));
+        assertThat(documentsReadBy("FROM bool_declared_null_field | STATS c = COUNT(x)"), equalTo(0L));
     }
 
     // dataset and fork

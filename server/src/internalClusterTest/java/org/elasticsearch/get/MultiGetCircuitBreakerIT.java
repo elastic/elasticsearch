@@ -45,6 +45,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportResponse;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xcontent.XContentType;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -197,7 +198,8 @@ public class MultiGetCircuitBreakerIT extends ESIntegTestCase {
      */
     public void testSourceIsReleasedWhenShardFailsAfterCharging() throws Exception {
         createIndexReadFromTranslog();
-        prepareIndex(INDEX).setId("large").setSource("payload", randomAlphaOfLength(LARGE_SOURCE_CHARS)).get();
+        // Pin to json since parsing a large YAML file takes seconds
+        prepareIndex(INDEX).setId("large").setSource(XContentType.JSON, "payload", randomAlphaOfLength(LARGE_SOURCE_CHARS)).get();
         ShardRouting shard = clusterService().state().routingTable().index(INDEX).shard(0).primaryShard();
 
         MultiGetResponse response = client().prepareMultiGet()

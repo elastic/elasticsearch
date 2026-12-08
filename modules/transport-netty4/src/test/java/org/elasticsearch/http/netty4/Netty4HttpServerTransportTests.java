@@ -506,22 +506,35 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
 
     public void testFullResponseBelowCompressionThresholdIsNotCompressed() throws Exception {
         final String body = randomAlphaOfLength(COMPRESSION_MIN_SIZE - 1);
-        assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body), nullValue());
+        assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body, COMPRESSION_MIN_SIZE), nullValue());
     }
 
     public void testFullResponseAtCompressionThresholdIsCompressed() throws Exception {
         final String body = randomAlphaOfLength(COMPRESSION_MIN_SIZE);
-        assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body), equalTo("gzip"));
+        assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body, COMPRESSION_MIN_SIZE), equalTo("gzip"));
+    }
+
+    /**
+     * The pipelining handler sends a full response above its split threshold as headers followed by content, so the compressor gets the
+     * headers without the body. The threshold applies to such a response too.
+     */
+    public void testSplitFullResponseBelowCompressionThresholdIsNotCompressed() throws Exception {
+        final int splitResponseSize = Math.toIntExact(NettyAllocator.suggestedMaxAllocationSize()) + 1;
+        final String body = randomAlphaOfLength(splitResponseSize);
+        assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body, 2 * splitResponseSize), nullValue());
     }
 
     public void testChunkedResponseBelowCompressionThresholdIsNotCompressed() throws Exception {
         final String body = randomAlphaOfLength(COMPRESSION_MIN_SIZE - 1);
-        assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, textBodyPart(body), null), body), nullValue());
+        assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, textBodyPart(body), null), body, COMPRESSION_MIN_SIZE), nullValue());
     }
 
     public void testChunkedResponseAtCompressionThresholdIsCompressed() throws Exception {
         final String body = randomAlphaOfLength(COMPRESSION_MIN_SIZE);
-        assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, textBodyPart(body), null), body), equalTo("gzip"));
+        assertThat(
+            contentEncodingOfResponse(RestResponse.chunked(OK, textBodyPart(body), null), body, COMPRESSION_MIN_SIZE),
+            equalTo("gzip")
+        );
     }
 
     /**
@@ -556,7 +569,10 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
                 return firstPart.getResponseContentTypeString();
             }
         };
-        assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, bodyWithTwoParts, null), "first-second"), equalTo("gzip"));
+        assertThat(
+            contentEncodingOfResponse(RestResponse.chunked(OK, bodyWithTwoParts, null), "first-second", COMPRESSION_MIN_SIZE),
+            equalTo("gzip")
+        );
     }
 
     private static ChunkedRestResponseBodyPart textBodyPart(String text) {
@@ -565,11 +581,11 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
 
     /**
      * Sends one request that accepts gzip to a transport that answers with {@code restResponse} and has a compression threshold of
-     * {@link #COMPRESSION_MIN_SIZE}, and checks that the body arrives intact.
+     * {@code compressionMinSize} bytes, and checks that the body arrives intact.
      *
      * @return the {@code Content-Encoding} header of the response as it came over the wire, or {@code null} if it has none
      */
-    private String contentEncodingOfResponse(RestResponse restResponse, String expectedBody) throws Exception {
+    private String contentEncodingOfResponse(RestResponse restResponse, String expectedBody, int compressionMinSize) throws Exception {
         final HttpServerTransport.Dispatcher dispatcher = new HttpServerTransport.Dispatcher() {
 
             @Override
@@ -585,7 +601,7 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
         };
 
         final Settings settings = Settings.builder()
-            .put(SETTING_HTTP_COMPRESSION_MIN_SIZE.getKey(), ByteSizeValue.ofBytes(COMPRESSION_MIN_SIZE))
+            .put(SETTING_HTTP_COMPRESSION_MIN_SIZE.getKey(), ByteSizeValue.ofBytes(compressionMinSize))
             .build();
         try (
             Netty4HttpServerTransport transport = new Netty4HttpServerTransport(

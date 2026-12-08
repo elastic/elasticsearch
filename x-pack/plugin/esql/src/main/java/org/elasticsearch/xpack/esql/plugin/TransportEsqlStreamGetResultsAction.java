@@ -16,13 +16,10 @@ import org.elasticsearch.action.support.TransportAction;
 import org.elasticsearch.client.internal.Client;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
-import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.BlockFactoryProvider;
 import org.elasticsearch.injection.guice.Inject;
-import org.elasticsearch.logging.LogManager;
-import org.elasticsearch.logging.Logger;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
@@ -55,8 +52,6 @@ import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
  */
 public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStreamResultRequest, ActionResponse.Empty> {
 
-    private static final Logger logger = LogManager.getLogger(TransportEsqlStreamGetResultsAction.class);
-
     private final Client client;
     private final ProjectResolver projectResolver;
     private final BlockFactory blockFactory;
@@ -85,13 +80,13 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
             listener.onFailure(new ResourceNotFoundException(request.streamId()));
             return;
         }
+        if (request.resultStreamListener() == null) {
+            throw new IllegalStateException("[resultStreamListener] is required to read a stream");
+        }
         SystemIndexStreamReader reader = new SystemIndexStreamReader(
             EsqlStreamResultsIndexDescriptor.createSystemIndexClient(client, projectResolver.getProjectId())
         );
         findStream(reader, request.streamId(), listener.delegateFailureAndWrap((l, metadata) -> {
-            if (request.resultStreamListener() == null) {
-                throw new IllegalStateException("[resultStreamListener] is required to read a stream");
-            }
             new StoredStreamPageProducer((CancellableTask) task, request, metadata, reader, blockFactory, l).start();
         }));
     }
@@ -100,14 +95,10 @@ public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStre
      * Reads the metadata of the stream and passes it on if the stream exists, has not expired and was created by a user the current user
      * may access, see {@link StreamSearchSecurity}. Otherwise it fails with the same {@link ResourceNotFoundException} in every case, so
      * a caller cannot tell an unknown stream from one that has expired or belongs to someone else. Any other failure is passed on.
-     * <p>
-     * The "not found" of the reader is logged at debug before it is replaced: it is also what the reader reports when the stream index
-     * does not exist, which the client must not be told but whoever runs the cluster may need to know.
      */
     private void findStream(SystemIndexStreamReader reader, String id, ActionListener<StreamMetadata> listener) {
         ActionListener<StreamMetadata> uniform = listener.delegateResponse((l, e) -> {
             if (ExceptionsHelper.status(e) == RestStatus.NOT_FOUND) {
-                logger.debug(() -> Strings.format("stream [%s] was not found", id), e);
                 l.onFailure(new ResourceNotFoundException(id));
             } else {
                 l.onFailure(e);

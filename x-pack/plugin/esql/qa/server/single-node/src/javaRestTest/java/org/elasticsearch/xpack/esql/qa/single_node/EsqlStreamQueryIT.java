@@ -1347,16 +1347,32 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     /**
-     * Waits until a read of the stream from {@code offset} returns a row, without refreshing the index: the stream must become readable
-     * by itself. Until then a read finds no rows or fails:
+     * Waits until the stream is complete, which a status only read ({@code max_rows=0}) reports, and then until a read from
+     * {@code offset} returns a row, without refreshing the index: the stream must become readable by itself. Until then a read finds no
+     * rows or fails:
      * <ul>
      *   <li>no rows, because the pages are visible to a read only after the refresh that is made with the final status;</li>
      *   <li>404, because the first stream that is stored creates the stream index, and the stream is not found until its metadata is
      *       stored;</li>
      *   <li>503, until the shard of that index has started.</li>
      * </ul>
+     * <p>
+     * TODO: once https://github.com/elastic/elasticsearch/pull/169234 is merged, pages are visible as soon as the status is complete.
+     *  Then drop the second wait and assert that the rows are returned right after the status is complete, so that a page that is not
+     *  visible after completion fails the test. The 404 and 503 cases above remain.
      */
     private void awaitStreamReadable(String streamId, int offset) throws Exception {
+        assertBusy(() -> {
+            try {
+                assertThat(
+                    "the stream is not complete yet",
+                    getStoredStream(streamId, "max_rows=0").footer().get("complete"),
+                    equalTo(true)
+                );
+            } catch (ResponseException e) {
+                throw new AssertionError("the stream is not readable yet", e);
+            }
+        });
         assertBusy(() -> {
             try {
                 assertThat(getStoredStream(streamId, "offset=" + offset, "max_rows=1").rows(), hasSize(1));

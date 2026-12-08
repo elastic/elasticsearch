@@ -247,7 +247,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         assertThat(hasAccess(null, streamOfUser1), equalTo(false));
     }
 
-    public void testFindStreamChecksTheOwner() throws Exception {
+    public void testStreamSearchSecurityChecksTheOwner() throws Exception {
         indexDocs();
         String streamOfUser1 = storeStream(Map.of("Authorization", basicAuthHeaderValue(USER_1, PASSWORD)));
         // waits until the stream is stored
@@ -255,17 +255,17 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         Authentication user1 = authenticate(USER_1);
         Authentication user2 = authenticate(USER_2);
 
-        StreamMetadata found = findStream(user1, streamOfUser1);
+        StreamMetadata found = checkStreamAccess(user1, streamOfUser1);
         assertThat(found.streamId(), equalTo(streamOfUser1));
         assertThat(found.status(), equalTo(StreamMetadata.Status.COMPLETE));
 
         // another user, and a request that is not authenticated
-        expectThrows(ResourceNotFoundException.class, equalTo(streamOfUser1), () -> findStream(user2, streamOfUser1));
-        expectThrows(ResourceNotFoundException.class, equalTo(streamOfUser1), () -> findStream(null, streamOfUser1));
+        expectThrows(ResourceNotFoundException.class, equalTo(streamOfUser1), () -> checkStreamAccess(user2, streamOfUser1));
+        expectThrows(ResourceNotFoundException.class, equalTo(streamOfUser1), () -> checkStreamAccess(null, streamOfUser1));
 
         // a stream that does not exist looks the same, to its would-be owner too
         String unknown = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();
-        expectThrows(ResourceNotFoundException.class, equalTo(unknown), () -> findStream(user1, unknown));
+        expectThrows(ResourceNotFoundException.class, equalTo(unknown), () -> checkStreamAccess(user1, unknown));
     }
 
     /**
@@ -303,7 +303,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
      * it knows the async GET. So the owner check of the action is never reached.
      * <p>
      * TODO (follow-up): add the action to {@code RBACEngine#isAsyncRelatedAction}, and replace this test with the ones of a GET that
-     *  works: the owner reads the stream, and everyone else gets the 404 of {@link #testFindStreamChecksTheOwner}.
+     *  works: the owner reads the stream, and everyone else gets the 404 of {@link #testStreamSearchSecurityChecksTheOwner}.
      */
     public void testGetIsRejectedByTheAuthorizationEngine() throws Exception {
         indexDocs();
@@ -420,7 +420,7 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
         return XContentHelper.convertToMap(JsonXContent.jsonXContent, (String) source.get(STREAM_HEADERS), false);
     }
 
-    private static StreamMetadata findStream(@Nullable Authentication current, String streamId) throws IOException {
+    private static StreamMetadata checkStreamAccess(@Nullable Authentication current, String streamId) throws IOException {
         Client nodeClient = internalCluster().getInstance(Client.class);
         ThreadContext threadContext = nodeClient.threadPool().getThreadContext();
         StreamSearchSecurity security = new StreamSearchSecurity(new SecurityContext(Settings.EMPTY, threadContext), nodeClient);

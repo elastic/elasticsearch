@@ -131,8 +131,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
     @Before
     public void setUpStreams() throws IOException {
         updateClusterSettings(Settings.builder().put(BatchIndexingEnabled.BATCH_INDEXING.getKey(), true));
-        // The cluster may have dedicated master nodes. The HTTP client must use a data node, which is where the stream GET runs.
-        httpNode = internalCluster().getRandomDataNodeName();
+        httpNode = internalCluster().getRandomNodeName();
         PageReads.count.set(0);
         PageReads.hold = false;
         PageReads.held.set(null);

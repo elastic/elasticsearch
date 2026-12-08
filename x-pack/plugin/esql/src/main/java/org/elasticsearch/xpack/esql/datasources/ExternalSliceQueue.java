@@ -48,6 +48,10 @@ public final class ExternalSliceQueue {
     private volatile Refill refill;
     @Nullable
     private SubscribableListener<Void> inFlight;
+    /** Splits returned by {@link #nextSplit()} that the producer has not {@link #releaseClaim()}ed. */
+    private int claimed;
+    @Nullable
+    private SubscribableListener<Void> noClaimedFuture;
     private int discovered;
     private final List<String> pageWarnings = new ArrayList<>();
 
@@ -84,6 +88,13 @@ public final class ExternalSliceQueue {
         void load(ListingContinuation continuation, BooleanSupplier isCancelled, ActionListener<SplitDiscoveryResult> listener);
     }
 
+    /**
+     * {@link #remaining()} and {@link #needsRefill()} from one lock hold.
+     * Separate calls can disagree: a sibling append in the gap leaves remaining 0 and
+     * needsRefill false, and the producer exits while splits sit in pending.
+     */
+    public record ListingState(int remaining, boolean needsRefill) {}
+
     /** Installs the page loader. First writer wins so shared-queue drivers do not replace it. */
     public void setRefill(Refill refill) {
         if (lock == null) {
@@ -105,11 +116,19 @@ public final class ExternalSliceQueue {
      * The producer parks on {@link #refill(BooleanSupplier)} rather than finishing.
      */
     public boolean needsRefill() {
+        return listingState().needsRefill();
+    }
+
+    /**
+     * Remaining count and refill flag under one lock. Use this instead of calling
+     * {@link #remaining()} then {@link #needsRefill()}.
+     */
+    public ListingState listingState() {
         if (lock == null) {
-            return false;
+            return new ListingState(Math.max(0, splits.length - index.get()), false);
         }
         synchronized (lock) {
-            return pending.isEmpty() && continuation != null;
+            return new ListingState(pending.size(), pending.isEmpty() && continuation != null);
         }
     }
 
@@ -212,7 +231,69 @@ public final class ExternalSliceQueue {
             return null;
         }
         synchronized (lock) {
-            return pending.poll();
+            ExternalSplit split = pending.poll();
+            if (split != null) {
+                claimed++;
+                return split;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Releases one split previously returned by {@link #nextSplit()} or {@link #nextSplits(int)}.
+     * Continuation-path only; a lock-free queue is a no-op.
+     */
+    public void releaseClaim() {
+        releaseClaims(1);
+    }
+
+    public void releaseClaims(int n) {
+        if (lock == null || n <= 0) {
+            return;
+        }
+        SubscribableListener<Void> toNotify;
+        synchronized (lock) {
+            if (claimed < n) {
+                throw new IllegalStateException("releaseClaims(" + n + ") exceeds claimed=" + claimed);
+            }
+            claimed -= n;
+            if (claimed != 0) {
+                return;
+            }
+            toNotify = noClaimedFuture;
+            noClaimedFuture = null;
+        }
+        if (toNotify != null) {
+            toNotify.onResponse(null);
+        }
+    }
+
+    /** Splits handed out and not yet released. Continuation-path only. */
+    public int claimed() {
+        if (lock == null) {
+            return 0;
+        }
+        synchronized (lock) {
+            return claimed;
+        }
+    }
+
+    /**
+     * Completes when every claimed split has been released. Already done when {@link #claimed()} is 0.
+     */
+    public SubscribableListener<Void> waitForNoClaimed() {
+        if (lock == null) {
+            return SubscribableListener.newSucceeded(null);
+        }
+        synchronized (lock) {
+            if (claimed == 0) {
+                return SubscribableListener.newSucceeded(null);
+            }
+            if (noClaimedFuture == null) {
+                noClaimedFuture = new SubscribableListener<>();
+            }
+            return noClaimedFuture;
         }
     }
 
@@ -257,11 +338,12 @@ public final class ExternalSliceQueue {
                 return List.of();
             }
             int n = Math.min(max, pending.size());
-            ExternalSplit[] claimed = new ExternalSplit[n];
+            ExternalSplit[] taken = new ExternalSplit[n];
             for (int i = 0; i < n; i++) {
-                claimed[i] = pending.poll();
+                taken[i] = pending.poll();
             }
-            return List.of(claimed);
+            claimed += n;
+            return List.of(taken);
         }
     }
 }

@@ -124,9 +124,6 @@ Plugins can set `deploymentTarget` in `build.gradle`. That value tells the node 
 - Only log client-caused exceptions when the cluster admin can act on them; otherwise rely on API responses.
 - Tests can assert logging via `MockLog` for complex flows.
 
-## Query Log Fields
-When adding, moving or mapping a query log field, read `server/src/main/java/org/elasticsearch/common/logging/activity/AGENTS.md` first.
-
 ## Javadoc & Comments
 - New packages/classes/public or abstract methods require Javadoc explaining the "why" rather than the implementation details.
 - Avoid documenting trivial getters/setters; focus on behavior, preconditions, or surprises.

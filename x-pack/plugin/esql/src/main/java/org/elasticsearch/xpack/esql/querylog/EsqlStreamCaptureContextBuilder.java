@@ -9,16 +9,18 @@ package org.elasticsearch.xpack.esql.querylog;
 
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.common.logging.activity.QueryCaptureContextBuilder;
+import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.operator.PageStreamPublisher;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.xpack.esql.action.EsqlExecutionInfo;
 import org.elasticsearch.xpack.esql.action.EsqlQueryRequest;
+import org.elasticsearch.xpack.esql.plugin.TransportEsqlStreamQueryAction;
 import org.elasticsearch.xpack.esql.session.Result;
 
 import java.util.function.Supplier;
 
 /**
- * {@link QueryCaptureContextBuilder} for streaming ES|QL queries ({@code POST /_query?streaming=true}).
+ * {@link QueryCaptureContextBuilder} for streaming ES|QL queries ({@code POST /_query/stream}).
  * Because the response type is {@link ActionResponse.Empty} and carries no query data, this builder
  * holds the collaborators it needs: {@link EsqlExecutionInfo}, {@link PageStreamPublisher}, and a
  * {@link Supplier} of the final {@link Result} populated once the query completes.
@@ -57,6 +59,7 @@ public class EsqlStreamCaptureContextBuilder extends QueryCaptureContextBuilder<
 
     @Override
     public EsqlCaptureContext build(Exception e) {
-        return new EsqlCaptureContext(task, request, elapsed(), e);
+        DriverCompletionInfo work = TransportEsqlStreamQueryAction.workDoneBeforeFailure(executionInfo, resultSupplier.get());
+        return new EsqlCaptureContext(task, request, elapsed(), e, executionInfo, work);
     }
 }

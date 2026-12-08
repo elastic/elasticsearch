@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
@@ -27,9 +28,14 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
@@ -239,6 +245,54 @@ public class ExternalDistributionTests extends ESTestCase {
         QueryPragmas pragmas = new QueryPragmas(settings);
         ExternalDistributionStrategy strategy = ComputeService.resolveExternalDistributionStrategy(pragmas);
         assertTrue(strategy instanceof RoundRobinStrategy);
+    }
+
+    public void testRequestPagedListingAdaptiveLimitOnly() {
+        PhysicalPlan limitPlan = new LimitExec(SRC, createExternalSourceExec(), new Literal(SRC, 10, DataType.INTEGER), null);
+        assertTrue(ComputeService.requestPagedListing(limitPlan, QueryPragmas.EMPTY));
+        assertFalse(ComputeService.requestPagedListing(createExternalSourceExec(), QueryPragmas.EMPTY));
+    }
+
+    public void testRequestPagedListingRoundRobinStaysEager() {
+        PhysicalPlan limitPlan = new LimitExec(SRC, createExternalSourceExec(), new Literal(SRC, 10, DataType.INTEGER), null);
+        QueryPragmas roundRobin = new QueryPragmas(Settings.builder().put("external_distribution", "round_robin").build());
+        assertFalse(ComputeService.requestPagedListing(limitPlan, roundRobin));
+        QueryPragmas pinned = new QueryPragmas(Settings.builder().put("external_distribution", "coordinator_only").build());
+        assertTrue(ComputeService.requestPagedListing(limitPlan, pinned));
+        assertFalse(ComputeService.requestPagedListing(createExternalSourceExec(), pinned));
+        PhysicalPlan pinnedStats = new AggregateExec(
+            SRC,
+            createExternalSourceExec(),
+            List.of(),
+            List.of(),
+            AggregatorMode.SINGLE,
+            List.of(),
+            null
+        );
+        assertFalse(ComputeService.requestPagedListing(pinnedStats, pinned));
+    }
+
+    public void testRequestPagedListingStatsIsEager() {
+        PhysicalPlan agg = new AggregateExec(SRC, createExternalSourceExec(), List.of(), List.of(), AggregatorMode.SINGLE, List.of(), null);
+        assertFalse(ComputeService.requestPagedListing(agg, QueryPragmas.EMPTY));
+        PhysicalPlan limitThenStats = new LimitExec(SRC, agg, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertFalse(ComputeService.requestPagedListing(limitThenStats, QueryPragmas.EMPTY));
+    }
+
+    public void testRequestPagedListingFilterThenLimitPages() {
+        FieldAttribute field = new FieldAttribute(
+            SRC,
+            "x",
+            new EsField("x", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        PhysicalPlan filter = new FilterExec(
+            SRC,
+            createExternalSourceExec(),
+            new GreaterThan(SRC, field, new Literal(SRC, 0, DataType.INTEGER))
+        );
+        assertFalse(ComputeService.requestPagedListing(filter, QueryPragmas.EMPTY));
+        PhysicalPlan filterThenLimit = new LimitExec(SRC, filter, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertTrue(ComputeService.requestPagedListing(filterThenLimit, QueryPragmas.EMPTY));
     }
 
     // --- Exchange collapsing tests (safety net for PR5) ---
@@ -549,6 +603,30 @@ public class ExternalDistributionTests extends ESTestCase {
 
     // --- Split coalescing floor wiring ---
 
+    public void testLimitOnlyPlanKeepsListingOrder() {
+        int fileCount = SplitCoalescer.COALESCING_THRESHOLD + 8;
+        List<ExternalSplit> splits = new ArrayList<>(fileCount);
+        for (int i = 0; i < fileCount; i++) {
+            splits.add(
+                new FileSplit("csv", StoragePath.of("s3://bucket/part-" + i + ".csv"), 0, (i + 1) * 1024L, "csv", Map.of(), Map.of())
+            );
+        }
+        ExternalSourceExec exec = createExternalSourceExec().withSplits(splits);
+        PhysicalPlan eagerLimit = new LimitExec(SRC, exec, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertFalse("eager LIMIT still coalesces", ComputeService.keepListingOrder(eagerLimit));
+
+        ExternalSourceExec paged = exec.withListingContinuation(listingContinuation());
+        PhysicalPlan pagedLimit = new LimitExec(SRC, paged, new Literal(SRC, 10, DataType.INTEGER), null);
+        PhysicalPlan coalesced = ComputeService.coalesceSplits(pagedLimit, () -> 14);
+
+        List<ExternalSourceExec> sources = new ArrayList<>();
+        coalesced.forEachDown(ExternalSourceExec.class, sources::add);
+        assertEquals(1, sources.size());
+        assertEquals("paged LIMIT must not largest-first coalesce", splits, sources.get(0).splits());
+        assertTrue(ComputeService.keepListingOrder(pagedLimit));
+        assertFalse(ComputeService.keepListingOrder(exec));
+    }
+
     public void testCoalesceSplitsFloorsTopLevelSplitCount() {
         int fileCount = 200;
         int minGroupCount = 14;
@@ -679,6 +757,28 @@ public class ExternalDistributionTests extends ESTestCase {
         assertTrue(ComputeService.hasNonEmptyExternalSplits(new ComputeService.ExternalDistributionResult(source, null, splits)));
         ExternalDistributionPlan distributed = new ExternalDistributionPlan(Map.of("search-1", splits), true);
         assertTrue(ComputeService.hasNonEmptyExternalSplits(new ComputeService.ExternalDistributionResult(source, distributed, List.of())));
+    }
+
+    public void testDatasetLoadKeysPhysicalSourceName() {
+        ExternalSourceExec source = createExternalSourceExec().withDatasetName("csv_load");
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, source);
+        assertEquals(ProjectId.DEFAULT, load.projectId());
+        assertEquals(Set.of("csv_load"), load.datasets());
+        load.charge(10, 3, 1);
+        assertEquals("charge is a no-op until datasets have stats", Set.of("csv_load"), load.datasets());
+    }
+
+    public void testDatasetLoadKeysFragmentRelationName() {
+        ExternalRelation relation = createExternalRelationWithDatasetName("logs");
+        FragmentExec fragment = new FragmentExec(relation);
+        ExchangeSinkExec sink = new ExchangeSinkExec(SRC, relation.output(), false, fragment);
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, sink);
+        assertEquals(Set.of("logs"), load.datasets());
+    }
+
+    public void testDatasetLoadSkipsUnnamedSources() {
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, createExternalSourceExec());
+        assertEquals(Set.of(), load.datasets());
     }
 
     public void testRunsExternalScanLocally() {
@@ -863,5 +963,16 @@ public class ExternalDistributionTests extends ESTestCase {
             Map.of(),
             null
         );
+    }
+
+    private static ListingContinuation listingContinuation() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        return new ListingContinuation(seed, new ListingResume("tok-1", 0, 0));
     }
 }

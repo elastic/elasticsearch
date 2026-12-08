@@ -11,6 +11,7 @@ package org.elasticsearch.indices.recovery;
 
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.common.settings.ClusterSettings;
+import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.RatioValue;
@@ -21,6 +22,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING;
 import static org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING;
@@ -33,10 +35,36 @@ import static org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSetti
 import static org.elasticsearch.test.NodeRoles.addRoles;
 import static org.elasticsearch.test.NodeRoles.indexOnlyNode;
 import static org.elasticsearch.test.NodeRoles.onlyRole;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 
 public class DataNodeRecoveryThrottlingSettingsTests extends ESTestCase {
+
+    /// Guards against enabling DNRT in stateful before it is ready (see elasticsearch-team#5535).
+    public void testSettingsNotRegisteredInStateful() {
+        final var builtInKeys = ClusterSettings.BUILT_IN_CLUSTER_SETTINGS.stream().map(Setting::getKey).collect(Collectors.toSet());
+        for (final var setting : DataNodeRecoveryThrottlingSettings.settings()) {
+            assertFalse(
+                "DNRT setting [" + setting.getKey() + "] must not be registered in BUILT_IN_CLUSTER_SETTINGS yet.",
+                builtInKeys.contains(setting.getKey())
+            );
+        }
+    }
+
+    /// Guards against unbounding the master-side recovery limits by default. A cluster state that assigns too many shards
+    /// to one node stalls its cluster state applier. Resolution of this issue is tracked in elasticsearch-team#5797.
+    public void testMasterSideRecoveryLimitDefaultsAreBounded() {
+        for (final var setting : DataNodeRecoveryThrottlingSettings.CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS) {
+            assertThat(
+                setting.getKey(),
+                setting.get(Settings.EMPTY),
+                allOf(greaterThanOrEqualTo(0), lessThanOrEqualTo(DataNodeRecoveryThrottlingSettings.MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT))
+            );
+        }
+    }
 
     public void testHeapBasedLimitRejectsZero() {
         expectThrows(

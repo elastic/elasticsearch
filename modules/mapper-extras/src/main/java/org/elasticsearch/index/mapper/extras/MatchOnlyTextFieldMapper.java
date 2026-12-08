@@ -81,6 +81,7 @@ import org.elasticsearch.index.mapper.BlockLoader;
 import org.elasticsearch.index.mapper.BlockSourceReader;
 import org.elasticsearch.index.mapper.BlockStoredFieldsReader;
 import org.elasticsearch.index.mapper.ColumnarBinaryDocValuesField;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.mapper.ColumnarPayloadBinaryDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.CompositeSyntheticFieldLoader;
 import org.elasticsearch.index.mapper.CustomDocValuesField;
@@ -101,6 +102,7 @@ import org.elasticsearch.index.mapper.ReanalyzingTextQuery;
 import org.elasticsearch.index.mapper.SortedSetDocValuesSyntheticFieldLoaderLayer;
 import org.elasticsearch.index.mapper.SourceLoader;
 import org.elasticsearch.index.mapper.SourceValueFetcher;
+import org.elasticsearch.index.mapper.SubFieldPath;
 import org.elasticsearch.index.mapper.TextFamilyFieldType;
 import org.elasticsearch.index.mapper.TextFieldMapper;
 import org.elasticsearch.index.mapper.TextFieldMapper.TextFieldType;
@@ -135,6 +137,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * A {@link FieldMapper} for full-text fields that only indexes
@@ -1188,7 +1191,7 @@ public class MatchOnlyTextFieldMapper extends FieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         // usesBinaryDocValues() requires doc_values to be enabled which means synthetic-source stored-fallback is unreachable.
         // Additionally, this excludes the low-cardinality SORTED_SET encoding.
         // copy_to, script, mode gate, and legacy-version gate are handled by the base class.
@@ -1257,6 +1260,7 @@ public class MatchOnlyTextFieldMapper extends FieldMapper {
             // The documents that carry the field but indexed nothing under it, whose payload therefore states its index options.
             final FixedBitSet valuelessDocs = columnar && payloadTypeWhenValueless != null ? new FixedBitSet(docCount) : null;
             final boolean strictColumnar = indexSettings.getMode().isStrictColumnar();
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(indexSettings);
 
             while (true) {
                 final int nextDoc = cursor.nextDoc();
@@ -1302,6 +1306,10 @@ public class MatchOnlyTextFieldMapper extends FieldMapper {
                 // match_only_text has no null_value: an explicit JSON null records a null slot only, mirroring the
                 // row path's textOrNull() == null check.
                 if (value == null) {
+                    if (dropsNulls) {
+                        // A null is dropped, as ColumnarNullPolicy does on the row path.
+                        continue;
+                    }
                     if (binaryDvs != null) {
                         if (columnar) {
                             payload.appendSlot(null);
@@ -1420,7 +1428,7 @@ public class MatchOnlyTextFieldMapper extends FieldMapper {
 
         if (value == null) {
             // Record the null slot so synthetic source can rebuild the array with its nulls in the original positions (columnar mode).
-            final boolean keepsNullSlot = MultiValuedBinaryDocValuesField.keepsNullSlot(context, indexSettings.getMode());
+            final boolean keepsNullSlot = ColumnarNullPolicy.keepsNullSlot(context);
             if (fieldType().usesColumnarPayload()) {
                 if (keepsNullSlot) {
                     ColumnarBinaryDocValuesField.recordNull(context.doc(), fieldType().name(), payloadTypeWhenValueless);

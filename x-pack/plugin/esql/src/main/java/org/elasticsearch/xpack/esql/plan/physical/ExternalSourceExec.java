@@ -11,6 +11,7 @@ import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -19,9 +20,13 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
 import org.elasticsearch.xpack.esql.core.tree.Source;
+import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
+import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
@@ -30,8 +35,10 @@ import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -66,18 +73,19 @@ import java.util.Set;
  *       {@code splits}, {@code datasetName}. These are what a data-node operator needs to read; in
  *       the distributed path the data node reads the files via the serialized {@code splits}.</li>
  *   <li><b>Build-time state (not serialized):</b> {@code fileList}, {@code schemaMap},
- *       {@code unifiedSchema}. These are coordinator-resolved and read off the exec by split
- *       discovery and {@code planExternalSource}. {@code fileList} and {@code schemaMap} originate
- *       on {@code ExternalRelation} and are coordinator-only (a data node deserializes the relation
- *       with {@code FileList.UNRESOLVED} / an empty {@code schemaMap}, so {@code toPhysicalExec()}
- *       does not rebuild them there); the data node relies on the serialized {@code splits} instead.
+ *       {@code unifiedSchema}, {@code listingContinuation}. These are coordinator-resolved and read
+ *       off the exec by split discovery and {@code planExternalSource}. {@code fileList},
+ *       {@code schemaMap}, and {@code listingContinuation} originate on {@code ExternalRelation} and
+ *       are coordinator-only (a data node deserializes the relation with {@code FileList.UNRESOLVED}
+ *       / an empty {@code schemaMap} / a null continuation, so {@code toPhysicalExec()} does not
+ *       rebuild them there); the data node relies on the serialized {@code splits} instead.
  *       {@code unifiedSchema} is the exception: {@code toPhysicalExec()} rebuilds it on every node
  *       from the serialized {@code metadata.schema()}.</li>
- *   <li><b>Local-execution pushdown hints (not serialized):</b> {@code pushedFilter},
- *       {@code pushedExpressions}, {@code pushedLimit}, {@code pushedTopN},
- *       {@code deferredExtraction}. These are decisions produced by {@code LocalPhysicalPlanOptimizer}
- *       rules that run <em>after</em> this exec is created, independently on each node. They are
- *       intentionally re-derived per-node and must not be serialized.</li>
+     *   <li><b>Local-execution pushdown hints (not serialized):</b> {@code pushedFilter},
+     *       {@code pushedExpressions}, {@code pushedLimit}, {@code pushedTopN},
+     *       {@code deferredExtraction}, {@code matchInitialPage}. These are decisions produced by
+     *       {@code LocalPhysicalPlanOptimizer} rules that run <em>after</em> this exec is created,
+     *       independently on each node. They are intentionally re-derived per-node and must not be serialized.</li>
  * </ul>
  * When adding a field: if a data-node operator consumes it directly, it is an execution input and
  * must be serialized; if it derives from the relation or from local physical optimization, it is
@@ -105,10 +113,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private final Integer estimatedRowSize;
     private final List<ExternalSplit> splits;
     // Registered dataset identifier when this exec came from FROM <dataset>, null for a bare glob.
-    // The data node rebinds config and sourcePath from the definition this names before it builds a
-    // reader (DatasetConfigResolver), so a plan shipped over the wire never chooses its own storage
-    // credentials; a null name is refused there on release builds. A 9.5 data node also composes
-    // _index from this slot.
+    // A label for _name, errors and telemetry; the executing node reads sourcePath and config as
+    // carried. A 9.5 data node also composes _index from this slot.
     @Nullable
     private final String datasetName;
     // Declared read-instructions (renames, per-column date formats), or DeclaredReadSpec.NONE. An execution input:
@@ -150,6 +156,20 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      * create a SourceExtractors registry that nothing ever closes).
      */
     private final boolean deferredExtraction;
+    /**
+     * INITIAL-shaped page for MATCH splits folded from footer stats while AMBIGUOUS splits stay
+     * on {@link #splits()} for a scan. Plan-local (not serialized); the local optimizer re-derives
+     * it from assigned split stats. Null when there is no hybrid MATCH arm.
+     */
+    @Nullable
+    private final LocalSupplier matchInitialPage;
+    /**
+     * Coordinator-only — not serialized. Seed listing context plus resume token so a LIMIT query can
+     * fetch later pages after the first-page splits have been consumed. {@code null} on the eager
+     * path and on a data node.
+     */
+    @Nullable
+    private final ListingContinuation listingContinuation;
 
     /**
      * Public 13-arg ctor used by {@link #info()} (via constructor reference) and by tree tests.
@@ -192,14 +212,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
-     * Public 15-arg ctor used by {@link #info()} (via constructor reference) and by tree tests: the 13-arg shape above
-     * plus {@code datasetName} and {@code declaredReadSpec}, so node-reflection reconstruction preserves both. Losing
-     * {@code datasetName} on a generic rewrite would drop it from the wire, and a 9.5 data node reads that slot to
-     * compose {@code _index}; losing {@code declaredReadSpec} would
-     * silently drop the declared renames (the same reflection safety they had while riding the
-     * reflected {@code config} map). This is the longest public ctor — {@code EsqlNodeSubclassTests} keys the required
-     * {@link #info()} arity off it. Passes {@code null} for {@code pushedTopN} / {@code unifiedSchema}; those are
-     * transient hints carried via their {@code with*} methods.
+     * Public ctor used by tree tests and older call sites: the 13-arg shape plus {@code datasetName}
+     * and {@code declaredReadSpec}. Delegates with a null hybrid MATCH page; {@link #info()} uses the
+     * longer overload so a generic rewrite keeps that page.
      */
     public ExternalSourceExec(
         Source source,
@@ -228,6 +243,51 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             pushedFilter,
             pushedExpressions,
             pushedLimit,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            splits,
+            datasetName,
+            declaredReadSpec,
+            null
+        );
+    }
+
+    /**
+     * Longest public ctor: {@link #info()} (via constructor reference) and {@code EsqlNodeSubclassTests}
+     * key the required arity off it. Adds {@code matchInitialPage} to the datasetName/declaredReadSpec
+     * shape so a DEFAULT-batch {@code transformExpressions} rebuild cannot drop a hybrid MATCH page.
+     * {@code pushedTopN} / {@code unifiedSchema} stay null here — those are set after the looping
+     * batch and ride {@code with*} methods.
+     */
+    public ExternalSourceExec(
+        Source source,
+        String sourcePath,
+        String sourceType,
+        List<Attribute> attributes,
+        Map<String, Object> config,
+        Map<String, Object> sourceMetadata,
+        Object pushedFilter,
+        List<Expression> pushedExpressions,
+        int pushedLimit,
+        Integer estimatedRowSize,
+        FileList fileList,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        List<ExternalSplit> splits,
+        @Nullable String datasetName,
+        DeclaredReadSpec declaredReadSpec,
+        @Nullable LocalSupplier matchInitialPage
+    ) {
+        this(
+            source,
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
             null,
             estimatedRowSize,
             fileList,
@@ -236,7 +296,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             false,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            null
         );
     }
 
@@ -244,7 +306,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
      * Primary constructor that also accepts the transient {@link BlockHash.TopNDef} hint for in-hash TopN pruning
      * and the coordinator-only {@link ExternalSchema} that carries the pre-prune Unified schema. Package-private on purpose
      * so the public, longest constructor (used by tooling and tree tests — {@code EsqlNodeSubclassTests} keys the info()
-     * arity off it) remains the {@code declaredReadSpec}-carrying one below, not this transient-hint shape.
+     * arity off it) remains the {@code matchInitialPage}-carrying one, not this transient-hint shape.
      * Use {@link #withPushedTopN(BlockHash.TopNDef)} and {@link #withUnifiedSchema(ExternalSchema)} from outside the package.
      */
     ExternalSourceExec(
@@ -306,6 +368,96 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         boolean deferredExtraction,
         DeclaredReadSpec declaredReadSpec
     ) {
+        this(
+            source,
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            null
+        );
+    }
+
+    ExternalSourceExec(
+        Source source,
+        String sourcePath,
+        String sourceType,
+        List<Attribute> attributes,
+        Map<String, Object> config,
+        Map<String, Object> sourceMetadata,
+        Object pushedFilter,
+        List<Expression> pushedExpressions,
+        int pushedLimit,
+        @Nullable BlockHash.TopNDef pushedTopN,
+        Integer estimatedRowSize,
+        FileList fileList,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        @Nullable ExternalSchema unifiedSchema,
+        List<ExternalSplit> splits,
+        @Nullable String datasetName,
+        boolean deferredExtraction,
+        DeclaredReadSpec declaredReadSpec,
+        @Nullable LocalSupplier matchInitialPage
+    ) {
+        this(
+            source,
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            null
+        );
+    }
+
+    ExternalSourceExec(
+        Source source,
+        String sourcePath,
+        String sourceType,
+        List<Attribute> attributes,
+        Map<String, Object> config,
+        Map<String, Object> sourceMetadata,
+        Object pushedFilter,
+        List<Expression> pushedExpressions,
+        int pushedLimit,
+        @Nullable BlockHash.TopNDef pushedTopN,
+        Integer estimatedRowSize,
+        FileList fileList,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        @Nullable ExternalSchema unifiedSchema,
+        List<ExternalSplit> splits,
+        @Nullable String datasetName,
+        boolean deferredExtraction,
+        DeclaredReadSpec declaredReadSpec,
+        @Nullable LocalSupplier matchInitialPage,
+        @Nullable ListingContinuation listingContinuation
+    ) {
         super(source);
         if (sourcePath == null) {
             throw new IllegalArgumentException("sourcePath must not be null");
@@ -333,6 +485,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         this.datasetName = datasetName;
         this.deferredExtraction = deferredExtraction;
         this.declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
+        this.matchInitialPage = matchInitialPage;
+        this.listingContinuation = listingContinuation;
     }
 
     /**
@@ -501,6 +655,85 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
+     * The subset of {@code candidates} that at least one file read by this exec stores at a type other than the
+     * query's, i.e. columns whose values a reconciliation cast ({@code union_by_name} widening) produces
+     * <em>above</em> the reader, in {@code SchemaAdaptingIterator}. A reader sees such a column at the file's
+     * type, so any predicate it is handed on it is at best a hint, never an exact answer; the filter pushdown
+     * rule keeps those conjuncts in the {@code FilterExec} on top of pushing them.
+     * <p>
+     * Decided per node from the splits stamped on this exec: each {@link FileSplit#readSchema()} carries the
+     * file's own (declared-overlaid, logical-named) column types, while {@link #output()} carries the query's
+     * reconciled types -- the same by-name comparison {@code ColumnMapping.alignToQuery} casts on at read
+     * time. Falls back to the coordinator-only {@link #schemaMap()} when no split carries a read schema (the
+     * zero-split multi-file read; also what a data node sees when an older coordinator sent splits without a
+     * read schema -- its {@code schemaMap} is empty, so nothing is held back, as before). When only some splits
+     * carry a read schema, an unstamped file's types are unknown on this node (the coordinator stamps from the
+     * same {@code schemaMap} entry it lacks), so it might be cast and every candidate in {@link #output()} is reported.
+     * A column a file lacks altogether is null-filled, not cast, and is not reported. Declared types and
+     * {@code first_file_wins} pins put the planner type on the read schema and coerce inside the reader, so they
+     * never show up here.
+     */
+    public Set<String> reconciliationCastColumnNames(Set<String> candidates) {
+        if (candidates.isEmpty() || (splits.isEmpty() && schemaMap.isEmpty())) {
+            return Set.of();
+        }
+        Map<String, DataType> queryTypes = Maps.newHashMapWithExpectedSize(candidates.size());
+        for (Attribute attribute : attributes) {
+            if (candidates.contains(attribute.name())) {
+                queryTypes.put(attribute.name(), attribute.dataType());
+            }
+        }
+        if (queryTypes.isEmpty()) {
+            return Set.of();
+        }
+        Set<String> cast = new HashSet<>();
+        ReadSchemaStamps stamps = new ReadSchemaStamps();
+        collectCastColumnsFromSplits(splits, queryTypes, cast, stamps);
+        if (stamps.stamped == false) {
+            for (SchemaReconciliation.FileSchemaInfo info : schemaMap.values()) {
+                collectCastColumns(info.fileSchema().attributes(), queryTypes, cast);
+            }
+        } else if (stamps.unstamped) {
+            return Set.copyOf(queryTypes.keySet());
+        }
+        return cast;
+    }
+
+    /** Whether any split leaf walked carried a read schema, and whether any lacked one. */
+    private static final class ReadSchemaStamps {
+        private boolean stamped;
+        private boolean unstamped;
+    }
+
+    /** Walks the splits, through any (possibly nested) {@link CoalescedSplit}, recording on {@code stamps} what it saw. */
+    private static void collectCastColumnsFromSplits(
+        List<ExternalSplit> splits,
+        Map<String, DataType> queryTypes,
+        Set<String> cast,
+        ReadSchemaStamps stamps
+    ) {
+        for (ExternalSplit split : splits) {
+            if (split instanceof CoalescedSplit coalesced) {
+                collectCastColumnsFromSplits(coalesced.children(), queryTypes, cast, stamps);
+            } else if (split instanceof FileSplit fileSplit && fileSplit.readSchema() != null) {
+                stamps.stamped = true;
+                collectCastColumns(fileSplit.readSchema(), queryTypes, cast);
+            } else {
+                stamps.unstamped = true;
+            }
+        }
+    }
+
+    private static void collectCastColumns(List<Attribute> fileSchema, Map<String, DataType> queryTypes, Set<String> cast) {
+        for (Attribute fileAttribute : fileSchema) {
+            DataType queryType = queryTypes.get(fileAttribute.name());
+            if (queryType != null && queryType != fileAttribute.dataType()) {
+                cast.add(fileAttribute.name());
+            }
+        }
+    }
+
+    /**
      * The effective per-source statistics for this exec, resolved from the typed per-split
      * {@link org.elasticsearch.xpack.esql.datasources.spi.SplitStats} carried on {@link #splits()} when
      * available, falling back to the whole-file / anchor-file stats embedded in {@link #sourceMetadata()}
@@ -537,6 +770,43 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
 
     public int pushedLimit() {
         return pushedLimit;
+    }
+
+    /**
+     * INITIAL-shaped MATCH page from hybrid STATS fold, or {@code null} when every remaining
+     * split is scanned. Plan-local; see the field Javadoc.
+     */
+    @Nullable
+    public LocalSupplier matchInitialPage() {
+        return matchInitialPage;
+    }
+
+    /**
+     * Returns a copy carrying an INITIAL MATCH page for hybrid STATS. See {@link #matchInitialPage()}.
+     */
+    public ExternalSourceExec withMatchInitialPage(LocalSupplier newMatchInitialPage) {
+        return new ExternalSourceExec(
+            source(),
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            newMatchInitialPage,
+            listingContinuation
+        );
     }
 
     public Integer estimatedRowSize() {
@@ -579,7 +849,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             newSplits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -607,7 +879,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -635,7 +909,44 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
+        );
+    }
+
+    @Nullable
+    public ListingContinuation listingContinuation() {
+        return listingContinuation;
+    }
+
+    /**
+     * Returns a copy carrying a listing continuation. Coordinator-only; omitted from {@link #writeTo}
+     * and left {@code null} by {@link #readFrom}. Copied by the other {@code with*} methods so a
+     * later pushdown rewrite does not drop it.
+     */
+    public ExternalSourceExec withListingContinuation(@Nullable ListingContinuation newListingContinuation) {
+        return new ExternalSourceExec(
+            source(),
+            sourcePath,
+            sourceType,
+            attributes,
+            config,
+            sourceMetadata,
+            pushedFilter,
+            pushedExpressions,
+            pushedLimit,
+            pushedTopN,
+            estimatedRowSize,
+            fileList,
+            schemaMap,
+            unifiedSchema,
+            splits,
+            datasetName,
+            deferredExtraction,
+            declaredReadSpec,
+            matchInitialPage,
+            newListingContinuation
         );
     }
 
@@ -658,7 +969,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -681,7 +994,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -704,7 +1019,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -739,7 +1056,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -765,7 +1084,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -804,7 +1125,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -847,7 +1170,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             true,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -876,36 +1201,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             newDatasetName,
             deferredExtraction,
-            declaredReadSpec
-        );
-    }
-
-    /**
-     * Returns a copy of this source reading {@code newSourcePath} with {@code newConfig}. Applied on the executing node by
-     * {@code DatasetConfigResolver}, which replaces both with the registered dataset's definition so the plan carried over
-     * the wire decides neither what is read nor with which credentials. Both are execution inputs that flow through
-     * {@link #info()}, so a node-reflection rebuild keeps the rebound values.
-     */
-    public ExternalSourceExec withSourcePathAndConfig(String newSourcePath, Map<String, Object> newConfig) {
-        return new ExternalSourceExec(
-            source(),
-            newSourcePath,
-            sourceType,
-            attributes,
-            newConfig,
-            sourceMetadata,
-            pushedFilter,
-            pushedExpressions,
-            pushedLimit,
-            pushedTopN,
-            estimatedRowSize,
-            fileList,
-            schemaMap,
-            unifiedSchema,
-            splits,
-            datasetName,
-            deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -941,7 +1239,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            newDeclaredReadSpec
+            newDeclaredReadSpec,
+            matchInitialPage
         );
     }
 
@@ -971,7 +1270,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage,
+            listingContinuation
         );
     }
 
@@ -983,11 +1284,10 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // unifiedSchema: also excluded — the optimizer's attribute-rewriting rules walk every arg
         // in info() and would prune the Unified schema along with `attributes`, defeating its
         // whole purpose. Preserved through with* methods which carry it explicitly.
-        // datasetName: INCLUDED — it is a plain String (attribute rewriting cannot prune it) and the
-        // executing node rebinds config and sourcePath from the definition it names
-        // (DatasetConfigResolver); a 9.5 data node also reads it to compose _index during a rolling
-        // upgrade. Excluding it would drop the slot whenever a generic rule reconstructs this node via
-        // node reflection. _name itself is folded on the logical relation by
+        // datasetName: INCLUDED — it is a plain String (attribute rewriting cannot prune it); a 9.5
+        // data node reads it to compose _index during a rolling upgrade, and an older data node
+        // rebinds config and sourcePath from the definition it names. Excluding it would drop the slot
+        // whenever a generic rule reconstructs this node via node reflection. _name itself is folded on the logical relation by
         // MaterializeRelationClassAndName, and _index is a null constant here.
         // Mirrors ExternalRelation#info.
         // declaredReadSpec: INCLUDED for the same reason — it carries no Attributes (attribute
@@ -997,9 +1297,46 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // deferredExtraction: excluded — transient local-execution signal like pushedTopN, set by
         // InsertExternalFieldExtraction after every reflection-driven rewrite has run; preserved
         // via withDeferredExtraction().
+        // matchInitialPage: INCLUDED — PushStatsToExternalSource writes it during the looping DEFAULT
+        // batch (unlike pushedTopN / deferredExtraction, which are set after that batch). A later
+        // transformExpressions rebuild would otherwise drop MATCH rows from COUNT. Not an Attribute,
+        // so expression rewriting leaves the page alone. Mirrors pushedFilter.
         return NodeInfo.create(
             this,
-            ExternalSourceExec::new,
+            (
+                src,
+                path,
+                type,
+                attrs,
+                cfg,
+                meta,
+                filter,
+                exprs,
+                limit,
+                size,
+                files,
+                schemas,
+                splitList,
+                ds,
+                spec,
+                page) -> new ExternalSourceExec(
+                    src,
+                    path,
+                    type,
+                    attrs,
+                    cfg,
+                    meta,
+                    filter,
+                    exprs,
+                    limit,
+                    size,
+                    files,
+                    schemas,
+                    splitList,
+                    ds,
+                    spec,
+                    page
+                ).withListingContinuation(listingContinuation),
             sourcePath,
             sourceType,
             attributes,
@@ -1013,7 +1350,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             schemaMap,
             splits,
             datasetName,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage
         );
     }
 
@@ -1036,7 +1374,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             splits,
             datasetName,
             deferredExtraction,
-            declaredReadSpec
+            declaredReadSpec,
+            matchInitialPage
         );
     }
 
@@ -1067,7 +1406,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
             && Objects.equals(splits, other.splits)
             && Objects.equals(datasetName, other.datasetName)
             && deferredExtraction == other.deferredExtraction
-            && Objects.equals(declaredReadSpec, other.declaredReadSpec);
+            && Objects.equals(declaredReadSpec, other.declaredReadSpec)
+            && Objects.equals(matchInitialPage, other.matchInitialPage)
+            && listingContinuation == other.listingContinuation;
     }
 
     @Override
@@ -1076,6 +1417,12 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // (inline EXTERNAL path) secrets. Keep them out of EXPLAIN /
         // debug-log output.
         return List.of(sourcePath, sourceType, attributes);
+    }
+
+    @Override
+    public Object jsonPropertyValue(Object property) {
+        // The same as nodeString shows: the plan JSON must not reveal the bucket and prefix either
+        return sourcePath.equals(property) ? StoragePath.objectName(sourcePath) : property;
     }
 
     @Override
@@ -1101,6 +1448,9 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         }
         if (splits.isEmpty() == false) {
             sb.append("[splits=").append(splits.size()).append("]");
+        }
+        if (matchInitialPage != null) {
+            sb.append("[matchInitial]");
         }
         if (datasetName != null) {
             sb.append("[dataset=").append(mapper.location(datasetName)).append("]");

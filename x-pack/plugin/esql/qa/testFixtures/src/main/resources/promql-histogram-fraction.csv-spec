@@ -96,3 +96,176 @@ warningRegex:.*NumberFormatException: bucket label \[le\] has a malformed value 
 result:double | step:datetime            | job:keyword
 0.333         | 2024-05-10T00:00:00.000Z | malformed
 ;
+
+// With the label container functions histogram_fraction takes buckets computed by a `without(...)` aggregate or by
+// `topk`, `bottomk`, `limitk` or `limit_ratio`: it regroups them by every label they kept but `le`. The expected rows
+// of these tests are the answers of Prometheus over the same samples.
+// `sum without (instance)` keeps `job` and `le`: one histogram per job.
+histogram_fraction_over_without
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, sum without (instance) (request_duration_seconds_bucket)), 0.001))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""api""}}"
+0.1           | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""repair""}}"
+0.417         | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""worker""}}"
+;
+
+// Aggregating `le` away leaves no buckets, as in Prometheus: an empty result and a warning.
+histogram_fraction_over_without_le_returns_empty
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(histogram_fraction(0.5, 1.5, sum without (le) (request_duration_seconds_bucket)));
+warningRegex:.*histogram_fraction: input vector has no le label; no buckets to evaluate.*
+
+result:double | step:datetime | _timeseries:keyword
+;
+
+// The nine largest buckets: api/b keeps its three, the others lose their lower ones, and worker/a has none left.
+histogram_fraction_over_topk
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, topk(9, request_duration_seconds_bucket)), 0.001))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""api""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""api""}}"
+0.438         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""worker""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""r"",""job"":""repair""}}"
+;
+
+// The seven smallest buckets: only worker/a keeps its `+Inf` bucket, and a histogram without one is NaN.
+histogram_fraction_over_bottomk
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+required_capability: promql_non_finite_math
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, bottomk(7, request_duration_seconds_bucket)), 0.001))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+NaN           | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""api""}}"
+0.375         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""worker""}}"
+NaN           | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""worker""}}"
+NaN           | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""r"",""job"":""repair""}}"
+;
+
+// `topk without (le)` ranks within each series of buckets: every histogram keeps its two largest ones.
+histogram_fraction_over_topk_without_le
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, topk without (le) (2, request_duration_seconds_bucket)), 0.001))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""api""}}"
+0.375         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""worker""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""api""}}"
+0.438         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""worker""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""r"",""job"":""repair""}}"
+;
+
+histogram_fraction_over_limitk
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, limitk(100, request_duration_seconds_bucket)), 0.001))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""api""}}"
+0.375         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""worker""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""api""}}"
+0.438         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""worker""}}"
+0.1           | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""r"",""job"":""repair""}}"
+;
+
+histogram_fraction_over_limit_ratio
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, limit_ratio(1, request_duration_seconds_bucket)), 0.001))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""api""}}"
+0.375         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""worker""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""api""}}"
+0.438         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""worker""}}"
+0.1           | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""r"",""job"":""repair""}}"
+;
+
+histogram_fraction_over_without_of_topk
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, sum without (instance) (topk(9, request_duration_seconds_bucket))), 0.001))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""api""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""repair""}}"
+0.438         | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""worker""}}"
+;
+
+// The two largest of the per-job buckets are both of api, whose lowest bucket is left out.
+histogram_fraction_over_topk_of_without
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, topk(2, sum without (instance) (request_duration_seconds_bucket))), 0.001));
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""api""}}"
+;
+
+// No label is left but `le`: one histogram, whose series has no labels.
+histogram_fraction_over_without_every_label
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, sum without (instance, job) (request_duration_seconds_bucket)), 0.001));
+
+result:double | step:datetime            | _timeseries:keyword
+0.33          | 2024-05-10T00:10:00.000Z | "{}"
+;
+
+// One histogram per job at every step: the buckets at 00:05 are two thirds of those at 00:10.
+histogram_fraction_over_without_range
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:05:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, sum without (instance) (request_duration_seconds_bucket)), 0.001))
+| SORT step, _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:05:00.000Z | "{""labels"":{""job"":""api""}}"
+0.1           | 2024-05-10T00:05:00.000Z | "{""labels"":{""job"":""repair""}}"
+0.417         | 2024-05-10T00:05:00.000Z | "{""labels"":{""job"":""worker""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""api""}}"
+0.1           | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""repair""}}"
+0.417         | 2024-05-10T00:10:00.000Z | "{""labels"":{""job"":""worker""}}"
+;
+
+// A sort below the reduction changes nothing: the rows of the `topk(9, ...)` above.
+histogram_fraction_over_topk_of_sort
+required_capability: promql_command_v0
+required_capability: promql_histogram_fraction_classic
+required_capability: promql_histogram_over_reduction_or_without
+required_capability: promql_sort_below_top_level
+PROMQL index=promql_classic_histogram step=5m start="2024-05-10T00:10:00.000Z" end="2024-05-10T00:10:00.000Z" result=(round(histogram_fraction(0.5, 1.5, topk(9, sort(request_duration_seconds_bucket))), 0.001))
+| SORT _timeseries;
+
+result:double | step:datetime            | _timeseries:keyword
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""a"",""job"":""api""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""api""}}"
+0.438         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""b"",""job"":""worker""}}"
+0.333         | 2024-05-10T00:10:00.000Z | "{""labels"":{""instance"":""r"",""job"":""repair""}}"
+;

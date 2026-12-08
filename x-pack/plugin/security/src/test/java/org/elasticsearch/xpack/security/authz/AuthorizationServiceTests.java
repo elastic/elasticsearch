@@ -68,15 +68,16 @@ import org.elasticsearch.action.search.ClosePointInTimeRequest;
 import org.elasticsearch.action.search.MultiSearchRequest;
 import org.elasticsearch.action.search.OpenPointInTimeRequest;
 import org.elasticsearch.action.search.ParsedScrollId;
+import org.elasticsearch.action.search.RenewPointInTimeRequest;
 import org.elasticsearch.action.search.SearchContextId;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchScrollRequest;
 import org.elasticsearch.action.search.SearchTransportService;
-import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.action.search.TransportClearScrollAction;
 import org.elasticsearch.action.search.TransportClosePointInTimeAction;
 import org.elasticsearch.action.search.TransportMultiSearchAction;
 import org.elasticsearch.action.search.TransportOpenPointInTimeAction;
+import org.elasticsearch.action.search.TransportRenewPointInTimeAction;
 import org.elasticsearch.action.search.TransportSearchAction;
 import org.elasticsearch.action.search.TransportSearchScrollAction;
 import org.elasticsearch.action.support.ActionTestUtils;
@@ -1098,6 +1099,83 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq("indices:data/read/close_point_in_time"),
             eq(closePointInTimeRequest),
             authzInfoRoles(Role.EMPTY.names())
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    /**
+     * Renewing a point in time takes the privilege to search its indices.
+     */
+    public void testRenewPITAgainstIndex() {
+        RoleDescriptor role = new RoleDescriptor(
+            "search_index",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("index-*").privileges("read").build() },
+            null
+        );
+        roleMap.put(role.getName(), role);
+        final Authentication authentication = createAuthentication(new User("test renew user", role.getName()));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final String indexName = "index-" + randomAlphaOfLengthBetween(1, 5);
+        final ClusterState clusterState = mockMetadataWithIndex(indexName);
+        final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index(indexName);
+
+        RenewPointInTimeRequest request = new RenewPointInTimeRequest(
+            createEncodedPIT(indexMetadata.getIndex()),
+            TimeValue.timeValueMinutes(1)
+        );
+        authorize(authentication, TransportRenewPointInTimeAction.TYPE.name(), request);
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportRenewPointInTimeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    /**
+     * A user who can't search the indices of a point in time can't renew it, but can close it.
+     */
+    public void testRenewPITAgainstUnauthorizedIndexIsDenied() {
+        RoleDescriptor role = new RoleDescriptor(
+            "search_public",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("public").privileges("read").build() },
+            null
+        );
+        roleMap.put(role.getName(), role);
+        final Authentication authentication = createAuthentication(new User("pit-renewer", role.getName()));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final ClusterState clusterState = mockMetadataWithIndex("private");
+        final IndexMetadata indexMetadata = clusterState.metadata().getProject(projectId).index("private");
+
+        RenewPointInTimeRequest request = new RenewPointInTimeRequest(
+            createEncodedPIT(indexMetadata.getIndex()),
+            TimeValue.timeValueMinutes(1)
+        );
+        assertThrowsAuthorizationException(
+            () -> authorize(authentication, TransportRenewPointInTimeAction.TYPE.name(), request),
+            TransportRenewPointInTimeAction.TYPE.name(),
+            "pit-renewer"
+        );
+        verify(auditTrail).accessDenied(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportRenewPointInTimeAction.TYPE.name()),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+
+        ClosePointInTimeRequest close = new ClosePointInTimeRequest(createEncodedPIT(indexMetadata.getIndex()));
+        authorize(authentication, TransportClosePointInTimeAction.TYPE.name(), close);
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportClosePointInTimeAction.TYPE.name()),
+            eq(close),
+            authzInfoRoles(new String[] { role.getName() })
         );
         verifyNoMoreInteractions(auditTrail);
     }
@@ -4230,7 +4308,7 @@ public class AuthorizationServiceTests extends ESTestCase {
         );
         List<SearchPhaseResult> results = new ArrayList<>();
         results.add(testSearchPhaseResult1);
-        return SearchContextId.encode(results, Collections.emptyMap(), TransportVersion.current(), ShardSearchFailure.EMPTY_ARRAY);
+        return SearchContextId.encode(results, Collections.emptyMap(), TransportVersion.current(), List.of());
     }
 
     private static ProjectRoutingInfo createRandomProjectWithAlias(String alias) {

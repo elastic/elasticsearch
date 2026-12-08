@@ -53,8 +53,8 @@ libs/simdjson/
   - `org.elasticsearch.escf.EscfDocumentHandler` — `JsonDocumentHandler` implementation
   - `org.elasticsearch.escf.EscfEncoder` — feature flag, simdjson vs Jackson encode path; resolves
     its thread's `JsonDocumentParser` once at construction
-- **`libs/native/libraries`** — collects the built (or published) libsimdjson alongside the other
-  native libraries, for tests and the distribution.
+- **`distribution`** — the `:distribution:archives` and `:distribution:packages` projects copy the built
+  (or published) libsimdjson into `lib/platform`, with the other native libraries.
 
 ## Parsing pipeline
 
@@ -109,11 +109,18 @@ Or cross-compile every platform inside the toolchain container:
 SIMDJSON_NATIVE_BUILD=docker ./gradlew :libs:simdjson:buildNativeLibrary
 ```
 
+The `Makefile` uses `clang++-21`, the version in the toolchain image. For a Linux host build on a
+machine without it, set `CLANG_CXX`, for example
+`CLANG_CXX=clang++ SIMDJSON_NATIVE_BUILD=host VEC_NATIVE_BUILD=host ./gradlew --no-daemon :libs:simdjson:test`.
+Gradle forwards `CLANG_CXX` to the build, and makes it part of the hash (see *Publish a library* in
+[`libs/native-toolchain`](../native-toolchain/README.md#publish-a-library)). simdvec forwards it too,
+and the tests depend on it (through `:test:framework`), so it needs a build mode as well.
+
+`make` only rebuilds what is out of date relative to the sources: delete `native/build` when the
+outputs must be rebuilt for another reason, such as a new toolchain image.
+
 When `SIMDJSON_NATIVE_BUILD` is unset (or set to `artifactory`), the binary is
 resolved from Artifactory like other elasticsearch-native artifacts.
-
-`make install` (without Gradle) still copies a locally built library into
-`libs/native/libraries/build/platform/<os>-<arch>/` for ad-hoc workflows.
 
 Inside the cross-compilation container, run `make verify-linux-abi` after `make all`
 to confirm Linux `.so` files meet the RHEL 8 baseline (GLIBCXX ≤ 3.4.25, GLIBC ≤ 2.28).

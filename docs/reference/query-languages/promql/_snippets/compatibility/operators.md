@@ -25,7 +25,7 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 
 | # | Construct | Example | Workaround | Issue |
 |---|---|---|---|---|
-| 14 | Native histogram operands {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `h * 2`, `h1 + h2` | - | [#152263]({{es-issue}}152263) |
+| 21 | Native histogram operands {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `h * 2`, `h1 + h2` | - | [#152263]({{es-issue}}152263) |
 :::
 
 #### Trigonometric binary operators [prometheus-compatibility-trigonometric-binary-operators]
@@ -37,7 +37,7 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 
 | # | Construct | Example | Workaround | Issue |
 |---|---|---|---|---|
-| 15 | `atan2` | `x atan2 y` | - | [#164153]({{es-issue}}164153) |
+| 22 | `atan2` | `x atan2 y` | - | [#164153]({{es-issue}}164153) |
 :::
 
 #### Comparison binary operators [prometheus-compatibility-comparison-binary-operators]
@@ -46,6 +46,8 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 
 `==`, `!=`, `>`, `<`, `>=`, and `<=` between an instant vector and a number, such as `rate(x[5m]) > 100`, with or without `bool`, such as `x > bool 100`.
 
+{applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` Between two aggregated instant vectors with `on(...)` or `ignoring(...)`, such as `sum by (job) (x) > on(job) sum by (job) (y)`, with or without `bool`, also inside another expression.
+
 **Not supported yet**
 
 :::{table}
@@ -53,10 +55,10 @@ Each [operator reference entry](/reference/query-languages/promql/operators.md) 
 
 | # | Construct | Example | Workaround | Issue |
 |---|---|---|---|---|
-| 16 | Filter with a scalar as the first operand | `100 < x`, `time() <= x` | Swap the operands: `x > 100` | [#158184]({{es-issue}}158184) |
-| 17 | Non-literal scalar as the second operand | `x > time()`, `x > scalar(y)` | - | [#158184]({{es-issue}}158184) |
-| 18 | Two vectors, or `bool` with a scalar as the first operand | `x > y`, `100 > bool x` | For `bool`, swap the operands: `x < bool 100` | [#158184]({{es-issue}}158184) |
-| 19 | Comparison inside another expression | `(x > 100) + 1`, `count(x > 100)` | - | [#158184]({{es-issue}}158184) |
+| 23 | Filter with a scalar as the first operand | `100 < x`, `time() <= x` | Swap the operands: `x > 100` | [#158184]({{es-issue}}158184) |
+| 24 | Non-literal scalar as the second operand | `x > time()`, `x > scalar(y)` | - | [#158184]({{es-issue}}158184) |
+| 25 | Two vectors, or `bool` with a scalar as the first operand | `x > y`, `100 > bool x` | For `bool`, swap the operands: `x < bool 100` | [#158184]({{es-issue}}158184) |
+| 26 | Comparison inside another expression, without `on(...)` or `ignoring(...)` | `(x > 100) + 1`, `count(x > 100)` | - | [#158184]({{es-issue}}158184) |
 :::
 
 #### Logical/set binary operators [prometheus-compatibility-logical-set-binary-operators]
@@ -75,9 +77,9 @@ An `or` chain takes at most 8 operands by default.
 
 | # | Construct | Example | Workaround | Issue |
 |---|---|---|---|---|
-| 20 | `and`, `unless` | `a and b`, `a unless b` | - | [#158184]({{es-issue}}158184) |
-| 21 | `or` with `on(...)` or `ignoring(...)` | `a or on(job) b` | - | [#158184]({{es-issue}}158184) |
-| 22 | `or` inside another expression | `(sum(a) or sum(b)) * 2`, `count(a or b)` | - | [#158184]({{es-issue}}158184) |
+| 27 | `and`, `unless` | `a and b`, `a unless b` | - | [#158184]({{es-issue}}158184) |
+| 28 | `or` with `on(...)` or `ignoring(...)` | `a or on(job) b` | - | [#158184]({{es-issue}}158184) |
+| 29 | `or` inside another expression | `(sum(a) or sum(b)) * 2`, `count(a or b)` | - | [#158184]({{es-issue}}158184) |
 :::
 
 ### Vector matching [prometheus-compatibility-vector-matching]
@@ -91,6 +93,8 @@ Arithmetic between operands aggregated without grouping, such as `sum(a) / sum(b
 {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` One-to-one, many-to-one, and one-to-many matching between operands aggregated with `by(...)`, including `on`, `ignoring`, `group_left`, and `group_right`.
 For example: `sum by (instance) (a) / on(instance) sum by (instance) (b)`.
 
+{applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` A number operand with empty `on()` or `ignoring()` matching, such as `a + on() 2`. Like {{prom}}, {{es}} drops the empty matching and computes `a + 2`.
+
 **Not supported yet**
 
 :::{table}
@@ -98,13 +102,13 @@ For example: `sum by (instance) (a) / on(instance) sum by (instance) (b)`.
 
 | # | Construct | Example | Workaround | Issue |
 |---|---|---|---|---|
-| 23 | Different unaggregated metrics stored as separate series with a `__name__` dimension, such as data ingested with {{prom}} remote write {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` | `a / b` | Aggregate both by the labels to match on: `sum by (instance) (a) / sum by (instance) (b)` | [#158184]({{es-issue}}158184) |
-| 24 | `on`, `ignoring`, `group_left`, or `group_right` with an operand that isn't aggregated | `a / on(instance) b`, `a * on(pod) group_left(node) b` | Aggregate both operands by the labels to match on | [#157669]({{es-issue}}157669) |
-| 25 | Operands aggregated differently {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `sum(a) / b`, `b / scalar(sum(a))`, `topk(2, a) * b` | Aggregate both operands alike: `sum(a) / sum(b)`. A number, such as `sum(a) * 2`, and `or` are supported | [#158184]({{es-issue}}158184) |
-| 26 | Nested aggregation next to an operand that reads a metric {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `count(count by (pod) (a)) / sum(b)` | - | [#158184]({{es-issue}}158184) |
-| 27 | A different `offset` per operand {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `rate(x[5m]) / rate(x[5m] offset 1h)` | `or` is supported | [#158184]({{es-issue}}158184) |
-| 28 | `label_replace` or `label_join` as an operand | `label_replace(a, ...) * on(pod) group_left(node) b` | - | [#157672]({{es-issue}}157672) |
-| 29 | `fill()`, `fill_left()`, and `fill_right()` ({{prom}}: `promql-binop-fill-modifiers` feature flag) | `a + fill(0) b` | - | [#164223]({{es-issue}}164223) |
+| 30 | Different unaggregated metrics stored as separate series with a `__name__` dimension, such as data ingested with {{prom}} remote write {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` | `a / b` | Aggregate both by the labels to match on: `sum by (instance) (a) / sum by (instance) (b)` | [#158184]({{es-issue}}158184) |
+| 31 | `on`, `ignoring`, `group_left`, or `group_right` between two vectors when one isn't aggregated | `a / on(instance) b`, `a * on(pod) group_left(node) b` | Aggregate both operands by the labels to match on | [#157669]({{es-issue}}157669) |
+| 32 | Operands aggregated differently {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `sum(a) / b`, `b / scalar(sum(a))`, `topk(2, a) * b`, `count_values("v", a) / b` | Aggregate both operands alike: `sum(a) / sum(b)`. {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` For `count_values`, aggregate the other operand by the labels to match on: `count_values by (pod) ("v", a) * on (pod) group_left sum by (pod) (b)`. A number, such as `sum(a) * 2`, and `or` are supported | [#158184]({{es-issue}}158184) |
+| 33 | Nested aggregation next to an operand that reads a metric {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `count(count by (pod) (a)) / sum(b)` | - | [#158184]({{es-issue}}158184) |
+| 34 | A different `offset` per operand {applies_to}`stack: ga 9.5+` {applies_to}`serverless: ga` | `rate(x[5m]) / rate(x[5m] offset 1h)` | `or` is supported | [#158184]({{es-issue}}158184) |
+| 35 | `label_replace` or `label_join` as an operand | `label_replace(a, ...) * on(pod) group_left(node) b` | - | [#157672]({{es-issue}}157672) |
+| 36 | `fill()`, `fill_left()`, and `fill_right()` ({{prom}}: `promql-binop-fill-modifiers` feature flag) | `a + fill(0) b` | - | [#164223]({{es-issue}}164223) |
 :::
 
 **Behaves differently**
@@ -114,7 +118,7 @@ For example: `sum by (instance) (a) / on(instance) sum by (instance) (b)`.
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 30 | Different unaggregated metrics stored as separate series {applies_to}`stack: preview =9.4, ga =9.5` | `a / b` | No results | Series matched on their other labels | [#158184]({{es-issue}}158184) |
+| 37 | Different unaggregated metrics stored as separate series {applies_to}`stack: preview =9.4, ga =9.5` | `a / b` | No results | Series matched on their other labels | [#158184]({{es-issue}}158184) |
 :::
 
 ### Aggregation operators [prometheus-compatibility-aggregation-operators]
@@ -123,6 +127,7 @@ For example: `sum by (instance) (a) / on(instance) sum by (instance) (b)`.
 
 - `sum`, `avg`, `min`, `max`, `count`, `quantile`, `stddev`, and `stdvar`, with `by(...)`, `without(...)`, or no grouping.
 - {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` `topk`, `bottomk`, `limitk`, and `limit_ratio`.
+- {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` `count_values`, with `by(...)` or no grouping, such as `count_values("version", build_version)`.
 
 **Not supported yet**
 
@@ -131,12 +136,14 @@ For example: `sum by (instance) (a) / on(instance) sum by (instance) (b)`.
 
 | # | Construct | Example | Workaround | Issue |
 |---|---|---|---|---|
-| 31 | `group`, `count_values` | `group by (job) (x)`, `count_values("v", x)` | - | [#164009]({{es-issue}}164009), [#136248]({{es-issue}}136248) |
-| 32 | `topk`, `bottomk`, `limitk`, or `limit_ratio` with `without(...)` | `topk without (instance) (1, x)` | Use `by(...)` | [#157671]({{es-issue}}157671) |
-| 33 | Parameter that isn't a number literal | `topk(scalar(a), b)`, `quantile(scalar(a), b)` | Use a number | [#164225]({{es-issue}}164225) |
-| 34 | Nested `without(...)` | `sum without (pod) (max without (container) (x))` | Use `by(...)` | [#157671]({{es-issue}}157671) |
-| 35 | `without(...)` as an operand | `sum without (method) (x) * 2` | Use `by(...)` | [#145308]({{es-issue}}145308) |
-| 36 | Grouping by a label named `step` | `sum by (step) (x)` | `step` is an output column of the `PROMQL` command | - |
+| 38 | `group` | `group by (job) (x)` | - | [#164009]({{es-issue}}164009) |
+| 39 | `count_values` on native histograms {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `count_values("v", h)` | - | [#152263]({{es-issue}}152263) |
+| 40 | `or` between `count_values` and a vector whose label of the same name is mapped as a type other than `keyword` {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga` | `sum by (shard) (x) or count_values("shard", x)`, where `shard` is a `long` field | - | - |
+| 41 | `topk`, `bottomk`, `limitk`, `limit_ratio`, or `count_values` with `without(...)` | `topk without (instance) (1, x)`, `count_values without (instance) ("v", x)` | Use `by(...)` | [#157671]({{es-issue}}157671) |
+| 42 | Parameter that isn't a number literal | `topk(scalar(a), b)`, `quantile(scalar(a), b)` | Use a number | [#164225]({{es-issue}}164225) |
+| 43 | Nested `without(...)` | `sum without (pod) (max without (container) (x))` | Use `by(...)` | [#157671]({{es-issue}}157671) |
+| 44 | `without(...)` as an operand | `sum without (method) (x) * 2` | Use `by(...)` | [#145308]({{es-issue}}145308) |
+| 45 | Grouping by a label named `step`, or a `count_values` label named `step`, `_timeseries`, or with the same name as the value column (set by `name=(...)`) | `sum by (step) (x)`, `count_values("step", x)`, `value=(count_values("value", x))` | `step`, `_timeseries`, and the value column are output columns of the `PROMQL` command | - |
 :::
 
 **Behaves differently**
@@ -146,6 +153,6 @@ For example: `sum by (instance) (a) / on(instance) sum by (instance) (b)`.
 
 | # | Construct | Example | {{es}} | {{prom}} | Issue |
 |---|---|---|---|---|---|
-| 37 | `quantile` | `quantile(0.9, x)` | Approximate, using t-digest | Exact, with linear interpolation | - |
-| 38 | `limitk`, `limit_ratio` {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` | `limitk(10, x)` | A different, equally valid subset | A deterministic pseudo-random subset, with the `promql-experimental-functions` feature flag | - |
+| 46 | `quantile` | `quantile(0.9, x)` | Approximate, using t-digest | Exact, with linear interpolation | - |
+| 47 | `limitk`, `limit_ratio` {applies_to}`stack: ga 9.6+` {applies_to}`serverless: ga` | `limitk(10, x)` | A different, equally valid subset | A deterministic pseudo-random subset, with the `promql-experimental-functions` feature flag | - |
 :::

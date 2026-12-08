@@ -54,6 +54,9 @@ public class LocalFileAccess {
 
         @Override
         public void check(String location) { /* unrestricted */ }
+
+        @Override
+        public void checkOpenedPath(StoragePath path) { /* unrestricted */ }
     };
 
     private final boolean enabled;
@@ -124,6 +127,30 @@ public class LocalFileAccess {
         String localPath = path.isPattern() ? path.patternPrefix().localPath() : path.localPath();
         Path resolved = PathUtils.get(allowedRoots, localPath);
         if (resolved == null) {
+            throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
+        }
+    }
+
+    /**
+     * Validates one path that a {@code file} storage provider is about to open, list or stat. This is the check that
+     * confines what a node actually reads: {@link #check(StoragePath)} sees only the location a query names, while
+     * the files read are the ones planning and listing produced from it.
+     *
+     * <p>Unlike {@link #check(StoragePath)} the path is taken literally, as the provider takes it: it is not split
+     * on commas, and a name containing glob metacharacters is not cut back to its non-glob prefix. Either would
+     * validate a different path from the one opened, and cutting back would let a {@code ..} after the cut escape
+     * the check. No-op for non-{@code file} schemes.
+     *
+     * @throws IllegalArgumentException if local-disk access is disabled or the path is outside every allowed root
+     */
+    public void checkOpenedPath(StoragePath path) {
+        if ("file".equalsIgnoreCase(path.scheme()) == false) {
+            return;
+        }
+        if (enabled == false) {
+            throw new IllegalArgumentException(LOCAL_DISK_DISABLED_MESSAGE);
+        }
+        if (PathUtils.get(allowedRoots, path.localPath()) == null) {
             throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
         }
     }

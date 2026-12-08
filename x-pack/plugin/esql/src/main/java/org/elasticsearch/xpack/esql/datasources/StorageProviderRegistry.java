@@ -273,9 +273,8 @@ public class StorageProviderRegistry implements Closeable {
     public Configured<StorageProvider> createProviderTrackingConsumedKeys(String scheme, Settings settings, Map<String, Object> config) {
         String normalizedScheme = scheme.toLowerCase(Locale.ROOT);
 
-        // Gate file:// on the local-disk allowlist before any config work. This covers the inline-WITH path
-        // on data nodes where no coordinator-side validateConfig runs. The path-aware check already fired at
-        // planning time in FileSourceFactory.validateConfig; this is defense-in-depth for the scheme.
+        // Gate file:// on the local-disk allowlist before any config work, so a disabled node fails fast. The
+        // per-path check is done by the provider itself on every path it opens or lists (see wrapProvider).
         if (normalizedScheme.equals("file") && localFileAccess.enabled() == false) {
             throw new IllegalArgumentException(LocalFileAccess.LOCAL_DISK_DISABLED_MESSAGE);
         }
@@ -364,8 +363,10 @@ public class StorageProviderRegistry implements Closeable {
         // and raise plain IOExceptions, never the throttling-typed ExternalUnavailableException the retry layer acts
         // on). The adaptive backoff is selected per throttle scope (per-bucket/account) at read time, so a hot bucket
         // backs off only its own traffic, not every read on the same store.
+        // In place of the permit layer, file:// gets the local_allowed_paths check on every path the provider opens,
+        // lists or stats. It sits innermost so a retry that reopens an object is checked as well.
         StorageProvider bounded = "file".equals(scheme)
-            ? provider
+            ? new LocalFileAccessStorageProvider(provider, localFileAccess)
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
         return new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
     }

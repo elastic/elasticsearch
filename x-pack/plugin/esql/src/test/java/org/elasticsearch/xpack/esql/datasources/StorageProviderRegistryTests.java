@@ -39,6 +39,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executor;
@@ -47,6 +48,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -578,6 +580,220 @@ public class StorageProviderRegistryTests extends ESTestCase {
         // Empty config — should proceed to the default provider without throwing
         Configured<StorageProvider> result = registry.createProviderTrackingConsumedKeys("file", Settings.EMPTY, java.util.Map.of());
         assertNotNull(result);
+    }
+
+    // --- every path a file:// provider opens or lists is checked, not just the source location ---
+
+    /**
+     * A {@code file} provider that records each call reaching it and then stops with {@link Reached}, so a test can
+     * tell a call the allowlist let through from one it refused without touching the disk.
+     */
+    private static final class RecordingFileProvider implements StorageProvider {
+        final List<String> calls = new ArrayList<>();
+
+        private RuntimeException reached(String op, StoragePath path) {
+            calls.add(op + " " + path);
+            return new Reached();
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path) {
+            throw reached("newObject", path);
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length) {
+            throw reached("newObject", path);
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
+            throw reached("newObject", path);
+        }
+
+        @Override
+        public StorageObject newObject(StoragePath path, long length, Instant lastModified, String version) {
+            throw reached("newObject", path);
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath prefix, boolean recursive) {
+            throw reached("listObjects", prefix);
+        }
+
+        @Override
+        public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) {
+            throw reached("listObjects", prefix);
+        }
+
+        @Override
+        public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, String token) {
+            throw reached("listObjectsPage", dir);
+        }
+
+        @Override
+        public StorageChildren listChildren(StoragePath prefix, int limit) {
+            throw reached("listChildren", prefix);
+        }
+
+        @Override
+        public boolean exists(StoragePath path) {
+            throw reached("exists", path);
+        }
+
+        @Override
+        public StorageEntry objectMetadata(StoragePath path) {
+            throw reached("objectMetadata", path);
+        }
+
+        @Override
+        public List<String> supportedSchemes() {
+            return List.of("file");
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    /** Thrown by {@link RecordingFileProvider} once a call has reached it. */
+    private static final class Reached extends RuntimeException {}
+
+    /** One path-taking call on a provider, so each can be driven with an allowed and a refused path. */
+    private interface PathCall {
+        void call(StorageProvider provider, StoragePath path) throws IOException;
+    }
+
+    private static final List<PathCall> EVERY_PATH_CALL = List.of(
+        (p, path) -> p.newObject(path),
+        (p, path) -> p.newObject(path, 10L),
+        (p, path) -> p.newObject(path, 10L, Instant.EPOCH),
+        (p, path) -> p.newObject(path, 10L, Instant.EPOCH, "v1"),
+        (p, path) -> p.listObjects(path, true),
+        (p, path) -> p.listObjects(path, "part-", false),
+        (p, path) -> p.listObjectsPage(path, "", true, null),
+        (p, path) -> p.listChildren(path, 10),
+        (p, path) -> p.exists(path),
+        (p, path) -> p.objectMetadata(path)
+    );
+
+    private static Settings allowing(Path root) {
+        return Settings.builder().putList("esql.external.local_allowed_paths", root.toString()).build();
+    }
+
+    private static StorageProviderRegistry registryWith(LocalFileAccess access, StorageProvider fileProvider) {
+        StorageProviderRegistry registry = new StorageProviderRegistry(Settings.EMPTY, null, () -> false, RetryScheduler.DIRECT, access);
+        registry.registerFactory("file", StorageProviderFactory.noConfigKeys(() -> fileProvider));
+        return registry;
+    }
+
+    /** Every path-taking call reaches the raw provider for a path under the root and is refused, unreached, for one outside. */
+    private static void assertChecksEveryPath(StorageProvider provider, RecordingFileProvider raw, StoragePath inside, StoragePath outside)
+        throws IOException {
+        for (PathCall call : EVERY_PATH_CALL) {
+            int before = raw.calls.size();
+            expectThrows(Reached.class, () -> call.call(provider, inside));
+            assertThat("an allowed path reaches the provider", raw.calls.size(), equalTo(before + 1));
+
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> call.call(provider, outside));
+            assertThat(e.getMessage(), containsString("esql.external.local_allowed_paths"));
+            assertThat("a refused path never reaches the provider", raw.calls.size(), equalTo(before + 1));
+        }
+    }
+
+    /**
+     * The provider handed out for a source location under the root still checks each path it is later asked for: the
+     * files read are the splits and listings derived from the location, not the location itself.
+     */
+    public void testDefaultFileProviderChecksEveryPath() throws IOException {
+        Path allowed = createTempDir();
+        Path outside = createTempDir();
+        RecordingFileProvider raw = new RecordingFileProvider();
+        StorageProviderRegistry registry = registryWith(LocalFileAccess.create(allowing(allowed)), raw);
+
+        StorageProvider provider = registry.provider(StoragePath.ofLocalPath(allowed.resolve("source.csv")));
+        assertChecksEveryPath(
+            provider,
+            raw,
+            StoragePath.ofLocalPath(allowed.resolve("part-0.csv")),
+            StoragePath.ofLocalPath(outside.resolve("other.csv"))
+        );
+    }
+
+    public void testConfiguredFileProviderChecksEveryPath() throws IOException {
+        Path allowed = createTempDir();
+        Path outside = createTempDir();
+        RecordingFileProvider raw = new RecordingFileProvider();
+        StorageProviderRegistry registry = registryWith(LocalFileAccess.create(allowing(allowed)), raw);
+
+        // A non-empty storage config takes the pooled, config-keyed construction path rather than the default provider.
+        try (StorageProvider provider = registry.createProvider("file", Settings.EMPTY, Map.of("some_key", "some_value"))) {
+            assertChecksEveryPath(
+                provider,
+                raw,
+                StoragePath.ofLocalPath(allowed.resolve("part-0.csv")),
+                StoragePath.ofLocalPath(outside.resolve("other.csv"))
+            );
+        }
+    }
+
+    public void testFileProviderRefusesDotDotEscape() throws IOException {
+        Path allowed = createTempDir();
+        Path sibling = createTempDir();
+        RecordingFileProvider raw = new RecordingFileProvider();
+        StorageProviderRegistry registry = registryWith(LocalFileAccess.create(allowing(allowed)), raw);
+        StorageProvider provider = registry.provider(StoragePath.ofLocalPath(allowed.resolve("source.csv")));
+
+        StoragePath escape = StoragePath.of(StoragePath.fileUri(allowed) + "/../" + sibling.getFileName() + "/other.csv");
+        for (PathCall call : EVERY_PATH_CALL) {
+            IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> call.call(provider, escape));
+            assertThat(e.getMessage(), containsString("esql.external.local_allowed_paths"));
+        }
+        assertThat(raw.calls, equalTo(List.of()));
+    }
+
+    /**
+     * A provider takes a name with glob metacharacters literally (a listed directory may be called {@code _tmp[0]}), so
+     * the check must too: cut back to the non-glob prefix, as the source-location check does, this path would pass as
+     * the root itself while the provider resolves it to a directory outside.
+     */
+    public void testFileProviderRefusesEscapeAfterGlobMetacharacter() throws IOException {
+        Path allowed = createTempDir();
+        Path sibling = createTempDir();
+        RecordingFileProvider raw = new RecordingFileProvider();
+        StorageProviderRegistry registry = registryWith(LocalFileAccess.create(allowing(allowed)), raw);
+        StorageProvider provider = registry.provider(StoragePath.ofLocalPath(allowed.resolve("source.csv")));
+
+        StoragePath escape = StoragePath.of(StoragePath.fileUri(allowed) + "/_tmp[0]/../../" + sibling.getFileName());
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> provider.listChildren(escape, 10));
+        assertThat(e.getMessage(), containsString("esql.external.local_allowed_paths"));
+        assertThat(raw.calls, equalTo(List.of()));
+    }
+
+    /** Only {@code file} providers carry the allowlist check; other schemes keep the permit layer in its place. */
+    public void testOnlyFileProvidersCarryTheAllowlistCheck() {
+        StorageProviderRegistry registry = registryWith(LocalFileAccess.create(allowing(createTempDir())), new RecordingFileProvider());
+        registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(StubStorageProvider::new));
+
+        assertTrue(wrapperChain(registry.provider(StoragePath.of("s3://bucket/key.csv"))).stream().noneMatch(isAllowlistCheck()));
+        assertTrue(wrapperChain(registry.createProvider("s3", Settings.EMPTY, Map.of("k", "v"))).stream().noneMatch(isAllowlistCheck()));
+        assertTrue(wrapperChain(registry.createProvider("file", Settings.EMPTY, Map.of())).stream().anyMatch(isAllowlistCheck()));
+        assertTrue(wrapperChain(registry.createProvider("file", Settings.EMPTY, Map.of("k", "v"))).stream().anyMatch(isAllowlistCheck()));
+    }
+
+    private static Predicate<StorageProvider> isAllowlistCheck() {
+        return p -> p instanceof LocalFileAccessStorageProvider;
+    }
+
+    /** The provider and every decorator beneath it, outermost first. */
+    private static List<StorageProvider> wrapperChain(StorageProvider provider) {
+        List<StorageProvider> chain = new ArrayList<>();
+        StorageProvider current = provider;
+        chain.add(current);
+        while (current instanceof DelegatingStorageProvider delegating) {
+            current = delegating.delegate();
+            chain.add(current);
+        }
+        return chain;
     }
 
     // --- Non-file schemes pass through the gate without rejection ---

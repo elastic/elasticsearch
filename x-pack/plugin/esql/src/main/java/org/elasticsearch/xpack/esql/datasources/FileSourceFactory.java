@@ -612,9 +612,10 @@ final class FileSourceFactory implements ExternalSourceFactory {
             StoragePath path = context.path();
             Map<String, Object> config = context.config();
 
-            // Enforce the file:// allowlist confinement at execution time on the data node, before either branch.
-            // The bare-read branch (provider(path)) checks this internally, but the config-bearing branch goes through
-            // createProvider, which only enforces the scheme-level on/off gate; checking here keeps both paths uniform.
+            // Check the source location the plan names against the file:// allowlist, so a location outside it fails
+            // here with the same error planning gives, before any provider is built. This checks the location only,
+            // not the files read: those are the splits the plan carries, and the file:// provider from the registry
+            // checks each path it opens or lists.
             localFileAccess.check(path);
 
             StorageProvider storage;

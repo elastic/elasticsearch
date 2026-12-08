@@ -14,7 +14,6 @@ import org.elasticsearch.gradle.internal.info.BuildParameterExtension
 import org.elasticsearch.gradle.internal.info.BuildParameterService
 import org.elasticsearch.gradle.internal.util.ParamsUtils
 import org.gradle.api.Project
-import org.gradle.api.internal.TaskInternal
 import org.gradle.api.plugins.JavaPlugin
 import org.gradle.api.tasks.testing.Test
 import spock.lang.TempDir
@@ -104,36 +103,6 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         (1..3).findAll { part -> dependencies(other, part).contains(":other:check") } == [home]
     }
 
-    def "test tasks run when the project's home part is requested"() {
-        given:
-        project.gradle.startParameter.taskNames = ["checkPart2", ":qa:checkPart3"]
-        applyPluginUnderTest(project)
-
-        expect:
-        project.tasks.withType(Test).every { runs(it) }
-    }
-
-    def "test tasks are skipped when only other parts are requested"() {
-        given:
-        // e.g. another project's check depends on this project's test tasks, and that project runs in part 3
-        project.gradle.startParameter.taskNames = ["checkPart1", "checkPart3"]
-        applyPluginUnderTest(project)
-
-        expect:
-        project.tasks.withType(Test).every { runs(it) == false }
-        // other work still runs wherever something depends on it
-        runs(project.tasks.getByName("compileJava"))
-    }
-
-    def "test tasks are not touched when no part is requested"() {
-        given:
-        project.gradle.startParameter.taskNames = ["check"]
-        applyPluginUnderTest(project)
-
-        expect:
-        project.tasks.withType(Test).every { runs(it) }
-    }
-
     def "requested parts are read from part task names with or without a project path"() {
         expect:
         CiPartsPlugin.requestedParts(["checkPart1", ":server:checkPart10", "check", "checkPartX", "precheckPart2x"]) == [1, 10] as Set
@@ -147,10 +116,6 @@ class CiPartsPluginSpec extends AbstractProjectBuilderPluginSpec {
         project.gradle.sharedServices.registerIfAbsent(ParamsUtils.BUILD_PARAMS_SERVICE_NAME, BuildParameterService) { spec ->
             spec.parameters.buildParams.set(params)
         }
-    }
-
-    private static boolean runs(task) {
-        return (task as TaskInternal).onlyIf.isSatisfiedBy(task as TaskInternal)
     }
 
     private Set<String> dependencies(int part) {

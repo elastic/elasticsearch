@@ -11,11 +11,8 @@ package org.elasticsearch.gradle.internal.ci;
 
 import org.gradle.api.Plugin;
 import org.gradle.api.Project;
-import org.gradle.api.Task;
 import org.gradle.api.provider.Provider;
 import org.gradle.api.provider.ProviderFactory;
-import org.gradle.api.specs.Spec;
-import org.gradle.api.tasks.testing.Test;
 import org.gradle.language.base.plugins.LifecycleBasePlugin;
 
 import java.util.List;
@@ -36,10 +33,6 @@ import static org.elasticsearch.gradle.internal.util.ParamsUtils.loadBuildParams
  * {@code check}, and the others on nothing. Running every part therefore runs exactly what {@code check} runs.
  *
  * <p>Everything here reads only the project's own tasks, by name, so the plugin works with isolated projects.
- *
- * <p>A project's {@code check} can depend on another project's test tasks (a plugin's {@code check} on those of its QA
- * projects, say), which would then run in more than one part. So when part tasks are requested, a test task only runs if
- * its own project's home part is among them.
  */
 public abstract class CiPartsPlugin implements Plugin<Project> {
 
@@ -90,19 +83,15 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
         if (requested.isEmpty()) {
             return;
         }
-        if (requested.contains(home)) {
-            if (assignment.places(project.getPath()) == false) {
-                project.getLogger()
-                    .warn(
-                        "Project [{}] is not in [{}]; CI part [{}] runs it, chosen by a hash of its path. Regenerate the assignment "
-                            + "to place it by its duration, see .ci/test-parts/README.md.",
-                        project.getPath(),
-                        ASSIGNMENT_FILE,
-                        home
-                    );
-            }
-        } else {
-            project.getTasks().withType(Test.class).configureEach(test -> test.onlyIf("its project runs in another CI part", new Never()));
+        if (requested.contains(home) && assignment.places(project.getPath()) == false) {
+            project.getLogger()
+                .warn(
+                    "Project [{}] is not in [{}]; CI part [{}] runs it, chosen by a hash of its path. Regenerate the assignment "
+                        + "to place it by its duration, see .ci/test-parts/README.md.",
+                    project.getPath(),
+                    ASSIGNMENT_FILE,
+                    home
+                );
         }
     }
 
@@ -125,13 +114,5 @@ public abstract class CiPartsPlugin implements Plugin<Project> {
             }
         }
         return parts;
-    }
-
-    /** A class rather than a lambda, so that the configuration cache can store it. */
-    private static final class Never implements Spec<Task> {
-        @Override
-        public boolean isSatisfiedBy(Task task) {
-            return false;
-        }
     }
 }

@@ -746,14 +746,15 @@ public abstract class FullTextFunction extends Function
     }
 
     /**
-     * Whether {@code plan} is a join that adds {@code column} from a query of its own: a {@code JOIN} on a subquery, or a
-     * {@link HashJoin}, which the optimizer replaces that join with.
+     * Whether {@code plan} is a join that adds {@code column} from a query of its own: a {@code JOIN} on a subquery, or the
+     * {@link HashJoin} the optimizer replaces it with, whose build side is that query. A PromQL vector match is a {@link HashJoin}
+     * too, but its build side is an operand of the same expression, so the labels it adds are searched as the operand outputs them.
      */
     private static boolean suppliesSubqueryColumn(LogicalPlan plan, Attribute column) {
         List<Attribute> subqueryColumns;
         if (plan instanceof SubqueryJoin join) {
             subqueryColumns = join.rightOutputFields();
-        } else if (plan instanceof HashJoin join) {
+        } else if (plan instanceof HashJoin join && join.buildSideIsSeparateQuery()) {
             subqueryColumns = join.addedFields();
         } else {
             return false;

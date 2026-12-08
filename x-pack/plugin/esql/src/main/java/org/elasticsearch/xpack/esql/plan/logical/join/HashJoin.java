@@ -242,6 +242,18 @@ public class HashJoin extends Join implements SortPreserving {
     }
 
     /**
+     * Whether the build side is a query of its own, as the right side of an {@link IndependentSubqueryJoin} is: the main query sees
+     * only its result, so the columns the join adds hold values, not the fields they were read from. Without it, the build side is an
+     * operand of the same expression as the probe side, and the columns the join adds are the attributes that operand outputs.
+     */
+    public boolean buildSideIsSeparateQuery() {
+        return switch (kind) {
+            case PROMQL_ONE_TO_ONE, PROMQL_MANY_TO_ONE -> false;
+            case ESQL_LEFT_OUTER_JOIN, ESQL_INNER_JOIN -> true;
+        };
+    }
+
+    /**
      * The ES|QL command this join runs, which names it in the errors of its checks, or {@code null} for a PromQL vector match,
      * whose command checks it.
      */
@@ -251,13 +263,6 @@ public class HashJoin extends Join implements SortPreserving {
             case ESQL_LEFT_OUTER_JOIN -> "LEFT OUTER JOIN";
             case ESQL_INNER_JOIN -> "INNER JOIN";
         };
-    }
-
-    /**
-     * Whether {@code plan} is a hash join that runs an ES|QL command.
-     */
-    public static boolean isEsqlJoin(LogicalPlan plan) {
-        return plan instanceof HashJoin hashJoin && hashJoin.esqlCommand() != null;
     }
 
     @Override

@@ -33,10 +33,10 @@ public class Clusters {
      * these keystore settings and would not start.
      */
     public static ElasticsearchCluster mixedVersionClusterWithStateEncryption() {
-        return mixedVersionClusterSpec(CsvTestUtils.createCsvDataDirectory(), false)
-            .keystore("cluster.state.encryption.password.mixed", "esql-mixed-cluster-encryption-password")
-            .keystore("cluster.state.encryption.active_password_id", "mixed")
-            .build();
+        return mixedVersionClusterSpec(CsvTestUtils.createCsvDataDirectory(), false).keystore(
+            "cluster.state.encryption.password.mixed",
+            "esql-mixed-cluster-encryption-password"
+        ).keystore("cluster.state.encryption.active_password_id", "mixed").build();
     }
 
     private static LocalClusterSpecBuilder<ElasticsearchCluster> mixedVersionClusterSpec(Path csvDataPath, boolean shared) {

@@ -1309,6 +1309,10 @@ public class SnapshotResiliencyTestHelper {
                 return false;
             }
 
+            private void scheduleSoon(Runnable runnable) {
+                deterministicTaskQueue.scheduleAt(deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L), runnable);
+            }
+
             public void restart() {
                 restart(() -> true);
             }
@@ -1325,32 +1329,26 @@ public class SnapshotResiliencyTestHelper {
                 nodes.remove(node.getName());
                 // Schedule on the DTQ ungated: this instance is already removed from nodes,
                 // so anything gated on onNode would drop the task.
-                deterministicTaskQueue.scheduleAt(
-                    deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L),
-                    new Runnable() {
-                        @Override
-                        public void run() {
-                            if (scheduleCondition.getAsBoolean() == false) {
-                                deterministicTaskQueue.scheduleAt(
-                                    deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L),
-                                    this
-                                );
-                                return;
-                            }
-                            try {
-                                final TestClusterNode restartedNode = newNode(
-                                    DiscoveryNodeUtils.create(node.getName(), node.getId(), node.getAddress(), emptyMap(), node.getRoles()),
-                                    transportInterceptorFactory
-                                );
-                                restartedNode.init();
-                                nodes.put(node.getName(), restartedNode);
-                                restartedNode.onNode(() -> restartedNode.start(oldState)).run();
-                            } catch (IOException e) {
-                                throw new AssertionError(e);
-                            }
+                scheduleSoon(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (scheduleCondition.getAsBoolean() == false) {
+                            scheduleSoon(this);
+                            return;
+                        }
+                        try {
+                            final TestClusterNode restartedNode = newNode(
+                                DiscoveryNodeUtils.create(node.getName(), node.getId(), node.getAddress(), emptyMap(), node.getRoles()),
+                                transportInterceptorFactory
+                            );
+                            restartedNode.init();
+                            nodes.put(node.getName(), restartedNode);
+                            restartedNode.onNode(() -> restartedNode.start(oldState)).run();
+                        } catch (IOException e) {
+                            throw new AssertionError(e);
                         }
                     }
-                );
+                });
             }
 
             public DiscoveryNode node() {

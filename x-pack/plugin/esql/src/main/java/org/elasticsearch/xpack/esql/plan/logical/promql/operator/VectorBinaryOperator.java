@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
@@ -20,9 +21,14 @@ import org.elasticsearch.xpack.esql.core.expression.function.Function;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataFilter;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataPath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.TimeSeriesMetadataSet;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.TemporaryNameGenerator;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
+import org.elasticsearch.xpack.esql.plan.logical.DistinctBy;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -44,6 +50,7 @@ import org.elasticsearch.xpack.esql.session.Configuration;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -86,6 +93,10 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
         Expression rightValue() {
             return swapped ? probe.value() : build.value();
+        }
+
+        Input withSides(IntermediateResult probe, IntermediateResult build) {
+            return new Input(probe, build, swapped);
         }
     }
 
@@ -214,8 +225,13 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (dropMetricName) {
             outputLabels.remove(LabelMatcher.NAME);
         }
+        outputLabels.removeIf(MetadataAttribute::isTimeSeriesAttributeName);
 
         List<Attribute> result = new ArrayList<>();
+        Attribute timeSeriesMetadata = keptTimeSeriesMetadata(leftAttrs, rightAttrs);
+        if (timeSeriesMetadata != null) {
+            result.add(timeSeriesMetadata);
+        }
         for (String label : outputLabels) {
             Attribute attr = findAttribute(label, leftAttrs, rightAttrs);
             if (attr != null) {
@@ -226,6 +242,23 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         }
 
         return result;
+    }
+
+    /**
+     * The time series metadata the result keeps, the one of the side whose series the result carries. A one-to-one {@code on}
+     * keeps only the listed labels, so it has none.
+     */
+    private Attribute keptTimeSeriesMetadata(List<Attribute> leftAttrs, List<Attribute> rightAttrs) {
+        if (match.grouping() == Joining.NONE && match.filter() == VectorMatch.Filter.ON) {
+            return null;
+        }
+        List<Attribute> side = match.grouping() == Joining.RIGHT ? rightAttrs : leftAttrs;
+        for (Attribute attribute : side) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name())) {
+                return attribute;
+            }
+        }
+        return null;
     }
 
     /**
@@ -254,7 +287,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         Set<String> labels = new HashSet<>();
         for (Attribute attr : attrs) {
             String name = attr.name();
-            if (name.equals("value") == false) {
+            if (name.equals("value") == false && MetadataAttribute.isTimeSeriesAttributeName(name) == false) {
                 labels.add(name);
             }
         }
@@ -329,10 +362,16 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         return false;
     }
 
-    /** Translates explicit vector matching as a join; other binary operators compose over a shared frame. */
+    /**
+     * Translates explicit vector matching as a join, and other binary operators compose over a shared frame. With the time
+     * series metadata functions a join matches on the operands' time series metadata wherever one of them carries it.
+     */
     @Override
     public IntermediateResult translate(TranslationContext context) {
-        return canFoldIntoAggregate() ? translateAggregate(context) : translateJoin(context);
+        if (canFoldIntoAggregate()) {
+            return translateAggregate(context);
+        }
+        return matchesOnTimeSeriesMetadata() ? joinOnTimeSeriesMetadata(context) : translateJoin(context);
     }
 
     private boolean canFoldIntoAggregate() {
@@ -346,6 +385,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         // aggregates twice, so it cannot share a single aggregate with the other operand either.
         boolean countValues = CountValuesAggregate.usesCountValues(left()) || CountValuesAggregate.usesCountValues(right());
         return scalarOperand || (nestedMatch == false && countValues == false && hasMismatchedLabelSets() == false);
+    }
+
+    /** Operands that keep labels in their time series metadata have no concrete columns to key on. */
+    private boolean matchesOnTimeSeriesMetadata() {
+        return enableTsMetaFunctions && (hasTimeSeriesMetadata(left().output()) || hasTimeSeriesMetadata(right().output()));
     }
 
     /** Composes a binary operator as an expression over the operands' shared aggregate. */
@@ -391,6 +435,138 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             }
         }
         return names;
+    }
+
+    /**
+     * Joins the operands on their time series metadata: each side's signature, the labels the match compares, is the join
+     * key next to the step, and the result's time series metadata is the probe side's with the {@code group_x} labels
+     * written in.
+     */
+    private IntermediateResult joinOnTimeSeriesMetadata(TranslationContext context) {
+        PromqlCommand cmd = context.cmd();
+        TranslationContext operands = context.withRequired(open());
+        IntermediateResult left = operands.translateIntermediate(left(), new NameId(), new NameId());
+        IntermediateResult right = operands.translateIntermediate(right(), new NameId(), new NameId());
+        Input oriented = orient(cmd, left, right);
+        Input sides = oriented.withSides(pin(context, oriented.probe()), pin(context, oriented.build()));
+        IntermediateResult probe = sides.probe();
+        IntermediateResult build = sides.build();
+
+        Attribute probeMetadata = timeSeriesMetadata(probe.plan());
+        Alias probeSignature = signature(context, probeMetadata);
+        LogicalPlan probePlan = new Eval(cmd.source(), probe.plan(), List.of(probeSignature));
+
+        Attribute buildMetadata = timeSeriesMetadata(build.plan());
+        Alias buildSignature = signature(context, buildMetadata);
+        var buildColumns = new ArrayList<Alias>(List.of(buildSignature));
+        List<Attribute> added = new ArrayList<>(List.of(build.valueColumn()));
+        Map<String, Expression> includes = new HashMap<>();
+        for (String included : match.groupingLabels()) {
+            Alias column = new Alias(cmd.source(), included, includeValue(context, buildMetadata, included));
+            buildColumns.add(column);
+            added.add(column.toAttribute());
+            includes.put(included, column.toAttribute());
+        }
+        // The build side's time series metadata and signature only serve the join, so the result does not carry them.
+        List<Attribute> buildFields = List.of(build.step(), buildSignature.toAttribute());
+        var projection = new ArrayList<NamedExpression>(buildFields);
+        projection.addAll(added);
+        LogicalPlan buildPlan = new Project(cmd.source(), new Eval(cmd.source(), build.plan(), buildColumns), projection);
+
+        LogicalPlan join = new HashJoin(
+            cmd.source(),
+            probePlan,
+            buildPlan,
+            List.of(probe.step(), probeSignature.toAttribute()),
+            buildFields,
+            added,
+            joinKind()
+        );
+        Expression metadata = resultTimeSeriesMetadata(context, probeMetadata, includes);
+        return finishOnTimeSeriesMetadata(context, join, probe.step(), sides.leftValue(), sides.rightValue(), metadata);
+    }
+
+    /**
+     * The joined rows under the result's time series metadata {@code metadata}, read out into the labels this operator
+     * declares and the ones the enclosing translation asks for.
+     */
+    private IntermediateResult finishOnTimeSeriesMetadata(
+        TranslationContext context,
+        LogicalPlan join,
+        Attribute step,
+        Expression left,
+        Expression right,
+        Expression metadata
+    ) {
+        Alias resultMetadata = new Alias(source(), MetadataAttribute.TIMESERIES, metadata, new NameId());
+        IntermediateResult joined = finishJoin(context, open(), join, step, left, right, List.of(resultMetadata));
+        var declared = new TreeSet<String>();
+        for (Attribute attribute : output()) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name()) == false) {
+                declared.add(TranslationContext.mapFinite(attribute));
+            }
+        }
+        var columns = new LinkedHashSet<>(context.required().labels());
+        columns.addAll(declared);
+        Set<Set<String>> skips = Set.of();
+        if (hasTimeSeriesMetadata(output())) {
+            skips = context.required().isOpen() ? context.required().skips() : open().skips();
+        }
+        TranslationSchema wanted = new TranslationSchema(columns, skips);
+        Attribute metadataColumn = resultMetadata.toAttribute();
+        return context.fromTimeSeriesMetadata(joined.plan(), metadataColumn, wanted, declared, joined.valueColumn(), joined.step());
+    }
+
+    /** The labels the match compares, the join key. Prometheus leaves {@code __name__} out of a signature unless {@code on} lists it. */
+    private Alias signature(TranslationContext context, Attribute metadata) {
+        Expression signature;
+        if (match.filter() == VectorMatch.Filter.ON) {
+            signature = filterLabels(context, metadata, match.filterLabels(), false);
+        } else {
+            var ignored = new TreeSet<>(match.filterLabels());
+            ignored.add(LabelMatcher.NAME);
+            signature = filterLabels(context, metadata, ignored, true);
+        }
+        return new Alias(context.cmd().source(), TranslationContext.SIGNATURE, signature);
+    }
+
+    /** The value the one side holds for a label a {@code group_x} copies. */
+    private static Expression includeValue(TranslationContext context, Expression oneMetadata, String included) {
+        Source source = oneMetadata.source();
+        Literal label = Literal.keyword(source, context.labelName(included));
+        return new TimeSeriesMetadataPath(source, oneMetadata, label, context.roots());
+    }
+
+    /** Prometheus' {@code resultMetric}, the many side's labels narrowed by a one-to-one match with {@code group_x} labels copied in. */
+    private Expression resultTimeSeriesMetadata(TranslationContext context, Expression many, Map<String, Expression> includes) {
+        Expression metadata = many;
+        if (dropMetricName) {
+            metadata = filterLabels(context, metadata, List.of(LabelMatcher.NAME), true);
+        }
+        if (match.grouping() == Joining.NONE && match.filter() != VectorMatch.Filter.NONE) {
+            metadata = filterLabels(context, metadata, match.filterLabels(), match.filter() != VectorMatch.Filter.ON);
+        }
+        for (String included : match.groupingLabels()) {
+            Source source = metadata.source();
+            metadata = new TimeSeriesMetadataSet(
+                source,
+                metadata,
+                Literal.keyword(source, context.labelName(included)),
+                includes.get(included),
+                context.labelPath(included),
+                context.roots()
+            );
+        }
+        return metadata;
+    }
+
+    /** {@code metadata} with only {@code labels}, or without them when {@code exclude}. */
+    private static Expression filterLabels(TranslationContext context, Expression metadata, Collection<String> labels, boolean exclude) {
+        Source source = metadata.source();
+        List<Expression> names = new TreeSet<>(labels.stream().map(context::labelName).toList()).stream()
+            .<Expression>map(name -> Literal.keyword(source, name))
+            .toList();
+        return new TimeSeriesMetadataFilter(source, metadata, names, exclude, context.roots());
     }
 
     /**
@@ -456,6 +632,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * The operator's value computed on the joined rows from the {@code left} and {@code right} operand values, then the
      * finished table: value and {@code step} exposed under this frame's identities, {@code labels} defined, comparison
      * filter mode applied, and everything else projected away.
+     * A {@code group_x} match needs a unique one side, which the guard checks on the result labels, so with it they are
+     * defined below the guard.
      */
     private IntermediateResult finishJoin(
         TranslationContext context,
@@ -468,6 +646,15 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
     ) {
         PromqlCommand cmd = context.cmd();
         List<Attribute> labelColumns = labels.stream().map(NamedExpression::toAttribute).toList();
+        List<Alias> labelDefinitions = defined(labels);
+        LogicalPlan plan = join;
+        if (enableTsMetaFunctions && match.grouping() != Joining.NONE) {
+            if (labelDefinitions.isEmpty() == false) {
+                plan = new Eval(cmd.source(), plan, labelDefinitions);
+            }
+            plan = addUniqueGuard(cmd.source(), plan, step, labelColumns);
+            labelDefinitions = List.of();
+        }
         Expression lhs = new ToDouble(left.source(), left);
         Expression rhs = new ToDouble(right.source(), right);
         Expression result = binaryOp().asFunction().create(source(), lhs, rhs, context.configuration());
@@ -481,8 +668,8 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             new NameId()
         );
         var definitions = new ArrayList<Alias>(List.of(valueAlias, stepAlias));
-        definitions.addAll(defined(labels));
-        LogicalPlan plan = new Eval(cmd.source(), join, definitions);
+        definitions.addAll(labelDefinitions);
+        plan = new Eval(cmd.source(), plan, definitions);
         if (filterMode()) {
             plan = new Filter(source(), plan, result);
         }
@@ -616,6 +803,48 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
 
     private HashJoin.Kind joinKind() {
         return match.grouping() == Joining.NONE ? HashJoin.Kind.PROMQL_ONE_TO_ONE : HashJoin.Kind.PROMQL_MANY_TO_ONE;
+    }
+
+    /**
+     * A side down to its value, step and time series metadata, without the steps it has no sample at. A leftover column
+     * misaligns the join's fields (#158164).
+     */
+    private static IntermediateResult pin(TranslationContext context, IntermediateResult side) {
+        PromqlCommand cmd = context.cmd();
+        Alias value = new Alias(
+            cmd.source(),
+            TemporaryNameGenerator.locallyUniqueTemporaryName(cmd.valueColumnName()),
+            new ToDouble(cmd.source(), side.valueColumn())
+        );
+        Alias metadata = new Alias(cmd.source(), MetadataAttribute.TIMESERIES, context.timeSeriesMetadata(side));
+        Attribute valueColumn = TranslationContext.pinned(value);
+        LogicalPlan sampled = new Filter(
+            cmd.source(),
+            new Eval(cmd.source(), side.plan(), List.of(value, metadata)),
+            new IsNotNull(cmd.source(), valueColumn)
+        );
+        LogicalPlan plan = new Project(cmd.source(), sampled, List.of(valueColumn, side.step(), metadata.toAttribute()));
+        return new IntermediateResult(plan, side.schema(), valueColumn, side.step(), null, side.kind());
+    }
+
+    private static Attribute timeSeriesMetadata(LogicalPlan plan) {
+        for (Attribute attribute : plan.output()) {
+            if (MetadataAttribute.isTimeSeriesAttributeName(attribute.name())) {
+                return attribute;
+            }
+        }
+        throw new IllegalStateException("expected " + MetadataAttribute.TIMESERIES + " in " + plan);
+    }
+
+    /** Prometheus rejects {@code group_left}/{@code group_right} when the one side is not unique. */
+    private static LogicalPlan addUniqueGuard(Source source, LogicalPlan plan, Attribute step, List<Attribute> labels) {
+        Attribute packed = PackDims.newPackedAttribute(
+            source,
+            TemporaryNameGenerator.locallyUniqueTemporaryName(PackDims.PACKED_FIELD_NAME)
+        );
+        var keys = new ArrayList<>(List.of(step));
+        keys.addAll(labels);
+        return new DistinctBy(source, new PackDims(source, plan, keys, packed), packed, true);
     }
 
     /** The columns among {@code columns} defined inline (aliases) rather than carried by the plan. */

@@ -95,9 +95,11 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
         } else {
             final int oldLength = current.length;
             if (oldLength != value.length) {
-                // One breaker call for the difference, made before anything changes so that a trip leaves the
-                // existing value, its charge and the totals untouched.
+                // Charge the difference first; a trip leaves the existing value intact.
                 reserve(bytesUsedByByteArray(value.length) - bytesUsedByByteArray(oldLength));
+                // The old bytes aren't needed, so drop them before allocating to keep only one array reachable.
+                current = null;
+                values.set(groupId, null);
                 current = new byte[value.length];
                 values.set(groupId, current);
             }
@@ -567,10 +569,7 @@ public final class BytesRefArrayState implements GroupingAggregatorState, Releas
         }
     }
 
-    /**
-     * Charges {@code bytes} to the breaker, or releases them if negative, in a single breaker call. Same-size
-     * replacements need no call at all.
-     */
+    /** Charges {@code bytes} to the breaker, or releases them if negative, in one call. Zero makes no call. */
     private void reserve(long bytes) {
         if (bytes > 0) {
             breaker.addEstimateBytesAndMaybeBreak(bytes, breakerLabel);

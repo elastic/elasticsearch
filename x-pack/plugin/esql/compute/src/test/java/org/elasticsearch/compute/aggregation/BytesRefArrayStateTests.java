@@ -32,18 +32,13 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThan;
 
 /**
- * Tests for {@link BytesRefArrayState}: values that grow, shrink or keep their length when overwritten, and the
- * circuit breaker accounting that goes with them.
- * <p>
- * The state's values are charged to the breaker passed to its constructor, separately from the {@code BigArrays}
- * that hold the per-group array. These tests give the state a breaker of its own so that its charge can be compared
- * exactly with the size of the live values.
- * </p>
+ * Tests {@link BytesRefArrayState} values that grow, shrink or keep their length, and their breaker accounting. Each
+ * state gets its own breaker so its charge can be compared exactly with the live values.
  */
 public class BytesRefArrayStateTests extends ComputeTestCase {
     private static final String LABEL = "test";
 
-    /** The bytes the state charges for a value of {@code length} bytes: an array header plus the bytes, aligned. */
+    /** What the state charges for a value of {@code length} bytes. */
     private static long chargeFor(int length) {
         return RamUsageEstimator.alignObjectSize((long) RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length);
     }
@@ -66,10 +61,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         return total;
     }
 
-    /**
-     * Random sets against a model. Each group is overwritten many times with a value that is shorter, longer or the
-     * same length, and after every set the breaker holds exactly the charge for the live values.
-     */
+    /** Random overwrites against a model; after every set the breaker holds exactly the live values' charge. */
     public void testRandomOverwritesMatchModelAndBreaker() {
         CircuitBreaker breaker = newBreaker(ByteSizeValue.ofMb(100));
         Map<Integer, byte[]> model = new HashMap<>();
@@ -85,7 +77,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
                     default -> randomIntBetween(0, 64);
                 };
                 byte[] bytes = randomByteArrayOfLength(length);
-                // Embed in a larger array so that the offset is exercised.
+                // Pad so the offset is exercised.
                 byte[] padded = new byte[length + 7];
                 System.arraycopy(bytes, 0, padded, 3, length);
                 state.set(group, new BytesRef(padded, 3, length));
@@ -104,10 +96,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /**
-     * A real breaker that also counts how often it is called. Breaker calls are shared across threads and are
-     * comparatively expensive, so {@code set} should make at most one, and none when nothing about the charge changes.
-     */
+    /** A real breaker that counts how often it is called. */
     private static final class CountingBreaker implements CircuitBreaker {
         private final CircuitBreaker delegate = newBreaker(ByteSizeValue.ofMb(100));
         final AtomicInteger calls = new AtomicInteger();
@@ -165,7 +154,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         }
     }
 
-    /** Every {@code set} makes at most one breaker call, and none when the charge does not change. */
+    /** {@code set} makes at most one breaker call, and none when the charge is unchanged. */
     public void testSetMakesAtMostOneBreakerCall() {
         CountingBreaker breaker = new CountingBreaker();
         try (BytesRefArrayState state = newState(breaker)) {
@@ -175,7 +164,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
             assertThat("shrink", callsFor(breaker, () -> state.set(0, new BytesRef(new byte[3]))), equalTo(1));
             assertThat("to empty", callsFor(breaker, () -> state.set(0, new BytesRef())), equalTo(1));
             assertThat("new empty group", callsFor(breaker, () -> state.set(1, new BytesRef())), equalTo(1));
-            // 9 and 12 bytes are both charged as a 32 byte array, so there is nothing to tell the breaker.
+            // 9 and 12 bytes are both charged as 32.
             state.set(2, new BytesRef(new byte[9]));
             assertThat("same charge", callsFor(breaker, () -> state.set(2, new BytesRef(new byte[12]))), equalTo(0));
             assertThat(state.get(2).length, equalTo(12));
@@ -223,7 +212,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** The state copies what it is given, so changing the source afterwards must not change the state. */
+    /** The state copies its input. */
     public void testSetCopiesTheValue() {
         CircuitBreaker breaker = newBreaker(ByteSizeValue.ofMb(100));
         try (BytesRefArrayState state = newState(breaker)) {
@@ -240,7 +229,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** Groups that were never set, including ones before and between the groups that were, have no value. */
+    /** Groups that were never set have no value. */
     public void testGroupsThatWereNeverSetHaveNoValue() {
         CircuitBreaker breaker = newBreaker(ByteSizeValue.ofMb(100));
         try (BytesRefArrayState state = newState(breaker)) {
@@ -279,10 +268,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /**
-     * A value that cannot grow keeps its old bytes and its old charge. Releasing the old value before the new one
-     * is allocated would leave the old array live but uncharged.
-     */
+    /** A value that cannot grow keeps its old bytes and charge. */
     public void testBreakerTripWhenAValueGrowsKeepsTheOldValueAndCharge() {
         long limit = 4 * 1024;
         CircuitBreaker breaker = newBreaker(ByteSizeValue.ofBytes(limit));
@@ -296,7 +282,6 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
             assertThat("old value is still there", state.get(0), equalTo(new BytesRef(original)));
             assertThat("old value is still charged", breaker.getUsed(), equalTo(before));
 
-            // The failed grow must not have disturbed the state's own accounting either.
             state.set(0, new BytesRef(new byte[100]));
             assertThat(breaker.getUsed(), equalTo(chargeFor(100) + chargeFor(1000)));
             state.set(0, new BytesRef(new byte[5]));
@@ -305,7 +290,27 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** Shrinking frees room, so a value that did not fit before the shrink can be set afterwards. */
+    /** Only the size difference is charged, so a replacement that fits the old array's headroom is accepted. */
+    public void testReplacementIsChargedForTheDifferenceOnly() {
+        long limit = 4 * 1024;
+        CircuitBreaker breaker = newBreaker(ByteSizeValue.ofBytes(limit));
+        try (BytesRefArrayState state = newState(breaker)) {
+            state.set(0, new BytesRef(new byte[3000]));
+            state.set(1, new BytesRef(new byte[900]));
+            assertThat(breaker.getUsed(), equalTo(chargeFor(3000) + chargeFor(900)));
+
+            state.set(0, new BytesRef(new byte[3100]));
+            assertThat(breaker.getUsed(), equalTo(chargeFor(3100) + chargeFor(900)));
+            assertThat(state.get(0).length, equalTo(3100));
+
+            expectThrows(CircuitBreakingException.class, () -> state.set(0, new BytesRef(new byte[3300])));
+            assertThat("a refused replacement keeps the old value", state.get(0).length, equalTo(3100));
+            assertThat(breaker.getUsed(), equalTo(chargeFor(3100) + chargeFor(900)));
+        }
+        assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    /** Shrinking frees room for another group. */
     public void testShrinkingMakesRoomForOtherGroups() {
         long limit = 4 * 1024;
         CircuitBreaker breaker = newBreaker(ByteSizeValue.ofBytes(limit));
@@ -321,7 +326,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** Closing returns everything to the breaker, however the values got to their final size. */
+    /** Close returns everything to the breaker after growing and shrinking. */
     public void testCloseReleasesTheBreakerAfterGrowingAndShrinking() {
         CircuitBreaker breaker = newBreaker(ByteSizeValue.ofMb(100));
         BytesRefArrayState state = newState(breaker);
@@ -335,7 +340,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** Closing after a tripped breaker still returns everything. */
+    /** Close returns everything after a trip. */
     public void testCloseAfterBreakerTripReleasesTheBreaker() {
         CircuitBreaker breaker = newBreaker(ByteSizeValue.ofBytes(2 * 1024));
         BytesRefArrayState state = newState(breaker);
@@ -346,7 +351,7 @@ public class BytesRefArrayStateTests extends ComputeTestCase {
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
-    /** The blocks built from the state show the values as they were last overwritten. */
+    /** The blocks show the latest values. */
     public void testBlocksShowTheLatestValues() {
         CircuitBreaker breaker = newBreaker(ByteSizeValue.ofMb(100));
         Map<Integer, byte[]> model = new HashMap<>();

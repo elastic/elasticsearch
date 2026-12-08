@@ -32,11 +32,7 @@ public class BytesRefArrayStatePartitionTests extends ESTestCase {
         runTest(0L);
     }
 
-    /**
-     * The flat layout is used only while the live bytes fit under the threshold. Overwriting values with longer or
-     * shorter ones must leave that total exact, so a threshold equal to the live bytes picks the flat layout and one
-     * byte less picks the paged layout.
-     */
+    /** Overwrites must keep the live byte total exact: a threshold equal to it is flat, one less is paged. */
     public void testLayoutFollowsTheLiveBytesAfterOverwrites() {
         int numGroups = between(1, 400);
         int[][] lengths = new int[3][numGroups];
@@ -103,7 +99,7 @@ public class BytesRefArrayStatePartitionTests extends ESTestCase {
                 }
             }
 
-            // Overwrite some of the values with ones of a different length, so that the split sees values that grew or shrank.
+            // Overwrite some values with ones of a different length.
             for (int g = 0; g < numGroups; g++) {
                 if (expected[g] != null && randomInt(3) == 0) {
                     byte[] bytes = randomByteArrayOfLength(randomIntBetween(0, 64));

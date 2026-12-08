@@ -822,8 +822,9 @@ public class EsqlCapabilities {
         UNION_TYPES_FIX_RENAME_RESOLUTION,
 
         /**
-         * Execute `RENAME` operations sequentially from left to right,
-         * see <a href="https://github.com/elastic/elasticsearch/issues/122250"> ESQL: Align RENAME behavior with EVAL for sequential processing #122250 </a>
+         * Execute `RENAME` operations sequentially from left to right, see <a
+         * href="https://github.com/elastic/elasticsearch/issues/122250"> ESQL: Align RENAME behavior with EVAL for sequential
+         * processing #122250 </a>
          */
         RENAME_SEQUENTIAL_PROCESSING,
 
@@ -833,8 +834,9 @@ public class EsqlCapabilities {
         RENAME_ALLOW_ASSIGNMENT,
 
         /**
-         * Support for removing empty attribute in merging output.
-         * See <a href="https://github.com/elastic/elasticsearch/issues/126392"> ESQL: EVAL after STATS produces an empty column #126392 </a>
+         * Support for removing empty attribute in merging output. See <a
+         * href="https://github.com/elastic/elasticsearch/issues/126392"> ESQL: EVAL after STATS produces an empty column #126392
+         * </a>
          */
         REMOVE_EMPTY_ATTRIBUTE_IN_MERGING_OUTPUT,
 
@@ -868,8 +870,9 @@ public class EsqlCapabilities {
         FIX_PARSING_LARGE_NEGATIVE_NUMBERS,
 
         /**
-         * Fix precision of scaled_float field values retrieved from stored source
-         * see <a href="https://github.com/elastic/elasticsearch/issues/122547"> Slight inconsistency in ESQL using scaled_float field #122547 </a>
+         * Fix precision of scaled_float field values retrieved from stored source see <a
+         * href="https://github.com/elastic/elasticsearch/issues/122547"> Slight inconsistency in ESQL using scaled_float field
+         * #122547 </a>
          */
         FIX_PRECISION_OF_SCALED_FLOAT_FIELDS,
 
@@ -2016,8 +2019,9 @@ public class EsqlCapabilities {
         FULL_TEXT_FUNCTIONS_IN_STATS_WHERE,
 
         /**
-         * During resolution (pre-analysis) we have to consider that joins can override regex extracted values
-         * see <a href="https://github.com/elastic/elasticsearch/issues/127467"> ES|QL: pruning of JOINs leads to missing fields #127467 </a>
+         * During resolution (pre-analysis) we have to consider that joins can override regex extracted values see <a
+         * href="https://github.com/elastic/elasticsearch/issues/127467"> ES|QL: pruning of JOINs leads to missing fields #127467
+         * </a>
          */
         FIX_JOIN_MASKING_REGEX_EXTRACT,
 
@@ -2027,8 +2031,9 @@ public class EsqlCapabilities {
         FIX_JOIN_OUTPUT_MERGING,
 
         /**
-         * Avid GROK and DISSECT attributes being removed when resolving fields.
-         * see <a href="https://github.com/elastic/elasticsearch/issues/127468"> ES|QL: Grok only supports KEYWORD or TEXT values, found expression [type] type [INTEGER] #127468 </a>
+         * Avid GROK and DISSECT attributes being removed when resolving fields. see <a
+         * href="https://github.com/elastic/elasticsearch/issues/127468"> ES|QL: Grok only supports KEYWORD or TEXT values, found
+         * expression [type] type [INTEGER] #127468 </a>
          */
         KEEP_REGEX_EXTRACT_ATTRIBUTES,
 
@@ -2089,8 +2094,9 @@ public class EsqlCapabilities {
         ENABLE_LOOKUP_JOIN_ON_REMOTE,
 
         /**
-         * Fix the planning of {@code | ENRICH _remote:policy} when there's a preceding {@code | LOOKUP JOIN},
-         * see <a href="https://github.com/elastic/elasticsearch/issues/129372">java.lang.ClassCastException when combining LOOKUP JOIN and remote ENRICH</a>
+         * Fix the planning of {@code | ENRICH _remote:policy} when there's a preceding {@code | LOOKUP JOIN}, see <a
+         * href="https://github.com/elastic/elasticsearch/issues/129372">java.lang.ClassCastException when combining LOOKUP JOIN
+         * and remote ENRICH</a>
          */
         REMOTE_ENRICH_AFTER_LOOKUP_JOIN,
 
@@ -4434,8 +4440,16 @@ public class EsqlCapabilities {
         FIX_PROMQL_WITHOUT_DROPS_METRIC_NAME(PROMQL_COMMAND_V0.isEnabled()),
 
         /**
+         * PromQL arithmetic and comparison operators over operands that cannot share one aggregate, such as different
+         * {@code offset}s, different windows in an instant query, an aggregate beside a raw vector or {@code count_values},
+         * {@code topk}, {@code bottomk}, {@code limitk}, {@code limit_ratio}, and {@code scalar()} beside a labeled vector.
+         * Gates csv-spec coverage of those shapes.
+         */
+        PROMQL_BINARY_INDEPENDENT_JOIN(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),
+
+        /**
          * PromQL vector matching with group modifiers ({@code on}/{@code ignoring}/{@code group_left}/{@code group_right})
-         * over operands whose labels stay in a container rather than concrete columns.
+         * and default matching over operands whose labels stay in a container rather than concrete columns.
          * Gates csv-spec coverage of those shapes.
          */
         PROMQL_BINARY_GROUP_MODIFIER(PROMQL_TIMESERIES_METADATA_FUNCTIONS.isEnabled()),

@@ -17,7 +17,11 @@ import org.elasticsearch.xpack.esql.streaming.StreamId;
 import static org.hamcrest.Matchers.containsString;
 
 /**
- * Runs the stream GET and DELETE transport actions on a real node. Nothing is stored yet, so no stream exists and every id is not found.
+ * Runs the stream GET and DELETE transport actions with ids that are not the id of a stored stream: every one is not found. The DELETE
+ * deletes nothing yet.
+ * <p>
+ * This class is not limited to snapshot builds, unlike {@code TransportEsqlStreamGetResultsActionIT}, which tests reads of stored
+ * streams. Keep it that way: it is the only integration test of the two actions that runs in a release build.
  */
 public class EsqlStreamActionsIT extends AbstractEsqlIntegTestCase {
 

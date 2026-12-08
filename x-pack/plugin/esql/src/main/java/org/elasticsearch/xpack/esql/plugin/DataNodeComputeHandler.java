@@ -2012,7 +2012,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             return;
         }
         LOGGER.debug(
-            "waiting up to [{}] for the first cluster state before running [{}] external splits on [{}], session [{}]",
+            "waiting up to [{}] for the cluster state before running [{}] external splits on [{}], session [{}]",
             timeout,
             request.externalSplits().size(),
             transportService.getLocalNode().getName(),

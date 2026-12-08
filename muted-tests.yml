@@ -610,14 +610,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testReadChargesRequestBreaker
   issue: https://github.com/elastic/elasticsearch/issues/168834
-- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
-  tasks:
-  - :qa:mixed-cluster:v9.5.8#yamlRestTest
-  - :qa:mixed-cluster:v9.6.0#yamlRestTest
-  - :qa:mixed-cluster:v9.6.1#yamlRestTest
-  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
-    ignore_dynamic_beyond_limit}"
-  issue: https://github.com/elastic/elasticsearch/issues/167785
 - class: org.elasticsearch.xpack.stateless.StatelessRealTimeGetIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -668,23 +660,11 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testUpdateDownsampleSamplingMode
   issue: https://github.com/elastic/elasticsearch/issues/169031
-- class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
-  tasks:
-  - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
-  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
-    ignore_dynamic_beyond_limit}"
-  issue: https://github.com/elastic/elasticsearch/issues/169047
 - class: org.elasticsearch.xpack.esql.streaming.SystemIndexStreamDeleterIT
   tasks:
   - :x-pack:plugin:esql:internalClusterTest
   method: testLargeStreamIsDeletedInSeveralBulks
   issue: https://github.com/elastic/elasticsearch/issues/169087
-- class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
-  tasks:
-  - :qa:smoke-test-multinode:yamlRestTest
-  method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
-    ignore_dynamic_beyond_limit}"
-  issue: https://github.com/elastic/elasticsearch/issues/169144
 - class: org.elasticsearch.packaging.test.ArchiveGenerateInitialCredentialsTests
   tasks:
   - :qa:packaging:destructiveDistroTest.default-linux-archive

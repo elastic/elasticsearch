@@ -11,6 +11,7 @@ package org.elasticsearch.common;
 
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Booleans;
 import org.elasticsearch.core.SuppressForbidden;
 
 import java.lang.reflect.Method;
@@ -47,7 +48,7 @@ public final class Randomness {
         Method maybeGetRandomMethod = null;
         // Benchmarks can have the test framework on their classpath, through the test artifacts of other projects, but never run
         // under its runner. Their threads have no RandomizedContext, so they ask for the non-test behaviour.
-        if (Boolean.parseBoolean(System.getProperty(IGNORE_TEST_FRAMEWORK_PROPERTY)) == false) {
+        if (Booleans.parseBoolean(System.getProperty(IGNORE_TEST_FRAMEWORK_PROPERTY), false) == false) {
             try {
                 Class<?> clazz = Class.forName("com.carrotsearch.randomizedtesting.RandomizedContext");
                 maybeCurrentMethod = clazz.getMethod("current");

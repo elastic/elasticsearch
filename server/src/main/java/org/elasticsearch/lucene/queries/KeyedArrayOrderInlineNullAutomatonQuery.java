@@ -17,6 +17,7 @@ import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.elasticsearch.index.mapper.BinaryDocValuesFormat;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Objects;
@@ -50,11 +51,12 @@ public final class KeyedArrayOrderInlineNullAutomatonQuery extends AbstractBinar
     }
 
     @Override
-    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost) throws IOException {
+    protected DocIdSetIterator getDocIdSetIterator(LeafReaderContext context, float matchCost, LeafCharger charger) throws IOException {
         BinaryDocValues values = context.reader().getBinaryDocValues(fieldName);
         if (values == null) {
             return null;
         }
+        BinaryDocValuesDecodeCharge.charge(charger, context, values);
         NumericDocValues counts = context.reader().getNumericDocValues(fieldName + COUNT_FIELD_SUFFIX);
         assert counts != null : "KeyedArrayOrderInlineNull always writes a companion count field";
         return keyedInlineNullIterator(values, counts, matcher, matchCost);

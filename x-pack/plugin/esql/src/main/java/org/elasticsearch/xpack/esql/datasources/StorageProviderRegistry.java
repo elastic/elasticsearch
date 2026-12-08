@@ -41,12 +41,12 @@ import java.util.function.BooleanSupplier;
  *
  * <p>Providers are created lazily on first access rather than eagerly at startup,
  * so heavy dependencies (S3 client, HTTP client, etc.) are only loaded when
- * an EXTERNAL query actually targets that backend.
+ * a query actually reads from that backend.
  *
- * <p>All non-file providers are automatically wrapped with per-scheme concurrency limiting and retry logic for
- * transient storage failures (503, 429, connection resets, timeouts). Wrap order:
- * {@code caller → Retryable(with adaptive backoff) → ConcurrencyLimited → raw provider}.
- * Non-empty WITH-config providers are additionally pooled: {@code createProvider} returns a
+ * <p>Every provider is wrapped with retry logic for transient storage failures (503, 429, connection resets, timeouts).
+ * Wrap order: {@code caller → Retryable(with adaptive backoff) → ConcurrencyLimited → raw provider} for remote schemes,
+ * and {@code caller → Retryable → LocalFileAccessStorageProvider → raw provider} for {@code file}.
+ * Providers built from a non-empty storage config are additionally pooled: {@code createProvider} returns a
  * lease wrapper whose {@code close()} returns the client to {@link StorageProviderCache}.
  *
  * <p>Concurrency limiters are shared per-scheme and adaptive backoff state is shared per-throttle-scope across all
@@ -244,7 +244,7 @@ public class StorageProviderRegistry implements Closeable {
     }
 
     /**
-     * Framework-level WITH keys that are consumed by {@link FileSourceFactory} / format readers
+     * Framework-level config keys that are consumed by {@link FileSourceFactory} / format readers
      * and must not be forwarded to storage provider configurations. References the canonical
      * constants so adding/renaming a framework option in one place updates the filter here too.
      * <p>
@@ -299,8 +299,8 @@ public class StorageProviderRegistry implements Closeable {
             throw unsupportedScheme(scheme);
         }
 
-        // Gate auth=managed_identity on the cluster setting before constructing the provider. This covers the
-        // inline-WITH path where no PUT-datasource validation runs.
+        // Gate auth=managed_identity on the cluster setting before constructing the provider. This covers config that
+        // did not come through PUT-datasource validation.
         if (FileDataSourceConfiguration.isManagedIdentityAuth(storageConfig.get("auth"))
             && managedIdentityEnabled.getAsBoolean() == false) {
             throw new IllegalArgumentException(FileDataSourceConfiguration.MANAGED_IDENTITY_DISABLED_MESSAGE);
@@ -363,12 +363,14 @@ public class StorageProviderRegistry implements Closeable {
         // and raise plain IOExceptions, never the throttling-typed ExternalUnavailableException the retry layer acts
         // on). The adaptive backoff is selected per throttle scope (per-bucket/account) at read time, so a hot bucket
         // backs off only its own traffic, not every read on the same store.
-        // In place of the permit layer, file:// gets the local_allowed_paths check on every path the provider opens,
-        // lists or stats. It sits innermost so a retry that reopens an object is checked as well.
-        StorageProvider bounded = "file".equals(scheme)
-            ? new LocalFileAccessStorageProvider(provider, localFileAccess)
-            : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
-        return new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
+        StorageProvider inner;
+        if ("file".equals(scheme)) {
+            // Every path a file:// provider opens, lists or stats is checked against local_allowed_paths.
+            inner = new LocalFileAccessStorageProvider(provider, localFileAccess);
+        } else {
+            inner = new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
+        }
+        return new RetryableStorageProvider(inner, retryScheduler, this::retryPolicyForScope, threadContext);
     }
 
     /**

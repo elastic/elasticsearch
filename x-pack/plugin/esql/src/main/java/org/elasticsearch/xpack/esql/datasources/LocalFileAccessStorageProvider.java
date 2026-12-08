@@ -17,13 +17,10 @@ import java.io.IOException;
 import java.time.Instant;
 
 /**
- * Checks every path a {@code file} provider is asked to open, list or stat against
- * {@code esql.external.local_allowed_paths} before the provider touches the disk.
- * <p>
- * The location a query names is checked at planning and again on the data node, but the files a node opens are
- * not that location: they are the objects listing and split discovery produced from it, carried to the data node
- * in the plan. Checking at the provider is the one place every one of them passes through, whichever caller built
- * the path. {@link StorageProviderRegistry} applies this to every {@code file} provider it hands out.
+ * Sends every path a {@code file} provider is asked to open, list or stat through
+ * {@link LocalFileAccess#ensureReadable}, and hands the provider the path that was checked. A path-taking method of
+ * {@link StorageProvider} that is not overridden here would reach the disk unchecked;
+ * {@code LocalFileAccessStorageProviderTests} fails if one is added without an override.
  */
 final class LocalFileAccessStorageProvider extends DelegatingStorageProvider {
 
@@ -42,62 +39,52 @@ final class LocalFileAccessStorageProvider extends DelegatingStorageProvider {
 
     @Override
     public StorageObject newObject(StoragePath path) {
-        localFileAccess.checkOpenedPath(path);
-        return delegate.newObject(path);
+        return delegate.newObject(localFileAccess.ensureReadable(path));
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length) {
-        localFileAccess.checkOpenedPath(path);
-        return delegate.newObject(path, length);
+        return delegate.newObject(localFileAccess.ensureReadable(path), length);
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, Instant lastModified) {
-        localFileAccess.checkOpenedPath(path);
-        return delegate.newObject(path, length, lastModified);
+        return delegate.newObject(localFileAccess.ensureReadable(path), length, lastModified);
     }
 
     @Override
     public StorageObject newObject(StoragePath path, long length, Instant lastModified, String version) {
-        localFileAccess.checkOpenedPath(path);
-        return delegate.newObject(path, length, lastModified, version);
+        return delegate.newObject(localFileAccess.ensureReadable(path), length, lastModified, version);
     }
 
     @Override
     public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
-        localFileAccess.checkOpenedPath(prefix);
-        return delegate.listObjects(prefix, recursive);
+        return delegate.listObjects(localFileAccess.ensureReadable(prefix), recursive);
     }
 
     @Override
     public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
-        localFileAccess.checkOpenedPath(prefix);
-        return delegate.listObjects(prefix, namePrefix, recursive);
+        return delegate.listObjects(localFileAccess.ensureReadable(prefix), namePrefix, recursive);
     }
 
     @Override
     public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
-        localFileAccess.checkOpenedPath(dir);
-        return delegate.listObjectsPage(dir, namePrefix, recursive, token);
+        return delegate.listObjectsPage(localFileAccess.ensureReadable(dir), namePrefix, recursive, token);
     }
 
     @Override
     public StorageChildren listChildren(StoragePath prefix, int limit) throws IOException {
-        localFileAccess.checkOpenedPath(prefix);
-        return delegate.listChildren(prefix, limit);
+        return delegate.listChildren(localFileAccess.ensureReadable(prefix), limit);
     }
 
     @Override
     public boolean exists(StoragePath path) throws IOException {
-        localFileAccess.checkOpenedPath(path);
-        return delegate.exists(path);
+        return delegate.exists(localFileAccess.ensureReadable(path));
     }
 
     @Override
     public StorageEntry objectMetadata(StoragePath path) throws IOException {
-        localFileAccess.checkOpenedPath(path);
-        return delegate.objectMetadata(path);
+        return delegate.objectMetadata(localFileAccess.ensureReadable(path));
     }
 
     /** Owns nothing beyond the delegate, which the registry handed it to own. */

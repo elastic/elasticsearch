@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.datasources.cache.StorageProviderCache;
@@ -34,7 +35,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * What {@link DelegatingStorageProvider} has to keep true for the five decorators that extend it.
+ * What {@link DelegatingStorageProvider} has to keep true for the decorators that extend it.
  * <p>
  * A method on {@link StorageProvider} with a {@code default} resolves through {@code this}, so a wrapper that does
  * not declare it does not inherit the delegate's override — it silently takes the delegate's own handle path instead,
@@ -68,7 +69,7 @@ public class DelegatingStorageProviderTests extends ESTestCase {
 
     /**
      * The base forwards every call, so a decorator that does not mention a method still reaches the delegate.
-     * This is the property the five decorators now inherit instead of copying, and the one a method added to
+     * This is the property the decorators now inherit instead of copying, and the one a method added to
      * the interface later depends on.
      */
     public void testTheBaseForwardsEveryCallToTheDelegate() throws Exception {
@@ -259,6 +260,11 @@ public class DelegatingStorageProviderTests extends ESTestCase {
                 d,
                 new ConcurrencyLimiter("s3", new ExternalSourceSettings.BlobStoreConcurrency(3, false))
             )
+        );
+        // Any LocalFileAccess passes a non-file path through, so a disabled one shows the forward is unconditional.
+        decorators.put(
+            LocalFileAccessStorageProvider.class.getSimpleName(),
+            d -> new LocalFileAccessStorageProvider(d, LocalFileAccess.create(Settings.EMPTY))
         );
         // The pooled lease is the one that cannot be constructed directly: it is private to the cache.
         decorators.put("PooledStorageProvider", DelegatingStorageProviderTests::pooled);

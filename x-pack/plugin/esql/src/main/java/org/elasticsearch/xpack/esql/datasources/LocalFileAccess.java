@@ -56,15 +56,27 @@ public class LocalFileAccess {
         public void check(String location) { /* unrestricted */ }
 
         @Override
-        public void checkOpenedPath(StoragePath path) { /* unrestricted */ }
+        public StoragePath ensureReadable(StoragePath path) {
+            return path;
+        }
     };
+
+    /** The fast path in {@link #ensureReadable} compares strings, which is only sound where the separator is {@code /}. */
+    private static final boolean SLASH_SEPARATED = PathUtils.getDefaultFileSystem().getSeparator().equals("/");
 
     private final boolean enabled;
     private final Path[] allowedRoots;
+    /** Each allowed root as a string ending in {@code /}, for the fast path in {@link #ensureReadable}. */
+    private final String[] rootPrefixes;
 
     private LocalFileAccess(boolean enabled, Path[] allowedRoots) {
         this.enabled = enabled;
         this.allowedRoots = allowedRoots;
+        this.rootPrefixes = new String[allowedRoots.length];
+        for (int i = 0; i < allowedRoots.length; i++) {
+            String root = allowedRoots[i].toString();
+            rootPrefixes[i] = root.endsWith("/") ? root : root + "/";
+        }
     }
 
     /**
@@ -123,7 +135,8 @@ public class LocalFileAccess {
         // For a glob location (e.g. file:///dir/*.parquet) the raw path is not a valid filesystem path —
         // resolving it would throw InvalidPathException on filesystems that reject glob metacharacters
         // (notably the Windows mock FS used in tests). Mirror LocalStorageProvider.toFilePath and validate the
-        // longest non-glob prefix directory instead; patternPrefix() preserves any ".." so escapes are still caught.
+        // longest non-glob prefix directory instead. A ".." after the first glob character is not seen here; each path
+        // the glob expands to is checked when it is opened (ensureReadable).
         String localPath = path.isPattern() ? path.patternPrefix().localPath() : path.localPath();
         Path resolved = PathUtils.get(allowedRoots, localPath);
         if (resolved == null) {
@@ -132,27 +145,74 @@ public class LocalFileAccess {
     }
 
     /**
-     * Validates one path that a {@code file} storage provider is about to open, list or stat. This is the check that
-     * confines what a node actually reads: {@link #check(StoragePath)} sees only the location a query names, while
-     * the files read are the ones planning and listing produced from it.
+     * Returns the path a {@code file} storage provider should open, list or stat in place of {@code path}, or throws if
+     * that is outside every allowed root. The provider must use the returned path: it is what was checked.
      *
-     * <p>Unlike {@link #check(StoragePath)} the path is taken literally, as the provider takes it: it is not split
-     * on commas, and a name containing glob metacharacters is not cut back to its non-glob prefix. Either would
-     * validate a different path from the one opened, and cutting back would let a {@code ..} after the cut escape
-     * the check. No-op for non-{@code file} schemes.
+     * <p>{@link #check(StoragePath)} validates a query location, which may be a comma list or a glob. This takes one
+     * literal path, the one about to be opened. The check is lexical, like {@code path.repo}: {@code .} and {@code ..}
+     * are resolved without consulting the filesystem, so a symbolic link inside a root is followed when the file is
+     * opened. Non-{@code file} schemes are returned unchanged.
+     *
+     * <p>This runs on every object a read opens. An absolute path with no {@code .}, {@code ..} or empty segment is
+     * already normal, so it is compared as a string and returned as is; only other paths are parsed and normalized.
      *
      * @throws IllegalArgumentException if local-disk access is disabled or the path is outside every allowed root
      */
-    public void checkOpenedPath(StoragePath path) {
+    public StoragePath ensureReadable(StoragePath path) {
         if ("file".equalsIgnoreCase(path.scheme()) == false) {
-            return;
+            return path;
         }
         if (enabled == false) {
             throw new IllegalArgumentException(LOCAL_DISK_DISABLED_MESSAGE);
         }
-        if (PathUtils.get(allowedRoots, path.localPath()) == null) {
+        String localPath = path.localPath();
+        if (SLASH_SEPARATED && isNormalAbsolute(localPath)) {
+            for (String root : rootPrefixes) {
+                if (localPath.startsWith(root) || (localPath.length() == root.length() - 1 && root.startsWith(localPath))) {
+                    return path;
+                }
+            }
             throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
         }
+        for (Path root : allowedRoots) {
+            Path resolved = root.resolve(localPath).normalize();
+            if (resolved.startsWith(root)) {
+                return StoragePath.ofLocalPath(resolved);
+            }
+        }
+        throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
+    }
+
+    /** True for an absolute {@code /}-separated path with no {@code .}, {@code ..} or empty segment before its end. */
+    static boolean isNormalAbsolute(String path) {
+        int length = path.length();
+        if (length == 0 || path.charAt(0) != '/') {
+            return false;
+        }
+        int segmentStart = 1;
+        for (int i = 1; i <= length; i++) {
+            if (i < length) {
+                char c = path.charAt(i);
+                if (c == '\\') {
+                    return false;
+                }
+                if (c != '/') {
+                    continue;
+                }
+            }
+            int segmentLength = i - segmentStart;
+            if (segmentLength == 0 && i < length) {
+                return false;
+            }
+            if (segmentLength == 1 && path.charAt(segmentStart) == '.') {
+                return false;
+            }
+            if (segmentLength == 2 && path.charAt(segmentStart) == '.' && path.charAt(segmentStart + 1) == '.') {
+                return false;
+            }
+            segmentStart = i + 1;
+        }
+        return true;
     }
 
     /**

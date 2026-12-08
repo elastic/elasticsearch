@@ -612,10 +612,8 @@ final class FileSourceFactory implements ExternalSourceFactory {
             StoragePath path = context.path();
             Map<String, Object> config = context.config();
 
-            // Check the source location the plan names against the file:// allowlist, so a location outside it fails
-            // here with the same error planning gives, before any provider is built. This checks the location only,
-            // not the files read: those are the splits the plan carries, and the file:// provider from the registry
-            // checks each path it opens or lists.
+            // Fail early, with the planning error, on a location outside the file:// allowlist. The files themselves
+            // are checked by the file:// provider as each is opened.
             localFileAccess.check(path);
 
             StorageProvider storage;

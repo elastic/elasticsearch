@@ -110,7 +110,11 @@ public class DataNodeSplitLocalPathIT extends AbstractExternalDataSourceIT {
         Outcome outcome = send(exec(source, outside));
         assertThat("no row of a file outside the allowed root may be read", outcome.rows(), empty());
         assertNotNull("expected the request to fail", outcome.failure());
-        assertThat(ExceptionsHelper.stackTrace(outcome.failure()), containsString("esql.external.local_allowed_paths"));
+        // The outside-allowlist refusal, naming the split, and not the disabled-access message, which shares the setting name.
+        Throwable cause = ExceptionsHelper.unwrap(outcome.failure(), IllegalArgumentException.class);
+        assertNotNull("expected the allowlist refusal, got " + ExceptionsHelper.stackTrace(outcome.failure()), cause);
+        assertThat(cause.getMessage(), containsString("doesn't match any of the local paths"));
+        assertThat(cause.getMessage(), containsString("outside.csv"));
     }
 
     /** An exec with no dataset name whose source location is {@code source} and whose one split is {@code split}. */

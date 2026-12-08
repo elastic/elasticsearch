@@ -770,14 +770,21 @@ public class StorageProviderRegistryTests extends ESTestCase {
     }
 
     /** Only {@code file} providers carry the allowlist check; other schemes keep the permit layer in its place. */
-    public void testOnlyFileProvidersCarryTheAllowlistCheck() {
-        StorageProviderRegistry registry = registryWith(LocalFileAccess.create(allowing(createTempDir())), new RecordingFileProvider());
-        registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(StubStorageProvider::new));
-
-        assertTrue(wrapperChain(registry.provider(StoragePath.of("s3://bucket/key.csv"))).stream().noneMatch(isAllowlistCheck()));
-        assertTrue(wrapperChain(registry.createProvider("s3", Settings.EMPTY, Map.of("k", "v"))).stream().noneMatch(isAllowlistCheck()));
-        assertTrue(wrapperChain(registry.createProvider("file", Settings.EMPTY, Map.of())).stream().anyMatch(isAllowlistCheck()));
-        assertTrue(wrapperChain(registry.createProvider("file", Settings.EMPTY, Map.of("k", "v"))).stream().anyMatch(isAllowlistCheck()));
+    public void testOnlyFileProvidersCarryTheAllowlistCheck() throws IOException {
+        try (
+            StorageProviderRegistry registry = registryWith(LocalFileAccess.create(allowing(createTempDir())), new RecordingFileProvider())
+        ) {
+            registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(StubStorageProvider::new));
+            assertTrue(wrapperChain(registry.provider(StoragePath.of("s3://bucket/key.csv"))).stream().noneMatch(isAllowlistCheck()));
+            try (
+                StorageProvider s3 = registry.createProvider("s3", Settings.EMPTY, Map.of("k", "v"));
+                StorageProvider file = registry.createProvider("file", Settings.EMPTY, Map.of("k", "v"))
+            ) {
+                assertTrue(wrapperChain(s3).stream().noneMatch(isAllowlistCheck()));
+                assertTrue(wrapperChain(file).stream().anyMatch(isAllowlistCheck()));
+            }
+            assertTrue(wrapperChain(registry.createProvider("file", Settings.EMPTY, Map.of())).stream().anyMatch(isAllowlistCheck()));
+        }
     }
 
     private static Predicate<StorageProvider> isAllowlistCheck() {

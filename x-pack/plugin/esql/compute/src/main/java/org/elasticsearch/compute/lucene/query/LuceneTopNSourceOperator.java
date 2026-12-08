@@ -737,6 +737,10 @@ public final class LuceneTopNSourceOperator extends LuceneOperator {
             if (skipper == null) {
                 return numDocs;
             }
+            if (skipper.minValue() > maxValue || skipper.maxValue() < minValue) {
+                scorer.markAsDone();
+                return 0;
+            }
             if (scorer.position() > skipper.maxDocID(0)) {
                 skipper.advance(scorer.position());
             }

@@ -1258,6 +1258,11 @@ setup:
       esql.query:
         body:
           query: 'FROM ne_mix_runtime_keyword, ne_mix_long | NESTED_EXPAND items | KEEP id'
+  - do:
+      catch: '/NESTED_EXPAND cannot read \[items.v\]: it is a runtime field of type \[long\] in some indices and a field of nested \[items\] of type \[keyword\] in others/'
+      esql.query:
+        body:
+          query: 'FROM ne_mix_runtime_long, ne_mix_keyword | NESTED_EXPAND items | EVAL s = TO_STRING(items.v) | KEEP id, s'
   # Where both indices give the name the same type, each index gives its own values
   - do:
       esql.query:

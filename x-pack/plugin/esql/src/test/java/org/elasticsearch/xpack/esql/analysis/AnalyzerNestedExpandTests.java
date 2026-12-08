@@ -473,6 +473,16 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
         );
     }
 
+    public void testRuntimeFieldInOneIndexAndChildOfAnotherTypeInAnotherIsAnErrorEvenWhenCast() {
+        nestedAnalyzer().error(
+            "FROM ne_rt_types | NESTED_EXPAND items | EVAL s = TO_STRING(items.calc) | KEEP s",
+            equalTo(
+                "1:34: NESTED_EXPAND cannot read [items.calc]: it is a runtime field of type [long] in some indices and a field of "
+                    + "nested [items] of type [keyword] in others"
+            )
+        );
+    }
+
     public void testRuntimeFieldInOneIndexAndChildInAnotherIsTheOrdinaryColumnWithoutTheExpansion() {
         LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_mix | KEEP items.calc");
         assertThat(names(plan.output()), contains("items.calc"));

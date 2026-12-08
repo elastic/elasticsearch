@@ -1091,7 +1091,5 @@
   ":x-pack:test:idp-fixture": 3,
   ":x-pack:test:smb-fixture": 3,
   ":x-pack:test:stateless-test-framework": 3
- },
- "overheads": {},
- "items": {}
+ }
 }

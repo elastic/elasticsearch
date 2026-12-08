@@ -25,7 +25,7 @@ When the part count changes, every pipeline that runs `checkPartN` must list all
 
 ## Refreshing
 
-1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` and `gradle-tests` indices:
+1. Export durations from the CI stats cluster with a read-only key for its `gradle-tasks` index:
    ```bash
    CI_STATS_URL=... CI_STATS_API_KEY=... node .buildkite/scripts/ci-parts/export.ts --suite check
    ```

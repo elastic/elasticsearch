@@ -1434,3 +1434,53 @@ DEDUP ignores a field mapped to a supported and an unsupported type:
       esql.query:
         body:
           query: 'FROM mixed_* | KEEP x | LIMIT 1 BY x'
+
+---
+DEDUP rejects a column of an unsupported and a null subquery:
+  - requires:
+      test_runner_features: [capabilities, allowed_warnings_regex]
+      capabilities:
+        - method: POST
+          path: /_query
+          parameters: []
+          capabilities: [dedup_rejects_union_type_columns, subquery_in_from_command]
+      reason: "DEDUP checks keys like LIMIT BY"
+
+  - do:
+      indices.create:
+        index: dedup_ranges
+        body:
+          mappings:
+            properties:
+              x:
+                type: ip_range
+              env:
+                type: keyword
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "dedup_ranges"}}'
+          - '{"x": "10.0.0.0/8", "env": "a"}'
+          - '{"index": {"_index": "dedup_ranges"}}'
+          - '{"x": "192.168.0.0/16", "env": "b"}'
+
+  - do:
+      catch: '/Column \[x\] has conflicting data types in subqueries: \[unsupported, null\]/'
+      esql.query:
+        body:
+          query: 'FROM (FROM dedup_ranges | KEEP x, env), (FROM dedup_ranges | EVAL x = null | KEEP x, env) | DEDUP'
+
+  - do:
+      catch: '/Column \[x\] has conflicting data types in subqueries: \[unsupported, long\]/'
+      esql.query:
+        body:
+          query: 'FROM (FROM dedup_ranges | KEEP x, env), (FROM dedup_ranges | EVAL x = null::long | KEEP x, env) | DEDUP'
+
+  - do:
+      allowed_warnings_regex:
+        - "No limit defined, adding default limit of \\[.*\\]"
+      esql.query:
+        body:
+          query: 'FROM (FROM dedup_ranges | KEEP x, env), (FROM dedup_ranges | EVAL x = null | KEEP x, env) | DROP x | DEDUP | SORT env'
+  - match: { values: [["a"], ["b"]] }

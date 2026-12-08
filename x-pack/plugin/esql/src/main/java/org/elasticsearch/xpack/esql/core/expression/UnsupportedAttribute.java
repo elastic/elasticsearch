@@ -214,9 +214,9 @@ public final class UnsupportedAttribute extends FieldAttribute implements Unreso
 
     /**
      * Whether this column is {@code null} in every row, so it cannot tell rows apart. Only set where that is known: a field of a
-     * type ES|QL does not support, a column the {@code EQL} command cannot extract, and a merge of such columns, {@code null}
-     * and missing columns from subqueries. Any other unsupported column, such as a type conflict, may hold values, and is
-     * {@code false} by default.
+     * type ES|QL does not support, a column the {@code EQL} command cannot extract, and a merge whose inputs either have such a
+     * column or lack the column. Any other unsupported column, such as a type conflict between subqueries, may hold values, and
+     * is {@code false} by default.
      */
     public boolean isAlwaysNull() {
         return alwaysNull;

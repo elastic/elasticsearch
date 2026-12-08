@@ -10,8 +10,9 @@ breaking:
     \ a column with the same error `LIMIT 1 BY` gives for it, as `STATS` and `LIMIT\
     \ ... BY` already do. The same applies to a time-series role conflict. A column\
     \ that is always `null` is still skipped, such as a field of a type ES|QL does\
-    \ not support or a column the `EQL` command cannot extract. Queries with no such\
-    \ column are unchanged."
+    \ not support or a column the `EQL` command cannot extract, but not a column\
+    \ whose type differs between subqueries because one of them sets it to `null`.\
+    \ Queries with no such column are unchanged."
   impact: "Queries that run `DEDUP` over a column with conflicting types now fail.\
     \ To keep the column and treat different values as different rows, convert it\
     \ to a single type before `DEDUP`, for example `EVAL emp_no = emp_no::long | DEDUP`.\

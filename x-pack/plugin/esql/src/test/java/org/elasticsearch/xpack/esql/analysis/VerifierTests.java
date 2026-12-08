@@ -5659,39 +5659,34 @@ public class VerifierTests extends AnalyzerTestCase {
         assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM role_conflict | KEEP x", "x");
     }
 
-    public void testDedupIgnoresColumnOfUnsupportedAndNullSubqueries() {
+    public void testDedupRejectsColumnOfUnsupportedAndNullSubqueriesLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        unsupportedInEverySubqueryAnalyzer().query(
-            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name) | DEDUP"
-        );
-    }
-
-    public void testDedupIgnoresColumnOfNullAndUnsupportedSubqueries() {
-        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        unsupportedInEverySubqueryAnalyzer().query(
-            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM ranges | KEEP x, name) | DEDUP"
-        );
-    }
-
-    public void testDedupIgnoresColumnOfUnsupportedAndTypedNullSubqueries() {
-        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
-        unsupportedInEverySubqueryAnalyzer().query(
-            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null::long | KEEP x, name) | DEDUP"
-        );
-        unsupportedInEverySubqueryAnalyzer().query(
-            "FROM (FROM other_ranges | EVAL x = null::long | KEEP x, name), (FROM ranges | KEEP x, name) | DEDUP"
-        );
-    }
-
-    public void testDedupRejectsUnsupportedColumnMergedWithValueSubqueryLikeLimitBy() {
-        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        TestAnalyzer analyzer = unsupportedInEverySubqueryAnalyzer();
         assertDedupRejectsLikeLimitBy(
-            unsupportedInEverySubqueryAnalyzer(),
-            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = 1::long | KEEP x, name)",
+            analyzer,
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM ranges | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsColumnOfUnsupportedAndTypedNullSubqueriesLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        TestAnalyzer analyzer = unsupportedInEverySubqueryAnalyzer();
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null::long | KEEP x, name)",
+            "x"
+        );
+        assertDedupRejectsLikeLimitBy(
+            analyzer,
+            "FROM (FROM other_ranges | EVAL x = null::long | KEEP x, name), (FROM ranges | KEEP x, name)",
             "x"
         );
     }

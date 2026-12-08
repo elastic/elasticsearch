@@ -60,6 +60,17 @@ public class LayeredMapTests extends ESTestCase {
         assertThat(map, equalTo(Map.of("a", 1L, "b", 2L)));
     }
 
+    public void testEntrySetWithNoLayersIsAnUnmodifiableViewOfTheBase() {
+        final var base = new HashMap<>(Map.of("a", 1L, "b", 2L));
+        final var entries = LayeredMap.of(base).entrySet();
+        assertThat(entries, equalTo(base.entrySet()));
+        final var iterator = entries.iterator();
+        iterator.next();
+        expectThrows(UnsupportedOperationException.class, iterator::remove);
+        expectThrows(UnsupportedOperationException.class, () -> entries.add(Map.entry("c", 3L)));
+        assertThat(base, equalTo(Map.of("a", 1L, "b", 2L)));
+    }
+
     public void testAddingAnEntryItAlreadyHasReturnsTheSameMap() {
         final var map = LayeredMap.of(Map.of("a", 1L)).with("b", 2L);
         assertThat(map.with("a", 1L), sameInstance(map));

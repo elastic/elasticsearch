@@ -113,9 +113,17 @@ public final class LayeredMap<K, V> extends AbstractMap<K, V> {
         return size;
     }
 
-    /** Iterating needs every entry in one place, so this is built on first use, unlike lookups. */
+    /**
+     * Iterating needs every entry in one place, so this is built on first use, unlike lookups.
+     * <p>
+     * Warning: executing this will produce and store a flattened copy of the map, so up-to-doubling the memory
+     * consumption of the map. Avoid doing unless you're OK with that cost. No copy is made if nothing has been added to the base.
+     */
     @Override
     public Set<Entry<K, V>> entrySet() {
+        if (layers.isEmpty()) {
+            return Collections.unmodifiableSet(base.entrySet());
+        }
         Map<K, V> result = flattened;
         if (result == null) {
             final var all = new HashMap<K, V>(size);

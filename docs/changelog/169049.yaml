@@ -1,5 +1,5 @@
 area: Network
 issues: []
 pr: 169049
-summary: Do not compress HTTP responses smaller than 1kb
+summary: Do not compress HTTP responses smaller than `http.compression_min_size`, 1kb by default
 type: enhancement

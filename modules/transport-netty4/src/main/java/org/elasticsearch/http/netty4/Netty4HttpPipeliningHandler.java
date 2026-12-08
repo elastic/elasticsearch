@@ -470,7 +470,7 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
             final boolean isBodyComplete = isPartComplete && bodyPart.isLastPart();
             final HttpContent httpContent = isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content);
             if (unsentResponse != null) {
-                if (isBodyComplete && bytes.length() < Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD) {
+                if (isBodyComplete && bytes.length() < serverTransport.handlingSettings.compressionMinSize()) {
                     unsentResponse.disableCompression();
                 }
                 final ChannelPromise headersPromise = ctx.newPromise();

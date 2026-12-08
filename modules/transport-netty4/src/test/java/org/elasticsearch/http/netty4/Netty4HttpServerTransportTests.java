@@ -119,6 +119,7 @@ import java.util.zip.GZIPInputStream;
 import static com.carrotsearch.randomizedtesting.RandomizedTest.getRandom;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_CORS_ALLOW_ORIGIN;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_CORS_ENABLED;
+import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_COMPRESSION_MIN_SIZE;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_SERVER_SHUTDOWN_GRACE_PERIOD;
 import static org.elasticsearch.http.netty4.Netty4TestUtils.randomClusterSettings;
 import static org.elasticsearch.rest.RestStatus.BAD_REQUEST;
@@ -497,23 +498,29 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
         return numOfHugAllocations;
     }
 
+    /**
+     * The value of {@code http.compression_min_size} in the tests of the compression threshold. It differs from the default, so a
+     * transport that ignores the setting fails them.
+     */
+    private static final int COMPRESSION_MIN_SIZE = 512;
+
     public void testFullResponseBelowCompressionThresholdIsNotCompressed() throws Exception {
-        final String body = randomAlphaOfLength(Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD - 1);
+        final String body = randomAlphaOfLength(COMPRESSION_MIN_SIZE - 1);
         assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body), nullValue());
     }
 
     public void testFullResponseAtCompressionThresholdIsCompressed() throws Exception {
-        final String body = randomAlphaOfLength(Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD);
+        final String body = randomAlphaOfLength(COMPRESSION_MIN_SIZE);
         assertThat(contentEncodingOfResponse(new RestResponse(OK, body), body), equalTo("gzip"));
     }
 
     public void testChunkedResponseBelowCompressionThresholdIsNotCompressed() throws Exception {
-        final String body = randomAlphaOfLength(Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD - 1);
+        final String body = randomAlphaOfLength(COMPRESSION_MIN_SIZE - 1);
         assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, textBodyPart(body), null), body), nullValue());
     }
 
     public void testChunkedResponseAtCompressionThresholdIsCompressed() throws Exception {
-        final String body = randomAlphaOfLength(Netty4HttpServerTransport.COMPRESSION_SIZE_THRESHOLD);
+        final String body = randomAlphaOfLength(COMPRESSION_MIN_SIZE);
         assertThat(contentEncodingOfResponse(RestResponse.chunked(OK, textBodyPart(body), null), body), equalTo("gzip"));
     }
 
@@ -557,8 +564,8 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
     }
 
     /**
-     * Sends one request that accepts gzip to a transport that answers with {@code restResponse}, and checks that the body arrives
-     * intact.
+     * Sends one request that accepts gzip to a transport that answers with {@code restResponse} and has a compression threshold of
+     * {@link #COMPRESSION_MIN_SIZE}, and checks that the body arrives intact.
      *
      * @return the {@code Content-Encoding} header of the response as it came over the wire, or {@code null} if it has none
      */
@@ -577,9 +584,12 @@ public class Netty4HttpServerTransportTests extends ESTestCase {
 
         };
 
+        final Settings settings = Settings.builder()
+            .put(SETTING_HTTP_COMPRESSION_MIN_SIZE.getKey(), ByteSizeValue.ofBytes(COMPRESSION_MIN_SIZE))
+            .build();
         try (
             Netty4HttpServerTransport transport = new Netty4HttpServerTransport(
-                Settings.EMPTY,
+                settings,
                 networkService,
                 threadPool,
                 xContentRegistry(),

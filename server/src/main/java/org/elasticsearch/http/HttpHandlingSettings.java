@@ -16,6 +16,7 @@ import org.elasticsearch.core.Nullable;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_CLUSTER_NAME_HEADER_ENABLED;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_COMPRESSION;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_COMPRESSION_LEVEL;
+import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_COMPRESSION_MIN_SIZE;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_DETAILED_ERRORS_ENABLED;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_MAX_CHUNK_SIZE;
 import static org.elasticsearch.http.HttpTransportSettings.SETTING_HTTP_MAX_CONTENT_LENGTH;
@@ -31,6 +32,7 @@ public record HttpHandlingSettings(
     boolean resetCookies,
     boolean compression,
     int compressionLevel,
+    int compressionMinSize,
     boolean detailedErrorsEnabled,
     @Nullable String clusterNameHeaderValue
 ) {
@@ -44,6 +46,7 @@ public record HttpHandlingSettings(
             SETTING_HTTP_RESET_COOKIES.get(settings),
             SETTING_HTTP_COMPRESSION.get(settings),
             SETTING_HTTP_COMPRESSION_LEVEL.get(settings),
+            Math.toIntExact(SETTING_HTTP_COMPRESSION_MIN_SIZE.get(settings).getBytes()),
             SETTING_HTTP_DETAILED_ERRORS_ENABLED.get(settings),
             SETTING_HTTP_CLUSTER_NAME_HEADER_ENABLED.get(settings) ? ClusterName.CLUSTER_NAME_SETTING.get(settings).value() : null
         );

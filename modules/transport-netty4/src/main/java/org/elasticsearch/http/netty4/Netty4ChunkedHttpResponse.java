@@ -14,6 +14,7 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 
 import org.elasticsearch.http.HttpResponse;
+import org.elasticsearch.http.HttpTransportSettings;
 import org.elasticsearch.rest.ChunkedRestResponseBodyPart;
 import org.elasticsearch.rest.RestStatus;
 
@@ -40,7 +41,7 @@ final class Netty4ChunkedHttpResponse extends DefaultHttpResponse implements Net
 
     /**
      * Makes the compressor of the pipeline pass this response through. The compressor only gets the headers of a chunked response, so
-     * it cannot see on its own that the body is smaller than {@link Netty4HttpServerTransport#COMPRESSION_SIZE_THRESHOLD}.
+     * it cannot see on its own that the body is smaller than {@link HttpTransportSettings#SETTING_HTTP_COMPRESSION_MIN_SIZE}.
      */
     void disableCompression() {
         compressionDisabled = true;

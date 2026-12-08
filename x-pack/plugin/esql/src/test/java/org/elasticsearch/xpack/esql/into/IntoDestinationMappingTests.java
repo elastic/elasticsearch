@@ -91,8 +91,9 @@ public class IntoDestinationMappingTests extends ESTestCase {
 
         assertThat(mapping.isMapped("o.inner.leaf"), equalTo(true));
         assertThat(mapping.isMapped("n.x"), equalTo(true));
-        assertThat(mapping.isMapped("o.inner"), equalTo(true));
-        assertThat(mapping.isMapped("n"), equalTo(true));
+        assertThat(mapping.isObject("o.inner"), equalTo(true));
+        assertThat(mapping.isObject("n"), equalTo(true));
+        assertThat(mapping.isMapped("o.inner"), equalTo(false));
         assertThat(mapping.isMapped("o.other"), equalTo(false));
     }
 

@@ -92,9 +92,12 @@ public final class IntoMappingCheck {
         if (IdFieldMapper.NAME.equals(name) || DocCountFieldMapper.NAME.equals(name) || holdsOnlyNulls(column)) {
             return;
         }
-        if (column.dataType() != DataType.SOURCE && mapping.isObject(name)) {
-            Attribute at = column.withLocation(into.source());
-            failures.add(fail(at, CANNOT_WRITE_TO_OBJECT, name, column.dataType().typeName(), name, into.destination()));
+        if (mapping.isObject(name)) {
+            // An object takes an object, and a SOURCE column is one
+            if (column.dataType() != DataType.SOURCE) {
+                Attribute at = column.withLocation(into.source());
+                failures.add(fail(at, CANNOT_WRITE_TO_OBJECT, name, column.dataType().typeName(), name, into.destination()));
+            }
             return;
         }
         if (mapping.isMapped(name)) {

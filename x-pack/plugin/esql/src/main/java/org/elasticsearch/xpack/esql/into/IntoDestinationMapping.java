@@ -83,12 +83,12 @@ public final class IntoDestinationMapping {
     }
 
     /**
-     * Whether {@code path} is mapped: a leaf, a runtime field, an object, or anything below a leaf, such as a multi-field, a key
-     * of a flattened field or a sub-field of a composite runtime field. Whether a leaf takes what is written below it is up to
-     * the destination.
+     * Whether {@code path} is mapped by something other than an object, which {@link #isObject} answers: a leaf, a runtime field, a
+     * prefix, or anything below a leaf, such as a multi-field, a key of a flattened field or a sub-field of a composite runtime
+     * field. Whether a leaf takes what is written below it is up to the destination.
      */
     public boolean isMapped(String path) {
-        if (prefixes.get(path) instanceof Map<?, ?> || field(path) instanceof Map<?, ?> object && parsesAsObject(object)) {
+        if (prefixes.get(path) instanceof Map<?, ?>) {
             return true;
         }
         for (String p = path; p != null && p.isEmpty() == false; p = parentOf(p)) {

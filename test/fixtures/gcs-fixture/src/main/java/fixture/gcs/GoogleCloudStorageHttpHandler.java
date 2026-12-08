@@ -131,7 +131,12 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 final int maxResults = Integer.parseInt(params.getOrDefault("maxResults", String.valueOf(defaultPageLimit.get())));
                 final String delimiter = params.getOrDefault("delimiter", "");
                 final String pageToken = params.get("pageToken");
-                final ListFields fields = ListFields.parse(params.get("fields"));
+                final ListFields fields;
+                try {
+                    fields = ListFields.parse(params.get("fields"));
+                } catch (IllegalArgumentException e) {
+                    throw failAndThrow(e.getMessage());
+                }
 
                 final MockGcsBlobStore.PageOfBlobs pageOfBlobs;
                 if (pageToken != null) {
@@ -603,6 +608,8 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
 
         static final ListFields ALL = new ListFields(null, null);
 
+        private static final Pattern FIELD_NAME = Pattern.compile("[A-Za-z]+");
+
         static ListFields parse(@Nullable String fieldsParam) {
             if (fieldsParam == null || fieldsParam.isBlank()) {
                 return ALL;
@@ -610,25 +617,24 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
             final Set<String> topLevel = new HashSet<>();
             Set<String> itemFields = new HashSet<>();
             for (String field : splitTopLevel(fieldsParam)) {
-                if (field.contains("*") || field.indexOf('/') != field.lastIndexOf('/')) {
-                    throw failAndThrow("Unsupported fields parameter: " + fieldsParam);
-                }
                 final int paren = field.indexOf('(');
                 final int slash = field.indexOf('/');
                 final String name;
                 final List<String> subFields;
-                if (paren >= 0) {
-                    if (field.endsWith(")") == false || slash >= 0) {
-                        throw failAndThrow("Unsupported fields parameter: " + fieldsParam);
-                    }
+                if (paren >= 0 && field.endsWith(")")) {
                     name = field.substring(0, paren);
                     subFields = splitTopLevel(field.substring(paren + 1, field.length() - 1));
-                } else if (slash >= 0) {
+                } else if (paren < 0 && slash >= 0) {
                     name = field.substring(0, slash);
                     subFields = List.of(field.substring(slash + 1));
                 } else {
                     name = field;
                     subFields = null;
+                }
+                final boolean supported = FIELD_NAME.matcher(name).matches()
+                    && (subFields == null || ("items".equals(name) && subFields.stream().allMatch(f -> FIELD_NAME.matcher(f).matches())));
+                if (supported == false) {
+                    throw new IllegalArgumentException("Unsupported fields parameter: " + fieldsParam);
                 }
                 topLevel.add(name);
                 if ("items".equals(name) && itemFields != null) {
@@ -652,10 +658,16 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                     depth++;
                 } else if (c == ')') {
                     depth--;
+                    if (depth < 0) {
+                        throw new IllegalArgumentException("Unbalanced parentheses in fields parameter: " + fields);
+                    }
                 } else if (c == ',' && depth == 0) {
                     result.add(fields.substring(start, i).trim());
                     start = i + 1;
                 }
+            }
+            if (depth != 0) {
+                throw new IllegalArgumentException("Unbalanced parentheses in fields parameter: " + fields);
             }
             result.add(fields.substring(start).trim());
             return result;

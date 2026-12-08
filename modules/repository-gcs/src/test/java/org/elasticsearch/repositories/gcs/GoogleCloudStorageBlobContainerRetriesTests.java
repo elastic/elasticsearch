@@ -686,6 +686,7 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
     public void testListingsOnlyAskForNameAndSize() throws IOException {
         final GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket");
+        handler.setDefaultPageLimit(1); // so that later pages are requested too
         final Queue<String> listFields = new ConcurrentLinkedQueue<>();
         httpServer.createContext("/", safeHandler(exchange -> {
             if (exchange.getRequestMethod().equals("GET") && exchange.getRequestURI().getPath().equals("/storage/v1/b/bucket/o")) {
@@ -697,11 +698,12 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
 
         final BlobContainer container = blobContainerBuilder().build();
         container.writeBlob(randomPurpose(), randomIdentifier(), new BytesArray(randomBytes(between(1, 100))), false);
+        container.writeBlob(randomPurpose(), "sub/" + randomIdentifier(), new BytesArray(randomBytes(between(1, 100))), false);
         container.listBlobs(randomPurpose()); // listBlobsByPrefix
-        container.children(randomPurpose()); // listChildren
+        assertEquals(Set.of("sub"), container.children(randomPurpose()).keySet()); // listChildren, which reads the prefixes
         container.delete(randomPurpose()); // deleteDirectory
 
-        assertThat(listFields.size(), greaterThanOrEqualTo(3));
+        assertThat(listFields.size(), greaterThan(3)); // at least one listing needed more than one page
         for (String fields : listFields) {
             assertEquals(Set.of("items/bucket", "items/name", "items/size", "nextPageToken", "prefixes"), Set.of(fields.split(",")));
         }

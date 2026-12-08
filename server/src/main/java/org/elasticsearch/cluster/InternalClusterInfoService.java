@@ -48,6 +48,7 @@ import org.elasticsearch.index.shard.IndexingStats;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.StoreStats;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.transport.LeakTracker;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -270,7 +271,10 @@ public class InternalClusterInfoService implements ClusterInfoService, ClusterSt
          * {@code notifyOnce} ensures the ref is released at most once even if the fetch completes the listener and then throws.
          */
         private <T> void runFetch(ActionListener<T> delegate, CheckedConsumer<ActionListener<T>, Exception> fetch) {
-            ActionListener.run(ActionListener.notifyOnce(ActionListener.releaseAfter(delegate, fetchRefs.acquire())), fetch);
+            ActionListener.run(
+                ActionListener.notifyOnce(ActionListener.releaseAfter(delegate, LeakTracker.wrap(fetchRefs.acquire()))),
+                fetch
+            );
         }
 
         private void maybeFetchIndicesStats(boolean shouldFetch) {

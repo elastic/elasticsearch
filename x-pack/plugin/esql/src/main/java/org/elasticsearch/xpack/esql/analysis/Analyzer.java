@@ -6699,7 +6699,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 );
             });
 
-            if (outputToPlans.containsKey(unionAttr)) {
+            // An always null column is null in every branch whether or not it is referenced, so it takes the null fill below; a
+            // downstream use of it still fails, on the UnsupportedAttribute in the UnionAll output.
+            if (outputToPlans.containsKey(unionAttr) && unsupported.isAlwaysNull() == false) {
                 // Referenced by downstream plans — return UnsupportedAttribute directly (causes verification error)
                 newAliases.add(new Alias(oldAttr.source(), oldAttr.name(), unsupported));
                 return unsupported;

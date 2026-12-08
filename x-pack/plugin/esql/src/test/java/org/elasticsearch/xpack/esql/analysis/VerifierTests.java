@@ -5557,17 +5557,25 @@ public class VerifierTests extends AnalyzerTestCase {
         k8s().error("TS k8s | SORT @timestamp | TS_INFO", containsString("TS_INFO cannot be used after SORT command"));
     }
 
-    public void testDedupRejectsAggregateMetricDouble() {
+    public void testDedupAcceptsGroupableColumnLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        k8sDownsampled().error(
-            "FROM k8s | KEEP network.eth0.tx | DEDUP",
-            containsString("cannot dedup on [aggregate_metric_double] type for column [network.eth0.tx]; use a groupable type or drop it")
-        );
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP name | LIMIT 1 BY name");
+        dedupUnionTypesAnalyzer().query("FROM test* | KEEP name | DEDUP");
+    }
+
+    public void testDedupRejectsAggregateMetricDoubleLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(k8sDownsampled(), "FROM k8s | KEEP network.eth0.tx", "network.eth0.tx");
     }
 
     public void testDedupRejectsAggregateMetricDoubleWhenInSchema() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
-        k8sDownsampled().error("FROM k8s | DEDUP", containsString("cannot dedup on [aggregate_metric_double] type for column"));
+        k8sDownsampled().error(
+            "FROM k8s | DEDUP",
+            containsString(
+                "cannot group by on [aggregate_metric_double] type for grouping [network.eth0.rx]; use a groupable type or drop it"
+            )
+        );
     }
 
     public void testDedupRejectsUnionTypeColumnLikeLimitBy() {
@@ -5648,6 +5656,17 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    public void testColumnOfUnsupportedAndNullSubqueriesRejectedWhenUsed() {
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        String subqueries = "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)";
+        for (String use : List.of(" | EVAL y = x", " | WHERE x IS NULL", " | STATS c = COUNT(*) BY x")) {
+            unsupportedInEverySubqueryAnalyzer().error(
+                subqueries + use,
+                containsString("Column [x] has conflicting data types in subqueries: [unsupported, null]")
+            );
+        }
+    }
+
     public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubquery() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
@@ -5670,6 +5689,26 @@ public class VerifierTests extends AnalyzerTestCase {
         assertDedupRejectsLikeLimitBy(
             unsupportedInEverySubqueryAnalyzer(),
             "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM role_conflict | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnionTypeColumnMergedWithNullSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ints_longs | KEEP x, name), (FROM other_ranges | EVAL x = null | KEEP x, name)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsNullSubqueryMergedWithUnionTypeColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM other_ranges | EVAL x = null | KEEP x, name), (FROM ints_longs | KEEP x, name)",
             "x"
         );
     }
@@ -5818,7 +5857,7 @@ public class VerifierTests extends AnalyzerTestCase {
     }
 
     /**
-     * DEDUP compares every column as if it were listed in {@code LIMIT 1 BY}, so it rejects {@code column} with the error
+     * DEDUP's keys go through the same checks as {@code LIMIT 1 BY} keys, so it rejects {@code column} with the error
      * {@code LIMIT 1 BY column} gives, apart from the location.
      */
     private static void assertDedupRejectsLikeLimitBy(TestAnalyzer analyzer, String query, String column) {

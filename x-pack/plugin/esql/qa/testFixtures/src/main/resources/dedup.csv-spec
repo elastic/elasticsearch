@@ -496,6 +496,21 @@ c:long
 ;
 
 
+dedupIgnoresUnsupportedColumnOfEmptyInput
+required_capability: dedup_command
+
+FROM client_cidr
+| WHERE env == "none"
+| KEEP client_cidr
+| DEDUP
+| STATS c = COUNT(*)
+;
+
+c:long
+0
+;
+
+
 dedupIgnoresColumnOfUnsupportedAndNullSubqueries
 required_capability: dedup_command
 required_capability: subquery_in_from_command

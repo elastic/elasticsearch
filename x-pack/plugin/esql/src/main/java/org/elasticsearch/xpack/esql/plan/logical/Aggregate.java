@@ -257,7 +257,7 @@ public class Aggregate extends UnaryPlan
                     e,
                     "cannot group by on [{}] type for grouping [{}]; use a groupable type or drop it",
                     e.dataType().typeName(),
-                    e.sourceText()
+                    e instanceof Attribute attr ? attr.name() : e.sourceText()
                 )
             );
         }

@@ -33,8 +33,13 @@ public class KeyedArrayOrderInlineNullPrefixQuery extends AbstractBinaryDocValue
     private final BytesRef prefix;
 
     public KeyedArrayOrderInlineNullPrefixQuery(String fieldName, BytesRef prefix) {
-        super(fieldName, slot -> startsWith(slot, prefix), BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL);
-        this.prefix = Objects.requireNonNull(prefix);
+        this(BytesRef.deepCopyOf(Objects.requireNonNull(prefix)), fieldName);
+    }
+
+    /** Takes a prefix this query owns, so the matcher and the field share the same copy. */
+    private KeyedArrayOrderInlineNullPrefixQuery(BytesRef ownedPrefix, String fieldName) {
+        super(fieldName, slot -> startsWith(slot, ownedPrefix), BinaryDocValuesFormat.ARRAY_ORDER_INLINE_NULL);
+        this.prefix = ownedPrefix;
     }
 
     private static boolean startsWith(BytesRef slot, BytesRef prefix) {

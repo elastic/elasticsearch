@@ -42,8 +42,13 @@ public class ScanningBinaryDocValuesTermQuery extends AbstractBinaryDocValuesQue
     private final BytesRef term;
 
     public ScanningBinaryDocValuesTermQuery(String fieldName, BytesRef term, BinaryDocValuesFormat binaryFormat) {
-        super(fieldName, term::equals, binaryFormat);
-        this.term = Objects.requireNonNull(term);
+        this(BytesRef.deepCopyOf(Objects.requireNonNull(term)), fieldName, binaryFormat);
+    }
+
+    /** Takes a term this query owns, so the matcher and the field share the same copy. */
+    private ScanningBinaryDocValuesTermQuery(BytesRef ownedTerm, String fieldName, BinaryDocValuesFormat binaryFormat) {
+        super(fieldName, ownedTerm::equals, binaryFormat);
+        this.term = ownedTerm;
     }
 
     @Override

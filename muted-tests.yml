@@ -315,9 +315,6 @@ tests:
 - class: org.elasticsearch.xpack.downsample.DownsampleResilienceIT
   method: testInterruptedRunResumesFromLastTimeSeries
   issue: https://github.com/elastic/elasticsearch/issues/164609
-- class: org.elasticsearch.xpack.downsample.DownsampleResilienceIT
-  method: testSecondRequestDoesNotRetryCompletedShards
-  issue: https://github.com/elastic/elasticsearch/issues/164609
 - class: org.elasticsearch.xpack.stateless.StatelessResizeIT
   tasks:
   - :x-pack:plugin:stateless:internalClusterTest
@@ -366,11 +363,6 @@ tests:
   - :x-pack:plugin:ml:qa:multi-cluster-tests-with-security:yamlRestTest
   method: "test {yaml=multi_cluster/40_text_expansion/*}"
   issue: https://github.com/elastic/elasticsearch/issues/164050
-- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
-  tasks:
-  - :test:test-clusters:test
-  method: testNeverLosesOrDuplicatesLinesDuringRepeatedRollovers
-  issue: https://github.com/elastic/elasticsearch/issues/163277
 - class: org.elasticsearch.xpack.esql.heap_attack.ManyRequestsIT
   tasks:
   - :test:external-modules:test-esql-heap-attack:javaRestTest
@@ -396,11 +388,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testGetVirtualBatchedCompoundCommitChunkFailureWhenIndexCloses
   issue: https://github.com/elastic/elasticsearch/issues/164538
-- class: org.elasticsearch.test.cluster.local.RolledLogReaderTests
-  tasks:
-  - :test:test-clusters:test
-  method: testWaitsForLiveFileRecreatedAfterRename
-  issue: https://github.com/elastic/elasticsearch/issues/164549
 - class: org.elasticsearch.xpack.esql.qa.single_node.PushQueriesStringIT
   tasks:
   - :x-pack:plugin:esql:qa:server:single-node:javaRestTest
@@ -659,16 +646,6 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testTripFailsQueryWithoutPartialResults
   issue: https://github.com/elastic/elasticsearch/issues/169008
-- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleIT
-  tasks:
-  - :x-pack:plugin:downsample:internalClusterTest
-  method: testDownsamplingTriggersOnlyUpToMaxIndices
-  issue: https://github.com/elastic/elasticsearch/issues/169027
-- class: org.elasticsearch.xpack.downsample.DataStreamLifecycleDownsampleIT
-  tasks:
-  - :x-pack:plugin:downsample:internalClusterTest
-  method: testUpdateDownsampleSamplingMode
-  issue: https://github.com/elastic/elasticsearch/issues/169031
 - class: org.elasticsearch.multiproject.test.CoreWithMultipleProjectsClientYamlTestSuiteIT
   tasks:
   - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
@@ -736,3 +713,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testStopWhileParkedOnFilteredRefill
   issue: https://github.com/elastic/elasticsearch/issues/169207
+- class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
+  tasks:
+  - :qa:smoke-test-multinode:yamlRestTest
+  method: test {yaml=search/612_columnar_null_only_documents/exists matches only documents with a non-null value on a keyword field after a merge}
+  issue: https://github.com/elastic/elasticsearch/issues/169273

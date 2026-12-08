@@ -179,6 +179,7 @@ public class BlobStoreIndexShardSnapshotsTests extends ESTestCase {
             FileInfo.toXContent(file, builder, ToXContent.EMPTY_PARAMS);
         }
         builder.endArray();
+
     public void testPartitionSnapshotFiles() {
         final var oldFile = blobFile("__old", "_0.cfs", 1);
         final var updatedFile = blobFile("__updated", "_0.cfs", 2);

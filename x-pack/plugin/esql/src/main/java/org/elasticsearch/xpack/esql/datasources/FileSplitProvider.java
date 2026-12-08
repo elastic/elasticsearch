@@ -4189,13 +4189,13 @@ public class FileSplitProvider implements SplitProvider {
         splitConfig.put(FILE_LENGTH_KEY, Long.toString(fileLength));
 
         for (SplitRange range : ranges) {
-            Map<String, Object> rangeStats = range.statistics().isEmpty() ? null : range.statistics();
+            Map<String, Object> rawStats = range.statistics().isEmpty() ? null : range.statistics();
             // A cold first_file_wins sibling has no types captured at resolution. The footer split discovery just
             // read states this file's own types, which is what its stats are in, so interpret them like a warm
             // sibling's. Other paths keep their captured (or deliberately absent) types.
             Map<String, DataType> fileTypes = unknownNativeTypes ? range.fileColumnTypes() : inferredFileTypes;
-            rangeStats = normalizeSplitStats(
-                rangeStats,
+            Map<String, Object> normalized = normalizeSplitStats(
+                rawStats,
                 readSchema,
                 reconciledTypes,
                 declaredReadSpec,
@@ -4204,6 +4204,25 @@ public class FileSplitProvider implements SplitProvider {
                 implicitNulls,
                 unknownNativeTypes && fileTypes == null
             );
+            // The cached SplitStats was built from the raw footer map. Reuse it only when normalization
+            // returned that same map. FileSplit stores the compact class, so the SPI value is cast here.
+            if (normalized == rawStats && range.splitStats() instanceof org.elasticsearch.xpack.esql.datasources.SplitStats compact) {
+                splits.add(
+                    FileSplit.withSplitStats(
+                        "file",
+                        filePath,
+                        range.offset(),
+                        range.length(),
+                        format,
+                        splitConfig,
+                        partitionValues,
+                        columnMapping,
+                        compact,
+                        readSchema
+                    )
+                );
+                continue;
+            }
             splits.add(
                 FileSplit.withStatisticsAndReadSchema(
                     "file",
@@ -4214,7 +4233,7 @@ public class FileSplitProvider implements SplitProvider {
                     splitConfig,
                     partitionValues,
                     columnMapping,
-                    rangeStats,
+                    normalized,
                     readSchema
                 )
             );

@@ -702,3 +702,8 @@ tests:
   - :qa:packaging:destructiveDistroTest.default-dockerIronBank
   method: test010Install
   issue: https://github.com/elastic/elasticsearch/issues/169160
+- class: org.elasticsearch.packaging.test.CertGenCliTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-deb
+  method: test10Install
+  issue: https://github.com/elastic/elasticsearch/issues/169157

@@ -1248,6 +1248,13 @@ public class EsqlCapabilities {
         INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * A {@code JOIN} on a subquery under every {@code unmapped_fields} mode. The subquery is a scope of its own: a name used after
+         * the join resolves against the left side only, a name inside the subquery follows the mode there, and under {@code LOAD_ALL}
+         * the {@code _unmapped_fields} column comes from the left side only.
+         */
+        JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),

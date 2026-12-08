@@ -31,7 +31,7 @@ import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
@@ -106,7 +106,7 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
         }
         UnmappedFieldsPattern pattern = computeUnmappedFieldsToKeep(plan);
         LogicalPlan result;
-        if (plan.noneMatch(p -> p instanceof MergePlan || p instanceof AbstractInSubqueryJoin)) {
+        if (plan.noneMatch(p -> p instanceof MergePlan || p instanceof IndependentSubqueryJoin)) {
             result = stampAll(plan).transformUp(Project.class, DetermineUnmappedFieldsToKeep::passThroughUnmappedFields);
         } else if (pattern.isNone()) {
             // Exact KEEP/STATS above a merge must not stamp or pass _unmapped_fields through: replaceChild on a
@@ -214,7 +214,7 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
     }
 
     /**
-     * No {@link MergePlan} or {@link AbstractInSubqueryJoin} in the plan: one pattern for the whole query,
+     * No {@link MergePlan} or {@link IndependentSubqueryJoin} in the plan: one pattern for the whole query,
      * stamped onto every non-LOOKUP {@link EsRelation} in a single {@code transformUp}.
      */
     private static LogicalPlan stampAll(LogicalPlan plan) {
@@ -224,10 +224,11 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
 
     /**
      * Stamps {@link UnmappedFieldsAttribute} onto non-LOOKUP {@link EsRelation}s. {@link MergePlan} is
-     * n-ary: each branch is annotated with its own pattern. {@link AbstractInSubqueryJoin} is binary: join
-     * output is the left side. The right is an independently executed key subquery, so it is annotated
-     * with {@link UnmappedFieldsPattern#NONE} rather than its own KEEP pattern, otherwise
-     * {@code _unmapped_fields} becomes an extra output column after IN arity was already accepted.
+     * n-ary: each branch is annotated with its own pattern. An {@link IndependentSubqueryJoin} is binary, and its
+     * right side is a subquery executed on its own, so it is annotated with {@link UnmappedFieldsPattern#NONE}
+     * rather than its own KEEP pattern. Otherwise, for an IN subquery, {@code _unmapped_fields} becomes an extra
+     * output column after IN arity was already accepted, and for a JOIN on a subquery, the subquery's column
+     * replaces the left side's, as the right side of a join wins a name clash.
      * Every other node is only walked to reach those; recursion stops at a union so a parent
      * pattern cannot stamp through it.
      */
@@ -247,7 +248,7 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
             }
             return merge.replaceChildren(newChildren);
         }
-        if (plan instanceof AbstractInSubqueryJoin join) {
+        if (plan instanceof IndependentSubqueryJoin && plan instanceof Join join) {
             return join.replaceChildren(annotate(join.left(), pattern), annotate(join.right(), UnmappedFieldsPattern.NONE));
         }
         if (pattern.isNone()) {
@@ -256,7 +257,7 @@ public class DetermineUnmappedFieldsToKeep extends ParameterizedRule<LogicalPlan
         if (plan instanceof EsRelation esr) {
             return stamp(esr, pattern);
         }
-        if (plan.noneMatch(p -> p instanceof MergePlan || p instanceof AbstractInSubqueryJoin)) {
+        if (plan.noneMatch(p -> p instanceof MergePlan || p instanceof IndependentSubqueryJoin)) {
             return plan.transformUp(EsRelation.class, esr -> stamp(esr, pattern));
         }
         return plan.replaceChildren(plan.children().stream().map(c -> annotate(c, pattern)).toList());

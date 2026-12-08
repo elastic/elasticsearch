@@ -2067,3 +2067,99 @@ warning:Line 3:25: Field 'unmapped_message' shadowed by field at line 3:63
 c:long | unmapped_message:null
 7      | null
 ;
+
+#####################################
+# JOIN on a subquery with NULLIFY   #
+#####################################
+
+// A left key missing from the left side is nullified there, so no row of the subquery matches.
+nullifySubqueryJoinUnmappedLeftKey
+required_capability: join_on_subquery
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| LEFT OUTER JOIN (FROM languages_lookup) ON language_code
+| KEEP emp_no, language_code, language_name
+| SORT emp_no
+| LIMIT 3
+;
+
+emp_no:integer | language_code:null | language_name:keyword
+10001          | null               | null
+10002          | null               | null
+10003          | null               | null
+;
+
+nullifyInnerSubqueryJoinUnmappedLeftKey
+required_capability: join_on_subquery
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| INNER JOIN (FROM languages_lookup) ON language_code
+| KEEP emp_no, language_code, language_name
+;
+
+emp_no:integer | language_code:null | language_name:keyword
+;
+
+// A name used after the join is nullified. The result can't show which side it was nullified on, as a column the subquery's DROP
+// passed on would be null too: AnalyzerSubqueryJoinTests checks that the subquery doesn't get it.
+nullifySubqueryJoinUnmappedFieldAfterJoin
+required_capability: join_on_subquery
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup | DROP language_name) ON language_code
+| KEEP emp_no, language_code, foo
+| SORT emp_no
+| LIMIT 3
+;
+
+emp_no:integer | language_code:integer | foo:null
+10001          | 2                     | null
+10002          | 5                     | null
+10003          | 4                     | null
+;
+
+// A name used in the subquery is nullified in the subquery.
+nullifySubqueryJoinUnmappedFieldInSubquery
+required_capability: join_on_subquery
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM languages_lookup | KEEP language_code, language_name, foo) ON language_code
+| KEEP emp_no, language_name, foo
+| SORT emp_no
+| LIMIT 3
+;
+
+emp_no:integer | language_name:keyword | foo:null
+10001          | French                | null
+10002          | null                  | null
+10003          | German                | null
+;
+
+nullifyInnerSubqueryJoinUnmappedFieldInSubquery
+required_capability: join_on_subquery
+required_capability: join_on_subquery_unmapped_fields
+
+SET unmapped_fields="nullify"\;
+FROM employees
+| EVAL language_code = languages
+| INNER JOIN (FROM languages_lookup | KEEP language_code, language_name, foo) ON language_code
+| KEEP emp_no, language_name, foo
+| SORT emp_no
+| LIMIT 3
+;
+
+emp_no:integer | language_name:keyword | foo:null
+10001          | French                | null
+10003          | German                | null
+10005          | English               | null
+;

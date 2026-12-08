@@ -43,8 +43,10 @@ import org.elasticsearch.xpack.esql.plan.logical.Row;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.UnionAll;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.Join;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.local.ResolvingProject;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
@@ -95,6 +97,11 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * synthetic fields. The only thing done at a view is answering an outer reference at the view branch's output with
  * null ({@link #nullFillViewBoundaries}) — the virtual index has no {@code _source} to load from.
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
+ * <p>
+ * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
+ * nullified or loaded in its own sources, while a reference after the join resolves against the left side only, so the walks for
+ * it skip the subquery (see {@link #isOtherScope}). A subquery source that also received the field would shadow the left side's
+ * column, as the right side of a join wins a name clash.
  */
 public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
@@ -196,6 +203,20 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill));
     }
 
+    /**
+     * Whether {@code parent}'s child at {@code childIndex} belongs to another scope than {@code parent}: a view body, or the subquery
+     * of a {@link SubqueryJoin}. A reference of {@code parent}'s scope is neither nullified nor loaded in there.
+     */
+    private static boolean isOtherScope(LogicalPlan parent, int childIndex) {
+        return ViewUtils.isViewBody(parent, childIndex)
+            || (parent instanceof SubqueryJoin && childIndex == IndependentSubqueryJoin.SUBQUERY_CHILD_INDEX);
+    }
+
+    /** Applies {@code rule} bottom-up to the nodes of {@code plan}'s own scope: see {@link #isOtherScope}. */
+    private static LogicalPlan transformUpInScope(LogicalPlan plan, Function<LogicalPlan, LogicalPlan> rule) {
+        return plan.transformUpSkipBranch(ResolveUnmapped::isOtherScope, rule);
+    }
+
     private static LogicalPlan resolve(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
         if (plan.childrenResolved() == false) {
             return plan;
@@ -250,7 +271,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      */
     private static LogicalPlan nullify(LogicalPlan plan, LinkedHashSet<UnresolvedAttribute> unresolved) {
         // For EsRelation sources: add null-typed fields to the relation's output
-        var transformed = ViewUtils.transformUpOutsideViews(plan, p -> {
+        var transformed = transformUpInScope(plan, p -> {
             if (p instanceof EsRelation esr) {
                 List<FieldAttribute> fieldsToNullify = fieldsToNullify(unresolved, Expressions.names(esr.output()));
                 return withAdditionalAttributesUnlessLookup(esr, fieldsToNullify, true);
@@ -274,7 +295,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     private static LogicalPlan nullifyNonEsRelationSources(LogicalPlan plan, LinkedHashSet<UnresolvedAttribute> unresolved) {
         // EqlRelation was already handled above (fields added to its output), so it must be excluded here — otherwise
         // the Eval-atop fallback would reach assertSourceType, whose default arm throws on the EQL source.
-        return ViewUtils.transformUpOutsideViews(plan, p -> switch (p) {
+        return transformUpInScope(plan, p -> switch (p) {
             case UnaryPlan unary when unary.child() instanceof LeafPlan leaf
                 && leaf instanceof EsRelation == false
                 && leaf instanceof EqlRelation == false -> evalUnresolvedAtopUnary(unary, nullAliases(unresolved));
@@ -406,12 +427,12 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Adds {@code _source} keyword loaders for {@code toLoad} to every non-LOOKUP {@link EsRelation} reachable from {@code plan}
-     * outside view bodies; Row/LocalRelation sources can't load from {@code _source}, so in a merge they contribute nulls to the
-     * column (see {@code ResolveRefs#resolveMergePlan}).
+     * Adds {@code _source} keyword loaders for {@code toLoad} to every non-LOOKUP {@link EsRelation} of {@code plan}'s own scope
+     * (see {@link #isOtherScope}); Row/LocalRelation sources can't load from {@code _source}, so in a merge they contribute nulls to
+     * the column (see {@code ResolveRefs#resolveMergePlan}).
      */
     private static LogicalPlan loadIntoSources(LogicalPlan plan, Set<UnresolvedAttribute> toLoad) {
-        return ViewUtils.transformUpOutsideViews(plan, p -> {
+        return transformUpInScope(plan, p -> {
             if (p instanceof EsRelation esr) {
                 List<FieldAttribute> fieldsToLoad = fieldsToLoad(toLoad, Expressions.names(esr.output()));
                 return withAdditionalAttributesUnlessLookup(esr, fieldsToLoad, true);
@@ -481,8 +502,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
     }
 
     /**
-     * Inserts an Eval atop each child of the given {@code nAry}, if the child is a non-EsRelation LeafPlan outside view bodies.
-     * EsRelation sources are handled separately by adding fields to their output.
+     * Inserts an Eval atop each child of the given {@code nAry}, if the child is a non-EsRelation LeafPlan of {@code nAry}'s own
+     * scope (see {@link #isOtherScope}). EsRelation sources are handled separately by adding fields to their output.
      */
     private static LogicalPlan evalUnresolvedAtopNaryNonEsRelation(LogicalPlan nAry, List<Alias> nullAliases) {
         List<LogicalPlan> newChildren = new ArrayList<>(nAry.children().size());
@@ -492,7 +513,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             if (child instanceof LeafPlan source
                 && source instanceof EsRelation == false
                 && source instanceof EqlRelation == false
-                && ViewUtils.isViewBody(nAry, i) == false) {
+                && isOtherScope(nAry, i) == false) {
                 assertSourceType(source);
                 child = new Eval(source.source(), source, nullAliases);
                 changed = true;
@@ -624,6 +645,10 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
             // Unresolved right keys are intentionally ignored — a query that references them is invalid and will fail verification.
         } else if (node instanceof AbstractInSubqueryJoin sj) {
             // RHS surfaces the same single-column name, so the generic else-branch would mask an unmapped IN left key. #142033
+            collectUnresolvedLeftKeys(sj, new HashSet<>(Expressions.names(sj.left().output())), sink);
+        } else if (node instanceof SubqueryJoin sj) {
+            // The generic else-branch would mask an unmapped left key that the subquery outputs. A right key is not a candidate: the
+            // subquery is a scope of its own, so a key it does not output fails verification as an unknown column of the right side.
             collectUnresolvedLeftKeys(sj, new HashSet<>(Expressions.names(sj.left().output())), sink);
         } else {
             Set<String> childOutputNames = new HashSet<>();

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
@@ -16,7 +17,9 @@ import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.operator.exchange.ExchangeService;
+import org.elasticsearch.compute.operator.exchange.ExchangeSinkHandler;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.TaskId;
@@ -43,11 +46,13 @@ import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
@@ -67,8 +72,9 @@ public class DataNodeRequestBoundReadIT extends AbstractExternalDataSourceIT {
     public void testExternalRequestExecutesTheCarriedReadWithNoRegisteredDataset() throws Exception {
         Path csv = createTempDir().resolve("rows.csv");
         Files.writeString(csv, "a\n1\n2\n", StandardCharsets.UTF_8);
-        DataNodeComputeResponse response = sendExternal(datasetRead(StoragePath.fileUri(csv), csv));
-        assertThat(response.shardLevelFailures().values(), empty());
+        ExternalResult result = sendExternal(datasetRead(StoragePath.fileUri(csv), csv));
+        assertThat(result.response().shardLevelFailures().values(), empty());
+        assertThat("both rows of the file are read", result.rows(), equalTo(2L));
     }
 
     /** Splits in the request and no shards: a split outside the read's resource is refused before anything is read. */
@@ -143,18 +149,48 @@ public class DataNodeRequestBoundReadIT extends AbstractExternalDataSourceIT {
         }
     }
 
-    /** Sends {@code exec} as an external-only request (its splits, no shards) to a random node, with a sink open. */
-    private DataNodeComputeResponse sendExternal(ExternalSourceExec exec) {
+    private record ExternalResult(DataNodeComputeResponse response, long rows) {}
+
+    /**
+     * Sends {@code exec} as an external-only request (its splits, no shards) to a random node, with a sink open, and reads
+     * the sink while the request runs: the node answers only once its pages have been fetched, as a coordinator would.
+     */
+    private ExternalResult sendExternal(ExternalSourceExec exec) {
         String node = randomFrom(internalCluster().getNodeNames());
         String sessionId = "bound-read-external-" + randomAlphaOfLength(8);
         ExchangeService exchange = internalCluster().getInstance(ExchangeService.class, node);
         // The coordinator opens the sink before it sends the request; without one the handler answers with an empty result.
-        exchange.createSinkHandler(sessionId, 1);
+        ExchangeSinkHandler sink = exchange.createSinkHandler(sessionId, 1);
+        AtomicLong rows = new AtomicLong();
+        PlainActionFuture<Void> drained = new PlainActionFuture<>();
+        drain(sink, rows, drained);
         try {
-            return send(node, request(sessionId, exec, List.of(), new String[0], exec.splits()));
+            DataNodeComputeResponse response = send(node, request(sessionId, exec, List.of(), new String[0], exec.splits()));
+            drained.actionGet(TIMEOUT);
+            return new ExternalResult(response, rows.get());
         } finally {
             exchange.finishSinkHandler(sessionId, null);
         }
+    }
+
+    /** Fetches pages from {@code sink} until it reports itself finished, counting their rows. */
+    private static void drain(ExchangeSinkHandler sink, AtomicLong rows, ActionListener<Void> done) {
+        sink.fetchPageAsync(false, ActionListener.wrap(response -> {
+            boolean finished;
+            try (response) {
+                Page page = response.takePage();
+                if (page != null) {
+                    rows.addAndGet(page.getPositionCount());
+                    page.releaseBlocks();
+                }
+                finished = response.finished();
+            }
+            if (finished) {
+                done.onResponse(null);
+            } else {
+                drain(sink, rows, done);
+            }
+        }, done::onFailure));
     }
 
     /**

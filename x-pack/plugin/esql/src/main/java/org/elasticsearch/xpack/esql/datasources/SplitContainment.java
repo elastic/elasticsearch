@@ -11,6 +11,7 @@ import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
+import org.elasticsearch.xpack.esql.datasources.spi.ExternalFailures;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -49,7 +50,12 @@ public final class SplitContainment {
         try {
             resources = resourcePaths(resource);
         } catch (IllegalArgumentException e) {
-            throw new ElasticsearchStatusException("external resource [{}] cannot be parsed", RestStatus.BAD_REQUEST, e, resource);
+            throw new ElasticsearchStatusException(
+                "external resource [{}] cannot be parsed",
+                RestStatus.BAD_REQUEST,
+                e,
+                ExternalFailures.redactHttpUrl(resource)
+            );
         }
         for (ExternalSplit split : splits) {
             checkSplit(resource, split, resources);
@@ -91,8 +97,8 @@ public final class SplitContainment {
         throw new ElasticsearchStatusException(
             "external resource [{}] does not cover split [{}]",
             RestStatus.BAD_REQUEST,
-            resource,
-            split instanceof FileSplit file ? file.path() : split.getClass().getSimpleName()
+            ExternalFailures.redactHttpUrl(resource),
+            split instanceof FileSplit file ? ExternalFailures.redactHttpUrl(file.path().toString()) : split.getClass().getSimpleName()
         );
     }
 

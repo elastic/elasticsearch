@@ -81,12 +81,14 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
     }
 
     public void testUnsupportedSources() {
-        String error = "INTO currently only supports ROW or local FROM as a source";
-        analyzer().addK8s().error("TS k8s | INTO dst", containsString(error));
+        String error = "INTO does not currently support remote clusters as a source";
         analyzer().addIndex("remote:employees", "mapping-default.json").error("FROM remote:employees | INTO dst", containsString(error));
-        analyzer().addEmployees()
-            .addIndex("remote:employees", "mapping-default.json")
-            .error("FROM employees, (FROM remote:employees) | INTO dst", containsString(error));
+    }
+
+    public void testTimeSeriesAndShowAreEligibleSources() {
+        as(analyzer().addK8s().query("TS k8s | INTO dst"), Into.class);
+        as(analyzer().addK8s().query("TS k8s | STATS m = AVG(network.cost) BY pod | INTO dst"), Into.class);
+        as(analyzer().query("SHOW INFO | INTO dst"), Into.class);
     }
 
     public void testSortWithLimitIsAnEligibleSource() {
@@ -110,7 +112,6 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
 
     public void testUnsupportedSourcesBelowDescribeAreRejected() {
         String error = Into.UNSUPPORTED_SOURCE;
-        analyzer().addK8s().error("TS k8s | DESCRIBE | INTO dst", containsString(error));
         analyzer().addIndex("remote:employees", "mapping-default.json")
             .error("FROM remote:employees | DESCRIBE | INTO dst", containsString(error));
     }

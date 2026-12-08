@@ -49,7 +49,7 @@ public class Into extends UnaryPlan
         PipelineBreaker,
         PostAnalysisPlanVerificationAware,
         PostAnalysisVerificationAware {
-    public static final String UNSUPPORTED_SOURCE = "INTO currently only supports ROW or local FROM as a source";
+    public static final String UNSUPPORTED_SOURCE = "INTO does not currently support remote clusters as a source";
     public static final String UNBOUNDED_SORT = "INTO cannot be preceded by an unbounded SORT [{}], since indices are not sorted: "
         + "add a LIMIT after the SORT, or remove the SORT";
 
@@ -59,6 +59,10 @@ public class Into extends UnaryPlan
     /** {@code NULL} is an all-null {@code _id} column, which leaves every id to the destination. */
     private static final Set<DataType> ID_TYPES = Set.of(DataType.KEYWORD, DataType.TEXT, DataType.NULL);
 
+    /**
+     * The write runs on the data nodes that hold the shards, and a remote cluster's nodes cannot bulk-write into the local destination.
+     * Remote sources are rejected until the write is planned on the coordinator for them, as it already is below a FORK or a subquery.
+     */
     private static final Set<String> LOCAL_ONLY = Set.of(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY);
 
     private final String destination;
@@ -154,7 +158,9 @@ public class Into extends UnaryPlan
     }
 
     private static boolean unsupportedSource(LogicalPlan child) {
-        return child.anyMatch(p -> p instanceof LeafPlan && isSupportedSource(p) == false);
+        return child.anyMatch(
+            p -> p instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()) == false
+        );
     }
 
     @Override
@@ -197,13 +203,6 @@ public class Into extends UnaryPlan
             }
         }
         return null;
-    }
-
-    private static boolean isSupportedSource(LogicalPlan leaf) {
-        return leaf instanceof Row
-            || (leaf instanceof EsRelation relation
-                && relation.indexMode().isTsdb() == false
-                && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()));
     }
 
     @Override

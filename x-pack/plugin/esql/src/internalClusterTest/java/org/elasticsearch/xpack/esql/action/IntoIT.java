@@ -76,6 +76,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     private static final String DESTINATION = "dest-into";
     private static final String SOURCE = "src-into";
+    private static final String TS_SOURCE = "src-into-ts";
     private static final String FAILING_SOURCE = "src-into-failing";
     private static final String RETRY_SOURCE = "src-into-retry";
     private static final String DATA_STREAM_PREFIX = "into-ds-";
@@ -385,6 +386,41 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         createSource();
         assertIntoTarget("FROM " + SOURCE + " | FORK (WHERE l < 2) (WHERE l > 2) | KEEP k, _fork", dynamic, 2);
         assertReadBackFrom(dynamic, "KEEP k, _fork | SORT k", List.of(List.of("a", "fork1"), List.of("c", "fork2")));
+    }
+
+    public void testTimeSeriesSource() {
+        createTimeSeriesSource();
+        assertInto("TS " + TS_SOURCE + " | STATS cpu = AVG(cpu) BY host | EVAL k = host, l = TO_LONG(cpu * 2) | KEEP k, l", 2);
+        assertReadBack("KEEP k, l | SORT k", List.of(List.of("a", 5L), List.of("b", 7L)));
+    }
+
+    public void testRawTimeSeriesSource() {
+        String dynamic = "dest-into-dynamic";
+        assertAcked(indicesAdmin().prepareCreate(dynamic));
+        createTimeSeriesSource();
+        assertIntoTarget("TS " + TS_SOURCE + " | KEEP host, cpu", dynamic, 3);
+        assertReadBackFrom(dynamic, "KEEP host, cpu | SORT host, cpu", List.of(List.of("a", 1.5), List.of("a", 2.5), List.of("b", 3.5)));
+    }
+
+    public void testPromqlSource() {
+        assumeTrue("requires PROMQL command", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
+        String dynamic = "dest-into-dynamic";
+        assertAcked(indicesAdmin().prepareCreate(dynamic));
+        createTimeSeriesSource();
+        assertIntoTarget(
+            "PROMQL index="
+                + TS_SOURCE
+                + " step=1m start=\"2024-01-01T00:00:00Z\" end=\"2024-01-01T00:05:00Z\" avg(cpu) | RENAME `avg(cpu)` AS cpu_avg",
+            dynamic,
+            2
+        );
+        assertReadBackFrom(dynamic, "KEEP cpu_avg | SORT cpu_avg", List.of(List.of(2.5), List.of(2.5)));
+    }
+
+    public void testShowSource() {
+        String dynamic = "dest-into-dynamic";
+        assertAcked(indicesAdmin().prepareCreate(dynamic));
+        assertIntoTarget("SHOW INFO", dynamic, 1);
     }
 
     public void testSubqueryWritesTheRowsOfEveryBranch() {
@@ -930,6 +966,33 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             true,
             IntStream.range(0, rows).mapToObj(i -> client().prepareIndex(SOURCE).setSource("k", keyPrefix + i)).collect(Collectors.toList())
         );
+    }
+
+    private void createTimeSeriesSource() {
+        assertAcked(
+            indicesAdmin().prepareCreate(TS_SOURCE)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.mode", "time_series")
+                        .putList("index.routing_path", List.of("host"))
+                        .put("index.time_series.start_time", "2020-01-01T00:00:00Z")
+                        .put("index.time_series.end_time", "2030-01-01T00:00:00Z")
+                )
+                .setMapping(
+                    "@timestamp",
+                    "type=date",
+                    "host",
+                    "type=keyword,time_series_dimension=true",
+                    "cpu",
+                    "type=double,time_series_metric=gauge"
+                )
+        );
+        // indexRandom adds routed bogus documents, which time series indices reject
+        var bulk = client().prepareBulk().setRefreshPolicy(WriteRequest.RefreshPolicy.IMMEDIATE);
+        bulk.add(client().prepareIndex(TS_SOURCE).setSource("@timestamp", "2024-01-01T00:00:00Z", "host", "a", "cpu", 1.5));
+        bulk.add(client().prepareIndex(TS_SOURCE).setSource("@timestamp", "2024-01-01T00:01:00Z", "host", "a", "cpu", 2.5));
+        bulk.add(client().prepareIndex(TS_SOURCE).setSource("@timestamp", "2024-01-01T00:00:00Z", "host", "b", "cpu", 3.5));
+        assertFalse(bulk.get().hasFailures());
     }
 
     private void createSource(Settings.Builder settings, String mapping) {

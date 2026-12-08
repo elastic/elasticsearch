@@ -17,7 +17,9 @@ import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.logging.MockAppender;
 import org.elasticsearch.common.logging.activity.ActivityLogWriter;
+import org.elasticsearch.common.logging.activity.QueryLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogger;
+import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
@@ -205,11 +207,11 @@ public class EsqlQueryLogTests extends ESTestCase {
         String field = EsqlLogProducer.SETTINGS_PREFIX + QuerySettings.PARAM_ANY_VALUE.name();
 
         ESLogMessage onSnapshot = new ESLogMessage();
-        EsqlLogProducer.addSettingsFields(onSnapshot, RESOLVED_SETTINGS, true);
+        EsqlLogProducer.addSettingsFields(new QueryLogMessage(onSnapshot, QueryLanguage.ESQL), RESOLVED_SETTINGS, true);
         assertThat(onSnapshot.get(field), is(QuerySettings.PARAM_ANY_VALUE_DEFAULT));
 
         ESLogMessage onRelease = new ESLogMessage();
-        EsqlLogProducer.addSettingsFields(onRelease, RESOLVED_SETTINGS, false);
+        EsqlLogProducer.addSettingsFields(new QueryLogMessage(onRelease, QueryLanguage.ESQL), RESOLVED_SETTINGS, false);
         assertThat(onRelease.getData(), not(hasKey(field)));
         // the settings that exist on every build are still logged
         assertThat(onRelease.get(EsqlLogProducer.SETTINGS_PREFIX + "time_zone"), is("Europe/Paris"));

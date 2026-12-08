@@ -9,8 +9,9 @@
 
 package org.elasticsearch.common.logging.activity;
 
-import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
+
+import java.util.Set;
 
 /**
  * Constants specific to logging queries - DSL search, ESQL, etc.
@@ -22,17 +23,18 @@ public interface QueryLogging {
     String QUERY_LOGGER_NAME = "elasticsearch.querylog";
 
     /**
-     * The root of every query logging field. A field directly under it is one that is not specific to a query language: it means the
-     * same thing whichever language writes it, even where not every language writes it yet, like the query text, the indices, the
-     * filter, the result count, how long the query took, its shards, clusters and resources. A field for something only one language
-     * has, settings of one language included, goes under that language's namespace instead, named with {@link QueryLanguage#field}.
-     * Adding a field at this root changes the schema every language shares, so it needs the query log schema owners' review.
+     * The root of every query logging field. Directly under it go only the fields every query language means the same thing by, even
+     * where not every language writes them yet, and the namespaces of the languages. {@link #SHARED_FIELDS} declares those fields: a
+     * producer can write no other field at the root, see {@link QueryLogMessage}. A field for something only one language has, settings
+     * of one language included, goes under that language's namespace, named with {@link QueryLanguage#field}. Declaring a new shared
+     * field changes the schema every language shares, so it needs the query log schema owners' review.
      */
     String ES_QUERY_FIELDS_PREFIX = "elasticsearch.querylog.";
 
     /**
-     * The query languages that write the query log, each with its own namespace under {@link #ES_QUERY_FIELDS_PREFIX}. A field that
-     * only one language produces is named with {@link #field}, for example {@code QueryLanguage.ESQL.field("datasets")}, which is
+     * The query languages that write the query log, each with its own namespace under {@link #ES_QUERY_FIELDS_PREFIX}. Each
+     * {@link ActivityLogProducer} logs one language, which it names in {@link ActivityLogProducer#language()}, and writes the fields only
+     * that language has under its namespace, named with {@link #field}: {@code QueryLanguage.ESQL.field("datasets")} is
      * {@code elasticsearch.querylog.esql.datasets}. A new query language adds a value here before it logs its first field.
      */
     enum QueryLanguage {
@@ -62,8 +64,31 @@ public interface QueryLogging {
         public String field(String name) {
             return prefix + name;
         }
+
+        /**
+         * Whether {@code name} is a field under this language's namespace.
+         */
+        public boolean owns(String name) {
+            return name.length() > prefix.length() && name.startsWith(prefix);
+        }
     }
 
+    /**
+     * The query language the query was written in, such as {@code dsl} or {@code promql}.
+     */
+    String QUERY_FIELD_TYPE = ES_QUERY_FIELDS_PREFIX + "type";
+    /**
+     * How long the query took, in nanoseconds.
+     */
+    String QUERY_FIELD_TOOK = ES_QUERY_FIELDS_PREFIX + "took";
+    /**
+     * How long the query took, in milliseconds.
+     */
+    String QUERY_FIELD_TOOK_MILLIS = ES_QUERY_FIELDS_PREFIX + "took_millis";
+    /**
+     * Written, as {@code true}, only when the query timed out.
+     */
+    String QUERY_FIELD_TIMED_OUT = ES_QUERY_FIELDS_PREFIX + "timed_out";
     /**
      * Query text.
      */
@@ -91,10 +116,6 @@ public interface QueryLogging {
     /** Element name under which positional parameters are stored */
     String QUERY_FIELD_PARAM_POSITIONAL = "?";
 
-    /**
-     * Did this query come from another cluster?
-     */
-    String QUERY_FIELD_IS_REMOTE = ES_QUERY_FIELDS_PREFIX + "is_remote";
     /**
      * Counts of the statuses of the clusters - successful, skipped, failed, etc.
      */
@@ -125,11 +146,36 @@ public interface QueryLogging {
     String QUERY_FIELD_RESOURCES_WAIT = QUERY_FIELD_RESOURCES + "wait_ns";
 
     /**
-     * Adds the search load of a query to its log message.
+     * The fields at the root of the query log, which mean the same thing whatever the query language. An entry ending with a dot is a
+     * group: any field under it is shared. A producer can write a field at the root only if it is declared here, see
+     * {@link QueryLogMessage}; every one of them is mapped in the query log template.
      */
-    static void addSearchLoad(ESLogMessage msg, SearchLoadMetrics searchLoad) {
-        msg.field(QUERY_FIELD_RESOURCES_LOAD, searchLoad.loadNanos());
-        msg.field(QUERY_FIELD_RESOURCES_CPU, searchLoad.cpuNanos());
-        msg.field(QUERY_FIELD_RESOURCES_WAIT, searchLoad.waitingNanos());
+    Set<String> SHARED_FIELDS = Set.of(
+        QUERY_FIELD_TYPE,
+        QUERY_FIELD_TOOK,
+        QUERY_FIELD_TOOK_MILLIS,
+        QUERY_FIELD_TIMED_OUT,
+        QUERY_FIELD_QUERY,
+        QUERY_FIELD_RESULT_COUNT,
+        QUERY_FIELD_INDICES,
+        QUERY_FIELD_SHARDS,
+        QUERY_FIELD_IS_SYSTEM,
+        QUERY_FIELD_FILTER,
+        QUERY_FIELD_PARAMS,
+        QUERY_FIELD_REMOTE_STATUS,
+        QUERY_FIELD_RESOURCES
+    );
+
+    /**
+     * Whether {@code name} is one of the {@link #SHARED_FIELDS}, or under one of its groups.
+     */
+    static boolean isSharedField(String name) {
+        for (String shared : SHARED_FIELDS) {
+            boolean matches = shared.endsWith(".") ? name.length() > shared.length() && name.startsWith(shared) : name.equals(shared);
+            if (matches) {
+                return true;
+            }
+        }
+        return false;
     }
 }

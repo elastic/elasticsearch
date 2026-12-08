@@ -29,9 +29,9 @@ import org.junit.BeforeClass;
 
 import java.util.Map;
 
+import static org.elasticsearch.action.search.SearchLogProducer.QUERY_FIELD_IS_REMOTE;
 import static org.elasticsearch.common.logging.activity.QueryLogger.QUERY_LOGGER_ENABLED;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_INDICES;
-import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_IS_REMOTE;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_REMOTES;
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_REMOTE_COUNT;
 import static org.elasticsearch.test.ActivityLoggingUtils.assertMessageSuccess;

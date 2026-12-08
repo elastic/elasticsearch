@@ -17,6 +17,10 @@ import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 
 import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_SHARDS;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_TIMED_OUT;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_TOOK;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_TOOK_MILLIS;
+import static org.elasticsearch.common.logging.activity.QueryLogging.QUERY_FIELD_TYPE;
 
 /**
  * Generic log producer class.
@@ -37,6 +41,11 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     String PARENT_NODE_ID_FIELD = "elasticsearch.parent.node.id";
 
     /**
+     * The query language this producer logs. The fields only that language has go under its namespace, see {@link QueryLogMessage}.
+     */
+    QueryLogging.QueryLanguage language();
+
+    /**
      * Produces a {@link ESLogMessage} if the producer decides to log, or nothing otherwise.
      */
     Optional<ESLogMessage> produce(Context context, ActionLoggingFields additionalFields, ToXContent.Params formatParams);
@@ -49,19 +58,20 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
     }
 
     /**
-     * Produces a {@link ESLogMessage} with common fields.
+     * Starts the message with the fields every query log message has, and returns it for the producer to add its own fields to.
      */
-    default ESLogMessage produceCommon(Context context, String prefix, ActionLoggingFields additionalFields) {
+    default QueryLogMessage produceCommon(Context context, ActionLoggingFields additionalFields) {
         var fields = new ESLogMessage();
+        var queryFields = new QueryLogMessage(fields, language());
         fields.withFields(additionalFields.logFields());
         fields.field(X_OPAQUE_ID_FIELD, context.getOpaqueId());
         fields.field(TRACE_ID_FIELD, context.getTraceId());
         long tookInNanos = context.getTookInNanos();
         fields.field(EVENT_DURATION_FIELD, tookInNanos);
         fields.field(EVENT_OUTCOME_FIELD, context.isSuccess() ? "success" : "failure");
-        fields.field(prefix + "took", tookInNanos);
-        fields.field(prefix + "took_millis", TimeUnit.NANOSECONDS.toMillis(tookInNanos));
-        fields.field(prefix + "type", context.getType());
+        queryFields.field(QUERY_FIELD_TOOK, tookInNanos);
+        queryFields.field(QUERY_FIELD_TOOK_MILLIS, TimeUnit.NANOSECONDS.toMillis(tookInNanos));
+        queryFields.field(QUERY_FIELD_TYPE, context.getType());
         fields.field(EVENT_ACTION_FIELD, context.getAction());
         fields.field(TASK_ID_FIELD, context.getTaskId());
         context.getParentTaskId().ifPresent(taskId -> {
@@ -73,17 +83,17 @@ public interface ActivityLogProducer<Context extends QueryCaptureContext> {
             fields.field("error.message", context.getErrorMessage());
         }
         if (context.isTimedOut()) {
-            fields.field(prefix + "timed_out", true);
+            queryFields.field(QUERY_FIELD_TIMED_OUT, true);
         }
         context.shardInfo().ifPresent(shardInfo -> {
-            fields.field(QUERY_FIELD_SHARDS + "successful", shardInfo.successfulShards());
+            queryFields.field(QUERY_FIELD_SHARDS + "successful", shardInfo.successfulShards());
             if (shardInfo.skippedShards() != null && shardInfo.skippedShards() > 0) {
-                fields.field(QUERY_FIELD_SHARDS + "skipped", shardInfo.skippedShards());
+                queryFields.field(QUERY_FIELD_SHARDS + "skipped", shardInfo.skippedShards());
             }
             if (shardInfo.failedShards() != null && shardInfo.failedShards() > 0) {
-                fields.field(QUERY_FIELD_SHARDS + "failed", shardInfo.failedShards());
+                queryFields.field(QUERY_FIELD_SHARDS + "failed", shardInfo.failedShards());
             }
         });
-        return fields;
+        return queryFields;
     }
 }

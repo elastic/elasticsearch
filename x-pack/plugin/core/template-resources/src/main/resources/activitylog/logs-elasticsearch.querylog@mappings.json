@@ -132,10 +132,6 @@
                     }
                   }
                 },
-                "settings": {
-                  "dynamic": true,
-                  "type": "object"
-                },
                 "esql": {
                   "properties": {
                     "profile": {
@@ -153,6 +149,24 @@
                     "views": {
                       "type": "keyword",
                       "ignore_above": 2048
+                    },
+                    "settings": {
+                      "dynamic": true,
+                      "type": "object"
+                    },
+                    "view_settings": {
+                      "type": "flattened",
+                      "ignore_above": 256
+                    },
+                    "time_range_filter": {
+                      "properties": {
+                        "from": {
+                          "type": "date"
+                        },
+                        "to": {
+                          "type": "date"
+                        }
+                      }
                     }
                   }
                 },
@@ -165,20 +179,28 @@
                     "total_count_partial": {
                       "type": "boolean",
                       "index": false
+                    },
+                    "has_aggregations": {
+                      "type": "boolean",
+                      "index": false
+                    },
+                    "is_remote": {
+                      "type": "boolean",
+                      "index": false
                     }
                   }
                 },
                 "has_aggregations": {
-                  "type": "boolean",
-                  "index": false
+                  "type": "alias",
+                  "path": "elasticsearch.querylog.dsl.has_aggregations"
                 },
                 "indices": {
                   "type": "keyword",
                   "ignore_above": 2048
                 },
                 "is_remote": {
-                  "type": "boolean",
-                  "index": false
+                  "type": "alias",
+                  "path": "elasticsearch.querylog.dsl.is_remote"
                 },
                 "is_system": {
                   "type": "boolean",
@@ -198,20 +220,6 @@
                   "type": "flattened",
                   "preserve_leaf_arrays": "exact",
                   "ignore_above": 32765
-                },
-                "view_settings": {
-                  "type": "flattened",
-                  "ignore_above": 256
-                },
-                "time_range_filter": {
-                  "properties": {
-                    "from": {
-                      "type": "date"
-                    },
-                    "to": {
-                      "type": "date"
-                    }
-                  }
                 },
                 "resources": {
                   "properties": {

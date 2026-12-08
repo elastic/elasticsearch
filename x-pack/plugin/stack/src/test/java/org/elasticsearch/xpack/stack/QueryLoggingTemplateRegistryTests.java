@@ -149,62 +149,66 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
     }
 
     /**
-     * The fields directly under {@code elasticsearch.querylog} that are not specific to a query language, see
-     * {@link QueryLogging#ES_QUERY_FIELDS_PREFIX}. A field for something only one language has goes under that language's namespace,
-     * named with {@link QueryLanguage#field}, and is not added here.
+     * The root of the query log holds the {@link QueryLogging#SHARED_FIELDS shared fields} and one namespace per {@link QueryLanguage}.
+     * The only other thing mapped there is an alias that keeps the old name of a field that moved into its language's namespace.
      */
-    private static final Set<String> SHARED_ROOT_FIELDS = Set.of(
-        "query",
-        "type",
-        "took",
-        "took_millis",
-        "timed_out",
-        "result_count",
-        "indices",
-        "filter",
-        "params",
-        "shards",
-        "clusters",
-        "resources",
-        "is_system",
-        "is_remote"
-    );
-
-    /**
-     * Fields for something only one language has that were mapped at the root before the language namespaces existed. They stay until
-     * they are moved, which changes the schema, and are removed from here when they are. Nothing new is added here.
-     */
-    private static final Set<String> SINGLE_LANGUAGE_ROOT_FIELDS = Set.of(
-        "has_aggregations",
-        "settings",
-        "view_settings",
-        "time_range_filter"
-    );
-
     public void testQueryLogRootHoldsOnlySharedFieldsAndLanguageNamespaces() throws IOException {
-        Map<String, Object> querylog = castMap(
-            castMap(castMap(castMap(loadMappings().get("properties")).get("elasticsearch")).get("properties")).get("querylog")
-        );
+        Map<String, Object> root = castMap(queryLogMapping().get("properties"));
         Set<String> namespaces = Arrays.stream(QueryLanguage.values()).map(QueryLanguage::namespace).collect(Collectors.toSet());
-        Set<String> rootFields = castMap(querylog.get("properties")).keySet();
-        for (String field : SINGLE_LANGUAGE_ROOT_FIELDS) {
-            assertTrue(
-                "[" + field + "] is no longer mapped at the root; remove it from SINGLE_LANGUAGE_ROOT_FIELDS",
-                rootFields.contains(field)
-            );
-        }
-        for (String field : rootFields) {
+        Set<String> sharedRoots = QueryLogging.SHARED_FIELDS.stream()
+            .map(field -> field.substring(QueryLogging.ES_QUERY_FIELDS_PREFIX.length()).split("\\.")[0])
+            .collect(Collectors.toSet());
+        for (Map.Entry<String, Object> entry : root.entrySet()) {
+            String field = entry.getKey();
+            Map<String, Object> mapping = castMap(entry.getValue());
+            if ("alias".equals(mapping.get("type"))) {
+                String path = (String) mapping.get("path");
+                assertTrue(
+                    "["
+                        + field
+                        + "] is an alias at the root of the query log for ["
+                        + path
+                        + "], which is not under a language's namespace",
+                    Arrays.stream(QueryLanguage.values()).anyMatch(language -> language.owns(path))
+                );
+                continue;
+            }
             assertTrue(
                 "["
                     + QueryLogging.ES_QUERY_FIELDS_PREFIX
                     + field
-                    + "] is mapped at the root of the query log, which holds only fields that are not specific to a query language. A"
-                    + " field for something only one language has goes under that language's namespace: name it with"
-                    + " QueryLogging.QueryLanguage.field and map it there. A field that means the same thing for every language is added"
-                    + " to SHARED_ROOT_FIELDS, with the query log schema owners' review.",
-                SHARED_ROOT_FIELDS.contains(field) || namespaces.contains(field) || SINGLE_LANGUAGE_ROOT_FIELDS.contains(field)
+                    + "] is mapped at the root of the query log, which holds only fields that mean the same thing for every query"
+                    + " language. A field for something only one language has goes under that language's namespace: name it with"
+                    + " QueryLogging.QueryLanguage.field and map it there. A field shared by every language is declared in"
+                    + " QueryLogging.SHARED_FIELDS, with the query log schema owners' review.",
+                sharedRoots.contains(field) || namespaces.contains(field)
             );
         }
+    }
+
+    /**
+     * A producer can write any of the {@link QueryLogging#SHARED_FIELDS} at the root, so each is mapped there: a field, or a group's
+     * object.
+     */
+    public void testEverySharedFieldIsMapped() throws IOException {
+        Map<String, Object> querylog = queryLogMapping();
+        for (String shared : QueryLogging.SHARED_FIELDS) {
+            String path = shared.substring(QueryLogging.ES_QUERY_FIELDS_PREFIX.length());
+            if (path.endsWith(".")) {
+                path = path.substring(0, path.length() - 1);
+            }
+            Map<String, Object> mapping = querylog;
+            for (String part : path.split("\\.")) {
+                Object properties = mapping.get("properties");
+                Object next = properties == null ? null : castMap(properties).get(part);
+                assertNotNull("[" + shared + "] is declared in QueryLogging.SHARED_FIELDS but is not mapped", next);
+                mapping = castMap(next);
+            }
+        }
+    }
+
+    private Map<String, Object> queryLogMapping() throws IOException {
+        return castMap(castMap(castMap(castMap(loadMappings().get("properties")).get("elasticsearch")).get("properties")).get("querylog"));
     }
 
     private Map<String, Object> loadMappings() throws IOException {

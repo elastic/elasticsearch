@@ -12,6 +12,7 @@ package org.elasticsearch.action.search;
 import org.apache.lucene.search.TotalHits;
 import org.elasticsearch.common.logging.ESLogMessage;
 import org.elasticsearch.common.logging.activity.ActivityLogProducer;
+import org.elasticsearch.common.logging.activity.QueryLogMessage;
 import org.elasticsearch.common.logging.activity.QueryLogging;
 import org.elasticsearch.common.logging.activity.QueryLogging.QueryLanguage;
 import org.elasticsearch.index.ActionLoggingFields;
@@ -20,18 +21,21 @@ import org.elasticsearch.xcontent.ToXContent;
 import java.util.Arrays;
 import java.util.Optional;
 
-import static org.elasticsearch.common.logging.activity.QueryLogging.ES_QUERY_FIELDS_PREFIX;
-
 public class SearchLogProducer implements ActivityLogProducer<SearchCaptureContext> {
 
     public static final String[] NEVER_MATCH = new String[] { "*", "-*" };
-    /**
-     * Only DSL produces this field, so it belongs under {@link QueryLanguage#DSL}. It predates that rule and shipped at the root, where
-     * it stays so the released schema keeps its meaning.
-     */
-    public static final String QUERY_FIELD_HAS_AGGREGATIONS = ES_QUERY_FIELDS_PREFIX + "has_aggregations";
+    public static final String QUERY_FIELD_HAS_AGGREGATIONS = QueryLanguage.DSL.field("has_aggregations");
     public static final String QUERY_FIELD_SEARCH_HITS = QueryLanguage.DSL.field("total_count");
     public static final String QUERY_FIELD_SEARCH_HITS_GTE = QueryLanguage.DSL.field("total_count_partial");
+    /**
+     * Whether the search came from another cluster, as one cluster's part of a cross-cluster search.
+     */
+    public static final String QUERY_FIELD_IS_REMOTE = QueryLanguage.DSL.field("is_remote");
+
+    @Override
+    public QueryLanguage language() {
+        return QueryLanguage.DSL;
+    }
 
     @Override
     public Optional<ESLogMessage> produce(
@@ -43,7 +47,7 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
             // Exclude no-match pattern searches, there's not much use in them
             return Optional.empty();
         }
-        ESLogMessage msg = produceCommon(context, ES_QUERY_FIELDS_PREFIX, additionalFields);
+        QueryLogMessage msg = produceCommon(context, additionalFields);
         msg.field(QueryLogging.QUERY_FIELD_QUERY, context.getQuery(formatParams));
         msg.field(QueryLogging.QUERY_FIELD_INDICES, context.getIndices());
         msg.field(QueryLogging.QUERY_FIELD_RESULT_COUNT, context.getResultCount());
@@ -60,7 +64,7 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
 
         var searchLoad = context.getSearchLoad();
         if (searchLoad != null) {
-            QueryLogging.addSearchLoad(msg, searchLoad);
+            msg.searchLoad(searchLoad);
         }
 
         var clusters = context.getClusters();
@@ -74,9 +78,9 @@ public class SearchLogProducer implements ActivityLogProducer<SearchCaptureConte
                 .forEach((status, count) -> msg.field(QueryLogging.QUERY_FIELD_REMOTE_STATUS + status, count));
         }
         if (context.isFromRemote()) {
-            msg.field(QueryLogging.QUERY_FIELD_IS_REMOTE, true);
+            msg.field(QUERY_FIELD_IS_REMOTE, true);
         }
-        return Optional.of(msg);
+        return Optional.of(msg.message());
     }
 
 }

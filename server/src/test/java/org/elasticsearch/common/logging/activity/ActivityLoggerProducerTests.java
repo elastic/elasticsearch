@@ -46,7 +46,12 @@ public class ActivityLoggerProducerTests extends ESTestCase {
                 ActionLoggingFields additionalFields,
                 ToXContent.Params formatParams
             ) {
-                return Optional.of(produceCommon(ctx, QueryLogging.ES_QUERY_FIELDS_PREFIX, additionalFields));
+                return Optional.of(produceCommon(ctx, additionalFields).message());
+            }
+
+            @Override
+            public QueryLogging.QueryLanguage language() {
+                return QueryLogging.QueryLanguage.DSL;
             }
 
             @Override
@@ -88,6 +93,13 @@ public class ActivityLoggerProducerTests extends ESTestCase {
         ActionLoggingFields fields = mock(ActionLoggingFields.class);
         when(fields.logFields()).thenReturn(Map.of("foo", "bar"));
         return fields;
+    }
+
+    /** The message {@code produceCommon} returns takes the producer's own language's fields and no other language's. */
+    public void testProduceCommonIsScopedToTheProducersLanguage() {
+        QueryLogMessage message = producer.produceCommon(makeSuccessContext(), makeFields());
+        message.field(QueryLogging.QueryLanguage.DSL.field("total_count"), 1);
+        expectThrows(AssertionError.class, () -> message.field(QueryLogging.QueryLanguage.ESQL.field("datasets"), "ds"));
     }
 
     public void testSuccess() {

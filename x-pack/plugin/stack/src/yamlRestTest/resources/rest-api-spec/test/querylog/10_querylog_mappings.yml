@@ -62,3 +62,38 @@ teardown:
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.datasets: { type: keyword, ignore_above: 2048 } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.data_sources: { type: keyword, ignore_above: 2048 } }
   - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.views: { type: keyword, ignore_above: 2048 } }
+
+---
+"Fields only one language has are mapped under its namespace, with aliases for the DSL fields that moved":
+  - do:
+      index:
+        index: logs-elasticsearch.querylog-default
+        op_type: create
+        refresh: true
+        body:
+          "@timestamp": "2026-12-08T00:00:00Z"
+          elasticsearch.querylog.dsl.has_aggregations: true
+          elasticsearch.querylog.dsl.is_remote: true
+          elasticsearch.querylog.esql.settings.time_zone: "Z"
+          elasticsearch.querylog.esql.view_settings: { v: { time_zone: "Z" } }
+          elasticsearch.querylog.esql.time_range_filter.from: "2026-12-01T00:00:00Z"
+          elasticsearch.querylog.esql.time_range_filter.to: "2026-12-08T00:00:00Z"
+
+  - do:
+      indices.get_data_stream:
+        name: logs-elasticsearch.querylog-default
+  - set: { data_streams.0.indices.0.index_name: idx }
+
+  - do:
+      indices.get_mapping:
+        index: logs-elasticsearch.querylog-default
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.dsl.properties.has_aggregations: { type: boolean, index: false } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.dsl.properties.is_remote: { type: boolean, index: false } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.has_aggregations: { type: alias, path: elasticsearch.querylog.dsl.has_aggregations } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.is_remote: { type: alias, path: elasticsearch.querylog.dsl.is_remote } }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.settings.properties.time_zone.type: keyword }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.view_settings.type: flattened }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.from.type: date }
+  - match: { $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.esql.properties.time_range_filter.properties.to.type: date }
+  - is_false: $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.settings
+  - is_false: $body.$idx.mappings.properties.elasticsearch.properties.querylog.properties.time_range_filter

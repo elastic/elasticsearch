@@ -49,7 +49,9 @@ public class QueryLoggingTemplateRegistry extends IndexTemplateRegistry {
     // version 16: views
     // version 17: search load under resources, for every query language
     // version 18: datasets, data_sources and views move under esql
-    public static final int INDEX_TEMPLATE_VERSION = 18;
+    // version 19: settings, view_settings and time_range_filter move under esql, has_aggregations and is_remote under dsl, the last
+    // two keeping their old names as aliases
+    public static final int INDEX_TEMPLATE_VERSION = 19;
 
     public static final String QUERY_LOGGING_TEMPLATE_VERSION_VARIABLE = "xpack.stack.querylog.template.version";
 

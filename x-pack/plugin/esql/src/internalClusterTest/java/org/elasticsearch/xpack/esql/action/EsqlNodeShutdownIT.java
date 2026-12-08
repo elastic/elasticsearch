@@ -21,6 +21,7 @@ import org.elasticsearch.node.ShutdownPrepareService;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
@@ -227,6 +228,13 @@ public class EsqlNodeShutdownIT extends AbstractPausableIntegTestCase {
      * resolved again, since a request to the node it moved to is skipped once the query is cancelled. That the failure is not read
      * as one of the node is checked in {@code DataNodeRequestSenderTests}.
      */
+    @TestLogging(
+        value = "org.elasticsearch.transport.TransportService:DEBUG,"
+            + "org.elasticsearch.transport.ClusterConnectionManager:DEBUG,"
+            + "org.elasticsearch.transport.TcpTransport:DEBUG,"
+            + "org.elasticsearch.compute.operator.exchange:DEBUG",
+        reason = "https://github.com/elastic/elasticsearch/issues/168737"
+    )
     public void testDataRequestFailedOnSendWithoutPartialResultsFailsTheQuery() throws Exception {
         assertDataRequestCutOffBeforeFirstPage(false, false);
     }

@@ -13,6 +13,8 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -465,6 +467,31 @@ public final class SchemaReconciliation {
                     + STRICT_MISMATCH_FIX
             );
         }
+        // What one element of a list of structs holds is part of the column, so strict compares it too.
+        if (Objects.equals(elementField(refAttr), elementField(fileAttr)) == false) {
+            throw new IllegalArgumentException(
+                "["
+                    + label.apply(filePath)
+                    + "]: the elements of column ["
+                    + fileAttr.name()
+                    + "] hold "
+                    + describeElement(elementField(fileAttr))
+                    + ", in ["
+                    + label.apply(refPath)
+                    + "] they hold "
+                    + describeElement(elementField(refAttr))
+                    + STRICT_MISMATCH_FIX
+            );
+        }
+    }
+
+    @Nullable
+    private static EsField elementField(Attribute column) {
+        return column instanceof ReferenceAttribute reference ? reference.elementField() : null;
+    }
+
+    private static String describeElement(@Nullable EsField element) {
+        return element == null ? "no fields" : "[" + ElementFields.describe(element) + "]";
     }
 
     /**
@@ -549,7 +576,7 @@ public final class SchemaReconciliation {
                 MergeEntry existing = unified.get(name);
                 if (existing == null) {
                     boolean attrNullable = attr.nullable() == Nullability.TRUE;
-                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath));
+                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath, elementField(attr)));
                     if (unified.size() > maxFields) {
                         throw ExternalClientException.schemaTooWide(
                             "the union of the files' columns has more than [" + maxFields + "] columns; "
@@ -564,6 +591,7 @@ public final class SchemaReconciliation {
                     if (existing.type != attr.dataType()) {
                         existing.type = widenToCommonOrKeyword(existing.type, attr.dataType());
                     }
+                    existing.mergeElement(elementField(attr));
                     boolean fileIsNullable = attr.nullable() == Nullability.TRUE;
                     existing.nullable = existing.nullable || fileIsNullable;
                 }
@@ -591,7 +619,7 @@ public final class SchemaReconciliation {
             String name = e.getKey();
             MergeEntry me = e.getValue();
             Nullability nullability = me.nullable ? Nullability.TRUE : Nullability.FALSE;
-            unifiedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, me.type, nullability, null, false));
+            unifiedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, me.type, nullability, null, false, null, me.element()));
         }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
@@ -817,10 +845,42 @@ public final class SchemaReconciliation {
         boolean nullable;
         final StoragePath firstSeenIn;
 
+        /** What one element holds while every file seen so far has the column as a list of structs; see {@link #mergeElement}. */
+        @Nullable
+        private EsField element;
+        private boolean elementLost;
+
         MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn) {
+            this(type, nullable, firstSeenIn, null);
+        }
+
+        MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn, @Nullable EsField element) {
             this.type = type;
             this.nullable = nullable;
             this.firstSeenIn = firstSeenIn;
+            this.element = element;
+            this.elementLost = element == null;
+        }
+
+        /**
+         * Merges another file's element into this column's, field by field with the rule for the column's own type. A file whose
+         * column is no list of structs leaves the column without element fields, as a type no other widening reaches does.
+         */
+        void mergeElement(@Nullable EsField other) {
+            if (elementLost) {
+                return;
+            }
+            if (other == null || type != DataType.UNSUPPORTED) {
+                element = null;
+                elementLost = true;
+                return;
+            }
+            element = ElementFields.union(element, other, SchemaReconciliation::widenToCommonOrKeyword);
+        }
+
+        @Nullable
+        EsField element() {
+            return element;
         }
     }
 

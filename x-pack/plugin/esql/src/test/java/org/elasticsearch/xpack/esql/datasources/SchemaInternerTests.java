@@ -23,6 +23,7 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
 import java.util.List;
@@ -205,6 +206,30 @@ public class SchemaInternerTests extends ESTestCase {
         ClusterSettings clusterSettings = new ClusterSettings(settings, ClusterSettings.BUILT_IN_CLUSTER_SETTINGS);
         return new HierarchyCircuitBreakerService(CircuitBreakerMetrics.NOOP, settings, List.of(), clusterSettings).getBreaker(
             CircuitBreaker.REQUEST
+        );
+    }
+
+    /** Two lists of structs of one name are one interned column only when their elements are equal. */
+    public void testInternerKeepsDifferentElementsApart() {
+        SchemaInterner interner = new SchemaInterner(null, 0);
+        Attribute narrow = items(attribute("qty", DataType.INTEGER, Nullability.TRUE, false));
+        Attribute wide = items(attribute("qty", DataType.LONG, Nullability.TRUE, false));
+        assertSame(narrow, interner.canonicalize(List.of(narrow)).get(0));
+        assertSame(wide, interner.canonicalize(List.of(wide)).get(0));
+        assertSame(narrow, interner.canonicalize(List.of(items(attribute("qty", DataType.INTEGER, Nullability.TRUE, false)))).get(0));
+    }
+
+    private static Attribute items(Attribute... element) {
+        return new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "items",
+            DataType.UNSUPPORTED,
+            Nullability.TRUE,
+            null,
+            false,
+            null,
+            ElementFields.of("items", List.of(element))
         );
     }
 }

@@ -19,6 +19,8 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
@@ -1586,6 +1588,107 @@ public class SchemaReconciliationTests extends ESTestCase {
      * File schemas share attribute instances across files, so {@link Attribute#equals(Object)} (which includes
      * {@code NameId}) no longer matches the per-file inputs. Compare name, type, nullability, and synthetic.
      */
+    public void testStrictAcceptsListsOfStructsWithEqualElements() {
+        List<Attribute> schema = List.of(attr("id", DataType.LONG), items(attr("sku", DataType.KEYWORD), attr("qty", DataType.INTEGER)));
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileStrict(f1, orderedMap(f1, meta(schema), f2, meta(schema)));
+
+        assertEquals("qty:integer, sku:keyword", ElementFields.describe(elementOf(result.unifiedSchema().get(1))));
+    }
+
+    /** What one element holds is part of the column, so strict refuses two files that disagree on it as on a column's type. */
+    public void testStrictRejectsListsOfStructsWithDifferentElements() {
+        List<Attribute> schema1 = List.of(items(attr("sku", DataType.KEYWORD), attr("qty", DataType.INTEGER)));
+        List<Attribute> schema2 = List.of(items(attr("sku", DataType.KEYWORD), attr("qty", DataType.LONG)));
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(f1, meta(schema1), f2, meta(schema2));
+
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SchemaReconciliation.reconcileStrict(f1, metadata));
+        assertEquals(
+            "[f2.parquet]: the elements of column [items] hold [qty:long, sku:keyword], in [f1.parquet] they hold "
+                + "[qty:integer, sku:keyword]; set [schema_resolution] to [union_by_name] to merge schemas",
+            e.getMessage()
+        );
+    }
+
+    public void testStrictRejectsListOfStructsAgainstAnotherUnsupportedColumn() {
+        List<Attribute> schema1 = List.of(items(attr("sku", DataType.KEYWORD)));
+        List<Attribute> schema2 = List.of(attr("items", DataType.UNSUPPORTED));
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(f1, meta(schema1), f2, meta(schema2));
+
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SchemaReconciliation.reconcileStrict(f1, metadata));
+        assertThat(
+            e.getMessage(),
+            containsString("the elements of column [items] hold no fields, in [f1.parquet] they hold [sku:keyword]")
+        );
+    }
+
+    /** Union merges two files' elements field by field, with the rule it applies to columns. */
+    public void testUnionByNameMergesElementsFieldByField() {
+        List<Attribute> schema1 = List.of(items(attr("sku", DataType.KEYWORD), attr("qty", DataType.INTEGER)));
+        List<Attribute> schema2 = List.of(items(attr("qty", DataType.LONG), attr("color", DataType.KEYWORD)));
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(
+            orderedMap(f1, meta(schema1), f2, meta(schema2)),
+            WarningSinks.FAILING
+        );
+
+        assertEquals("color:keyword, qty:long, sku:keyword", ElementFields.describe(elementOf(result.unifiedSchema().get(0))));
+    }
+
+    public void testUnionByNameKeepsElementOfAColumnOneFileLacks() {
+        List<Attribute> schema1 = List.of(attr("id", DataType.LONG), items(attr("sku", DataType.KEYWORD)));
+        List<Attribute> schema2 = List.of(attr("id", DataType.LONG));
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(
+            orderedMap(f1, meta(schema1), f2, meta(schema2)),
+            WarningSinks.FAILING
+        );
+
+        assertEquals("sku:keyword", ElementFields.describe(elementOf(result.unifiedSchema().get(1))));
+    }
+
+    /** A file whose column is some other unsupported type leaves the column without element fields. */
+    public void testUnionByNameDropsElementWhenAFileHasNoListOfStructs() {
+        List<Attribute> schema1 = List.of(items(attr("sku", DataType.KEYWORD)));
+        List<Attribute> schema2 = List.of(attr("items", DataType.UNSUPPORTED));
+        StoragePath f1 = path("s3://b/f1.parquet");
+        StoragePath f2 = path("s3://b/f2.parquet");
+
+        for (var metadata : List.of(orderedMap(f1, meta(schema1), f2, meta(schema2)), orderedMap(f2, meta(schema2), f1, meta(schema1)))) {
+            SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+            assertEquals(DataType.UNSUPPORTED, result.unifiedSchema().get(0).dataType());
+            assertNull(elementOf(result.unifiedSchema().get(0)));
+        }
+    }
+
+    private static Attribute items(Attribute... element) {
+        return new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "items",
+            DataType.UNSUPPORTED,
+            Nullability.TRUE,
+            null,
+            false,
+            null,
+            ElementFields.of("items", List.of(element))
+        );
+    }
+
+    private static EsField elementOf(Attribute column) {
+        return ((ReferenceAttribute) column).elementField();
+    }
+
     private static void assertEqualsIgnoringIds(List<Attribute> expected, List<Attribute> actual) {
         assertEquals(expected.size(), actual.size());
         for (int i = 0; i < expected.size(); i++) {

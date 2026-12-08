@@ -61,6 +61,8 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.FormatNameResolver;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
@@ -4263,6 +4265,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         private final CircuitBreaker breaker;
         private long reserved;
         private long pending;
+        private int emitted;
 
         SchemaBudget(CircuitBreaker breaker) {
             this.breaker = breaker;
@@ -4276,6 +4279,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 breaker.addEstimateBytesAndMaybeBreak(bytes, LABEL);
                 reserved += bytes;
             }
+        }
+
+        /** Counts one more field described, a column or a field of a list of structs' element, against the width cap. */
+        void emit() {
+            emitted++;
+        }
+
+        /** The fields described so far, the element fields of lists of structs included. */
+        int emitted() {
+            return emitted;
         }
 
         @Override
@@ -4297,8 +4310,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         SchemaBudget budget
     ) {
         // Stop at the cap rather than finish the list: a schema is flattened to one attribute per leaf, so a narrow
-        // footer of deeply nested groups can still describe far more columns than it has fields.
-        if (out.size() >= schemaMaxFields) {
+        // footer of deeply nested groups can still describe far more columns than it has fields. The fields of a list of
+        // structs' element count too: they are described as columns are.
+        if (budget.emitted() >= schemaMaxFields) {
             throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields));
         }
         budget.add(dottedPath);
@@ -4308,11 +4322,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 dottedPath,
                 MAX_STRUCT_FLATTENING_DEPTH
             );
+            budget.emit();
             out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, DataType.UNSUPPORTED, Nullability.TRUE, null, false));
             return;
         }
         Nullability leafNullability = pathAllRequired ? Nullability.FALSE : Nullability.TRUE;
         if (field.isPrimitive()) {
+            budget.emit();
             out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertParquetTypeToEsql(field), leafNullability, null, false));
             return;
         }
@@ -4321,13 +4337,47 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
-            out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, convertGroupTypeToEsql(group), leafNullability, null, false));
+            budget.emit();
+            DataType type = convertGroupTypeToEsql(group);
+            EsField element = type == DataType.UNSUPPORTED ? elementFields(group, dottedPath, depth, budget) : null;
+            out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, type, leafNullability, null, false, null, element));
             return;
         }
         for (Type child : group.getFields()) {
             boolean childAllRequired = pathAllRequired && child.isRepetition(Type.Repetition.REQUIRED);
             collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, out, budget);
         }
+    }
+
+    /**
+     * What one element of {@code group} holds when it is a list of structs, described by the same walk as the file's columns, so a
+     * field of the element has the type it would have as a column; {@code null} for any other group, or an element with no fields.
+     */
+    @Nullable
+    private EsField elementFields(GroupType group, String dottedPath, int depth, SchemaBudget budget) {
+        Type element = listElementOf(group);
+        if (element == null || element.isPrimitive() || element.getLogicalTypeAnnotation() != null) {
+            return null;
+        }
+        List<Attribute> fields = new ArrayList<>();
+        for (Type child : element.asGroupType().getFields()) {
+            collectAttributes(child, child.getName(), depth + 1, false, fields, budget);
+        }
+        return fields.isEmpty() ? null : ElementFields.of(dottedPath, fields);
+    }
+
+    /** The element type of a Parquet {@code LIST}, or {@code null} when {@code group} is no list Parquet's rules can read. */
+    @Nullable
+    private static Type listElementOf(GroupType group) {
+        if (group.getLogicalTypeAnnotation() instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation == false
+            || group.getFieldCount() != 1) {
+            return null;
+        }
+        Type repeatedType = group.getType(0);
+        if (repeatedType.isRepetition(Type.Repetition.REPEATED) == false) {
+            return null;
+        }
+        return isListElementType(repeatedType, group.getName()) ? repeatedType : repeatedType.asGroupType().getType(0);
     }
 
     private static DataType convertParquetTypeToEsql(Type parquetType) {
@@ -4416,16 +4466,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * everything else (MAP, VARIANT, LIST&lt;STRUCT&gt;, UNION) is UNSUPPORTED.
      */
     private static DataType convertGroupTypeToEsql(GroupType groupType) {
-        LogicalTypeAnnotation logical = groupType.getLogicalTypeAnnotation();
-        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation && groupType.getFieldCount() == 1) {
-            Type repeatedType = groupType.getType(0);
-            if (repeatedType.isRepetition(Type.Repetition.REPEATED) == false) {
-                return DataType.UNSUPPORTED;
-            }
-            Type elementType = isListElementType(repeatedType, groupType.getName()) ? repeatedType : repeatedType.asGroupType().getType(0);
-            if (elementType.isPrimitive()) {
-                return convertParquetTypeToEsql(elementType);
-            }
+        Type elementType = listElementOf(groupType);
+        if (elementType != null && elementType.isPrimitive()) {
+            return convertParquetTypeToEsql(elementType);
         }
         return DataType.UNSUPPORTED;
     }

@@ -13,6 +13,8 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -44,6 +46,9 @@ public final class SchemaCacheEntry {
     private final DataType[] columnTypes;
     private final Nullability[] columnNullabilities;
     private final boolean[] columnSynthetics;
+    /** What one element of each list-of-structs column holds, {@code null} where no column carries one. */
+    @Nullable
+    private final EsField[] columnElements;
     private final String sourceType;
     private final String location;
     private final Map<String, Object> safeMetadata;
@@ -64,15 +69,49 @@ public final class SchemaCacheEntry {
         List<String> warnings,
         List<WidenedColumn> widenedColumns
     ) {
+        this(
+            columnNames,
+            columnTypes,
+            columnNullabilities,
+            columnSynthetics,
+            null,
+            sourceType,
+            location,
+            safeMetadata,
+            connectorConfig,
+            warnings,
+            widenedColumns
+        );
+    }
+
+    /**
+     * @param columnElements per column, what one element of a list of structs holds, as
+     *                       {@link ReferenceAttribute#elementField()} carries it; {@code null} when no column has one.
+     */
+    public SchemaCacheEntry(
+        String[] columnNames,
+        DataType[] columnTypes,
+        Nullability[] columnNullabilities,
+        boolean[] columnSynthetics,
+        @Nullable EsField[] columnElements,
+        String sourceType,
+        String location,
+        Map<String, Object> safeMetadata,
+        Map<String, Object> connectorConfig,
+        List<String> warnings,
+        List<WidenedColumn> widenedColumns
+    ) {
         if (columnNames.length != columnTypes.length
             || columnNames.length != columnNullabilities.length
-            || columnNames.length != columnSynthetics.length) {
+            || columnNames.length != columnSynthetics.length
+            || (columnElements != null && columnNames.length != columnElements.length)) {
             throw new IllegalArgumentException("All column arrays must have the same length");
         }
         this.columnNames = columnNames;
         this.columnTypes = columnTypes;
         this.columnNullabilities = columnNullabilities;
         this.columnSynthetics = columnSynthetics;
+        this.columnElements = columnElements;
         this.sourceType = sourceType;
         this.location = location;
         this.safeMetadata = safeMetadata != null ? Map.copyOf(safeMetadata) : Map.of();
@@ -96,6 +135,12 @@ public final class SchemaCacheEntry {
 
     public boolean[] columnSynthetics() {
         return columnSynthetics;
+    }
+
+    /** See {@link ReferenceAttribute#elementField()}; {@code null} when no column carries one. */
+    @Nullable
+    public EsField[] columnElements() {
+        return columnElements;
     }
 
     public String sourceType() {
@@ -141,6 +186,7 @@ public final class SchemaCacheEntry {
                 && columnTypes == other.columnTypes
                 && columnNullabilities == other.columnNullabilities
                 && columnSynthetics == other.columnSynthetics
+                && columnElements == other.columnElements
                 && Objects.equals(sourceType, other.sourceType)
                 && Objects.equals(location, other.location)
                 && Objects.equals(safeMetadata, other.safeMetadata)
@@ -158,6 +204,7 @@ public final class SchemaCacheEntry {
             System.identityHashCode(columnTypes),
             System.identityHashCode(columnNullabilities),
             System.identityHashCode(columnSynthetics),
+            System.identityHashCode(columnElements),
             sourceType,
             location,
             safeMetadata,
@@ -178,6 +225,7 @@ public final class SchemaCacheEntry {
             columnTypes,
             columnNullabilities,
             columnSynthetics,
+            columnElements,
             sourceType,
             location,
             metadata,
@@ -215,18 +263,26 @@ public final class SchemaCacheEntry {
         DataType[] types = new DataType[size];
         Nullability[] nullabilities = new Nullability[size];
         boolean[] synthetics = new boolean[size];
+        EsField[] elements = null;
         for (int i = 0; i < size; i++) {
             Attribute attr = schema.get(i);
             names[i] = attr.name();
             types[i] = attr.dataType();
             nullabilities[i] = attr.nullable();
             synthetics[i] = attr.synthetic();
+            if (attr instanceof ReferenceAttribute reference && reference.elementField() != null) {
+                if (elements == null) {
+                    elements = new EsField[size];
+                }
+                elements[i] = reference.elementField();
+            }
         }
         return new SchemaCacheEntry(
             names,
             types,
             nullabilities,
             synthetics,
+            elements,
             sourceType,
             location,
             metadata,
@@ -248,7 +304,9 @@ public final class SchemaCacheEntry {
                     columnTypes[i],
                     columnNullabilities[i],
                     null,
-                    columnSynthetics[i]
+                    columnSynthetics[i],
+                    null,
+                    columnElements == null ? null : columnElements[i]
                 )
             );
         }
@@ -279,6 +337,15 @@ public final class SchemaCacheEntry {
         bytes += columnTypes.length * (long) Long.BYTES;
         bytes += columnNullabilities.length * (long) Long.BYTES;
         bytes += columnSynthetics.length;
+        if (columnElements != null) {
+            // The trees are shared with the attributes they came from, so this over-counts where those are retained too.
+            bytes += columnElements.length * (long) Long.BYTES;
+            for (EsField element : columnElements) {
+                if (element != null) {
+                    bytes += ElementFields.estimatedBytes(element, HeapEstimates::columnBytes);
+                }
+            }
+        }
         bytes += estimatedStringBytes(sourceType);
         bytes += estimatedStringBytes(location);
         for (String warning : warnings) {

@@ -14,10 +14,13 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.expression.AbstractNamedExpressionSerializationTests;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToText;
 
 import java.io.IOException;
+import java.util.List;
 
 import static org.elasticsearch.xpack.esql.expression.function.ReferenceAttributeTestUtils.randomReferenceAttribute;
 import static org.hamcrest.Matchers.containsString;
@@ -101,6 +104,47 @@ public class ReferenceAttributeTests extends AbstractNamedExpressionSerializatio
         assertEquals("whitespace", ((ReferenceAttribute) attribute.withName("renamed")).valuesAnalyzer());
         assertEquals("whitespace", ((ReferenceAttribute) attribute.withId(new NameId())).valuesAnalyzer());
         assertEquals("whitespace", ((ReferenceAttribute) attribute.withQualifier("q")).valuesAnalyzer());
+    }
+
+    private static ReferenceAttribute listOfStructs(EsField element) {
+        return new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "items",
+            DataType.UNSUPPORTED,
+            Nullability.TRUE,
+            new NameId(),
+            false,
+            null,
+            element
+        );
+    }
+
+    private static EsField element(DataType qty) {
+        return ElementFields.of("items", List.of(new ReferenceAttribute(Source.EMPTY, null, "qty", qty)));
+    }
+
+    /** The clone helpers carry the element of a list of structs, as they carry the values analyzer. */
+    public void testCloneHelpersPreserveElementField() {
+        ReferenceAttribute attribute = listOfStructs(element(DataType.INTEGER));
+        assertEquals(attribute.elementField(), ((ReferenceAttribute) attribute.withName("renamed")).elementField());
+        assertEquals(attribute.elementField(), ((ReferenceAttribute) attribute.withId(new NameId())).elementField());
+        assertEquals(attribute.elementField(), ((ReferenceAttribute) attribute.withQualifier("q")).elementField());
+    }
+
+    public void testElementFieldIsPartOfEquality() {
+        ReferenceAttribute attribute = listOfStructs(element(DataType.INTEGER));
+        assertNotEquals(attribute, attribute.withElementField(element(DataType.LONG)));
+        assertNotEquals(attribute, attribute.withElementField(null));
+        assertSame(attribute, attribute.withElementField(element(DataType.INTEGER)));
+    }
+
+    /** Nothing after analysis reads the element, so it is not sent: every node reads and writes the bytes it did before. */
+    public void testSerializationDoesNotSendElementField() throws IOException {
+        ReferenceAttribute attribute = listOfStructs(element(DataType.INTEGER));
+        ReferenceAttribute copy = copyInstance(attribute);
+        assertNull(copy.elementField());
+        assertEquals(attribute.withElementField(null), copy);
     }
 
     @Override

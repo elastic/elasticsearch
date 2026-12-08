@@ -11,7 +11,10 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
+import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
 import java.util.ArrayList;
@@ -94,7 +97,7 @@ public final class SchemaInterner {
     static long privateListBytes(List<Attribute> columns) {
         long bytes = SHAPE_BASE_BYTES + SHAPE_PER_COLUMN_BYTES * columns.size();
         for (int i = 0; i < columns.size(); i++) {
-            bytes += HeapEstimates.columnBytes(columns.get(i).name().length());
+            bytes += columnBytes(columns.get(i));
         }
         return bytes;
     }
@@ -152,14 +155,26 @@ public final class SchemaInterner {
     }
 
     private Attribute internColumn(Attribute raw) {
-        ColumnKey key = new ColumnKey(raw.name(), raw.dataType(), raw.nullable(), raw.synthetic());
+        // Two files' list of structs of one name are one column only when their elements are equal too.
+        ColumnKey key = new ColumnKey(raw.name(), raw.dataType(), raw.nullable(), raw.synthetic(), elementField(raw));
         Attribute existing = columns.get(key);
         if (existing != null) {
             return existing;
         }
-        retain(HeapEstimates.columnBytes(raw.name().length()));
+        retain(columnBytes(raw));
         columns.put(key, raw);
         return raw;
+    }
+
+    private static long columnBytes(Attribute column) {
+        long bytes = HeapEstimates.columnBytes(column.name().length());
+        EsField element = elementField(column);
+        return element == null ? bytes : bytes + ElementFields.estimatedBytes(element, HeapEstimates::columnBytes);
+    }
+
+    @Nullable
+    private static EsField elementField(Attribute column) {
+        return column instanceof ReferenceAttribute reference ? reference.elementField() : null;
     }
 
     private static long mappingBytes(ColumnMapping mapping) {
@@ -190,5 +205,5 @@ public final class SchemaInterner {
         retained += cost;
     }
 
-    private record ColumnKey(String name, DataType type, Nullability nullability, boolean synthetic) {}
+    private record ColumnKey(String name, DataType type, Nullability nullability, boolean synthetic, @Nullable EsField element) {}
 }

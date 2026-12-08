@@ -51,6 +51,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvFormatReader;
 import org.elasticsearch.xpack.esql.datasource.ndjson.NdJsonFormatReader;
@@ -2493,6 +2494,46 @@ public class ExternalSourceResolverTests extends ESTestCase {
             assertNotNull(driftInfo);
             assertEquals(Map.of("x", DataType.LONG), driftInfo.inferredTypes());
             assertEquals(Set.of("x"), ExternalSourceResolver.pinnedColumnsOf(driftInfo));
+        }
+    }
+
+    /**
+     * What one element of a list of structs holds reaches the resolved schema, from the first file as every column's type does
+     * under {@code first_file_wins}, and a warm resolve from the schema cache gives the same element as the cold one.
+     */
+    public void testFirstFileWinsCarriesElementFieldsColdAndWarm() throws Exception {
+        String anchorPath = "s3://bucket/data/a.parquet";
+        String otherPath = "s3://bucket/data/b.parquet";
+        EsField element = ElementFields.of("items", List.of(attr("sku", DataType.KEYWORD), attr("qty", DataType.INTEGER)));
+        Attribute items = new ReferenceAttribute(
+            Source.EMPTY,
+            null,
+            "items",
+            DataType.UNSUPPORTED,
+            Nullability.TRUE,
+            null,
+            false,
+            null,
+            element
+        );
+        Map<String, List<Attribute>> schemas = new HashMap<>();
+        schemas.put(anchorPath, List.of(attr("id", DataType.LONG), items));
+        schemas.put(otherPath, List.of(attr("id", DataType.LONG), attr("items", DataType.UNSUPPORTED)));
+        ThreeFileStats stats = new ThreeFileStats(schemas, Map.of(anchorPath, 2L, otherPath, 2L));
+        List<StorageEntry> listing = List.of(entry(anchorPath, 100), entry(otherPath, 200));
+
+        try (ExternalSourceCacheService cacheService = new ExternalSourceCacheService(cacheEnabledSettings())) {
+            CountingStorageProvider provider = new CountingStorageProvider(Map.of(PREFIX, listing), schemas);
+            ExternalSourceResolver resolver = buildStatsResolver(provider, stats, null, cacheService);
+
+            for (String pass : List.of("cold", "warm")) {
+                ExternalSourceResolution.ResolvedSource resolved = soleResolvedSource(resolveFfw(resolver, Set.of()), GLOB);
+                assertNotNull(pass, resolved);
+                Attribute resolvedItems = resolved.metadata().schema().get(1);
+                assertEquals(pass, "items", resolvedItems.name());
+                assertEquals(pass, element, ((ReferenceAttribute) resolvedItems).elementField());
+            }
+            assertEquals("the warm resolve reads the cache, not the footer", 1, provider.schemaCallCount.get());
         }
     }
 

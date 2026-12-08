@@ -39,7 +39,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
+import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.ACCESS_KEY;
 import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.BUCKET;
+import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.SECRET_KEY;
 import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.WAREHOUSE;
 import static org.elasticsearch.xpack.esql.datasources.S3FixtureUtils.addBlobToFixture;
 import static org.elasticsearch.xpack.esql.qa.rest.RestEsqlTestCase.hasCapabilities;
@@ -62,6 +64,13 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     private static final String DISTRIBUTED_AGGREGATE_DATASET = "bwc_distributed_aggregate";
     private static final String CACHE_AGGREGATE_DATASET = "bwc_cache_aggregate";
     private static final String DECLARED_DATASET = "bwc_declared";
+    /**
+     * Reads the projection files through a data source holding stored credentials. Those travel encrypted in the plan and
+     * are decrypted by the node that reads, so a node reading for a coordinator on the other version exercises both the
+     * carried secrets and an older node's own rebuild of them.
+     */
+    private static final String CREDENTIALED_DATA_SOURCE = "bwc_s3_credentialed";
+    private static final String CREDENTIALED_DATASET = "bwc_credentialed";
     private static final String PROJECTION_PREFIX = WAREHOUSE + "/bwc_projection";
     private static final String AGGREGATE_PREFIX = WAREHOUSE + "/bwc_aggregate";
     private static final String CACHE_AGGREGATE_PREFIX = WAREHOUSE + "/bwc_cache_aggregate";
@@ -186,6 +195,16 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
                 );
                 assertEquals("distribution modes must return identical columns", projectionResult.columns(), coordinatorOnly.columns());
                 assertEquals("distribution modes must return identical rows", projectionResult.values(), coordinatorOnly.values());
+
+                Map<String, Object> credentialed = runQuery(
+                    coordinatorClient,
+                    "FROM " + CREDENTIALED_DATASET + " | KEEP id, name, value | SORT id | LIMIT 10",
+                    "round_robin"
+                );
+                QueryResult credentialedResult = QueryResult.from(credentialed);
+                assertEquals("stored credentials must read the same rows", projectionResult.columns(), credentialedResult.columns());
+                assertEquals("stored credentials must read the same rows", projectionResult.values(), credentialedResult.values());
+                assertDistributedCsvProfile(credentialed, oldNodes, currentNodes);
 
                 String distributedAggregateQuery = "FROM "
                     + DISTRIBUTED_AGGREGATE_DATASET
@@ -326,6 +345,13 @@ public class MixedClusterExternalSourceIT extends ESRestTestCase {
     private static void registerDatasets() throws IOException {
         DatasetRegistry.ensureDataSource(client(), DATA_SOURCE, "s3", Map.of("endpoint", s3Fixture.getAddress(), "auth", "anonymous"));
         DatasetRegistry.ensureDataset(client(), PROJECTION_DATASET, DATA_SOURCE, s3Glob(PROJECTION_PREFIX), null);
+        DatasetRegistry.ensureDataSource(
+            client(),
+            CREDENTIALED_DATA_SOURCE,
+            "s3",
+            Map.of("endpoint", s3Fixture.getAddress(), "access_key", ACCESS_KEY, "secret_key", SECRET_KEY)
+        );
+        DatasetRegistry.ensureDataset(client(), CREDENTIALED_DATASET, CREDENTIALED_DATA_SOURCE, s3Glob(PROJECTION_PREFIX), null);
         DatasetRegistry.ensureDataset(client(), DISTRIBUTED_AGGREGATE_DATASET, DATA_SOURCE, s3Glob(AGGREGATE_PREFIX), null);
         DatasetRegistry.ensureDataset(
             client(),

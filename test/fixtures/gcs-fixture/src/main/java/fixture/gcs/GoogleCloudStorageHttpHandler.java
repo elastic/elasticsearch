@@ -35,11 +35,16 @@ import java.io.IOException;
 import java.net.URLDecoder;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.zip.GZIPInputStream;
@@ -126,6 +131,7 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 final int maxResults = Integer.parseInt(params.getOrDefault("maxResults", String.valueOf(defaultPageLimit.get())));
                 final String delimiter = params.getOrDefault("delimiter", "");
                 final String pageToken = params.get("pageToken");
+                final ListFields fields = ListFields.parse(params.get("fields"));
 
                 final MockGcsBlobStore.PageOfBlobs pageOfBlobs;
                 if (pageToken != null) {
@@ -134,7 +140,7 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                     pageOfBlobs = mockGcsBlobStore.listBlobs(maxResults, delimiter, prefix);
                 }
 
-                ListBlobsResponse response = new ListBlobsResponse(bucket, pageOfBlobs);
+                ListBlobsResponse response = new ListBlobsResponse(bucket, pageOfBlobs, fields);
                 try (XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON)) {
                     response.toXContent(builder, ToXContent.EMPTY_PARAMS);
                     BytesReference responseBytes = BytesReference.bytes(builder);
@@ -583,21 +589,102 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
         }).orElseThrow(() -> failAndThrow("Empty batch item"));
     }
 
-    record ListBlobsResponse(String bucket, MockGcsBlobStore.PageOfBlobs pageOfBlobs) implements ToXContent {
+    /**
+     * The fields a list request asked for with the {@code fields} parameter. Real GCS leaves out every field that the
+     * request did not ask for, so the fixture does the same. That way a test fails if the client reads a field that its
+     * field mask does not include. Accepts the two forms GCS accepts for fields of the listed objects:
+     * {@code items/name} and {@code items(name,size)}.
+     *
+     * @param topLevel   the fields to include at the top level of the response, or null for all of them
+     * @param itemFields the fields to include for each listed object, or null for all of them
+     */
+    record ListFields(@Nullable Set<String> topLevel, @Nullable Set<String> itemFields) {
+
+        static final ListFields ALL = new ListFields(null, null);
+
+        static ListFields parse(@Nullable String fieldsParam) {
+            if (fieldsParam == null || fieldsParam.isBlank()) {
+                return ALL;
+            }
+            final Set<String> topLevel = new HashSet<>();
+            Set<String> itemFields = new HashSet<>();
+            for (String field : splitTopLevel(fieldsParam)) {
+                final int paren = field.indexOf('(');
+                final int slash = field.indexOf('/');
+                final String name;
+                final List<String> subFields;
+                if (paren >= 0) {
+                    assert field.endsWith(")") : field;
+                    name = field.substring(0, paren);
+                    subFields = splitTopLevel(field.substring(paren + 1, field.length() - 1));
+                } else if (slash >= 0) {
+                    name = field.substring(0, slash);
+                    subFields = List.of(field.substring(slash + 1));
+                } else {
+                    name = field;
+                    subFields = null;
+                }
+                topLevel.add(name);
+                if ("items".equals(name) && itemFields != null) {
+                    if (subFields == null) {
+                        itemFields = null; // "items" on its own means every field of each item
+                    } else {
+                        itemFields.addAll(subFields);
+                    }
+                }
+            }
+            return new ListFields(topLevel, itemFields);
+        }
+
+        private static List<String> splitTopLevel(String fields) {
+            final List<String> result = new ArrayList<>();
+            int depth = 0;
+            int start = 0;
+            for (int i = 0; i < fields.length(); i++) {
+                final char c = fields.charAt(i);
+                if (c == '(') {
+                    depth++;
+                } else if (c == ')') {
+                    depth--;
+                } else if (c == ',' && depth == 0) {
+                    result.add(fields.substring(start, i).trim());
+                    start = i + 1;
+                }
+            }
+            result.add(fields.substring(start).trim());
+            return result;
+        }
+
+        boolean includesTopLevel(String field) {
+            return topLevel == null || topLevel.contains(field);
+        }
+
+        boolean includesItemField(String field) {
+            return itemFields == null || itemFields.contains(field);
+        }
+    }
+
+    record ListBlobsResponse(String bucket, MockGcsBlobStore.PageOfBlobs pageOfBlobs, ListFields fields) implements ToXContent {
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject();
-            builder.field("kind", "storage#objects");
-            if (pageOfBlobs.nextPageToken() != null) {
+            if (fields.includesTopLevel("kind")) {
+                builder.field("kind", "storage#objects");
+            }
+            if (pageOfBlobs.nextPageToken() != null && fields.includesTopLevel("nextPageToken")) {
                 builder.field("nextPageToken", pageOfBlobs.nextPageToken());
             }
-            builder.startArray("items");
-            for (MockGcsBlobStore.BlobVersion blobVersion : pageOfBlobs().blobs()) {
-                writeBlobAsXContent(blobVersion, builder, bucket, null);
+            if (fields.includesTopLevel("items")) {
+                builder.startArray("items");
+                for (MockGcsBlobStore.BlobVersion blobVersion : pageOfBlobs().blobs()) {
+                    writeBlobAsXContent(blobVersion, builder, bucket, null, fields::includesItemField);
+                }
+                builder.endArray();
             }
-            builder.endArray();
-            builder.field("prefixes", pageOfBlobs.prefixes());
+            if (fields.includesTopLevel("prefixes")) {
+                builder.field("prefixes", pageOfBlobs.prefixes());
+            }
             builder.endObject();
             return builder;
         }
@@ -609,20 +696,36 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
         String bucket,
         @Nullable String fieldName
     ) throws IOException {
+        writeBlobAsXContent(blobVersion, builder, bucket, fieldName, field -> true);
+    }
+
+    private static void writeBlobAsXContent(
+        MockGcsBlobStore.BlobVersion blobVersion,
+        XContentBuilder builder,
+        String bucket,
+        @Nullable String fieldName,
+        Predicate<String> includeField
+    ) throws IOException {
         if (fieldName == null) {
             builder.startObject();
         } else {
             builder.startObject(fieldName);
         }
-        builder.field("kind", "storage#object");
-        builder.field("bucket", bucket);
-        builder.field("name", blobVersion.path());
-        builder.field("id", blobVersion.path());
-        builder.field("size", String.valueOf(blobVersion.contents().length()));
-        builder.field("generation", String.valueOf(blobVersion.generation()));
-        builder.field("updated", ISO_MILLIS_UTC.format(blobVersion.lastModified()));
+        final Map<String, String> fields = new LinkedHashMap<>();
+        fields.put("kind", "storage#object");
+        fields.put("bucket", bucket);
+        fields.put("name", blobVersion.path());
+        fields.put("id", blobVersion.path());
+        fields.put("size", String.valueOf(blobVersion.contents().length()));
+        fields.put("generation", String.valueOf(blobVersion.generation()));
+        fields.put("updated", ISO_MILLIS_UTC.format(blobVersion.lastModified()));
         if (blobVersion.storageClass() != null) {
-            builder.field("storageClass", blobVersion.storageClass());
+            fields.put("storageClass", blobVersion.storageClass());
+        }
+        for (Map.Entry<String, String> field : fields.entrySet()) {
+            if (includeField.test(field.getKey())) {
+                builder.field(field.getKey(), field.getValue());
+            }
         }
         builder.endObject();
     }

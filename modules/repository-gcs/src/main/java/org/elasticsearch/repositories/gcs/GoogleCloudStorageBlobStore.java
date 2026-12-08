@@ -286,6 +286,15 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     }
 
     /**
+     * Listings only read each object's name and size, so they ask GCS for just those fields. Without this mask, GCS sends
+     * about 1 KB of metadata per object, which the master has to download and parse for every shard folder it lists during a
+     * snapshot deletion. The client always adds the bucket and name, the page token and the directory prefixes to the mask,
+     * so paging and directory listings still work. If a listing ever reads another field of a listed {@link Blob}, add that
+     * field here, or the field will be null.
+     */
+    private static final BlobListOption LIST_FIELDS = BlobListOption.fields(Storage.BlobField.NAME, Storage.BlobField.SIZE);
+
+    /**
      * List all blobs in the specific bucket with names prefixed
      *
      * @param purpose the operation purpose
@@ -298,7 +307,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     Map<String, BlobMetadata> listBlobsByPrefix(OperationPurpose purpose, String path, String prefix) throws IOException {
         final String pathPrefix = buildKey(path, prefix);
         final Map<String, BlobMetadata> mapBuilder = new HashMap<>();
-        client().meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathPrefix))
+        client().meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathPrefix), LIST_FIELDS)
             .iterateAll()
             .forEach(blob -> {
                 assert blob.getName().startsWith(path);
@@ -313,7 +322,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     Map<String, BlobContainer> listChildren(OperationPurpose purpose, BlobPath path) throws IOException {
         final String pathStr = path.buildAsString();
         final Map<String, BlobContainer> mapBuilder = new HashMap<>();
-        client().meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathStr))
+        client().meteredList(purpose, bucketName, BlobListOption.currentDirectory(), BlobListOption.prefix(pathStr), LIST_FIELDS)
             .iterateAll()
             .forEach(blob -> {
                 if (blob.isDirectory()) {
@@ -737,7 +746,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
      */
     DeleteResult deleteDirectory(OperationPurpose purpose, String pathStr) throws IOException {
         DeleteResult deleteResult = DeleteResult.ZERO;
-        MeteredStorage.MeteredBlobPage meteredPage = client().meteredList(purpose, bucketName, BlobListOption.prefix(pathStr));
+        MeteredStorage.MeteredBlobPage meteredPage = client().meteredList(purpose, bucketName, BlobListOption.prefix(pathStr), LIST_FIELDS);
         do {
             final AtomicLong blobsDeleted = new AtomicLong(0L);
             final AtomicLong bytesDeleted = new AtomicLong(0L);

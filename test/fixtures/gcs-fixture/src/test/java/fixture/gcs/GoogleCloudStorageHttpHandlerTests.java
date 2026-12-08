@@ -696,6 +696,69 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
         assertEquals(Set.of("e/g/"), new HashSet<>(jsonMapView.get("prefixes")));
     }
 
+    public void testListObjectsWithFieldMask() {
+        final var bucket = randomIdentifier();
+        final var handler = new GoogleCloudStorageHttpHandler(bucket);
+
+        final Set<String> blobNames = Set.of("a/b", "c", "d", "e");
+        blobNames.forEach(
+            path -> assertEquals(
+                RestStatus.OK,
+                executeUpload(handler, bucket, path, randomBytesReference(randomIntBetween(100, 5_000)), null).restStatus()
+            )
+        );
+
+        // GCS accepts both forms for the fields of each listed object
+        final String fields = randomFrom("items(name,size),nextPageToken,prefixes", "items/name,items/size,nextPageToken,prefixes");
+        XContentTestUtils.JsonMapView listing = listBlobsWithFields(handler, bucket, "/", null, fields, null);
+        assertNull(listing.get("kind"));
+        assertEquals(Set.of("a/"), new HashSet<>(listing.get("prefixes")));
+        final List<?> items = listing.get("items");
+        assertEquals(Set.of("c", "d", "e"), items.stream().map(i -> ((Map<?, ?>) i).get("name")).collect(Collectors.toSet()));
+        for (Object item : items) {
+            assertEquals(Set.of("name", "size"), ((Map<?, ?>) item).keySet());
+        }
+
+        // paging still works when the mask keeps the page token
+        final Set<String> pagedNames = new HashSet<>();
+        String pageToken = null;
+        do {
+            listing = listBlobsWithFields(handler, bucket, null, 1, "items(name),nextPageToken", pageToken);
+            for (Object item : (List<?>) listing.get("items")) {
+                assertEquals(Set.of("name"), ((Map<?, ?>) item).keySet());
+                pagedNames.add((String) ((Map<?, ?>) item).get("name"));
+            }
+            pageToken = listing.get("nextPageToken");
+        } while (pageToken != null);
+        assertEquals(blobNames, pagedNames);
+
+        // "items" on its own asks for every field of each object
+        listing = listBlobsWithFields(handler, bucket, null, null, "items", null);
+        for (Object item : (List<?>) listing.get("items")) {
+            assertTrue(((Map<?, ?>) item).keySet().containsAll(Set.of("kind", "bucket", "name", "size", "generation")));
+        }
+    }
+
+    private static XContentTestUtils.JsonMapView listBlobsWithFields(
+        GoogleCloudStorageHttpHandler handler,
+        String bucket,
+        @Nullable String delimiter,
+        @Nullable Integer maxResults,
+        String fields,
+        @Nullable String pageToken
+    ) {
+        final TestHttpResponse response = handleRequest(
+            handler,
+            "GET",
+            "/storage/v1/b/"
+                + bucket
+                + "/o"
+                + generateQueryString("delimiter", delimiter, "maxResults", maxResults, "fields", fields, "pageToken", pageToken)
+        );
+        assertEquals(RestStatus.OK, response.restStatus());
+        return XContentTestUtils.createJsonMapView(new ByteArrayInputStream(BytesReference.toBytes(response.body())));
+    }
+
     public void testMethodBucketObjectPattern() {
         final var inputs = new String[] {
             "DELETE http://host/storage/v1/b/bucket/o/test/tests-vQzflxz2Swa_bhmlM6gtyA/data-DxS0qi-A.dat?generation=1 HTTP/1.1",

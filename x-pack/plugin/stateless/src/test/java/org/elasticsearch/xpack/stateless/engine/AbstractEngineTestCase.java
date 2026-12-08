@@ -878,7 +878,7 @@ public abstract class AbstractEngineTestCase extends ESTestCase {
                         0    // not used, stubbing value for translogReleaseEndFile
                     ),
                     randomBoolean(),
-                    null
+                    LuceneSegmentsMetadata.EMPTY
                 );
 
                 vbcc.freeze();

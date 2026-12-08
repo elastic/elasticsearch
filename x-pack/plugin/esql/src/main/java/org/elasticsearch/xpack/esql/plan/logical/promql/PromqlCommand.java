@@ -7,9 +7,7 @@
 
 package org.elasticsearch.xpack.esql.plan.logical.promql;
 
-import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.StreamOutput;
-import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -55,7 +53,6 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.function.Predicate;
 
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 
@@ -77,14 +74,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     public static final String RANGE = "range";
     public static final String INDEX = "index";
     public static final String DEFAULT_PROMQL_INDEX_PATTERN = "metrics-*";
-
-    /**
-     * Lets PromQL plans read and rewrite labels in {@code _timeseries} with the label container functions. Off in a release
-     * build until they are ready to ship; see {@link #enableTsMetaFunctions}.
-     */
-    public static final FeatureFlag TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG = new FeatureFlag(
-        "esql_promql_timeseries_metadata_functions"
-    );
 
     public static final Set<String> PROMQL_ALLOWED_PARAMS = Set.of(TIME, START, END, STEP, BUCKETS, SCRAPE_INTERVAL, INDEX);
 
@@ -420,19 +409,10 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
-     * Whether a translation may use the label container functions: only with {@link #TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG},
-     * and only when every node, as of {@code minimumVersion}, knows them.
-     */
-    public static boolean enableTsMetaFunctions(TransportVersion minimumVersion) {
-        return TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled()
-            && minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
-    }
-
-    /**
      * Verifies the PromQL plan before translation. {@code roots} are the passthrough objects of the queried indices, below which
      * a field is a label of its name there, as {@code attributes.cpu} is {@code cpu}.
      */
-    public void verify(Failures failures, int maxBranches, String limitSource, boolean containerFunctions, List<String> roots) {
+    public void verify(Failures failures, int maxBranches, String limitSource, List<String> roots) {
         LogicalPlan p = promqlPlan();
         boolean hasStep = step.value() != null;
         boolean hasRangeAndBuckets = start.value() != null && end.value() != null && buckets.value() != null;
@@ -464,9 +444,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         // Validate entire plan
         // UNION set operators that form a contiguous chain from the root (e.g. `(a or b) or c`) are all
         // considered "top-level": they are flattened into a single UnionAll during translation.
-        Set<VectorBinarySet> topLevelUnions = flattensUnion(containerFunctions)
-            ? collectTopLevelUnionChain(p, containerFunctions)
-            : Set.of();
+        Set<VectorBinarySet> topLevelUnions = flattensUnion() ? collectTopLevelUnionChain(p) : Set.of();
         if (topLevelUnions.isEmpty() == false) {
             // A connected chain of U union nodes has U+1 leaf operands (branches), which the translator combines
             // into a single UnionAll. Reject chains exceeding the UnionAll branch limit with a clear message here
@@ -484,21 +462,19 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                 );
             }
         }
-        if (containerFunctions) {
-            // An or outside the top-level chain reads its left operand twice: as itself and as what its right operand is
-            // matched against. Nested on the left, the copies multiply, so they are capped like the branches of a chain.
-            long copies = operandCopies(p, topLevelUnions);
-            if (copies > maxBranches) {
-                failures.add(
-                    fail(
-                        p,
-                        "PromQL set operator [or] reads an operand up to [{}] times, got [{}], exceeding the limit set by the {}",
-                        maxBranches,
-                        copies,
-                        limitSource
-                    )
-                );
-            }
+        // An or outside the top-level chain reads its left operand twice: as itself and as what its right operand is
+        // matched against. Nested on the left, the copies multiply, so they are capped like the branches of a chain.
+        long copies = operandCopies(p, topLevelUnions);
+        if (copies > maxBranches) {
+            failures.add(
+                fail(
+                    p,
+                    "PromQL set operator [or] reads an operand up to [{}] times, got [{}], exceeding the limit set by the {}",
+                    maxBranches,
+                    copies,
+                    limitSource
+                )
+            );
         }
         Holder<Boolean> root = new Holder<>(true);
         p.forEachDown(lp -> {
@@ -534,41 +510,24 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     }
                 }
                 case CountValuesAggregate countValues -> {
-                    verifyAcrossSeriesAggregate(countValues, failures, containerFunctions);
+                    verifyAcrossSeriesAggregate(countValues, failures);
                     verifyCountValues(countValues, failures);
                 }
-                case AcrossSeriesAggregate agg -> verifyAcrossSeriesAggregate(agg, failures, containerFunctions);
+                case AcrossSeriesAggregate agg -> verifyAcrossSeriesAggregate(agg, failures);
                 case AcrossSeriesReduction reduction -> {
                     for (Attribute grouping : reduction.groupings()) {
                         checkBuiltInColumnCollision(reduction, PromqlLabels.labelName(grouping), failures);
                     }
                 }
                 case HistogramFunctionCall histogram -> {
-                    LogicalPlan buckets = histogram.child();
-                    // Regrouping by every label but `le` needs the labels as named columns. A reduction or a WITHOUT over
-                    // raw series keeps them packed in one `_timeseries` column instead.
-                    // With the label container functions the packing of every label but `le` derives from the series' one.
-                    if (containerFunctions == false
-                        && hasConcreteLabels(buckets) == false
-                        && (usesReduction(buckets) || usesWithoutGrouping(buckets))) {
-                        failures.add(
-                            fail(
-                                histogram,
-                                "{} over topk, bottomk, limitk, limit_ratio or a WITHOUT aggregate is not supported at this time "
-                                    + "unless the input is first aggregated with BY [{}]",
-                                histogram.functionName(),
-                                histogram.sourceText()
-                            )
-                        );
-                    }
+                    // The packing of every label but `le` derives from the series' one.
                 }
                 case PromqlFunctionCall functionCall -> {
                     // sort and sort_desc below the top level pass their input through; AddPromqlResultOrder orders the result
-                    // where the order they give survives. Like the other shapes lifted with the label container functions, they
-                    // are accepted only where every node knows those. sort_by_label and sort_by_label_desc stay at the top level.
+                    // where the order they give survives. sort_by_label and sort_by_label_desc stay at the top level.
                     if (functionCall instanceof ResultOrderingFunction
                         && root.get() == false
-                        && (containerFunctions == false || functionCall instanceof SortByLabelFunction)) {
+                        && functionCall instanceof SortByLabelFunction) {
                         failures.add(
                             fail(
                                 lp,
@@ -628,98 +587,19 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     if (binaryOperator instanceof VectorBinaryArithmetic || binaryOperator instanceof VectorBinaryComparison) {
                         boolean scalarOperand = PromqlPlan.returnsScalar(binaryOperator.left())
                             || PromqlPlan.returnsScalar(binaryOperator.right());
-                        // An unmatched operator over a vector-match result also translates as a join (default
-                        // matching on all shared labels), so it inherits the same operand requirements.
-                        boolean joinComposed = scalarOperand == false
-                            && (containsVectorMatch(binaryOperator.left()) || containsVectorMatch(binaryOperator.right()));
+                        // Operands match on their label containers, opaque or not.
                         if (binaryOperator.match() != VectorMatch.NONE && scalarOperand) {
                             failures.add(fail(lp, "vector matching only allowed between instant vectors [{}]", lp.sourceText()));
-                        } else if (containerFunctions) {
-                            // Operands match on their label containers, opaque or not.
-                        } else if ((binaryOperator.match() != VectorMatch.NONE || joinComposed)
-                            && (hasConcreteLabels(binaryOperator.left()) == false || hasConcreteLabels(binaryOperator.right()) == false)) {
-                                // TODO: Materialize match keys from runtime-defined labels.
-                                // https://github.com/elastic/elasticsearch/issues/157669
-                                // Operand shapes that produce them: without aggregations (#157671), label functions (#157672).
-                                failures.add(fail(lp, "vector matching requires operands with concrete label sets [{}]", lp.sourceText()));
-                            } else if (scalarOperand == false && pairsMetricsInSeparateSeries(binaryOperator)) {
-                                // Implicit ignoring(__name__) over opaque operands needs the same runtime-defined match keys.
-                                // https://github.com/elastic/elasticsearch/issues/157669
-                                failures.add(
-                                    fail(
-                                        lp,
-                                        "binary operations between different metrics require aggregating both operands by the "
-                                            + "labels to match on, such as sum by (instance) (a) / sum by (instance) (b) [{}]",
-                                        lp.sourceText()
-                                    )
-                                );
-                            }
+                        }
                     }
                     if (binaryOperator instanceof VectorBinaryComparison comp) {
-                        // With the label container functions a comparison filters in place or joins like any operator.
-                        if (comp.match() == VectorMatch.NONE && root.get() == false && containerFunctions == false) {
-                            failures.add(
-                                fail(lp, "comparison operators are only supported at the top-level at this time [{}]", lp.sourceText())
-                            );
-                        }
-                        if (comp.match() == VectorMatch.NONE
-                            && comp.right() instanceof LiteralSelector == false
-                            && containerFunctions == false) {
-                            failures.add(
-                                fail(
-                                    lp,
-                                    "comparison operators with non-literal right-hand side are not supported at this time [{}]",
-                                    lp.sourceText()
-                                )
-                            );
-                        }
+                        // A comparison filters in place or joins like any operator.
                         if (comp.boolMode() == false && PromqlPlan.returnsScalar(comp.left()) && PromqlPlan.returnsScalar(comp.right())) {
                             failures.add(fail(comp, "Comparisons [{}] between scalars must use the BOOL modifier", comp.op()));
                         }
                     }
                     if (binaryOperator instanceof VectorBinarySet setOp) {
-                        verifySetOperator(failures, setOp, topLevelUnions.contains(setOp), containerFunctions);
-                    }
-                    boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
-                    if (labelMatched == false
-                        && containerFunctions == false
-                        && (usesWithoutGrouping(binaryOperator.left()) || usesWithoutGrouping(binaryOperator.right()))) {
-                        // TODO: Support WITHOUT-grouped operands in binary expressions.
-                        // https://github.com/elastic/elasticsearch/issues/145308
-                        failures.add(fail(lp, "binary expressions with WITHOUT are not supported at this time [{}]", lp.sourceText()));
-                    }
-                    // With the label container functions operands that cannot share one aggregate join as independent pipelines.
-                    if (containerFunctions == false
-                        && hasSourceBackedExpression(binaryOperator.left())
-                        && hasSourceBackedExpression(binaryOperator.right())) {
-                        verifySourceBackedOperands(failures, binaryOperator);
-                    } else if (containerFunctions == false
-                        && binaryOperator instanceof VectorBinarySet == false
-                        && binaryOperator.match() == VectorMatch.NONE
-                        && (pairsCountValuesWithRawOperand(binaryOperator.left(), binaryOperator.right())
-                            || pairsCountValuesWithRawOperand(binaryOperator.right(), binaryOperator.left()))) {
-                                failures.add(
-                                    fail(
-                                        binaryOperator,
-                                        "binary operations between an aggregated and a raw vector are not supported at this time [{}]",
-                                        binaryOperator.sourceText()
-                                    )
-                                );
-                            }
-                    // Arithmetic/comparison binary operators merge both source-backed operands into a single
-                    // TimeSeriesAggregate (one shared time bucket and timestamp), which cannot represent two
-                    // different offsets. `or` (UNION) translates to independent branches, so per-branch offsets
-                    // are fine and excluded here.
-                    if (binaryOperator instanceof VectorBinarySet == false
-                        && containerFunctions == false
-                        && hasSourceBackedExpression(binaryOperator.left())
-                        && hasSourceBackedExpression(binaryOperator.right())
-                        && collectAllOffsetsForBranch(binaryOperator).size() > 1) {
-                        // TODO: Support different offsets in binary operator operands.
-                        // https://github.com/elastic/elasticsearch/issues/158184
-                        failures.add(
-                            fail(lp, "binary expressions with different offsets are not supported at this time [{}]", lp.sourceText())
-                        );
+                        verifySetOperator(failures, setOp);
                     }
                 }
                 case PlaceholderRelation placeholderRelation -> {
@@ -732,44 +612,33 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             root.set(false);
         });
 
-        verifyMetadataManipulationPlacement(p, null, Set.of(), failures, containerFunctions, roots);
+        verifyMetadataManipulationPlacement(p, null, Set.of(), failures, roots);
     }
 
     /**
-     * Enforces the supported scope for {@code label_replace}/{@code label_join}: because a derived label is materialized as a
-     * concrete column (never by rewriting the series-identity blob), it must either be consumed by an enclosing
-     * {@code by(...)} aggregation, or merely add a new label to an identity that an enclosed {@code by(...)} aggregation has
-     * already reduced to concrete columns (see {@link #identitySource} and {@link #overwritesLabel}), or relabel the single
-     * series of an enclosed {@code absent}, whose labels are constant columns. Walking down the plan, each relabel
-     * is checked against the nearest enclosing <i>identity consumer</i> - the aggregate, reduction, or binary operator whose
-     * output identity it would feed. An {@link AcrossSeriesAggregate} with {@link AcrossSeriesAggregate.Grouping#BY} always
-     * consumes it; a bare (non-aggregated) call or an {@link AcrossSeriesReduction} only when the relabel refines an
-     * aggregated identity; a {@code without(...)} grouping or a binary operator would require identity-blob rewriting and is
-     * rejected.
-     * <p>
-     * A relabel rewrites the label containers too where every node knows the label container functions, so it may then
-     * sit anywhere and overwrite a label.
+     * Checks each {@code label_replace}/{@code label_join} against the nearest enclosing <i>identity consumer</i> - the aggregate,
+     * reduction, or binary operator whose output identity it would feed. A relabel rewrites the label containers, so it may sit
+     * anywhere and overwrite a label; under a {@code by(...)} aggregation the derived label is grouped on or dropped, elsewhere
+     * it may reach the output.
      *
      * @param consumer the nearest enclosing identity consumer for a relabel at this position, or {@code null} at the root
      * @param dropped the labels a node between the consumer and this position drops from a series' label set, or may
      *     overwrite, before it checks the series for duplicates: {@code __name__} under a function dropping the metric name, the
      *     destination of a relabel
-     * @param containerFunctions whether the translation may use the label container functions
      */
     private void verifyMetadataManipulationPlacement(
         LogicalPlan node,
         LogicalPlan consumer,
         Set<String> dropped,
         Failures failures,
-        boolean containerFunctions,
         List<String> roots
     ) {
         if (node instanceof MetadataManipulationFunction relabel) {
-            checkRelabelConsumer(relabel, consumer, dropped, failures, containerFunctions, roots);
+            checkRelabelConsumer(relabel, consumer, dropped, failures, roots);
             // A relabel passes identity through unchanged, so a nested relabel is consumed by the same enclosing consumer.
             Set<String> below = new HashSet<>(dropped);
             below.add(AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(relabel.destination().name()), roots));
-            verifyMetadataManipulationPlacement(relabel.child(), consumer, below, failures, containerFunctions, roots);
+            verifyMetadataManipulationPlacement(relabel.child(), consumer, below, failures, roots);
             return;
         }
         // A relabel appearing beneath an identity-consuming node (see PromqlPlan#isIdentityTransparent) is consumed by it;
@@ -782,7 +651,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             below.add(LabelMatcher.NAME);
         }
         for (LogicalPlan child : node.children()) {
-            verifyMetadataManipulationPlacement(child, childConsumer, below, failures, containerFunctions, roots);
+            verifyMetadataManipulationPlacement(child, childConsumer, below, failures, roots);
         }
     }
 
@@ -791,159 +660,73 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         LogicalPlan consumer,
         Set<String> dropped,
         Failures failures,
-        boolean containerFunctions,
         List<String> roots
     ) {
-        if (containerFunctions) {
-            // The label a destination names: written below the prefix of the stored labels or below a passthrough object of the
-            // source, as labels.pod or attributes.cpu, it names pod or cpu, as the label containers hold them.
-            String destination = AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(relabel.destination().name()), roots);
-            // Under a `by(...)` aggregation the derived label is grouped on or dropped; elsewhere it may reach the output.
-            boolean underBy = consumer instanceof AcrossSeriesAggregate by && by.grouping() == AcrossSeriesAggregate.Grouping.BY;
-            if (underBy == false) {
-                checkBuiltInColumnCollision(relabel, destination, failures);
-            }
-            // A destination written with the prefix of the stored labels names the label without it, and the result would
-            // show it under the written name: where the operand may hold that label, the query has to name it. A `by(...)`
-            // grouping on that label would group on the relabeled one, where Prometheus groups on the label it held.
-            String written = relabel.destination().name();
-            // A grouping names a label as a destination does, with or without the prefix or the root: by (attributes.cpu) is cpu.
-            // Where a node below the aggregate drops a label the relabel reads before it checks the series for duplicates, the
-            // relabeled label, a label of its own in Prometheus, may be what keeps two series apart there: it shows too.
-            boolean shown = underBy == false
-                || ((AcrossSeriesAggregate) consumer).groupings()
-                    .stream()
-                    .anyMatch(g -> AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(g), roots).equals(destination))
-                || relabel.sourceLabels()
-                    .stream()
-                    .anyMatch(
-                        label -> dropped.contains(AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(label), roots))
-                    );
-            if (written.equals(destination) == false
-                && shown
-                && (overwritesLabel(relabel, destination)
-                    || storesLabel(destination)
-                    || storesLabel(destination, roots)
-                    || mayPackLabel(relabel.child(), destination))) {
-                failures.add(
-                    fail(
-                        relabel,
-                        "destination [{}] in call to function [{}] names the label [{}] of its operand, write it as [{}] [{}]",
-                        written,
-                        relabel.definition().name(),
-                        destination,
-                        destination,
-                        relabel.sourceText()
-                    )
-                );
-            }
-            // The destination is a column of the relabeled table, beside its label container and the keys derived from it, and
-            // of the command's output, beside the tag of a merge branch. Named like the timestamp field it would shadow it.
-            if (TranslationContext.isReserved(destination)
-                || BRANCH_COLUMN.equals(destination)
-                || timestamp instanceof NamedExpression time && time.name().equals(destination)) {
-                failures.add(
-                    fail(
-                        relabel,
-                        "label [{}] in call to function [{}] collides with a reserved column [{}] [{}]",
-                        destination,
-                        relabel.definition().name(),
-                        destination,
-                        relabel.sourceText()
-                    )
-                );
-            }
-            return;
-        }
-        String name = relabel.definition().name();
-        if (consumer instanceof AcrossSeriesAggregate agg) {
-            if (agg.grouping() == AcrossSeriesAggregate.Grouping.BY) {
-                return;
-            }
-            String reason = agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT
-                ? "with a `without(...)` grouping"
-                : "without a `by(...)` grouping";
-            failures.add(
-                fail(
-                    relabel,
-                    "[{}] is only supported inside a `by(...)` aggregation, but was used {} [{}]",
-                    name,
-                    reason,
-                    relabel.sourceText()
-                )
-            );
-            return;
-        }
-        if (consumer instanceof VectorBinaryOperator) {
-            failures.add(
-                fail(
-                    relabel,
-                    "[{}] is only supported inside a `by(...)` aggregation, but was used as an operand of a binary operator [{}]",
-                    name,
-                    relabel.sourceText()
-                )
-            );
-            return;
-        }
-        // No consumer (top-level) or a topk-style reduction: the relabel is supported when it merely adds a new label to an
-        // identity that an enclosed `by(...)` aggregation has already reduced to concrete columns.
-        String position = consumer instanceof PromqlFunctionCall call ? "under [" + call.functionName() + "]" : "as a top-level expression";
-        LogicalPlan identitySource = identitySource(relabel.child());
-        if (identitySource instanceof AcrossSeriesAggregate agg
-            && (agg.grouping() == AcrossSeriesAggregate.Grouping.BY || agg instanceof CountValuesAggregate)) {
-            // Compare by label name, not attribute name: a destination written as `labels.pod` names the same label as the
-            // aggregation's `pod`, which is how the analyzer shadows it and how translation resolves it.
-            String destination = PromqlLabels.labelName(relabel.destination());
-            if (overwritesLabel(relabel, destination)) {
-                String source = agg instanceof CountValuesAggregate ? "[" + agg.definition().name() + "]" : "a `by(...)` aggregation";
-                failures.add(
-                    fail(
-                        relabel,
-                        "[{}] used {} over {} must add a new label, but destination [{}] overwrites a label of the aggregation [{}]",
-                        name,
-                        position,
-                        source,
-                        destination,
-                        relabel.sourceText()
-                    )
-                );
-                return;
-            }
-            // On this path the derived label is not consumed by a grouping but becomes an output column of its own, so
-            // it must be checked against the built-in output columns just like a `by(...)` label.
+        // The label a destination names: written below the prefix of the stored labels or below a passthrough object of the
+        // source, as labels.pod or attributes.cpu, it names pod or cpu, as the label containers hold them.
+        String destination = AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(relabel.destination().name()), roots);
+        // Under a `by(...)` aggregation the derived label is grouped on or dropped; elsewhere it may reach the output.
+        boolean underBy = consumer instanceof AcrossSeriesAggregate by && by.grouping() == AcrossSeriesAggregate.Grouping.BY;
+        if (underBy == false) {
             checkBuiltInColumnCollision(relabel, destination, failures);
-            return;
         }
-        if (identitySource instanceof AbsentFunction) {
-            // `absent` yields at most one series, whose labels are constant columns, so unlike a `by(...)` aggregation it
-            // may also have one of its labels overwritten: no two series can collapse onto one label set.
-            checkBuiltInColumnCollision(relabel, PromqlLabels.labelName(relabel.destination()), failures);
-            return;
+        // A destination written with the prefix of the stored labels names the label without it, and the result would
+        // show it under the written name: where the operand may hold that label, the query has to name it. A `by(...)`
+        // grouping on that label would group on the relabeled one, where Prometheus groups on the label it held.
+        String written = relabel.destination().name();
+        // A grouping names a label as a destination does, with or without the prefix or the root: by (attributes.cpu) is cpu.
+        // Where a node below the aggregate drops a label the relabel reads before it checks the series for duplicates, the
+        // relabeled label, a label of its own in Prometheus, may be what keeps two series apart there: it shows too.
+        boolean shown = underBy == false
+            || ((AcrossSeriesAggregate) consumer).groupings()
+                .stream()
+                .anyMatch(g -> AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(g), roots).equals(destination))
+            || relabel.sourceLabels()
+                .stream()
+                .anyMatch(label -> dropped.contains(AbstractTimeSeriesMetadataFunction.labelName(PromqlLabels.labelName(label), roots)));
+        if (written.equals(destination) == false
+            && shown
+            && (overwritesLabel(relabel, destination)
+                || storesLabel(destination)
+                || storesLabel(destination, roots)
+                || mayPackLabel(relabel.child(), destination))) {
+            failures.add(
+                fail(
+                    relabel,
+                    "destination [{}] in call to function [{}] names the label [{}] of its operand, write it as [{}] [{}]",
+                    written,
+                    relabel.definition().name(),
+                    destination,
+                    destination,
+                    relabel.sourceText()
+                )
+            );
         }
-        failures.add(
-            fail(
-                relabel,
-                "[{}] is only supported inside a `by(...)` aggregation or over the result of one or of [absent], "
-                    + "but was used {} over {} [{}]",
-                name,
-                position,
-                describeIdentitySource(identitySource),
-                relabel.sourceText()
-            )
-        );
+        // The destination is a column of the relabeled table, beside its label container and the keys derived from it, and
+        // of the command's output, beside the tag of a merge branch. Named like the timestamp field it would shadow it.
+        if (TranslationContext.isReserved(destination)
+            || BRANCH_COLUMN.equals(destination)
+            || timestamp instanceof NamedExpression time && time.name().equals(destination)) {
+            failures.add(
+                fail(
+                    relabel,
+                    "label [{}] in call to function [{}] collides with a reserved column [{}] [{}]",
+                    destination,
+                    relabel.definition().name(),
+                    destination,
+                    relabel.sourceText()
+                )
+            );
+        }
     }
 
-    private void verifyAcrossSeriesAggregate(AcrossSeriesAggregate agg, Failures failures, boolean containerFunctions) {
-        if (containerFunctions == false && agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT && usesWithoutGrouping(agg.child())) {
-            failures.add(fail(agg, "nested WITHOUT over WITHOUT is not supported at this time [{}]", agg.sourceText()));
-        }
+    private void verifyAcrossSeriesAggregate(AcrossSeriesAggregate agg, Failures failures) {
         // Reject labels whose name collides with a built-in output column.
         // If this proves too restrictive, we could add an option to rename the built-in step column.
         for (Attribute grouping : agg.groupings()) {
             checkBuiltInColumnCollision(agg, PromqlLabels.labelName(grouping), failures);
         }
-        if (containerFunctions
-            && storesMetricName() == false
+        if (storesMetricName() == false
             && agg.grouping() == AcrossSeriesAggregate.Grouping.BY
             && agg.groupings().stream().anyMatch(grouping -> LabelMatcher.NAME.equals(PromqlLabels.labelName(grouping)))
             && holdsUnionOfMetrics(agg.child())) {
@@ -1005,17 +788,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
-     * Whether {@code countValues} contains a {@code count_values} aggregation and {@code other} is a vector without a
-     * concrete label set. Without the label container functions such an operator translates as a join, which matches
-     * operands on their label columns; with them it matches on the operands' label containers.
-     */
-    private static boolean pairsCountValuesWithRawOperand(LogicalPlan countValues, LogicalPlan other) {
-        return CountValuesAggregate.usesCountValues(countValues)
-            && PromqlPlan.returnsScalar(other) == false
-            && hasConcreteLabels(other) == false;
-    }
-
-    /**
      * Rejects a label that would surface as an output column under the same name as one of the command's built-in output
      * columns - the step column or the value column - since the two would end up as duplicate output attributes and fail
      * in the optimizer rather than with a client error. {@code labelName} is the PromQL label name (see
@@ -1029,51 +801,6 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                 );
             }
         }
-    }
-
-    /**
-     * The node that produces {@code plan}'s series identity: the nearest non-identity-transparent node (see
-     * {@link PromqlPlan#isIdentityTransparent}) below, or {@code null} when the walk reaches raw series without passing one.
-     * <p>
-     * A relabel over an aggregate is only correct when this is a {@code by(...)} aggregation: that both makes the label set
-     * enumerable (an unaggregated vector still carries the opaque {@code _timeseries} identity) and materializes the source
-     * labels as columns the derived expression can read. An {@code absent} qualifies as well, since its labels are constant
-     * columns of a single series. A binary operator or a {@code topk}-style reduction reshapes
-     * identity in ways that do not leave the relabel's source labels readable as columns.
-     */
-    private static LogicalPlan identitySource(LogicalPlan plan) {
-        LogicalPlan node = plan;
-        while (node instanceof PromqlPlan promqlPlan) {
-            if (promqlPlan.isIdentityTransparent() == false) {
-                return node;
-            }
-            if (node.children().size() != 1) {
-                return null;
-            }
-            node = node.children().get(0);
-        }
-        return null;
-    }
-
-    /**
-     * A human-readable name for an {@link #identitySource} in a verification failure. Only called for the sources that
-     * {@link #checkRelabelConsumer} rejects, so neither a {@code by(...)} aggregation nor {@code absent} reaches this method.
-     */
-    private static String describeIdentitySource(LogicalPlan identitySource) {
-        return switch (identitySource) {
-            case null -> "raw (non-aggregated) series";
-            case AcrossSeriesAggregate agg -> switch (agg.grouping()) {
-                case WITHOUT -> "a `without(...)` aggregation";
-                case NONE -> "an aggregation without a `by(...)` grouping";
-                case BY -> throw new AssertionError("a relabel over a `by(...)` aggregation is accepted before reaching here");
-            };
-            case AbsentFunction absent -> throw new AssertionError("a relabel over [absent] is accepted before reaching here");
-            case AcrossSeriesReduction reduction -> "[" + reduction.definition().name() + "]";
-            case VectorBinaryOperator binaryOperator -> "a binary operator";
-            // These are the only nodes for which PromqlPlan#isIdentityTransparent returns false, so identitySource never
-            // yields anything else.
-            default -> throw new AssertionError("unexpected identity source [" + identitySource.nodeName() + "]");
-        };
     }
 
     /**
@@ -1092,77 +819,36 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
-     * Set operators ({@code and}/{@code or}/{@code unless}) are only partially supported. Phase 1 allows the
-     * {@code or} (UNION) operator when it appears at the top level of the expression and both operands are
-     * instant vectors. The failures here fall into two categories:
-     * <ul>
-     *   <li>Scalar operands are illegal for set operators in PromQL itself, not just in our implementation. We
-     *       mirror Prometheus' wording ({@code set operator "or" not allowed in binary scalar expression}) and
-     *       check it first, so the message does not falsely imply the shape might be supported later.</li>
-     *   <li>Unsupported {@code and}/{@code unless} operators and non-top-level {@code or} are genuine current
-     *       implementation limitations, flagged with "at this time".</li>
-     * </ul>
+     * Set operators match on the operands' label containers. A scalar operand is illegal for them in PromQL itself, not just in
+     * our implementation, so the message mirrors Prometheus' wording ({@code set operator "or" not allowed in binary scalar
+     * expression}) and does not imply the shape might be supported later.
      */
-    private static void verifySetOperator(Failures failures, VectorBinarySet setOp, boolean isTopLevelUnion, boolean containerFunctions) {
-        if (returnsScalar(setOp.left(), containerFunctions) || returnsScalar(setOp.right(), containerFunctions)) {
+    private static void verifySetOperator(Failures failures, VectorBinarySet setOp) {
+        if (PromqlPlan.getType(setOp.left()) == PromqlDataType.SCALAR || PromqlPlan.getType(setOp.right()) == PromqlDataType.SCALAR) {
             failures.add(fail(setOp, "set operator \"{}\" not allowed in binary scalar expression", setOp.op().keyword()));
-            return;
         }
-        if (setOp.op() != VectorBinarySet.SetOp.UNION) {
-            // and/unless match on the operands' label containers.
-            if (containerFunctions == false) {
-                failures.add(fail(setOp, "set operator [{}] is not supported at this time [{}]", setOp.op().keyword(), setOp.sourceText()));
-            }
-            return;
-        }
-        if (containerFunctions) {
-            // or keeps the right series no left one matches: a union of the left operand and the right unless the left.
-            return;
-        }
-        if (setOp.match() != VectorMatch.NONE) {
-            // TODO: Support or with on/ignoring modifiers.
-            // https://github.com/elastic/elasticsearch/issues/158181
-            failures.add(fail(setOp, "set operator [or] with on/ignoring is not supported at this time [{}]", setOp.sourceText()));
-        } else if (isTopLevelUnion == false) {
-            // TODO: Support or below the top level.
-            // https://github.com/elastic/elasticsearch/issues/158182
-            failures.add(fail(setOp, "set operator [or] is only supported at the top-level at this time [{}]", setOp.sourceText()));
-        }
-    }
-
-    /**
-     * Whether the operand of a set operator is a scalar. With the label container functions its type alone tells, as it does
-     * for Prometheus, which rejects the operand when it parses the query: an operand over a metric no index maps stays
-     * unresolved until the analyzer nulls the metric, and is a scalar all the same. Without them only a resolved operand
-     * counts, as it did before them.
-     */
-    private static boolean returnsScalar(LogicalPlan operand, boolean containerFunctions) {
-        return containerFunctions ? PromqlPlan.getType(operand) == PromqlDataType.SCALAR : PromqlPlan.returnsScalar(operand);
     }
 
     /**
      * Collects the {@link VectorBinarySet} UNION nodes that form a contiguous chain starting at the plan root.
      * PromQL {@code or} is left-associative, so {@code a or b or c} parses to {@code (a or b) or c}; explicit
      * parentheses can also produce right-nested chains. All such union nodes are flattened into a single
-     * {@code UnionAll} during translation, so the verifier treats them all as top-level. With the label container functions
-     * an {@code or} with matching modifiers is a branch of its own and ends the chain. Without them it is rejected where it
-     * stands and the chain goes on through it, as it did before they existed: the nodes below it are no problem of their own.
+     * {@code UnionAll} during translation, so the verifier treats them all as top-level. An {@code or} with matching
+     * modifiers is a branch of its own and ends the chain.
      */
-    private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p, boolean containerFunctions) {
+    private static Set<VectorBinarySet> collectTopLevelUnionChain(LogicalPlan p) {
         // By identity: an `or` equal to one of the chain but below a function, as in `(a or b) or abs(a or b)`, is not part
         // of it, and each of two equal `or`s in the chain counts toward the operand limit.
         Set<VectorBinarySet> chain = Collections.newSetFromMap(new IdentityHashMap<>());
-        collectTopLevelUnionChain(p, containerFunctions, chain);
+        collectTopLevelUnionChain(p, chain);
         return chain;
     }
 
-    private static void collectTopLevelUnionChain(LogicalPlan p, boolean containerFunctions, Set<VectorBinarySet> chain) {
-        if (p instanceof VectorBinarySet setOp
-            && setOp.op() == VectorBinarySet.SetOp.UNION
-            && (containerFunctions == false || setOp.match() == VectorMatch.NONE)) {
+    private static void collectTopLevelUnionChain(LogicalPlan p, Set<VectorBinarySet> chain) {
+        if (p instanceof VectorBinarySet setOp && setOp.op() == VectorBinarySet.SetOp.UNION && setOp.match() == VectorMatch.NONE) {
             chain.add(setOp);
-            collectTopLevelUnionChain(setOp.left(), containerFunctions, chain);
-            collectTopLevelUnionChain(setOp.right(), containerFunctions, chain);
+            collectTopLevelUnionChain(setOp.left(), chain);
+            collectTopLevelUnionChain(setOp.right(), chain);
         }
     }
 
@@ -1215,86 +901,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
         return plan.anyMatch(p -> p instanceof AbsentFunction);
     }
 
-    private static boolean containsVectorMatch(LogicalPlan plan) {
-        return plan.anyMatch(
-            p -> p instanceof VectorBinaryOperator op && (p instanceof VectorBinarySet) == false && op.match() != VectorMatch.NONE
-        );
-    }
-
-    /**
-     * Verifies the operands of a binary operator whose both sides read source data.
-     * <p>
-     * An arithmetic or comparison operator without {@code on}/{@code ignoring} is fused: both operands are computed in one
-     * shared aggregation, which only works for operands aggregated alike - both per series, or both one level across series,
-     * where {@code topk}/{@code bottomk}/{@code limitk}/{@code limit_ratio} and {@code scalar()} count as a level too. Any other
-     * operator computes each operand on its own; there, only a {@code sum}-like aggregate nested inside another is unsupported.
-     */
-    private static void verifySourceBackedOperands(Failures failures, VectorBinaryOperator binaryOperator) {
-        LogicalPlan left = binaryOperator.left();
-        LogicalPlan right = binaryOperator.right();
-        String text = binaryOperator.sourceText();
-        boolean fused = binaryOperator instanceof VectorBinarySet == false && binaryOperator.match() == VectorMatch.NONE;
-        Predicate<LogicalPlan> isAggregation = fused ? PromqlCommand::isAcrossSeries : AcrossSeriesAggregate.class::isInstance;
-        if (fused && (scalarOfVector(left) && hasLabels(right) || scalarOfVector(right) && hasLabels(left))) {
-            failures.add(
-                fail(
-                    binaryOperator,
-                    "binary operations between scalar() of a vector and a vector with labels are not supported at this time [{}]",
-                    text
-                )
-            );
-        } else if (usesNestedAggregation(left, isAggregation) || usesNestedAggregation(right, isAggregation)) {
-            // TODO: Support nested aggregations in binary operator operands.
-            // https://github.com/elastic/elasticsearch/issues/158183
-            failures.add(fail(binaryOperator, "binary expressions with nested aggregations are not supported at this time [{}]", text));
-        } else if (fused && (usesReduction(left) || usesReduction(right))) {
-            failures.add(
-                fail(
-                    binaryOperator,
-                    "binary operations over topk, bottomk, limitk or limit_ratio are not supported at this time [{}]",
-                    text
-                )
-            );
-        } else if (fused && aggregatesAcrossSeries(left) != aggregatesAcrossSeries(right)) {
-            failures.add(
-                fail(binaryOperator, "binary operations between an aggregated and a raw vector are not supported at this time [{}]", text)
-            );
-        }
-    }
-
-    private static boolean usesReduction(LogicalPlan plan) {
-        return plan.anyMatch(AcrossSeriesReduction.class::isInstance);
-    }
-
-    private static boolean aggregatesAcrossSeries(LogicalPlan plan) {
-        return plan.anyMatch(PromqlCommand::isAcrossSeries);
-    }
-
-    private static boolean isAcrossSeries(LogicalPlan plan) {
-        return plan instanceof AcrossSeriesAggregate || plan instanceof AcrossSeriesReduction || plan instanceof ScalarConversionFunction;
-    }
-
-    /** A scalar computed from a vector: {@code scalar(...)} of source-backed data, possibly inside scalar arithmetic. */
-    private static boolean scalarOfVector(LogicalPlan plan) {
-        return PromqlPlan.returnsScalar(plan)
-            && plan.anyMatch(p -> p instanceof ScalarConversionFunction scalar && hasSourceBackedExpression(scalar.child()));
-    }
-
-    /** Whether a vector's series carry labels: named label columns or a {@code _timeseries}. */
-    private static boolean hasLabels(LogicalPlan plan) {
-        return PromqlPlan.returnsScalar(plan) == false && plan.output().isEmpty() == false;
-    }
-
-    /** Whether a node matching {@code isAggregation} sits under another one. */
-    private static boolean usesNestedAggregation(LogicalPlan plan, Predicate<LogicalPlan> isAggregation) {
-        return plan.anyMatch(p -> isAggregation.test(p) && p instanceof UnaryPlan unary && unary.child().anyMatch(isAggregation));
-    }
-
-    private static boolean usesWithoutGrouping(LogicalPlan plan) {
-        return plan.anyMatch(p -> p instanceof AcrossSeriesAggregate agg && agg.grouping() == AcrossSeriesAggregate.Grouping.WITHOUT);
-    }
-
-    private static boolean hasConcreteLabels(LogicalPlan plan) {
+    public static boolean hasConcreteLabels(LogicalPlan plan) {
         return plan.output().stream().noneMatch(attribute -> MetadataAttribute.isTimeSeriesAttributeName(attribute.name()));
     }
 
@@ -1324,28 +931,14 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
     }
 
     /**
-     * Whether an opaque operand pairs different metrics on a source mapping {@code __name__} as a dimension, as Prometheus
-     * remote write does. Every metric then has series of its own, so folding both into one shared frame yields no rows.
-     */
-    private boolean pairsMetricsInSeparateSeries(VectorBinaryOperator op) {
-        if (hasConcreteLabels(op.left()) && hasConcreteLabels(op.right())) {
-            return false;
-        }
-        Set<String> left = metricNames(op.left());
-        Set<String> right = metricNames(op.right());
-        return left.isEmpty() == false && right.isEmpty() == false && left.equals(right) == false && storesMetricName();
-    }
-
-    /**
-     * Whether the {@code or} chain at the top of the query flattens into one union that keeps one series per label set. With
-     * the label container functions the union matches without the metric name, as Prometheus' or does, so a chain with an
+     * Whether the {@code or} chain at the top of the query flattens into one union that keeps one series per label set. The
+     * union matches without the metric name, as Prometheus' or does, so a chain with an
      * operand outputting {@code __name__}, as {@code by (__name__)} or {@code count_values("__name__", ...)} does, is not
      * flattened: such an operand may hold several series of one label set, all of which Prometheus keeps. Each {@code or} of
      * the chain then matches on its own, like one below the top level.
      */
-    public boolean flattensUnion(boolean containerFunctions) {
-        return containerFunctions == false
-            || promqlPlan().output().stream().noneMatch(label -> LabelMatcher.NAME.equals(PromqlLabels.labelName(label)));
+    public boolean flattensUnion() {
+        return promqlPlan().output().stream().noneMatch(label -> LabelMatcher.NAME.equals(PromqlLabels.labelName(label)));
     }
 
     /** Whether the source stores the metric name as a {@code __name__} dimension, as Prometheus remote write does. */
@@ -1373,22 +966,13 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             .anyMatch(a -> a instanceof FieldAttribute f && f.isDimension() && label.equals(PromqlLabels.labelName(f)));
     }
 
-    /** Whether a relabel of the query writes a metric name, which its series then hold like one the source stores. */
+    /** Whether a relabel or a count_values of the query writes a metric name, which its series then hold like a stored one. */
     public boolean writesMetricName() {
         return promqlPlan().anyMatch(
             node -> node instanceof MetadataManipulationFunction relabel
                 && LabelMatcher.NAME.equals(PromqlLabels.labelName(relabel.destination()))
+                || node instanceof CountValuesAggregate counted && LabelMatcher.NAME.equals(PromqlLabels.labelName(counted.valueLabel()))
         );
-    }
-
-    private static Set<String> metricNames(LogicalPlan plan) {
-        Set<String> names = new HashSet<>();
-        for (Selector selector : plan.collect(Selector.class)) {
-            if (selector instanceof LiteralSelector == false && selector.series() instanceof Attribute series) {
-                names.add(series.name());
-            }
-        }
-        return names;
     }
 
     /**

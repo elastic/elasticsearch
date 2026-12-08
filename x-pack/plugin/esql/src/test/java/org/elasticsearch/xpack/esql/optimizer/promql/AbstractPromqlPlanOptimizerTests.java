@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.DateEsField;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.KeywordEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
 import org.elasticsearch.xpack.esql.optimizer.AbstractLogicalPlanOptimizerTests;
@@ -27,7 +28,6 @@ import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
-import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.hamcrest.Matcher;
 
 import java.time.Instant;
@@ -56,9 +56,9 @@ public abstract class AbstractPromqlPlanOptimizerTests extends AbstractLogicalPl
             .minimumTransportVersion(minimumVersionAtLeast(TimeSeriesCollapse.TS_COLLAPSE));
     }
 
-    /** Whether every node of the test's minimum version knows the label container functions, which some PromQL shapes take. */
-    protected boolean containerFunctions() {
-        return PromqlCommand.enableTsMetaFunctions(minimumVersionAtLeast(TimeSeriesCollapse.TS_COLLAPSE));
+    /** Whether every node of this instance's version knows the label container functions; below, plans are the ones before them. */
+    protected boolean labelContainerFunctions() {
+        return minimumVersionAtLeast(TimeSeriesCollapse.TS_COLLAPSE).supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
     }
 
     protected LogicalPlan planPromql(String query) {

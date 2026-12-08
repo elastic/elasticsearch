@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunction;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.Match;
+import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.function.vector.Knn;
 import org.elasticsearch.xpack.esql.optimizer.rules.PlanConsistencyChecker;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -59,6 +60,7 @@ public final class LogicalVerifier extends PostOptimizationPhasePlanVerifier<Log
         );
         checkKnnRuntimeSearchSupported(optimizedPlan, failures, minimumVersion);
         checkRuntimeMatchOptionsSupported(optimizedPlan, failures, minimumVersion);
+        checkTimeSeriesMetadataFunctionsSupported(optimizedPlan, failures, minimumVersion);
         return failures;
     }
 
@@ -110,6 +112,31 @@ public final class LogicalVerifier extends PostOptimizationPhasePlanVerifier<Log
                     fail(
                         knn,
                         "KNN over a non-index-mapped field or expression is not supported on every participating node; "
+                            + "rolling upgrade in progress, or a remote cluster is on an older version"
+                    )
+                );
+            }
+        });
+    }
+
+    /**
+     * The label container functions a PromQL translation emits are serialized only to nodes on or after
+     * {@link AbstractTimeSeriesMetadataFunction#ENABLE_TSMETADATA_FN}. The scalarize rule replaces every read it can with direct
+     * column access, so the plan of a query older nodes answer holds none of them; one left in the optimized plan is a shape no
+     * older node answers, and a node that does not know it would fail deep on the data node. Fail fast with a 4xx instead.
+     */
+    private static void checkTimeSeriesMetadataFunctionsSupported(LogicalPlan plan, Failures failures, TransportVersion minimumVersion) {
+        if (minimumVersion.supports(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN)) {
+            return;
+        }
+        boolean[] reported = new boolean[1];
+        plan.forEachExpressionDown(AbstractTimeSeriesMetadataFunction.class, function -> {
+            if (reported[0] == false) {
+                reported[0] = true;
+                failures.add(
+                    fail(
+                        function,
+                        "PromQL query is not supported on every participating node; "
                             + "rolling upgrade in progress, or a remote cluster is on an older version"
                     )
                 );

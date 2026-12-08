@@ -31,7 +31,6 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.StartsWith;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.RLike;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.Re2Like;
-import org.elasticsearch.xpack.esql.expression.function.scalar.timeseries.AbstractTimeSeriesMetadataFunction;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -113,11 +112,10 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
     /**
      * Remote write maps metrics as a passthrough above labels, so the metric {@code status} takes the bare name of the label
      * {@code status}. A grouping and a matcher still read the label, the dimension {@code labels.status}, and a grouping
-     * outputs it under the name the query gives it, with and without the label container functions.
+     * outputs it under the name the query gives it.
      */
     public void testLabelNamedLikeAMetricReadsTheLabel() {
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
-        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+        for (TransportVersion version : List.of(TransportVersion.current())) {
             var grouped = planLabelNamedLikeAMetric("PROMQL index=prometheus step=1m result=(sum by (status) (http_requests))", version);
             assertThat(outputColumns(grouped), equalTo(List.of("result", "step", "status")));
             assertThat(fieldsRead(grouped), allOf(hasItem("labels.status"), not(hasItem("status"))));
@@ -154,8 +152,7 @@ public class PromqlPlanSelectorTests extends AbstractPromqlPlanOptimizerTests {
      */
     public void testLabelNamedLikeAMetricIsOneColumn() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
-        TransportVersion old = TransportVersionUtils.getPreviousVersion(AbstractTimeSeriesMetadataFunction.ENABLE_TSMETADATA_FN);
-        for (TransportVersion version : List.of(old, TransportVersion.current())) {
+        for (TransportVersion version : List.of(TransportVersion.current())) {
             for (String promql : List.of(
                 "sum by (status) (http_requests) + sum by (status) (http_requests)",
                 "sum by (status) (http_requests) / on (status) sum by (status) (http_requests)",

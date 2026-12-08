@@ -9,7 +9,6 @@ package org.elasticsearch.xpack.esql.optimizer.promql;
 
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.lucene.BytesRefs;
-import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -25,7 +24,6 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TopNBy;
-import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.TranslationContext;
 import org.elasticsearch.xpack.esql.plan.logical.promql.selector.LabelMatcher;
 import org.junit.Before;
@@ -35,7 +33,6 @@ import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.containsInAnyOrder;
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
@@ -150,33 +147,20 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
     /** A {@code without} partition is a packing derived after the per-series aggregate, which takes the container functions. */
     public void testTopkWithoutGrouping() {
         String query = "PROMQL index=k8s step=1h result=(topk(2, network.bytes_in) without (pod))";
-        if (containerFunctions()) {
-            planPromql(query);
-        } else {
-            var e = expectThrows(VerificationException.class, () -> planPromql(query, true));
-            assertThat(e.getMessage(), containsString("topk"));
-        }
+        planPromql(query);
+
     }
 
     /** A {@code without} partition is a packing derived after the per-series aggregate, which takes the container functions. */
     public void testBottomkWithoutGrouping() {
         String query = "PROMQL index=k8s step=1h result=(bottomk(2, network.bytes_in) without (pod))";
-        if (containerFunctions()) {
-            planPromql(query);
-        } else {
-            var e = expectThrows(VerificationException.class, () -> planPromql(query, true));
-            assertThat(e.getMessage(), containsString("bottomk"));
-        }
+        planPromql(query);
+
     }
 
     /** Over a {@code by} aggregate a {@code without} partitions by the aggregate's labels but the listed ones. */
     public void testTopkWithoutOverByPartitionsByTheRemainingLabels() {
         String query = "PROMQL index=k8s step=1h result=(topk without (pod) (1, sum by (cluster, pod) (network.bytes_in)))";
-        if (containerFunctions() == false) {
-            var e = expectThrows(VerificationException.class, () -> planPromql(query, true));
-            assertThat(e.getMessage(), containsString("topk"));
-            return;
-        }
         var topNBy = as(planPromql(query, false).collect(TopNBy.class).getFirst(), TopNBy.class);
         assertThat(groupingNames(topNBy), equalTo(List.of("step", "cluster")));
     }
@@ -184,16 +168,11 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
     /** Over a {@code without} aggregate a {@code without} partitions by the aggregate's packing, which leaves out both. */
     public void testTopkWithoutOverWithoutPartitionsByTheChildPacking() {
         String query = "PROMQL index=k8s step=1h result=(topk without (pod) (1, sum without (region) (network.bytes_in)))";
-        if (containerFunctions() == false) {
-            var e = expectThrows(VerificationException.class, () -> planPromql(query, true));
-            assertThat(e.getMessage(), containsString("topk"));
-            return;
-        }
         LogicalPlan plan = planPromql(query, false);
         var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
         // the child's label container already leaves region out: the partition leaves pod out of it
         assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE)));
-        assertThat(partitionLeavesOut(plan), equalTo(List.of("pod")));
+        assertThat(partitionLeavesOut(plan), equalTo(List.of(LabelMatcher.NAME, "pod")));
     }
 
     /**
@@ -201,7 +180,6 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
      * is a key of its own name, so the ranking still orders by the value and partitions by the labels without {@code pod}.
      */
     public void testTopkWithoutRanksAValueNamedLikeALabelContainer() {
-        assumeTrue("topk without requires the label container functions", containerFunctions());
         LogicalPlan plan = planPromql("PROMQL index=k8s step=1h `_timeseries$pod`=(topk without (pod) (1, network.cost))", false);
         var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
         assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE)));
@@ -212,19 +190,17 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
     }
 
     /**
-     * A match outputs the labels it declares as columns and the rest in its label container. A {@code topk without} over it
-     * asks for the labels of a series but {@code pod} too, which neither holds the labels of the other: the container keeps
-     * the labels both need, and the partition is the key without {@code pod} with the declared label beside it.
+     * A match outputs the labels of its result in one label container. A {@code topk without} over it ranks within that
+     * container without {@code pod}.
      */
     public void testTopkWithoutOverAMatchRanksWithinTheLabelsOfTheResult() {
-        assumeTrue("topk without requires the label container functions", containerFunctions());
         LogicalPlan plan = planPromql(
             "PROMQL index=k8s step=1h result=(topk without (pod) (1, network.eth0.tx * on (cluster) group_left () "
                 + "sum by (cluster) (network.cost)))",
             false
         );
         var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
-        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE, "cluster")));
+        assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE)));
         // without leaves the metric name out of the partition too, as Prometheus does, where the branches of an or could write it.
         assertThat(partitionLeavesOut(plan), equalTo(List.of(LabelMatcher.NAME, "pod")));
         assertThat(plan.output().stream().map(Attribute::name).toList(), hasItem(MetadataAttribute.TIMESERIES));
@@ -248,11 +224,6 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
     /** A {@code without} reduction keeps its series, so it is an operand like any instant vector. */
     public void testTopkWithoutAsOperand() {
         String query = "PROMQL index=k8s step=1h result=(topk without (pod) (1, network.bytes_in) * 2)";
-        if (containerFunctions() == false) {
-            var e = expectThrows(VerificationException.class, () -> planPromql(query, true));
-            assertThat(e.getMessage(), containsString("topk"));
-            return;
-        }
         assertThat(planPromql(query).output().stream().map(Attribute::name).toList(), hasItem(MetadataAttribute.TIMESERIES));
     }
 
@@ -262,7 +233,6 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
      */
     public void testTopkWithoutPartitionLeavesOutTheStoredMetricName() {
         TransportVersion current = TransportVersion.current();
-        assumeTrue("topk without requires the label container functions", PromqlCommand.enableTsMetaFunctions(current));
         LogicalPlan plan = planPrometheusLayout("topk without (instance) (1, node_memory_MemTotal_bytes)", current);
         var topNBy = as(plan.collect(TopNBy.class).getFirst(), TopNBy.class);
         assertThat(groupingNames(topNBy), equalTo(List.of("step", TranslationContext.SIGNATURE)));
@@ -281,11 +251,6 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
      */
     public void testTopkWithoutLeavesOutADerivedMetricName() {
         String query = "PROMQL index=k8s step=1h result=(topk without (pod) (1, count_values(\"__name__\", network.cost)))";
-        if (containerFunctions() == false) {
-            var e = expectThrows(VerificationException.class, () -> planPromql(query, true));
-            assertThat(e.getMessage(), containsString("topk"));
-            return;
-        }
         LogicalPlan plan = planPromql(query);
         assertThat(groupingNames(as(plan.collect(TopNBy.class).getFirst(), TopNBy.class)), equalTo(List.of("step")));
         assertThat(plan.output().stream().map(Attribute::name).toList(), equalTo(List.of("result", "step", LabelMatcher.NAME)));
@@ -369,12 +334,8 @@ public class PromqlPlanTopKTests extends AbstractPromqlPlanOptimizerTests {
     /** A {@code without} partition is a packing derived after the per-series aggregate, which takes the container functions. */
     public void testLimitkWithoutGrouping() {
         String query = "PROMQL index=k8s step=1h result=(limitk(2, network.bytes_in) without (pod))";
-        if (containerFunctions()) {
-            planPromql(query);
-        } else {
-            var e = expectThrows(VerificationException.class, () -> planPromql(query, true));
-            assertThat(e.getMessage(), containsString("limitk"));
-        }
+        planPromql(query);
+
     }
 
     public void testLimitkOverSumByWrapsPassthroughInValues() {

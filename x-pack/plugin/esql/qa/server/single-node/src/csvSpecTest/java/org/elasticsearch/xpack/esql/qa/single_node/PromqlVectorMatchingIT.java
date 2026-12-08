@@ -164,10 +164,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
      * the client's, under an aggregation over the match too.
      */
     public void testManyToManyMatchingFails() throws IOException {
-        assumeTrue(
-            "PromQL label container functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
         assertPromqlError("PROMQL index=k8s step=10m result=(network.eth0.tx * on (cluster) network.eth0.rx)", "found a duplicate row");
         assertPromqlError(
             "PROMQL index=k8s step=10m result=(sum without (pod) (network.eth0.tx * on (cluster) network.eth0.rx))",
@@ -192,10 +188,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
      * fail the query before it compares, as in Prometheus, between aggregates too.
      */
     public void testGroupLeftLabelCollisionBetweenAggregatesFails() throws IOException {
-        assumeTrue(
-            "PromQL label container functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
         assertPromqlError(
             "PROMQL index=k8s step=10m result=(sum by (cluster, pod) (network.eth0.tx) > on (cluster) group_left (pod) "
                 + "sum by (cluster, pod) (network.eth0.rx{pod=\"one\"}) * 100)",
@@ -209,10 +201,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
      * the opaque side is the "one" side, and its series sharing a signature fail the query, as in Prometheus.
      */
     public void testIgnoringLabellessVsOpaque() throws IOException {
-        assumeTrue(
-            "PromQL label container functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
         assumeTrue(
             "opaque operands match on their label containers",
             hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_BINARY_OPAQUE_SIGNATURE_MATCH.capabilityName()))
@@ -229,10 +217,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
 
     /** Fuzz repro: {@code label_replace} over opaque {@code group_left} keeps includes and derives dst. */
     public void testLabelReplaceOverOpaqueGroupLeft() throws IOException {
-        assumeTrue(
-            "PromQL label container functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
         assumeTrue(
             "PromQL label functions required",
             hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_LABEL_FUNCTIONS.capabilityName()))
@@ -260,10 +244,6 @@ public class PromqlVectorMatchingIT extends RestEsqlTestCase {
      * rows as a default {@code or} whose right operand leaves out the left one's clusters.
      */
     public void testOrWithOnKeepsUnmatchedRightSeries() throws IOException {
-        assumeTrue(
-            "PromQL label container functions are required",
-            hasCapabilities(adminClient(), List.of(EsqlCapabilities.Cap.PROMQL_TIMESERIES_METADATA_FUNCTIONS.capabilityName()))
-        );
         requirePromqlUnion();
         assumeTrue(
             "PromQL set operator matching is required",

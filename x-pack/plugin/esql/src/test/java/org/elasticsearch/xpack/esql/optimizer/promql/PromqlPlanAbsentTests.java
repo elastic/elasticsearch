@@ -106,7 +106,6 @@ public class PromqlPlanAbsentTests extends AbstractPromqlPlanOptimizerTests {
      * still bind where the {@code absent} is that operand.
      */
     public void testUnmappedMetricAsMatchedOperandOfSetOperator() {
-        assumeTrue("and, unless and an or with matching require the label container functions", containerFunctions());
         for (String promql : List.of(
             "network.cost and on () absent(no_such_metric)",
             "network.cost unless on () absent(no_such_metric)",

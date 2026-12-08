@@ -16,7 +16,6 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mod
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Mul;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Sub;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
-import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 
 public final class VectorBinaryArithmetic extends VectorBinaryOperator {
 
@@ -46,18 +45,7 @@ public final class VectorBinaryArithmetic extends VectorBinaryOperator {
     private final ArithmeticOp op;
 
     public VectorBinaryArithmetic(Source source, LogicalPlan left, LogicalPlan right, VectorMatch match, ArithmeticOp op) {
-        this(source, left, right, match, PromqlCommand.TIMESERIES_METADATA_FUNCTIONS_FEATURE_FLAG.isEnabled(), op);
-    }
-
-    public VectorBinaryArithmetic(
-        Source source,
-        LogicalPlan left,
-        LogicalPlan right,
-        VectorMatch match,
-        boolean enableTsMetaFunctions,
-        ArithmeticOp op
-    ) {
-        super(source, left, right, match, true, enableTsMetaFunctions, op);
+        super(source, left, right, match, true, op);
         this.op = op;
     }
 
@@ -67,16 +55,11 @@ public final class VectorBinaryArithmetic extends VectorBinaryOperator {
 
     @Override
     public VectorBinaryOperator replaceChildren(LogicalPlan newLeft, LogicalPlan newRight) {
-        return new VectorBinaryArithmetic(source(), newLeft, newRight, match(), enableTsMetaFunctions(), op());
-    }
-
-    @Override
-    public VectorBinaryArithmetic withEnableTsMetaFunctions(boolean enableTsMetaFunctions) {
-        return new VectorBinaryArithmetic(source(), left(), right(), match(), enableTsMetaFunctions, op());
+        return new VectorBinaryArithmetic(source(), newLeft, newRight, match(), op());
     }
 
     @Override
     protected NodeInfo<VectorBinaryArithmetic> info() {
-        return NodeInfo.create(this, VectorBinaryArithmetic::new, left(), right(), match(), enableTsMetaFunctions(), op());
+        return NodeInfo.create(this, VectorBinaryArithmetic::new, left(), right(), match(), op());
     }
 }

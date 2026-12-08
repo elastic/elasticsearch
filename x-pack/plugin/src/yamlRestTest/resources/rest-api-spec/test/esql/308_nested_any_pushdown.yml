@@ -1,5 +1,6 @@
 # WHERE NESTED_ANY(<predicate>) runs in Lucene as a nested query when the predicate translates, so only parents with a matching
-# child leave the index: documents_found counts them. Otherwise the predicate filters in memory and every parent is read.
+# child leave the index: documents_found counts them. When only some of its conjuncts translate, those prune parents and the
+# predicate still filters in memory. When none translate, the predicate filters in memory and every parent is read.
 setup:
   - requires:
       test_runner_features: [capabilities]

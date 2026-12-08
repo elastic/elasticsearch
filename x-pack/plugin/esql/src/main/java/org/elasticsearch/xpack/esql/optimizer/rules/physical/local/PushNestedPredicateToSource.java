@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.querydsl.query.MatchAll;
 import org.elasticsearch.xpack.esql.core.querydsl.query.NestedQuery;
 import org.elasticsearch.xpack.esql.core.querydsl.query.Query;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -49,9 +50,9 @@ import static org.elasticsearch.xpack.esql.planner.TranslatorHandler.TRANSLATOR_
  * leave the index. Every shard must accept nested queries, which {@code search.allow_expensive_queries: false} refuses. Each shard
  * mapping must allow Lucene to compare the child values as their block loaders read them, including
  * having searchable doc values and no keyword normalizer that changes query literals. An exact translation replaces the
- * predicate; one that needs a recheck is pushed and still evaluated; anything else stays in memory. Only the conjuncts of the
- * predicate that Lucene can run on every shard are pushed; with any left out the query is a superset and the predicate is still
- * evaluated. A {@code true} predicate, as in {@code NESTED_ANY(items, true)}, matches any child document.
+ * predicate; one that needs a recheck is pushed and still evaluated. Only the conjuncts of the predicate that Lucene can run on
+ * every shard are pushed; with any left out the query is a superset and the predicate is still evaluated, and with none pushed
+ * the predicate stays in memory. A {@code true} predicate, as in {@code NESTED_ANY(items, true)}, matches any child document.
  * {@code NOT NESTED_ANY(<predicate>)} is pushed as {@code NOT nested(<predicate>)} only when the translation is exact: negating
  * a superset would drop parents that match.
  */
@@ -116,7 +117,7 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
             .filter(conjunct -> Literal.TRUE.equals(conjunct) == false)
             .toList();
         List<Expression> pushable = new ArrayList<>();
-        Map<FieldAttribute.FieldName, Boolean> queryableFields = new HashMap<>();
+        Map<QueryableField, Boolean> queryableFields = new HashMap<>();
         Translatable translatable = Translatable.YES;
         for (Expression conjunct : conjuncts) {
             Translatable conjunctTranslatable = translatable(conjunct, children);
@@ -152,14 +153,16 @@ public final class PushNestedPredicateToSource extends PhysicalOptimizerRules.Pa
         return plan instanceof EsQueryExec query && query.limit() == null ? query : null;
     }
 
-    private static boolean queryable(Expression conjunct, SearchStats stats, Map<FieldAttribute.FieldName, Boolean> queryableFields) {
+    private record QueryableField(FieldAttribute.FieldName name, DataType type) {}
+
+    private static boolean queryable(Expression conjunct, SearchStats stats, Map<QueryableField, Boolean> queryableFields) {
         return conjunct.references()
             .stream()
             .allMatch(
                 attribute -> attribute instanceof FieldAttribute field
                     && queryableFields.computeIfAbsent(
-                        new FieldAttribute.FieldName(field.name()),
-                        name -> stats.nestedFieldIsQueryable(name, field.dataType())
+                        new QueryableField(new FieldAttribute.FieldName(field.name()), field.dataType()),
+                        key -> stats.nestedFieldIsQueryable(key.name(), key.type())
                     )
             );
     }

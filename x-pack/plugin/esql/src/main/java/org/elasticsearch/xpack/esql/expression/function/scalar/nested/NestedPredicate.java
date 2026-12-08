@@ -159,14 +159,17 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
     }
 
     /**
-     * The top-level conjuncts of the predicate that read only child fields, each rewritten over the child fields themselves
-     * for Lucene to match within each child document. A conjunct that reads anything else, or a child that a cast reads per
-     * index, is left out.
+     * Conjuncts of the predicate over the child fields themselves.
      *
      * @param complete whether no conjunct was left out, so matching all of {@code conjuncts} is matching the predicate
      */
     public record ChildConjuncts(List<Expression> conjuncts, boolean complete) {}
 
+    /**
+     * The top-level conjuncts of the predicate that read only child fields, each rewritten over the child fields themselves
+     * for Lucene to match within each child document. A conjunct that reads anything else, or a child that a cast reads per
+     * index, is left out.
+     */
     public ChildConjuncts childConjuncts() {
         Map<NameId, FieldAttribute> fields = new HashMap<>();
         List<String> names = fieldNames();

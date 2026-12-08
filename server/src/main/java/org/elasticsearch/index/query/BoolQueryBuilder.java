@@ -31,7 +31,6 @@ import org.elasticsearch.xcontent.XContentParser;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -346,10 +345,6 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
         }
     }
 
-    /**
-     * The builder used to create the Lucene query for a clause. Only the Lucene query is affected: the clauses of this builder, the
-     * prefilters passed to sibling queries and the result of {@link #rewrite} keep the original builder.
-     */
     private QueryBuilder effectiveClause(SearchExecutionContext context, QueryBuilder clause, Occur occurs) {
         // A term filter only needs the workaround when there is a sibling required clause that could be needlessly evaluated.
         if (occurs == Occur.FILTER && mustClauses.size() + filterClauses.size() > 1) {
@@ -365,6 +360,8 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
         Occur occurs,
         MaxClauseCountQueryVisitor queryVisitor
     ) throws IOException {
+        assert occurs == Occur.FILTER || occurs == Occur.MUST_NOT;
+
         if (clauses.size() <= 1) {
             addBooleanClauses(context, booleanQueryBuilder, clauses, occurs, queryVisitor);
             return;
@@ -376,22 +373,11 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
             MaxClauseCountQueryVisitor.segmentCountOrDefault(context.getIndexReader())
         );
         Set<Query> deduplicate = new HashSet<>();
-        // A single-value terms query charges the circuit breaker when it is built, so each distinct one is built only once.
-        Map<QueryBuilder, Query> builtSubstitutes = new HashMap<>();
         for (QueryBuilder query : clauses) {
             try (AutoPrefilteringScope autoPrefilteringScope = context.autoPrefilteringScope()) {
                 autoPrefilteringScope.push(collectPrefilters(query), context.nestedScope().getObjectMapper());
                 QueryBuilder effective = effectiveClause(context, query, occurs);
-                Query luceneQuery;
-                if (effective == query) {
-                    luceneQuery = query.toQuery(context, clauseVisitor);
-                } else {
-                    luceneQuery = builtSubstitutes.get(effective);
-                    if (luceneQuery == null) {
-                        luceneQuery = effective.toQuery(context, clauseVisitor);
-                        builtSubstitutes.put(effective, luceneQuery);
-                    }
-                }
+                Query luceneQuery = effective.toQuery(context, clauseVisitor);
                 if (deduplicate.add(luceneQuery)) {
                     queryVisitor.merge(clauseVisitor);
                 }
@@ -499,13 +485,13 @@ public class BoolQueryBuilder extends AbstractQueryBuilder<BoolQueryBuilder> {
      * <p>
      * Lucene 10 defers the terms dictionary lookup of a {@code TermQuery}, so a term that matches nothing in a segment no longer
      * lets a conjunction skip that segment, and an expensive sibling clause (for example a leading-wildcard {@code query_string})
-     * is evaluated against the whole segment anyway. A {@code TermInSetQuery} looks its term up eagerly and reports that the
+     * is evaluated against the whole segment. A {@code TermInSetQuery} looks its term up eagerly and reports that the
      * segment has no matches, which restores the skip. Only filter clauses are rewritten because a {@code TermQuery} contributes
      * a score in scoring contexts but a {@code TermInSetQuery} is constant score.
      */
     private static QueryBuilder termFilterAsSingleValueTerms(QueryRewriteContext queryRewriteContext, QueryBuilder builder) {
         if (builder instanceof TermQueryBuilder termQuery
-            && termQuery.caseInsensitive() == false
+            && termQuery.caseInsensitive() == false  // TermsQueryBuilder has no case-insensitive option
             && queryRewriteContext.getFieldType(termQuery.fieldName()) instanceof KeywordFieldMapper.KeywordFieldType) {
             return new TermsQueryBuilder(termQuery.fieldName(), Collections.singletonList(termQuery.value())).boost(termQuery.boost())
                 .queryName(termQuery.queryName());

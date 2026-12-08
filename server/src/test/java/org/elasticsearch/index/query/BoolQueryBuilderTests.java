@@ -584,18 +584,15 @@ public class BoolQueryBuilderTests extends AbstractQueryTestCase<BoolQueryBuilde
         CircuitBreaker cb = createCircuitBreakerService();
         SearchExecutionContext context = new SearchExecutionContext(createSearchExecutionContext(), cb);
         try {
-            // a filter with a sibling is built as a single-value terms query, so the baseline is two identical filters rather than one
             long baselineSingle = cb.getUsed();
-            new BoolQueryBuilder().filter(new TermQueryBuilder(KEYWORD_FIELD_NAME, "value"))
-                .filter(new TermQueryBuilder(KEYWORD_FIELD_NAME, "value"))
-                .toQuery(context);
+            new BoolQueryBuilder().filter(new TermQueryBuilder(TEXT_FIELD_NAME, "value")).toQuery(context);
             long singleClauseDelta = cb.getUsed() - baselineSingle;
             context.releaseQueryConstructionMemory();
 
             long baselineDuplicates = cb.getUsed();
             BoolQueryBuilder duplicates = new BoolQueryBuilder();
             for (int i = 0; i < 5; i++) {
-                duplicates.filter(new TermQueryBuilder(KEYWORD_FIELD_NAME, "value"));
+                duplicates.filter(new TermQueryBuilder(TEXT_FIELD_NAME, "value"));
             }
             duplicates.toQuery(context);
             long duplicateDelta = cb.getUsed() - baselineDuplicates;

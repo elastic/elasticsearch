@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.BoundRead;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
@@ -113,10 +114,8 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private final Integer estimatedRowSize;
     private final List<ExternalSplit> splits;
     // Registered dataset identifier when this exec came from FROM <dataset>, null for a bare glob.
-    // The data node rebinds config and sourcePath from the definition this names before it builds a
-    // reader (DatasetConfigResolver), so a plan shipped over the wire never chooses its own storage
-    // credentials; a null name is refused there on release builds. A 9.5 data node also composes
-    // _index from this slot.
+    // A label for _name, errors and telemetry; the executing node reads sourcePath and config as
+    // carried (see boundRead()). A 9.5 data node also composes _index from this slot.
     @Nullable
     private final String datasetName;
     // Declared read-instructions (renames, per-column date formats), or DeclaredReadSpec.NONE. An execution input:
@@ -636,6 +635,11 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     @Override
     public List<Attribute> output() {
         return attributes;
+    }
+
+    /** The read this source executes, as the coordinator bound it; see {@link BoundRead}. */
+    public BoundRead boundRead() {
+        return new BoundRead(sourcePath, config, datasetName);
     }
 
     public Map<String, Object> config() {
@@ -1210,37 +1214,6 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     }
 
     /**
-     * Returns a copy of this source reading {@code newSourcePath} with {@code newConfig}. Applied on the executing node by
-     * {@code DatasetConfigResolver}, which replaces both with the registered dataset's definition so the plan carried over
-     * the wire decides neither what is read nor with which credentials. Both are execution inputs that flow through
-     * {@link #info()}, so a node-reflection rebuild keeps the rebound values.
-     */
-    public ExternalSourceExec withSourcePathAndConfig(String newSourcePath, Map<String, Object> newConfig) {
-        return new ExternalSourceExec(
-            source(),
-            newSourcePath,
-            sourceType,
-            attributes,
-            newConfig,
-            sourceMetadata,
-            pushedFilter,
-            pushedExpressions,
-            pushedLimit,
-            pushedTopN,
-            estimatedRowSize,
-            fileList,
-            schemaMap,
-            unifiedSchema,
-            splits,
-            datasetName,
-            deferredExtraction,
-            declaredReadSpec,
-            matchInitialPage,
-            listingContinuation
-        );
-    }
-
-    /**
      * The declared read-instructions (renames, per-column date formats), or {@link DeclaredReadSpec#NONE}. Consumed on the data
      * node by {@code FileSourceFactory} (physicalization) and the pushdown rules; see the field Javadoc.
      */
@@ -1317,10 +1290,10 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         // unifiedSchema: also excluded — the optimizer's attribute-rewriting rules walk every arg
         // in info() and would prune the Unified schema along with `attributes`, defeating its
         // whole purpose. Preserved through with* methods which carry it explicitly.
-        // datasetName: INCLUDED — it is a plain String (attribute rewriting cannot prune it) and the
-        // executing node rebinds config and sourcePath from the definition it names
-        // (DatasetConfigResolver); a 9.5 data node also reads it to compose _index during a rolling
-        // upgrade. Excluding it would drop the slot whenever a generic rule reconstructs this node via
+        // datasetName: INCLUDED — it is a plain String (attribute rewriting cannot prune it); a 9.5
+        // data node reads it to compose _index during a rolling upgrade, and an older data node
+        // rebinds config and sourcePath from the definition it names. Excluding it would drop the slot whenever a generic rule reconstructs
+        // this node via
         // node reflection. _name itself is folded on the logical relation by
         // MaterializeRelationClassAndName, and _index is a null constant here.
         // Mirrors ExternalRelation#info.

@@ -113,33 +113,6 @@ public class ExternalSourceRequestShapeIT extends AbstractExternalDataSourceIT {
         assertThat(e.getMessage(), containsString("local to the cluster that registered them"));
     }
 
-    public void testUnregisteredDatasetIsRefusedBeforePlanning() throws Exception {
-        Path csv = createTempDir().resolve("rows.csv");
-        Files.writeString(csv, "a\n1\n2\n", StandardCharsets.UTF_8);
-        String node = randomFrom(internalCluster().getNodeNames());
-        ExternalSourceExec exec = exec("shape_never_registered", csv);
-        DataNodeRequest request = new DataNodeRequest(
-            "shape-unregistered-" + randomAlphaOfLength(8),
-            new TaskId(randomAlphaOfLength(10), randomNonNegativeLong()),
-            TEST_CFG,
-            RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY,
-            List.of(),
-            Map.of(),
-            new ExchangeSinkExec(Source.EMPTY, exec.output(), false, exec),
-            new String[0],
-            IndicesOptions.strictExpandOpen(),
-            false,
-            false,
-            false,
-            exec.splits()
-        );
-
-        ElasticsearchStatusException e = expectRefusal(node, ComputeService.DATA_ACTION_NAME, request, in -> {
-            throw new AssertionError("no response expected");
-        });
-        assertThat(e.getMessage(), containsString("external dataset [shape_never_registered] is not registered on this node"));
-    }
-
     private static ExternalSourceExec exec(String dataset, Path file) throws Exception {
         List<Attribute> output = List.of(
             new FieldAttribute(Source.EMPTY, "a", new EsField("a", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))

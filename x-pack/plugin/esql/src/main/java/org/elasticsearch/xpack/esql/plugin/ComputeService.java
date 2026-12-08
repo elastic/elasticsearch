@@ -95,7 +95,6 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.tree.Node;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.util.Holder;
-import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
@@ -2311,11 +2310,7 @@ public class ComputeService {
             // EqlSearchAction and INTO's bulk writes. They run as children of the compute task, so cancelling the ES|QL
             // query cancels the delegated EQL search instead of orphaning it (and hanging the driver that waits on it).
             var taskClient = new ParentTaskAssigningClient(client, task.taskInfo(transportService.getLocalNode().getId(), false).taskId());
-            // One snapshot of the project for the dataset rebind below and for the planner. The external request handler
-            // rebinds under its own snapshot before calling here; the planner does not consult datasets, so the two
-            // snapshots cannot disagree on anything that is read.
             ProjectMetadata projectMetadata = projectResolver.getProjectMetadata(clusterService.state());
-            DatasetConfigResolver datasetConfigResolver = DatasetConfigResolver.forProduction(projectMetadata);
             // DF producer/I/O reach QueryLoad only through this target; passing raw computeLoad
             // would charge the shard/no-shard inner target and omit the time from the query report.
             var externalCompute = new LocalExecutionPlanner.ExternalComputeContext(context.queryId(), outsideDrivers, outsideDrivers);
@@ -2338,7 +2333,6 @@ public class ComputeService {
                 projectMetadata,
                 physicalOperationProviders,
                 operatorFactoryRegistry,
-                datasetConfigResolver.snapshotBuild(),
                 context.fetchOperators(),
                 // the workers of parallel operators are tasks of the query, with no shard of their own
                 outsideDrivers == null ? parallelWorkers : TaskLoadAttribution.charging(parallelWorkers, outsideDrivers),
@@ -2371,7 +2365,7 @@ public class ComputeService {
                         formatReaderRegistry,
                         coordinatorExternalSplits,
                         planTimeProfile,
-                        datasetConfigResolver
+                        true
                     );
                     logicalPlanString = null;
                     logicalPlanJson = null;
@@ -2393,9 +2387,10 @@ public class ComputeService {
                 }
             } else {
                 // No reduce plan carries an external source today (reductionPlan replaces the breaker's children with
-                // an exchange source), and the external request handler rebinds before it gets here; the rebind is
-                // idempotent and free on a plan without external sources, so apply it rather than rely on that.
-                localPlan = plan.transformUp(ExternalSourceExec.class, datasetConfigResolver::rebind);
+                // an exchange source); the containment check is free on a plan without one, so apply it rather than
+                // rely on that.
+                plan.forEachUp(ExternalSourceExec.class, exec -> exec.boundRead().requireCovers(exec.splits()));
+                localPlan = plan;
                 logicalPlanString = null;
                 logicalPlanJson = null;
                 approximationApplied = false;

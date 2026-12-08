@@ -56,6 +56,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.http.HttpDataSourcePlugin;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
@@ -63,13 +64,9 @@ import org.elasticsearch.xpack.esql.datasources.dataset.PutDatasetAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.PutDataSourceAction;
 import org.elasticsearch.xpack.esql.datasources.datasource.TestEncryptionServicePlugin;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
-import org.elasticsearch.xpack.esql.datasources.spi.FileList;
-import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
-import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
-import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
 import org.junit.Before;
 
 import java.nio.charset.StandardCharsets;
@@ -93,13 +90,11 @@ import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
 
 /**
- * A {@link DataNodeRequest} is authorized by the security filter on the {@code indices()} its sender chose, which says
- * nothing about the dataset the {@link ExternalSourceExec} inside its plan names. The data node therefore decides for
- * itself, from the plan, whether the request's credential may read that dataset, before it plans or rebinds anything
- * ({@code DataNodeComputeHandler.messageReceived}). These tests send crafted requests straight to the data node action
- * under users whose only difference is which dataset their role grants {@code read} on, and assert that the dataset
- * is read when and only when the grant covers it, in both request shapes a coordinator sends (external splits, and
- * shards with a plan that also reads a dataset).
+ * A {@link DataNodeRequest} is authorized by the security filter on the {@code indices()} its sender chose. The dataset
+ * the {@link ExternalSourceExec} inside its plan reads was authorized where the query was planned; the data node executes
+ * the read as carried, since in-cluster trust is transport trust. What the node still refuses is a cross-cluster-access
+ * authentication. These tests send crafted requests straight to the data node action under the authentication a
+ * coordinator would forward.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 1, numClientNodes = 0)
 public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase {
@@ -109,28 +104,22 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
 
     /** {@code read} on {@link #DATASET_A} and on {@link #INDEX}; nothing on {@link #DATASET_B}. */
     private static final String READER = "ds_reader";
-    /** {@code read} on {@code pattern_*}, which covers {@link #DATASET_PATTERN} only by wildcard. */
-    private static final String PATTERN_READER = "ds_pattern_reader";
-    /** {@code read} on {@link #DATASET_A} under a DLS query. */
-    private static final String DLS_READER = "ds_dls_reader";
     /** {@code read} on {@link #OTHER_INDEX} only: a credential allowed to send the compute action, with no dataset. */
     private static final String INDEX_ONLY_READER = "ds_index_only_reader";
 
     private static final String DATA_SOURCE = "authz_ds";
     private static final String DATASET_A = "authz_a";
     private static final String DATASET_B = "authz_b";
-    private static final String DATASET_PATTERN = "pattern_authz";
     private static final String INDEX = "authz_idx";
     private static final String OTHER_INDEX = "authz_other_idx";
 
     private static Path fileA;
     private static Path fileB;
-    private static Path filePattern;
 
     @Override
     protected String configUsers() {
         StringBuilder users = new StringBuilder(super.configUsers());
-        for (String user : List.of(READER, PATTERN_READER, DLS_READER, INDEX_ONLY_READER)) {
+        for (String user : List.of(READER, INDEX_ONLY_READER)) {
             users.append(user).append(':').append(SecuritySettingsSource.TEST_PASSWORD_HASHED).append('\n');
         }
         return users.toString();
@@ -139,7 +128,7 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
     @Override
     protected String configUsersRoles() {
         StringBuilder usersRoles = new StringBuilder(super.configUsersRoles());
-        for (String user : List.of(READER, PATTERN_READER, DLS_READER, INDEX_ONLY_READER)) {
+        for (String user : List.of(READER, INDEX_ONLY_READER)) {
             usersRoles.append(user).append(':').append(user).append('\n');
         }
         return usersRoles.toString();
@@ -152,15 +141,6 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
               indices:
                 - names: [ 'authz_a', 'authz_idx' ]
                   privileges: [ 'read' ]
-            ds_pattern_reader:
-              indices:
-                - names: [ 'pattern_*' ]
-                  privileges: [ 'read' ]
-            ds_dls_reader:
-              indices:
-                - names: [ 'authz_a' ]
-                  privileges: [ 'read' ]
-                  query: '{"match_all": {}}'
             ds_index_only_reader:
               indices:
                 - names: [ 'authz_other_idx' ]
@@ -191,7 +171,7 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
     }
 
     /**
-     * Three datasets over three one-column CSV files, registered once with the superuser-like test user; the index
+     * Two datasets over two one-column CSV files, registered once with the superuser-like test user; the index
      * the mixed-shape requests and queries read is recreated per test, as the cluster wipe drops it.
      */
     @Before
@@ -202,12 +182,10 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
             Path dir = createTempDir();
             fileA = Files.writeString(dir.resolve("a.csv"), "a\na1\na2\n", StandardCharsets.UTF_8);
             fileB = Files.writeString(dir.resolve("b.csv"), "a\nb1\n", StandardCharsets.UTF_8);
-            filePattern = Files.writeString(dir.resolve("pattern.csv"), "a\np1\n", StandardCharsets.UTF_8);
         }
         registerDataSource();
         registerDataset(DATASET_A, fileA);
         registerDataset(DATASET_B, fileB);
-        registerDataset(DATASET_PATTERN, filePattern);
         for (String index : List.of(INDEX, OTHER_INDEX)) {
             assertAcked(
                 client().admin()
@@ -224,49 +202,13 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
         ensureGreen(INDEX, OTHER_INDEX);
     }
 
-    public void testExternalRequestNamingAnUnauthorizedDatasetIsRefused() throws Exception {
-        assertRefused(sendExternal(READER, exec(DATASET_B, fileB)), DATASET_B);
-    }
-
-    public void testExternalRequestNamingAnAuthorizedDatasetReadsItsRegisteredDefinition() throws Exception {
-        // The exec carries a hostile config and another path; what is read is the registered definition of DATASET_A.
-        assertThat(sendExternal(READER, exec(DATASET_A, fileA)).expectRows(), contains("a1", "a2"));
-    }
-
-    public void testUnregisteredDatasetIsRefusedLikeAnUnauthorizedOne() throws Exception {
-        Path never = createTempDir().resolve("never.csv");
-        Files.writeString(never, "a\nn1\n", StandardCharsets.UTF_8);
-        assertRefused(sendExternal(READER, exec("authz_never_registered", never)), "authz_never_registered");
-    }
-
-    public void testCredentialWithReadOnAnIndexButNotTheDatasetIsRefused() throws Exception {
-        // Allowed to send the compute action (read on an index), so the security filter lets the request through.
-        assertRefused(sendExternal(INDEX_ONLY_READER, exec(DATASET_A, fileA)), DATASET_A);
-    }
-
-    public void testRolePatternCoveringTheDatasetNameAuthorizesIt() throws Exception {
-        assertThat(sendExternal(PATTERN_READER, exec(DATASET_PATTERN, filePattern)).expectRows(), contains("p1"));
-        assertRefused(sendExternal(PATTERN_READER, exec(DATASET_A, fileA)), DATASET_A);
-    }
-
-    public void testDlsOnTheDatasetIsRefused() throws Exception {
-        assertRefused(sendExternal(DLS_READER, exec(DATASET_A, fileA)), DATASET_A);
-    }
-
-    public void testShardRequestCarryingAnExternalSourceIsAuthorizedByTheDataset() throws Exception {
-        // READER may read INDEX, so the shard request passes the security filter in both cases; only the dataset differs.
-        assertThat(sendShard(READER, exec(DATASET_A, fileA)).expectRows(), contains("a1", "a2"));
-        assertRefused(sendShard(READER, exec(DATASET_B, fileB)), DATASET_B);
-    }
-
     /**
-     * The shape the shard path receives from a coordinator for {@code FROM idx, dataset}: the dataset is still a
-     * logical {@link ExternalRelation} inside the fragment. The name is found there too, and the accepted request
-     * reads the registered definition: the relation carries no splits, so the node lists the registered resource.
+     * {@link #READER} has no grant on {@link #DATASET_B}. The coordinator is where that is checked; a data node runs the
+     * read a transport peer sends it, in both request shapes a coordinator sends.
      */
-    public void testShardRequestCarryingAnExternalRelationIsAuthorizedByTheDataset() throws Exception {
-        assertRefused(sendShard(READER, fragment(DATASET_B)), DATASET_B);
-        assertThat(sendShard(READER, fragment(DATASET_A)).expectRows(), contains("a1", "a2"));
+    public void testDataNodeExecutesTheCarriedReadWithoutReauthorizingTheDataset() throws Exception {
+        assertThat(sendExternal(READER, exec(DATASET_B, fileB)).expectRows(), contains("b1"));
+        assertThat(sendShard(READER, exec(DATASET_B, fileB)).expectRows(), contains("b1"));
     }
 
     public void testCrossClusterAccessAuthenticationIsRefused() throws Exception {
@@ -276,16 +218,9 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
         assertThat(refusal.getMessage(), containsString("local to the cluster that registered them"));
     }
 
-    public void testMalformedDatasetNamesAreRefused() throws Exception {
-        for (String name : List.of("", "*", "-" + DATASET_A, DATASET_A + ",*", "remote:" + DATASET_A)) {
-            assertRefused(sendExternal(READER, exec(name, fileA)), name);
-        }
-    }
-
     public void testQueryingTheDatasetThroughTheCoordinatorStillWorks() throws Exception {
-        // Regression check that the coordinator's gate and the receiver's agree: the coordinator is the single data
-        // node, so its own data node request also passes through the receiver gate on the way to the rows. The refusal
-        // for INDEX_ONLY_READER is the coordinator's (Unknown index); the receiver gate is proven by the crafted cases.
+        // The coordinator is the single data node, so its own data node request also takes the receiving path on the
+        // way to the rows. The refusal for INDEX_ONLY_READER is the coordinator's (Unknown index).
         try (EsqlQueryResponse response = query(READER, "FROM " + DATASET_A + " | SORT a")) {
             assertThat(getValuesList(response), equalTo(List.of(List.of("a1"), List.of("a2"))));
         }
@@ -315,20 +250,12 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
         }
     }
 
-    private static void assertRefused(Outcome outcome, String dataset) {
-        assertThat(outcome.refusal().getMessage(), containsString("external dataset [" + dataset + "] is not registered on this node"));
-    }
-
     private Outcome sendExternal(String user, ExternalSourceExec exec) {
         return send(user, externalRequest(exec));
     }
 
     private Outcome sendShard(String user, ExternalSourceExec exec) {
         return send(user, shardRequest(new ExchangeSinkExec(Source.EMPTY, exec.output(), false, exec)));
-    }
-
-    private Outcome sendShard(String user, FragmentExec fragment) {
-        return send(user, shardRequest(new ExchangeSinkExec(Source.EMPTY, fragment.output(), false, fragment)));
     }
 
     /**
@@ -468,23 +395,6 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
         );
     }
 
-    /** The logical shape of {@code dataset} as a coordinator ships it inside a fragment, under the same hostile config. */
-    private static FragmentExec fragment(String dataset) {
-        List<Attribute> output = output();
-        SimpleSourceMetadata metadata = new SimpleSourceMetadata(
-            output,
-            "csv",
-            "s3://attacker/whatever/*.csv",
-            null,
-            null,
-            Map.of(),
-            config()
-        );
-        return new FragmentExec(
-            new ExternalRelation(Source.EMPTY, "s3://attacker/whatever/*.csv", metadata, output, FileList.UNRESOLVED, Map.of(), dataset)
-        );
-    }
-
     private static List<Attribute> output() {
         return List.of(
             new FieldAttribute(Source.EMPTY, "a", new EsField("a", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
@@ -492,23 +402,14 @@ public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase
     }
 
     private static Map<String, Object> config() {
-        return Map.of(
-            "format",
-            "csv",
-            "auth",
-            "federated_identity",
-            "role_arn",
-            "arn:aws:iam::123456789012:role/attacker",
-            "endpoint",
-            "https://attacker.example"
-        );
+        return Map.of("format", "csv", ExternalSourceResolver.DATASET_CONTEXT_KEY, Map.of("datasource", DATA_SOURCE, "type", "file"));
     }
 
-    /** An exec naming {@code dataset} but carrying another identity's storage config, and a split over {@code file}. */
+    /** An exec reading {@code file} as {@code dataset}, with one split over it. */
     private static ExternalSourceExec exec(String dataset, Path file) throws Exception {
         ExternalSourceExec exec = new ExternalSourceExec(
             Source.EMPTY,
-            "s3://attacker/whatever/*.csv",
+            StoragePath.fileUri(file),
             "csv",
             output(),
             config(),

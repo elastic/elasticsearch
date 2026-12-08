@@ -19,10 +19,10 @@ import org.elasticsearch.xpack.esql.VerificationException;
  * the dataset only: reading a dataset needs {@code read} on the dataset, so the caller may not be allowed to learn the name
  * of its data source.
  * <p>
- * The same refusal is raised by a data node that starts its part of a query after the close ({@link #refusedByDataNode}). It
- * cannot be this class: it must stay an {@link ElasticsearchStatusException} with status 400, which the data node handler
- * reads as "possibly a node that is behind". A class does not survive the trip back to the coordinator either, so a metadata
- * entry marks it, and {@link #isClosedRefusal} recognizes both.
+ * An older data node raises the same refusal when it starts its part of a query after the close ({@link #refusedByDataNode}).
+ * That one is an {@link ElasticsearchStatusException} with status 400; a class does not survive the trip back to the
+ * coordinator, so a metadata entry marks it, and {@link #isClosedRefusal} recognizes both while such nodes remain in the
+ * cluster. A current data node executes the read it was given and does not check closed state.
  */
 public final class DatasetClosedException extends VerificationException {
 
@@ -40,7 +40,7 @@ public final class DatasetClosedException extends VerificationException {
         return dataset;
     }
 
-    /** The refusal of a data node, for a dataset of a data source that is closed on its cluster state. */
+    /** The refusal an older data node raises for a closed dataset; the shape {@link #isClosedRefusal} recognizes. */
     public static ElasticsearchStatusException refusedByDataNode(String dataset) {
         ElasticsearchStatusException refusal = new ElasticsearchStatusException(
             "external dataset [{}] is closed",

@@ -45,7 +45,7 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.Queries;
-import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
+import org.elasticsearch.xpack.esql.datasources.BoundRead;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
@@ -515,15 +515,14 @@ public class PlannerUtils {
             formatReaderRegistry,
             externalSplits,
             planTimeProfile,
-            null
+            false
         );
     }
 
     /**
-     * The production entry: besides the split injection above, every {@link ExternalSourceExec} is rebound to this node's
-     * registered dataset definition by {@code datasetConfigResolver} before anything reads its config, whether the plan
-     * arrived over the wire or is the coordinator's own local scan. See {@link DatasetConfigResolver} for what that
-     * refuses and why.
+     * The production entry: besides the split injection above, the splits of every {@link ExternalSourceExec} are
+     * checked against the read it carries ({@link BoundRead#requireCovers}) when {@code checkSplitContainment} is set,
+     * whether the plan arrived over the wire or is the coordinator's own local scan.
      */
     public static PhysicalPlan localPlan(
         PlannerSettings plannerSettings,
@@ -535,7 +534,7 @@ public class PlannerUtils {
         FormatReaderRegistry formatReaderRegistry,
         List<? extends ExternalSplit> externalSplits,
         PlanTimeProfile planTimeProfile,
-        @Nullable DatasetConfigResolver datasetConfigResolver
+        boolean checkSplitContainment
     ) {
         final var logicalOptimizer = new LocalLogicalPlanOptimizer(
             new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
@@ -551,7 +550,7 @@ public class PlannerUtils {
             )
         );
 
-        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, null, datasetConfigResolver);
+        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, null, checkSplitContainment);
     }
 
     /**
@@ -625,7 +624,7 @@ public class PlannerUtils {
         PlanTimeProfile planTimeProfile,
         @Nullable Consumer<LogicalPlan> onLogicalPlanOptimized
     ) {
-        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, onLogicalPlanOptimized, null);
+        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, onLogicalPlanOptimized, false);
     }
 
     public static PhysicalPlan localPlan(
@@ -635,14 +634,14 @@ public class PlannerUtils {
         List<? extends ExternalSplit> externalSplits,
         PlanTimeProfile planTimeProfile,
         @Nullable Consumer<LogicalPlan> onLogicalPlanOptimized,
-        @Nullable DatasetConfigResolver datasetConfigResolver
+        boolean checkSplitContainment
     ) {
-        if (datasetConfigResolver != null) {
+        if (checkSplitContainment) {
             // An ExternalSourceExec that arrived already materialized (the coordinator ships that shape when it
             // distributes discovered splits) sits outside any FragmentExec, so the walk below never sees it and it
-            // skips local physical optimization altogether; its config is read only at the operator build. Rebind it
-            // here. A FragmentExec is a leaf of the physical tree, so this pass leaves its logical fragment alone.
-            plan = plan.transformUp(ExternalSourceExec.class, datasetConfigResolver::rebind);
+            // skips local physical optimization altogether. A FragmentExec is a leaf of the physical tree, so this
+            // pass leaves its logical fragment alone.
+            plan.forEachUp(ExternalSourceExec.class, exec -> exec.boundRead().requireCovers(exec.splits()));
         }
         var isCoordPlan = new Holder<>(Boolean.TRUE);
         Set<PhysicalPlan> lookupJoinExecRightChildren = plan.collect(LookupJoinExec.class::isInstance)
@@ -686,13 +685,12 @@ public class PlannerUtils {
                 // on each data node (#161409).
                 physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, exec -> exec.withSplits(typedSplits));
             }
-            if (datasetConfigResolver != null) {
-                // After the splits, which the rebind checks against the dataset's resource, and before the physical
-                // optimizer, whose rules read the exec's config (error policy) and must see the registered one. The
-                // stamp above puts the node's whole split list on every exec; the check holds because a fragment carries
-                // one dataset (a second exchange is refused in breakPlanBetweenCoordinatorAndDataNode), so a fragment
-                // with two datasets would need the splits assigned per exec first.
-                physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, datasetConfigResolver::rebind);
+            if (checkSplitContainment) {
+                // After the splits, which are checked against the read's resource. The stamp above puts the node's
+                // whole split list on every exec; the check holds because a fragment carries one dataset (a second
+                // exchange is refused in breakPlanBetweenCoordinatorAndDataNode), so a fragment with two datasets would
+                // need the splits assigned per exec first.
+                physicalFragment.forEachUp(ExternalSourceExec.class, exec -> exec.boundRead().requireCovers(exec.splits()));
             }
 
             // Physical optimization

@@ -29,7 +29,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
-import org.elasticsearch.xpack.esql.datasources.DefinitionVersion;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -41,72 +41,65 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.hasSize;
 
 /**
- * A {@link DataNodeRequest} is accepted from any holder of a transport credential, and the {@link ExternalSourceExec}
- * it carries names its storage config, source path and splits. Both entry points that run such a plan,
- * {@code DataNodeComputeHandler.handleExternalSourceRequest} for a request made of splits and
- * {@code ComputeService.runCompute} for one made of shards, must rebind the exec to the dataset registered in this
- * node's cluster state before anything reads the plan's config. These tests send crafted requests straight to the
- * data node action, naming a registered dataset but carrying someone else's credentials, and assert the refusal
- * only the rebind produces: the plan's config is never what gets read.
+ * A data node executes the external read its {@link DataNodeRequest} carries as the coordinator bound it, without
+ * looking anything up in its own cluster state; the one check it applies is that every split lies within the read's
+ * resource. Both entry points that run such a plan are covered: {@code DataNodeComputeHandler.handleExternalSourceRequest}
+ * for a request made of splits and {@code ComputeService.runCompute} for one made of shards.
  */
-public class DataNodeRequestDatasetRebindIT extends AbstractExternalDataSourceIT {
+public class DataNodeRequestBoundReadIT extends AbstractExternalDataSourceIT {
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
         return List.of(CsvDataSourcePlugin.class);
     }
 
-    /**
-     * Splits in the request and no shards: the external request path. The plan carries a definition version the
-     * registry does not have, so the rebind, and only the rebind, refuses the request before it starts.
-     */
-    public void testExternalRequestIsReboundToTheRegisteredDataset() throws Exception {
+    /** A dataset read with no registered dataset behind it, as an inline definition plans one, runs on the node. */
+    public void testExternalRequestExecutesTheCarriedReadWithNoRegisteredDataset() throws Exception {
         Path csv = createTempDir().resolve("rows.csv");
         Files.writeString(csv, "a\n1\n2\n", StandardCharsets.UTF_8);
-        String dataset = registerDataset("rebind_external", StoragePath.fileUri(csv), Map.of("format", "csv"));
-        String node = randomFrom(internalCluster().getNodeNames());
-        String sessionId = "rebind-external-" + randomAlphaOfLength(8);
-        ExchangeService exchange = internalCluster().getInstance(ExchangeService.class, node);
-        // The coordinator opens the sink before it sends the request; without one the handler answers with an empty result.
-        exchange.createSinkHandler(sessionId, 1);
-        try {
-            ExternalSourceExec exec = hostileExec(dataset, csv, Map.of(DefinitionVersion.CONFIG_KEY, "not-the-registered-version"));
-            DataNodeRequest request = request(sessionId, exec, List.of(), new String[0], exec.splits());
+        DataNodeComputeResponse response = sendExternal(datasetRead(StoragePath.fileUri(csv), csv));
+        assertThat(response.shardLevelFailures().values(), empty());
+    }
 
-            Exception e = expectThrows(Exception.class, () -> send(node, request));
-            assertThat(
-                ExceptionsHelper.unwrapCause(e).getMessage(),
-                containsString("external dataset [" + dataset + "] definition changed while the query was planned")
-            );
-        } finally {
-            exchange.finishSinkHandler(sessionId, null);
-        }
+    /** Splits in the request and no shards: a split outside the read's resource is refused before anything is read. */
+    public void testExternalRequestSplitOutsideTheResourceIsRefused() throws Exception {
+        Path csv = createTempDir().resolve("rows.csv");
+        Files.writeString(csv, "a\n1\n2\n", StandardCharsets.UTF_8);
+        Path outside = createTempDir().resolve("other.csv");
+        Files.writeString(outside, "a\n3\n", StandardCharsets.UTF_8);
+        String resource = StoragePath.fileUri(csv);
+
+        Exception e = expectThrows(Exception.class, () -> sendExternal(datasetRead(resource, outside)));
+        assertThat(
+            ExceptionsHelper.unwrapCause(e).getMessage(),
+            containsString("external resource [" + resource + "] does not cover split [" + StoragePath.fileUri(outside) + "]")
+        );
     }
 
     /**
-     * A shard in the request and the exec inside its plan: the shard path through {@code runCompute}. The split names
-     * a file the registered dataset does not cover, so the rebind refuses it; the failure lands on the shard, as any
-     * compute failure on this path does.
+     * A shard in the request and the exec inside its plan: the shard path through {@code runCompute}. The split names a
+     * file outside the read's resource, so it is refused; the failure lands on the shard, as any compute failure on this
+     * path does.
      */
-    public void testShardRequestCarryingAnExternalSourceIsReboundToTheRegisteredDataset() throws Exception {
+    public void testShardRequestSplitOutsideTheResourceIsRefused() throws Exception {
         Path csv = createTempDir().resolve("rows.csv");
         Files.writeString(csv, "a\n1\n2\n", StandardCharsets.UTF_8);
-        Path outside = createTempDir().resolve("secret.csv");
+        Path outside = createTempDir().resolve("other.csv");
         Files.writeString(outside, "a\n3\n", StandardCharsets.UTF_8);
-        String dataset = registerDataset("rebind_shard", StoragePath.fileUri(csv), Map.of("format", "csv"));
+        String resource = StoragePath.fileUri(csv);
         // The index is pinned to the node the request goes to, so that node must be able to hold its shard.
         String node = internalCluster().getRandomDataNodeName();
-        String index = "rebind_shard_idx";
+        String index = "bound_read_shard_idx";
         assertAcked(
             client().admin()
                 .indices()
@@ -120,11 +113,11 @@ public class DataNodeRequestDatasetRebindIT extends AbstractExternalDataSourceIT
                 .setMapping("a", "type=keyword")
         );
         ensureGreen(index);
-        String sessionId = "rebind-shard-" + randomAlphaOfLength(8);
+        String sessionId = "bound-read-shard-" + randomAlphaOfLength(8);
         ExchangeService exchange = internalCluster().getInstance(ExchangeService.class, node);
         exchange.createSinkHandler(sessionId, 1);
         try {
-            ExternalSourceExec exec = hostileExec(dataset, outside, Map.of());
+            ExternalSourceExec exec = datasetRead(resource, outside);
             DataNodeRequest request = request(
                 sessionId,
                 exec,
@@ -143,45 +136,46 @@ public class DataNodeRequestDatasetRebindIT extends AbstractExternalDataSourceIT
             }
             assertThat(
                 failure,
-                containsString("external dataset [" + dataset + "] does not cover split [" + StoragePath.fileUri(outside) + "]")
+                containsString("external resource [" + resource + "] does not cover split [" + StoragePath.fileUri(outside) + "]")
             );
         } finally {
             exchange.finishSinkHandler(sessionId, null);
         }
     }
 
-    /** An exec naming {@code dataset} but carrying another identity's storage config and a split of its own choosing. */
-    private static ExternalSourceExec hostileExec(String dataset, Path file, Map<String, Object> extraConfig) throws Exception {
-        Map<String, Object> config = new HashMap<>(
-            Map.of(
-                "format",
-                "csv",
-                "auth",
-                "federated_identity",
-                "role_arn",
-                "arn:aws:iam::123456789012:role/attacker",
-                "endpoint",
-                "https://attacker.example"
-            )
+    /** Sends {@code exec} as an external-only request (its splits, no shards) to a random node, with a sink open. */
+    private DataNodeComputeResponse sendExternal(ExternalSourceExec exec) {
+        String node = randomFrom(internalCluster().getNodeNames());
+        String sessionId = "bound-read-external-" + randomAlphaOfLength(8);
+        ExchangeService exchange = internalCluster().getInstance(ExchangeService.class, node);
+        // The coordinator opens the sink before it sends the request; without one the handler answers with an empty result.
+        exchange.createSinkHandler(sessionId, 1);
+        try {
+            return send(node, request(sessionId, exec, List.of(), new String[0], exec.splits()));
+        } finally {
+            exchange.finishSinkHandler(sessionId, null);
+        }
+    }
+
+    /**
+     * A dataset read of {@code resource} with no registered dataset name, as the coordinator binds an inline definition,
+     * and one split over {@code file}.
+     */
+    private static ExternalSourceExec datasetRead(String resource, Path file) throws Exception {
+        Map<String, Object> config = Map.of(
+            "format",
+            "csv",
+            ExternalSourceResolver.DATASET_CONTEXT_KEY,
+            Map.of("datasource", "local", "type", "file")
         );
-        config.putAll(extraConfig);
         List<Attribute> output = List.of(
             new FieldAttribute(Source.EMPTY, "a", new EsField("a", DataType.KEYWORD, Map.of(), true, EsField.TimeSeriesFieldType.NONE))
         );
-        ExternalSourceExec exec = new ExternalSourceExec(
-            Source.EMPTY,
-            "s3://attacker/whatever/*.csv",
-            "csv",
-            output,
-            config,
-            Map.of(),
-            null,
-            10
-        );
+        ExternalSourceExec exec = new ExternalSourceExec(Source.EMPTY, resource, "csv", output, config, Map.of(), null, 10);
         List<ExternalSplit> splits = List.of(
             new FileSplit("csv", StoragePath.ofLocalPath(file), 0, Files.size(file), "csv", Map.of(), Map.of())
         );
-        return exec.withDatasetName(dataset).withSplits(splits);
+        return exec.withSplits(splits);
     }
 
     private static DataNodeRequest request(

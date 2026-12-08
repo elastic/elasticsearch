@@ -32,44 +32,26 @@ import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import java.util.List;
 import java.util.Map;
 
-import static org.hamcrest.Matchers.contains;
-import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.is;
 
 /**
- * {@link ExternalSourceDatasets} is what a receiving node authorizes a plan by, so it has to find every external node
- * wherever a plan can carry one: a bare exec, a relation deep inside a fragment, one per branch of a merged plan.
+ * {@link ExternalSourceDatasets} is what a receiving node decides its refusals by, so it has to find an external node
+ * wherever a plan can carry one: a bare exec, a relation deep inside a fragment, any branch of a merged plan.
  */
 public class ExternalSourceDatasetsTests extends ESTestCase {
 
     private static final Source SRC = Source.EMPTY;
 
     public void testNoExternalNode() {
-        PhysicalPlan plan = sink(new LocalSourceExec(SRC, output(), EmptyLocalSupplier.EMPTY));
-        ExternalSourceDatasets datasets = ExternalSourceDatasets.of(plan);
-        assertThat(datasets.isEmpty(), is(true));
-        assertThat(datasets.names(), empty());
-        assertThat(datasets.hasUnnamed(), is(false));
-        assertThat(ExternalSourceDatasets.hasExternalNode(plan), is(false));
+        assertThat(ExternalSourceDatasets.hasExternalNode(sink(new LocalSourceExec(SRC, output(), EmptyLocalSupplier.EMPTY))), is(false));
     }
 
     public void testNullPlan() {
-        assertThat(ExternalSourceDatasets.of(null).isEmpty(), is(true));
         assertThat(ExternalSourceDatasets.hasExternalNode(null), is(false));
     }
 
     public void testBareExec() {
-        ExternalSourceDatasets datasets = ExternalSourceDatasets.of(sink(exec("logs")));
-        assertThat(datasets.isEmpty(), is(false));
-        assertThat(datasets.names(), contains("logs"));
-        assertThat(datasets.hasUnnamed(), is(false));
-    }
-
-    public void testUnnamedExec() {
-        ExternalSourceDatasets datasets = ExternalSourceDatasets.of(sink(exec(null)));
-        assertThat(datasets.isEmpty(), is(false));
-        assertThat(datasets.names(), empty());
-        assertThat(datasets.hasUnnamed(), is(true));
+        assertThat(ExternalSourceDatasets.hasExternalNode(sink(exec("logs"))), is(true));
         assertThat(ExternalSourceDatasets.hasExternalNode(sink(exec(null))), is(true));
     }
 
@@ -80,39 +62,18 @@ public class ExternalSourceDatasetsTests extends ESTestCase {
             new Filter(SRC, relation("deep"), new Literal(SRC, true, DataType.BOOLEAN))
         );
         PhysicalPlan plan = sink(new LimitExec(SRC, new FragmentExec(fragment), new Literal(SRC, 10, DataType.INTEGER), null));
-        ExternalSourceDatasets datasets = ExternalSourceDatasets.of(plan);
-        assertThat(datasets.names(), contains("deep"));
-        assertThat(datasets.hasUnnamed(), is(false));
+        assertThat(ExternalSourceDatasets.hasExternalNode(plan), is(true));
+        assertThat(ExternalSourceDatasets.hasExternalNode(sink(new FragmentExec(relation(null)))), is(true));
     }
 
-    public void testUnnamedRelationInsideFragment() {
-        ExternalSourceDatasets datasets = ExternalSourceDatasets.of(sink(new FragmentExec(relation(null))));
-        assertThat(datasets.names(), empty());
-        assertThat(datasets.hasUnnamed(), is(true));
-    }
-
-    public void testEveryBranchOfAMergedPlan() {
+    public void testAnyBranchOfAMergedPlan() {
         PhysicalPlan merged = new MergeExec(
             SRC,
-            List.of(new FragmentExec(relation("left")), exec("right"), new LocalSourceExec(SRC, output(), EmptyLocalSupplier.EMPTY)),
+            List.of(new LocalSourceExec(SRC, output(), EmptyLocalSupplier.EMPTY), new FragmentExec(relation("right"))),
             output(),
             MergeExec.Kind.UNION
         );
-        ExternalSourceDatasets datasets = ExternalSourceDatasets.of(sink(merged));
-        assertThat(datasets.names(), contains("left", "right"));
-        assertThat(datasets.hasUnnamed(), is(false));
-    }
-
-    public void testNamesAreDeduplicatedAndUnnamedIsTracked() {
-        PhysicalPlan merged = new MergeExec(
-            SRC,
-            List.of(exec("same"), new FragmentExec(relation("same")), exec(null)),
-            output(),
-            MergeExec.Kind.UNION
-        );
-        ExternalSourceDatasets datasets = ExternalSourceDatasets.of(sink(merged));
-        assertThat(datasets.names(), contains("same"));
-        assertThat(datasets.hasUnnamed(), is(true));
+        assertThat(ExternalSourceDatasets.hasExternalNode(sink(merged)), is(true));
     }
 
     private static PhysicalPlan sink(PhysicalPlan child) {

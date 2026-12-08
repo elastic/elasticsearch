@@ -18,6 +18,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
+import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -30,6 +31,7 @@ import org.hamcrest.Matcher;
 import java.util.List;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.startsWith;
 
 /**
@@ -88,6 +90,9 @@ abstract class NestedPredicateOperatorTestCase extends NestedIndexOperatorTestCa
             for (int p = 0; p < result.getPositionCount(); p++) {
                 Boolean actual = flags.isNull(p) ? null : flags.getBoolean(flags.getFirstValueIndex(p));
                 assertThat("parent " + parent(result, p), actual, equalTo(expected(parent(result, p))));
+                if (actual == null) {
+                    assertThat("a predicate that gives null must say it can", predicate().nullable(), is(Nullability.TRUE));
+                }
                 position++;
             }
         }

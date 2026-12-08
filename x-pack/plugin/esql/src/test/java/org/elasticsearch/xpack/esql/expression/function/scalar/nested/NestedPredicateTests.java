@@ -81,6 +81,14 @@ public class NestedPredicateTests extends ESTestCase {
         assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, true) | LIMIT 10").nullable(), is(Nullability.FALSE));
     }
 
+    public void testAPredicateThatIsNeverNullButCanBeMultivaluedCanBeNull() {
+        assertThat(analyzedPredicate("FROM ne | WHERE NESTED_ANY(items, [true, false]) | LIMIT 10").nullable(), is(Nullability.TRUE));
+        assertThat(
+            analyzedPredicate("FROM ne | WHERE NESTED_ANY(COALESCE(items.qty > 2, [true, false])) | LIMIT 10").nullable(),
+            is(Nullability.TRUE)
+        );
+    }
+
     public void testReplacingTheChildKeepsEveryOtherArgument() {
         NestedPredicate predicate = analyzedPredicate(QUERY).withQueryBuilder(QueryBuilders.matchAllQuery());
         Expression newBody = new Literal(Source.EMPTY, true, DataType.BOOLEAN);

@@ -55,14 +55,19 @@ public final class EvaluateNestedPredicateInLucene extends PhysicalOptimizerRule
             return withQuery(predicate, onlyTrueMatters, context);
         }
         boolean stillOnlyTrueMatters = onlyTrueMatters && (expression instanceof And || expression instanceof Or);
-        List<Expression> children = new ArrayList<>(expression.children().size());
-        boolean changed = false;
-        for (Expression child : expression.children()) {
-            Expression replaced = withQueries(child, stillOnlyTrueMatters, context);
-            changed |= replaced != child;
-            children.add(replaced);
+        List<Expression> children = expression.children();
+        List<Expression> replaced = null;
+        for (int i = 0; i < children.size(); i++) {
+            Expression child = children.get(i);
+            Expression next = withQueries(child, stillOnlyTrueMatters, context);
+            if (next != child) {
+                if (replaced == null) {
+                    replaced = new ArrayList<>(children);
+                }
+                replaced.set(i, next);
+            }
         }
-        return changed ? expression.replaceChildren(children) : expression;
+        return replaced == null ? expression : expression.replaceChildren(replaced);
     }
 
     private static NestedPredicate withQuery(NestedPredicate predicate, boolean onlyTrueMatters, LocalPhysicalOptimizerContext context) {

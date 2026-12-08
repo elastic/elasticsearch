@@ -21,6 +21,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
@@ -30,6 +31,8 @@ import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.evaluator.EvalMapper;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
 import org.elasticsearch.xpack.esql.expression.function.scalar.EsqlConfigurationFunction;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
+import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNull;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders;
@@ -184,9 +187,17 @@ public final class NestedPredicate extends EsqlConfigurationFunction {
         return DataType.BOOLEAN;
     }
 
+    /**
+     * Never {@code null} only for a body that gives every child exactly one non-{@code null} boolean. A body that is never
+     * {@code null} can still give a child several values, as a boolean list or {@code COALESCE} over a multivalued field does,
+     * and the reduction makes that child unknown.
+     */
     @Override
     public Nullability nullable() {
-        return body.nullable();
+        boolean oneValuePerChild = body instanceof IsNull
+            || body instanceof IsNotNull
+            || (body instanceof Literal literal && literal.value() instanceof Boolean);
+        return oneValuePerChild ? Nullability.FALSE : Nullability.TRUE;
     }
 
     @Override

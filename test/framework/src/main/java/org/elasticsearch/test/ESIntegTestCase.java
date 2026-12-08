@@ -1297,30 +1297,7 @@ public abstract class ESIntegTestCase extends ESTestCase {
      * This is useful in tests that disrupt cluster state publication. We want nodes that were disrupted to receive
      * the latest state and as such publications they missed for clean test teardown. This helper achieves that and is cheap.
      */
-    public static void bumpClusterStateVersion() {
-        safeAwait(
-            l -> internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
-                .submitUnbatchedStateUpdateTask("bump cluster state version", new ClusterStateUpdateTask() {
-                    @Override
-                    public ClusterState execute(ClusterState currentState) {
-                        return ClusterState.builder(currentState).build();
-                    }
-
-                    @Override
-                    public void onFailure(Exception e) {
-                        l.onFailure(e);
-                    }
-
-                    @Override
-                    public void clusterStateProcessed(ClusterState initialState, ClusterState newState) {
-                        l.onResponse(null);
-                    }
-                })
-        );
-    }
-
-    /// Same as [bumpClusterStateVersion] but returns the cluster state version that was applied.
-    public static long bumpClusterStateVersionAndGet() {
+    public static long bumpClusterStateVersion() {
         return safeAwait(
             l -> internalCluster().getCurrentMasterNodeInstance(ClusterService.class)
                 .submitUnbatchedStateUpdateTask("bump cluster state version", new ClusterStateUpdateTask() {

@@ -73,10 +73,10 @@ public class StatelessReshardDisruptionBaseIT extends AbstractStatelessPluginInt
                     // Isolated node is behind the cluster state which can cause trouble if we go into test teardown logic
                     // right after this.
                     // Make sure it gets fresh cluster state.
-                    long requiredVersion = bumpClusterStateVersionAndGet();
+                    long requiredVersion = bumpClusterStateVersion();
                     awaitClusterState(isolatedNode, state -> state.version() >= requiredVersion);
 
-                    // We have custom logic to keep the index green during resharding to this should work.
+                    // We have custom logic to keep the index green during resharding so this should work.
                     ensureGreen(index.getName());
                 }
             }

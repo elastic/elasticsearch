@@ -699,6 +699,25 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
         return cast;
     }
 
+    /**
+     * Whether the files are read against per-file schemas, in which case the operator factory narrows the projection to the columns a
+     * file holds and null-fills the rest, so a computed column a reader emits would come back null.
+     */
+    public boolean readsWithPerFileSchemas() {
+        return schemaMap.isEmpty() == false || anyReadSchema(splits);
+    }
+
+    private static boolean anyReadSchema(List<ExternalSplit> splits) {
+        for (ExternalSplit split : splits) {
+            if (split instanceof CoalescedSplit coalesced
+                ? anyReadSchema(coalesced.children())
+                : split instanceof FileSplit fileSplit && fileSplit.readSchema() != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Whether any split leaf walked carried a read schema, and whether any lacked one. */
     private static final class ReadSchemaStamps {
         private boolean stamped;

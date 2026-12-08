@@ -54,6 +54,7 @@ import org.elasticsearch.compute.data.Utf8Sanitizer;
 import org.elasticsearch.compute.operator.CloseableIterator;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -203,6 +204,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     private final BlockFactory blockFactory;
     private final FilterCompat.Filter pushedFilter;
     private final ParquetPushedExpressions pushedExpressions;
+    private final ParquetNestedFilter nestedFilter;
     private final boolean forceBaselinePath;
     /**
      * Test-only. When true, open skips {@link FilterLevelUsefulness} and preloads every predicate
@@ -617,6 +619,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             maxFooterReadBytes,
             schemaMaxFields,
             externalIoThreads,
+            null,
             false
         );
     }
@@ -638,8 +641,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         int maxFooterReadBytes,
         int schemaMaxFields,
         int externalIoThreads,
+        ParquetNestedFilter nestedFilter,
         boolean skipFilterLevelUsefulness
     ) {
+        this.nestedFilter = nestedFilter;
         this.blockFactory = blockFactory;
         this.pushedFilter = pushedFilter;
         this.pushedExpressions = pushedExpressions;
@@ -721,7 +726,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             heapBufferPool,
             maxFooterReadBytes,
             maxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
@@ -752,7 +759,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             heapBufferPool,
             maxFooterReadBytes,
             schemaMaxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
@@ -781,6 +790,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             maxFooterReadBytes,
             schemaMaxFields,
             externalIoThreads,
+            nestedFilter,
             true
         );
     }
@@ -807,14 +817,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             heapBufferPool,
             maxFooterReadBytes,
             schemaMaxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
     @Override
     public ParquetFormatReader withPushedFilter(Object pushedFilter) {
         if (pushedFilter == null) {
-            if (pushedExpressions == null && FilterCompat.isFilteringRequired(this.pushedFilter) == false) {
+            if (pushedExpressions == null && nestedFilter == null && FilterCompat.isFilteringRequired(this.pushedFilter) == false) {
                 return this;
             }
             return new ParquetFormatReader(
@@ -833,7 +845,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 heapBufferPool,
                 maxFooterReadBytes,
                 schemaMaxFields,
-                externalIoThreads
+                externalIoThreads,
+                null,
+                false
             );
         }
         if (pushedFilter instanceof FilterCompat.Filter filter) {
@@ -853,7 +867,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 heapBufferPool,
                 maxFooterReadBytes,
                 schemaMaxFields,
-                externalIoThreads
+                externalIoThreads,
+                null,
+                false
             );
         }
         if (pushedFilter instanceof ParquetPushedExpressions exprs) {
@@ -873,7 +889,30 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 heapBufferPool,
                 maxFooterReadBytes,
                 schemaMaxFields,
-                externalIoThreads
+                externalIoThreads,
+                null,
+                false
+            );
+        }
+        if (pushedFilter instanceof ParquetNestedFilter nested) {
+            return new ParquetFormatReader(
+                blockFactory,
+                FilterCompat.NOOP,
+                null,
+                forceBaselinePath,
+                optimizedReader,
+                dynamicThreshold,
+                declaredDateFormats,
+                declaredTypeColumns,
+                footerBytes,
+                parsedFooters,
+                ioWatermark,
+                heapBufferPool,
+                maxFooterReadBytes,
+                schemaMaxFields,
+                externalIoThreads,
+                nested,
+                false
             );
         }
         return this;
@@ -897,7 +936,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             heapBufferPool,
             maxFooterReadBytes,
             schemaMaxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
@@ -929,7 +970,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             heapBufferPool,
             maxFooterReadBytes,
             schemaMaxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
@@ -962,7 +1005,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             heapBufferPool,
             maxFooterReadBytes,
             schemaMaxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
@@ -988,7 +1033,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             heapBufferPool,
             maxFooterReadBytes,
             schemaMaxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
@@ -1013,7 +1060,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             heapBufferPool,
             maxFooterReadBytes,
             schemaMaxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
@@ -1042,7 +1091,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             pool,
             maxFooterReadBytes,
             schemaMaxFields,
-            externalIoThreads
+            externalIoThreads,
+            nestedFilter,
+            false
         );
     }
 
@@ -1427,7 +1478,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         validateFooterIntegrity(parquetSchema, footer.getBlocks());
         List<Attribute> schema = convertParquetSchemaToAttributes(parquetSchema);
         SourceStatistics statistics = extractStatistics(footer.getBlocks(), schema, parquetSchema);
-        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null);
+        Map<String, Map<String, DataType>> nestedSchemas = nestedSchemasOf(parquetSchema);
+        Map<String, Object> sourceMetadata = nestedSchemas.isEmpty()
+            ? Map.of()
+            : Map.of(SourceMetadata.NESTED_SCHEMAS_KEY, SourceMetadata.stampNestedSchemas(nestedSchemas));
+        return new SimpleSourceMetadata(schema, formatName(), object.path().toString(), statistics, null, sourceMetadata, null);
     }
 
     /**
@@ -3057,6 +3112,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             MessageType parquetSchema = fileMetaData.getSchema();
 
             boolean useOptimized = optimizedReader && forceBaselinePath == false;
+            if (nestedFilter != null && useOptimized == false) {
+                throw new IllegalStateException("a pushed NESTED_ANY needs the optimized Parquet reader");
+            }
             FilterPredicate filterPredicate = resolveFilterPredicate(object, parquetSchema);
             if (filterPredicate != null) {
                 if (counters != null) {
@@ -3096,6 +3154,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 && projectedColumns.isEmpty()
                 && filterPredicate == null
                 && pushedExpressions == null
+                && nestedFilter == null
                 && FilterCompat.isFilteringRequired(recordFilter) == false) {
                 return new ParquetCountOnlyIterator(reader, batchSize, rowLimit);
             }
@@ -3174,7 +3233,12 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             );
         }
         ParquetStorageObjectAdapter adapter = (ParquetStorageObjectAdapter) inputFile;
-        ColumnInfo[] columnInfos = buildColumnInfos(projectedSchema, projectedAttributes, declaredDateFormats);
+        ColumnInfo[] columnInfos = buildColumnInfos(
+            projectedSchema,
+            projectedAttributes,
+            declaredDateFormats,
+            nestedFilter == null ? Set.of() : Set.copyOf(nestedFilter.columns())
+        );
         String[] absentColumnWarnings = buildAbsentColumnWarnings(projectedAttributes, columnInfos);
         String fileLocation = safeObjectName(storageObject.path());
         String dropReason = validatePlannerTypesAgainstFile(
@@ -3220,7 +3284,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             rowLimit,
             FilterCompat.isFilteringRequired(recordFilter),
             filterPredicate != null,
-            pushedExpressions != null,
+            pushedExpressions != null || nestedFilter != null,
             dynamicThreshold != null,
             // Keyed on the mode alone, matching ColumnarRowDropHelper#forPolicy, so this decision and the
             // iterator's own cannot disagree about whether the read drops rows.
@@ -3378,35 +3442,52 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     ? filterPredicate
                     : null;
 
-            OptimizedParquetColumnIterator iterator = new OptimizedParquetColumnIterator(
-                reader,
-                projectedSchema,
-                projectedAttributes,
-                batchSize,
-                blockFactory,
-                rowLimit,
-                createdBy,
-                // Messages and logs are the only readers of the iterator's location, so it is redacted here.
-                safeObjectName(storageObject.path()),
-                columnInfos,
-                preloadedMetadata,
-                storageObject,
-                adapter,
-                allRowRanges,
-                survivingRowGroups,
-                rowGroupFirstRowGlobalOverride,
-                codecFactory,
-                pushedExpressions,
-                triviallyPassesPredicate,
-                this,
-                fullFooter,
-                dynamicThreshold,
-                resolveDynamicThresholdColumn(fileSchema, dynamicThreshold),
-                counters,
-                errorPolicy,
-                warningSink,
-                sharedErrorBudget
-            );
+            ParquetNestedMaskBuilder nestedMasks = null;
+            if (nestedFilter != null) {
+                nestedMasks = new ParquetNestedMaskBuilder(nestedFilter, blockFactory);
+                try {
+                    nestedMasks.bind(fileSchema);
+                } catch (RuntimeException e) {
+                    nestedMasks.close();
+                    throw e;
+                }
+            }
+            OptimizedParquetColumnIterator iterator;
+            try {
+                iterator = new OptimizedParquetColumnIterator(
+                    reader,
+                    projectedSchema,
+                    projectedAttributes,
+                    batchSize,
+                    blockFactory,
+                    rowLimit,
+                    createdBy,
+                    // Messages and logs are the only readers of the iterator's location, so it is redacted here.
+                    safeObjectName(storageObject.path()),
+                    columnInfos,
+                    preloadedMetadata,
+                    storageObject,
+                    adapter,
+                    allRowRanges,
+                    survivingRowGroups,
+                    rowGroupFirstRowGlobalOverride,
+                    codecFactory,
+                    pushedExpressions,
+                    nestedMasks,
+                    triviallyPassesPredicate,
+                    this,
+                    fullFooter,
+                    dynamicThreshold,
+                    resolveDynamicThresholdColumn(fileSchema, dynamicThreshold),
+                    counters,
+                    errorPolicy,
+                    warningSink,
+                    sharedErrorBudget
+                );
+            } catch (Throwable t) {
+                Releasables.close(nestedMasks);
+                throw t;
+            }
             // Constructor succeeded — iterator now owns preloadedMetadata. Set the flag after
             // construction so that a throw inside the constructor does not suppress cleanup.
             metadataHandedOff = true;
@@ -3986,6 +4067,20 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * joined with {@code "."} (mirroring {@link ColumnChunkPrefetcher}'s prefetch key).
      */
     static ColumnInfo[] buildColumnInfos(MessageType projectedSchema, List<Attribute> attributes, Map<String, String> dateFormats) {
+        return buildColumnInfos(projectedSchema, attributes, dateFormats, Set.of());
+    }
+
+    /**
+     * Same as {@link #buildColumnInfos(MessageType, List, Map)}, except that an attribute named in {@code computedColumns} gets the
+     * {@link ColumnInfo#nestedComputed()} sentinel: the iterator computes it from a pushed {@code NESTED_ANY}, and the file holds no
+     * column for it.
+     */
+    static ColumnInfo[] buildColumnInfos(
+        MessageType projectedSchema,
+        List<Attribute> attributes,
+        Map<String, String> dateFormats,
+        Set<String> computedColumns
+    ) {
         ColumnInfo[] columnInfos = new ColumnInfo[attributes.size()];
         // Per-top-level-field descriptors handle LIST<primitive> and other cases where the
         // descriptor's first path segment is the user-visible field name. This map wins over
@@ -4014,6 +4109,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // Parquet column to bind, so the descriptor stays null.
             if (ColumnExtractor.ROW_POSITION_COLUMN.equals(attr.name())) {
                 columnInfos[i] = ColumnInfo.rowPosition();
+                continue;
+            }
+            if (computedColumns.contains(attr.name())) {
+                columnInfos[i] = ColumnInfo.nestedComputed();
                 continue;
             }
             if (attr.dataType() == DataType.NULL || attr.dataType() == DataType.UNSUPPORTED) {
@@ -4065,8 +4164,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 // of skipping it as an absent column. The row-position column is always materialised
                 // (non-nullable); an absent file column is always null at runtime (nullable).
                 boolean isRowPosition = ColumnExtractor.ROW_POSITION_COLUMN.equals(columnName);
-                DataType type = isRowPosition ? DataType.LONG : DataType.NULL;
-                Nullability nullability = isRowPosition ? Nullability.FALSE : Nullability.TRUE;
+                // A column the reader computes from a pushed NESTED_ANY has no file column either, and is always a boolean.
+                boolean isComputed = nestedFilter != null && nestedFilter.columns().contains(columnName);
+                DataType type = isRowPosition ? DataType.LONG : isComputed ? DataType.BOOLEAN : DataType.NULL;
+                Nullability nullability = isRowPosition || isComputed ? Nullability.FALSE : Nullability.TRUE;
                 attr = new ReferenceAttribute(Source.EMPTY, null, columnName, type, nullability, null, false);
             }
             result.add(attr);
@@ -4450,6 +4551,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         }
         GroupType group = field.asGroupType();
         LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
+        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation && isCollectionOfStructs(group)) {
+            return;
+        }
         if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
             || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
@@ -4459,6 +4563,80 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         for (Type child : group.getFields()) {
             boolean childAllRequired = pathAllRequired && child.isRepetition(Type.Repetition.REQUIRED);
             collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, out, budget);
+        }
+    }
+
+    /** The structure that is the element of {@code list}, or {@code null} when the elements are not structures. */
+    private static GroupType listElementStruct(GroupType list) {
+        if (list.getFieldCount() != 1 || list.getType(0).isRepetition(Type.Repetition.REPEATED) == false) {
+            return null;
+        }
+        Type repeated = list.getType(0);
+        Type element = isListElementType(repeated, list.getName()) ? repeated : repeated.asGroupType().getType(0);
+        if (element.isPrimitive() || element.getLogicalTypeAnnotation() != null) {
+            return null;
+        }
+        return element.asGroupType();
+    }
+
+    /**
+     * The lists of structures of {@code schema}, by dotted path, with the type of each leaf under an element by its name relative
+     * to the element. A query reads them only through {@code NESTED_ANY}, so they are not columns of {@link #collectAttributes}.
+     */
+    static Map<String, Map<String, DataType>> nestedSchemasOf(MessageType schema) {
+        Map<String, Map<String, DataType>> collections = new LinkedHashMap<>();
+        for (Type field : schema.getFields()) {
+            collectNestedSchemas(field, field.getName(), collections);
+        }
+        return collections;
+    }
+
+    private static void collectNestedSchemas(Type field, String dottedPath, Map<String, Map<String, DataType>> out) {
+        if (field.isPrimitive()) {
+            return;
+        }
+        GroupType group = field.asGroupType();
+        LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
+        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation) {
+            if (isCollectionOfStructs(group)) {
+                out.put(dottedPath, elementLeaves(listElementStruct(group)));
+            }
+            return;
+        }
+        if (logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
+            return;
+        }
+        for (Type child : group.getFields()) {
+            collectNestedSchemas(child, dottedPath + "." + child.getName(), out);
+        }
+    }
+
+    private static boolean isCollectionOfStructs(GroupType list) {
+        GroupType element = listElementStruct(list);
+        return element != null && elementLeaves(element).isEmpty() == false;
+    }
+
+    private static Map<String, DataType> elementLeaves(GroupType element) {
+        Map<String, DataType> leaves = new LinkedHashMap<>();
+        collectElementLeaves(element, "", leaves);
+        return leaves;
+    }
+
+    private static void collectElementLeaves(GroupType struct, String prefix, Map<String, DataType> leaves) {
+        for (Type child : struct.getFields()) {
+            if (child.isRepetition(Type.Repetition.REPEATED)) {
+                continue;
+            }
+            String name = prefix + child.getName();
+            if (child.isPrimitive()) {
+                DataType type = convertParquetTypeToEsql(child);
+                if (type != DataType.UNSUPPORTED && type != DataType.NULL) {
+                    leaves.put(name, type);
+                }
+            } else if (child.getLogicalTypeAnnotation() == null) {
+                collectElementLeaves(child.asGroupType(), name + ".", leaves);
+            }
         }
     }
 
@@ -4566,7 +4744,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * Applies Parquet's backward-compatibility rules for deciding whether the repeated type in a LIST
      * is itself the element or is the standard three-level wrapper around the element.
      */
-    private static boolean isListElementType(Type repeatedType, String parentName) {
+    static boolean isListElementType(Type repeatedType, String parentName) {
         if (repeatedType.isPrimitive()) {
             return true;
         }

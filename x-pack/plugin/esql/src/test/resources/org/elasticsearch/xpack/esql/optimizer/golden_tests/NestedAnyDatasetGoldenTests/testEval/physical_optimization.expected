@@ -1,0 +1,8 @@
+ProjectExec[[question{r}#0, hit{r}#1]]
+\_LimitExec[1000[INTEGER],null]
+  \_ExchangeExec[[question{r}#0, hit{r}#1],false]
+    \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[question{r}#0, hit{r}#1]]
+\_Limit[1000[INTEGER],false,false]
+  \_Eval[[NESTEDPREDICATE(answers.type{r}#2 == CNAME[KEYWORD] AND answers.ttl{r}#3 < 60[INTEGER]) AS hit#1]]
+    \_ExternalRelation[dns.parquet][parquet][question{r}#0]<>]]

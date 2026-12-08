@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.datasource.parquet;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.DataType;
@@ -91,6 +92,11 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
 
     @Override
     public PushdownResult pushFilters(List<Expression> filters) {
+        List<Expression> nested = filters.stream().filter(ParquetNestedFilter::isEvaluable).toList();
+        if (nested.isEmpty() == false) {
+            List<Expression> rest = filters.stream().filter(filter -> ParquetNestedFilter.isEvaluable(filter) == false).toList();
+            return new PushdownResult(new ParquetNestedFilter(nested), nested, rest);
+        }
         List<Expression> pushed = new ArrayList<>();
         // Only RECHECK conjuncts need to remain in FilterExec; YES conjuncts are guaranteed
         // TVL-correct by the late-mat evaluator and can be dropped from the plan entirely
@@ -126,7 +132,24 @@ public class ParquetFilterPushdownSupport implements FilterPushdownSupport {
     }
 
     @Override
+    public PushdownResult pushFilters(List<Expression> filters, List<Alias> computedColumns) {
+        if (computedColumns.isEmpty()) {
+            return pushFilters(filters);
+        }
+        if (computedColumns.stream().allMatch(ParquetNestedFilter::isEvaluable) == false) {
+            return PushdownResult.none(filters);
+        }
+        List<Expression> pushed = new ArrayList<>(filters.stream().filter(ParquetNestedFilter::isEvaluable).toList());
+        List<Expression> rest = filters.stream().filter(filter -> ParquetNestedFilter.isEvaluable(filter) == false).toList();
+        pushed.addAll(computedColumns);
+        return new PushdownResult(new ParquetNestedFilter(pushed), pushed, rest);
+    }
+
+    @Override
     public Pushability canPush(Expression expr) {
+        if (ParquetNestedFilter.isEvaluable(expr)) {
+            return Pushability.YES;
+        }
         return pushabilityOfRewritten(PushdownLiteralConversion.rewrite(expr));
     }
 

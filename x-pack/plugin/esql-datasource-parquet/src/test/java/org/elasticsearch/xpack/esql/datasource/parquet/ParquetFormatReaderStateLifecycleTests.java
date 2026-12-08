@@ -56,6 +56,7 @@ public class ParquetFormatReaderStateLifecycleTests extends ESTestCase {
         "blockFactory",
         "pushedFilter",
         "pushedExpressions",
+        "nestedFilter",
         "forceBaselinePath",
         "skipFilterLevelUsefulness",
         "optimizedReader",

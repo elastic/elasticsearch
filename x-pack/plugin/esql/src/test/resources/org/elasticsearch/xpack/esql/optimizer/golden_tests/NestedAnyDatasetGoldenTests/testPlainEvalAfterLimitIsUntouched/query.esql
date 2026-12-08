@@ -1,0 +1,1 @@
+FROM dns | SORT question | LIMIT 5 | EVAL len = LENGTH(question) | KEEP question, len

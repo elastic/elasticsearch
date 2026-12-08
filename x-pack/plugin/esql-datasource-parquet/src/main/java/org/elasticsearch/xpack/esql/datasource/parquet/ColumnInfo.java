@@ -105,4 +105,22 @@ record ColumnInfo(
     boolean isRowPosition() {
         return this == ROW_POSITION;
     }
+
+    /** Sentinel marker for a boolean column the reader computes from a pushed {@code NESTED_ANY}; it has no Parquet descriptor either. */
+    private static final ColumnInfo NESTED_COMPUTED = new ColumnInfo(null, null, DataType.BOOLEAN, 0, 0, null);
+
+    /** Returns the computed nested column sentinel; identity-comparable in iterator emit paths. */
+    static ColumnInfo nestedComputed() {
+        return NESTED_COMPUTED;
+    }
+
+    /** Whether this slot is a boolean column computed from a pushed {@code NESTED_ANY}. */
+    boolean isNestedComputed() {
+        return this == NESTED_COMPUTED;
+    }
+
+    /** Whether this slot has no Parquet column behind it: the iterator fills it instead of decoding it. */
+    boolean isSynthetic() {
+        return isRowPosition() || isNestedComputed();
+    }
 }

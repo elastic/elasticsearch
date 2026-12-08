@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources.spi;
 
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 
 import java.util.List;
@@ -44,6 +45,14 @@ public interface FilterPushdownSupport {
      * @return result containing the pushed filter (opaque) and remainder expressions
      */
     PushdownResult pushFilters(List<Expression> filters);
+
+    /**
+     * Like {@link #pushFilters(List)}, and also asks the source to emit each of {@code computedColumns} as a column of its output.
+     * A source that accepts one lists its {@link Alias} among the pushed expressions. The default accepts none.
+     */
+    default PushdownResult pushFilters(List<Expression> filters, List<Alias> computedColumns) {
+        return computedColumns.isEmpty() ? pushFilters(filters) : PushdownResult.none(filters);
+    }
 
     /**
      * Check if a single expression can be pushed to the source.

@@ -8,8 +8,10 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.core.type.DataType;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -92,6 +94,42 @@ public interface SourceMetadata {
      */
     default List<WidenedColumn> widenedColumns() {
         return List.of();
+    }
+
+    /**
+     * The schemas of the collections of structures the source holds, such as a Parquet {@code list<struct>}. The collections are
+     * not columns: a query reads them only through {@code NESTED_ANY}. Each entry maps a collection's path to the type of every
+     * leaf under an element, by the leaf's name relative to the element. A source records them with {@link #stampNestedSchemas}, so they travel
+     * in {@link #sourceMetadata()} through the schema cache and every rebuild of the metadata.
+     */
+    default Map<String, Map<String, DataType>> nestedSchemas() {
+        if (sourceMetadata().get(NESTED_SCHEMAS_KEY) instanceof Map<?, ?> stamped) {
+            Map<String, Map<String, DataType>> collections = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> collection : stamped.entrySet()) {
+                Map<String, DataType> leaves = new LinkedHashMap<>();
+                for (Map.Entry<?, ?> leaf : ((Map<?, ?>) collection.getValue()).entrySet()) {
+                    leaves.put((String) leaf.getKey(), DataType.fromTypeName((String) leaf.getValue()));
+                }
+                collections.put((String) collection.getKey(), leaves);
+            }
+            return collections;
+        }
+        return Map.of();
+    }
+
+    String NESTED_SCHEMAS_KEY = "_nested_schemas";
+
+    /** The value for {@link #NESTED_SCHEMAS_KEY} that {@link #nestedSchemas()} reads back. */
+    static Map<String, Map<String, String>> stampNestedSchemas(Map<String, Map<String, DataType>> collections) {
+        Map<String, Map<String, String>> stamp = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, DataType>> collection : collections.entrySet()) {
+            Map<String, String> leaves = new LinkedHashMap<>();
+            for (Map.Entry<String, DataType> leaf : collection.getValue().entrySet()) {
+                leaves.put(leaf.getKey(), leaf.getValue().typeName());
+            }
+            stamp.put(collection.getKey(), leaves);
+        }
+        return stamp;
     }
 
     /**

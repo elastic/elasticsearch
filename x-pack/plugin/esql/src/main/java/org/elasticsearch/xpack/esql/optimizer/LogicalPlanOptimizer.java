@@ -64,6 +64,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownFilterIntoIn
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownFiltersIntoFork;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownInferencePlan;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownLimitAndOrderByIntoMergePlan;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownNestedPredicateEvalPastLimit;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushDownRegexExtract;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitIntoEqlRelation;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.PushLimitToKnn;
@@ -301,6 +302,7 @@ public class LogicalPlanOptimizer extends ParameterizedRuleExecutor<LogicalPlan,
             new PushDownAndCombineSample(),
             new PushDownInferencePlan(),
             new PushDownEval(),
+            new PushDownNestedPredicateEvalPastLimit(),
             new PushDownRegexExtract(),
             new PushDownCompoundOutputEval(),
             new PushDownEnrich(),

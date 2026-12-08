@@ -26,7 +26,10 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
+import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
@@ -94,7 +97,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 return p;
             }
             LogicalPlan input = p.children().getFirst();
-            return p.transformExpressionsOnlyUp(NestedAny.class, any -> {
+            LogicalPlan bound = p.transformExpressionsOnlyUp(NestedAny.class, any -> {
                 // An aggregate drops the nested documents before the fields can be bound, so report that first.
                 LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
                 if (aggregate != null) {
@@ -102,7 +105,36 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 }
                 return any.resolved() ? bind(any, input, context.configuration()) : any;
             });
+            if (input.anyMatch(ExternalRelation.class::isInstance)) {
+                checkDatasetPlacement(bound);
+            }
+            return bound;
         });
+    }
+
+    /**
+     * A dataset's reader evaluates {@code NESTED_ANY} while it reads, so the predicate has to be a whole condition of a
+     * {@code WHERE} or the whole value of an {@code EVAL} field, possibly negated, and no other operator can evaluate it.
+     */
+    private static void checkDatasetPlacement(LogicalPlan bound) {
+        if (bound instanceof Eval eval) {
+            for (Alias field : eval.fields()) {
+                Expression value = field.child() instanceof Not not ? not.field() : field.child();
+                if (value instanceof NestedPredicate == false && field.anyMatch(NestedPredicate.class::isInstance)) {
+                    throw error(field, "NESTED_ANY over a dataset must be the whole value of an EVAL field, and may be negated");
+                }
+            }
+        } else if (bound instanceof Filter filter) {
+            for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
+                Expression candidate = conjunct instanceof Not not ? not.field() : conjunct;
+                if (candidate instanceof NestedPredicate == false && conjunct.anyMatch(NestedPredicate.class::isInstance)) {
+                    throw error(
+                        conjunct,
+                        "NESTED_ANY over a dataset must be a whole condition of WHERE, joined to the others by AND, and may be negated"
+                    );
+                }
+            }
+        }
     }
 
     private static NestedAny find(LogicalPlan plan) {

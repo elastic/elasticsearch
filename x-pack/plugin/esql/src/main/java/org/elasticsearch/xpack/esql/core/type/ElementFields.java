@@ -19,14 +19,14 @@ import java.util.function.BinaryOperator;
 import java.util.function.IntToLongFunction;
 
 /**
- * What one element of a dataset's list of structs holds, as a tree of {@link EsField}s in the forms index resolution gives a
- * mapping. A dataset column carries it as {@link ReferenceAttribute#elementField()}, and this class is the only code that builds or
- * reads that tree, so the representation changes in one place.
+ * What one element of a dataset's list of structs holds, as a tree of {@link EsField}s. A dataset column carries it as
+ * {@link ReferenceAttribute#elementField()}, and building or reading that tree goes through this class, so the representation
+ * changes in one place.
  * <ul>
  *     <li>The root is an {@link DataType#OBJECT} field named after the column; its properties are the element's fields.</li>
  *     <li>A struct inside the element is an {@link DataType#OBJECT} field whose properties are the struct's fields.</li>
  *     <li>A list of structs inside the element is an {@link UnsupportedEsField} of the {@value #COLLECTION} type whose properties
- *     are its own element's fields, as an index's nested field would be if read as an ordinary field.</li>
+ *     are its own element's fields.</li>
  *     <li>Anything else is a value, of the type the same data has as a top-level column, unsupported where that is.</li>
  * </ul>
  * Every map in a tree is unmodifiable, so a tree can be shared between queries.
@@ -74,10 +74,9 @@ public final class ElementFields {
     /**
      * The element two sources give for one column under {@code union_by_name}, merged field by field as columns are: a field only
      * one has is kept, two values of one name get the type {@code widen} gives a column for their two types, and a struct and a
-     * value of one name are one field of the value's type that still holds the struct's fields, as index resolution keeps a field
-     * that another index maps as an object. A list of structs and anything else of one name follow the column rule for a list of
-     * structs in one file and something else in another: the list loses its element and is an unsupported value, whose type then
-     * widens with the other's.
+     * value of one name are one field of the value's type that still holds the struct's fields. A list of structs and anything else
+     * of one name: the list loses its element and is an unsupported value, merged with the other by the rules above, so against a
+     * value its type widens as a list-of-structs column and a value column do.
      */
     public static EsField union(EsField a, EsField b, BinaryOperator<DataType> widen) {
         return a.equals(b) ? a : struct(a.getName(), unionFields(a.getProperties(), b.getProperties(), widen));

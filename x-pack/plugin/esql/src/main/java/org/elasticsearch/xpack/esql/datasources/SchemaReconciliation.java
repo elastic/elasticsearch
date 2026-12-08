@@ -571,8 +571,6 @@ public final class SchemaReconciliation {
         // it and a charge would add nothing.
         LinkedHashMap<String, ColumnContributions> contributions = new LinkedHashMap<>();
         FileLabels label = new FileLabels(fileMetadata.keySet());
-        // The fields of the merged elements, which count toward the cap as columns do, as they did when each file was read.
-        int elementWidth = 0;
 
         for (Map.Entry<StoragePath, SourceMetadata> entry : fileMetadata.entrySet()) {
             StoragePath filePath = entry.getKey();
@@ -586,23 +584,30 @@ public final class SchemaReconciliation {
                 MergeEntry existing = unified.get(name);
                 if (existing == null) {
                     boolean attrNullable = attr.nullable() == Nullability.TRUE;
-                    MergeEntry added = new MergeEntry(attr.dataType(), attrNullable, filePath, ElementFields.of(attr));
-                    unified.put(name, added);
-                    elementWidth += elementWidth(added);
+                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath, ElementFields.of(attr)));
+                    if (unified.size() > maxFields) {
+                        throw ExternalClientException.schemaTooWide(unionTooWideMessage(maxFields));
+                    }
                 } else {
                     if (existing.type != attr.dataType()) {
                         existing.type = widenToCommonOrKeyword(existing.type, attr.dataType());
                     }
-                    elementWidth -= elementWidth(existing);
                     existing.mergeElement(ElementFields.of(attr));
-                    elementWidth += elementWidth(existing);
                     boolean fileIsNullable = attr.nullable() == Nullability.TRUE;
                     existing.nullable = existing.nullable || fileIsNullable;
                 }
-                if (unified.size() + elementWidth > maxFields) {
-                    throw ExternalClientException.schemaTooWide(unionTooWideMessage(maxFields));
-                }
             }
+        }
+
+        // The fields of the merged elements count toward the cap as columns do, as they did when each file was read. They are
+        // counted once every file is merged: a later file can drop a column's element, so a running count would make the refusal
+        // depend on the order the files are listed in.
+        int width = unified.size();
+        for (MergeEntry entry : unified.values()) {
+            width += entry.element() == null ? 0 : ElementFields.fieldCount(entry.element());
+        }
+        if (width > maxFields) {
+            throw ExternalClientException.schemaTooWide(unionTooWideMessage(maxFields));
         }
 
         emitKeywordFallbackWarnings(unified, contributions, warningSink, label);
@@ -662,10 +667,6 @@ public final class SchemaReconciliation {
         }
 
         return new Result(new ExternalSchema(unifiedSchema), Map.copyOf(perFileInfo));
-    }
-
-    private static int elementWidth(MergeEntry entry) {
-        return entry.element() == null ? 0 : ElementFields.fieldCount(entry.element());
     }
 
     private static String unionTooWideMessage(int maxFields) {

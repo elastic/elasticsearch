@@ -1783,6 +1783,35 @@ public class SchemaReconciliationTests extends ESTestCase {
         );
     }
 
+    /**
+     * A later file can drop a column's element, so the cap judges the merged schema rather than a running count: the same files are
+     * accepted in either order.
+     */
+    public void testUnionByNameElementWidthCapIsOrderIndependent() {
+        EsField[] eight = new EsField[8];
+        for (int i = 0; i < eight.length; i++) {
+            eight[i] = ElementFields.value("f" + i, DataType.LONG);
+        }
+        List<Attribute> lists = List.of(items(eight));
+        List<Attribute> longs = List.of(attr("x", DataType.LONG), attr("y", DataType.LONG), attr("items", DataType.LONG));
+        for (List<List<Attribute>> order : List.of(List.of(lists, longs), List.of(longs, lists))) {
+            Map<StoragePath, SourceMetadata> metadata = orderedMap(
+                path("s3://b/f1.parquet"),
+                meta(order.get(0)),
+                path("s3://b/f2.parquet"),
+                meta(order.get(1))
+            );
+            // x, y and items, whose element the file reading it as a long drops
+            SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(
+                metadata,
+                warning -> {},
+                new SchemaInterner(null, 0),
+                10
+            );
+            assertEquals(3, result.unifiedSchema().size());
+        }
+    }
+
     private static Attribute items(EsField... fields) {
         return new ReferenceAttribute(
             Source.EMPTY,

@@ -690,3 +690,8 @@ tests:
   - :qa:packaging:destructiveDistroTest.default-linux-archive
   method: test30NoAutogenerationWhenDaemonized
   issue: https://github.com/elastic/elasticsearch/issues/169153
+- class: org.elasticsearch.packaging.test.BootstrapCheckTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-docker
+  method: test10Install
+  issue: https://github.com/elastic/elasticsearch/issues/169155

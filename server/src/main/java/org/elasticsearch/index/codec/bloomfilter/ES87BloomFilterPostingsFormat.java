@@ -45,6 +45,7 @@ import org.elasticsearch.common.lucene.store.IndexOutputOutputStream;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.common.util.ByteArray;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.index.codec.postings.IdPostingsFormat;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -157,7 +158,12 @@ public class ES87BloomFilterPostingsFormat extends PostingsFormat {
                 }
                 FieldsGroup group = currentGroups.get(postingsFormat);
                 if (group == null) {
-                    group = new FieldsGroup(postingsFormat, Integer.toString(fieldsGroups.size()), new ArrayList<>());
+                    // the `IdPostingsFormat`'s name goes into the suffix so that the `_id` files have it (e.g., `_3_IdLucene104_0.tim`)
+                    // as they do without the bloom filter
+                    final String suffix = postingsFormat instanceof IdPostingsFormat
+                        ? postingsFormat.getName() + "_" + fieldsGroups.size()
+                        : Integer.toString(fieldsGroups.size());
+                    group = new FieldsGroup(postingsFormat, suffix, new ArrayList<>());
                     currentGroups.put(postingsFormat, group);
                     fieldsGroups.add(group);
                 }

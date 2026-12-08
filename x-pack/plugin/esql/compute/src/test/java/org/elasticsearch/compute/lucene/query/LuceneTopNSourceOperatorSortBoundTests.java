@@ -619,7 +619,8 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
             false,
             () -> 0L,
             QueryWarnings.EMIT,
-            sortBound
+            sortBound,
+            List.of()
         );
     }
 

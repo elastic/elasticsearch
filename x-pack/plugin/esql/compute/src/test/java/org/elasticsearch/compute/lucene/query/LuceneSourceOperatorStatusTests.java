@@ -35,6 +35,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             99990,
             8000,
             222,
+            0,
             4096,
             Map.of("b:0", LuceneSliceQueue.PartitioningStrategy.SHARD, "a:1", LuceneSliceQueue.PartitioningStrategy.DOC),
             null
@@ -61,6 +62,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
               "slice_max" : 99990,
               "current" : 8000,
               "rows_emitted" : 222,
+              "values_loaded" : 0,
               "bytes_read" : 4096,
               "partitioning_strategies" : {
                 "a:1" : "DOC",
@@ -86,6 +88,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             99990,
             8000,
             222,
+            0,
             4096,
             Map.of("b:0", LuceneSliceQueue.PartitioningStrategy.SHARD, "a:1", LuceneSliceQueue.PartitioningStrategy.DOC),
             MinCompetitiveQueryStatusTests.simple()
@@ -109,6 +112,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
               "slice_max" : 99990,
               "current" : 8000,
               "rows_emitted" : 222,
+              "values_loaded" : 0,
               "bytes_read" : 4096,
               "partitioning_strategies" : {
                 "a:1" : "DOC",
@@ -144,6 +148,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             randomNonNegativeInt(),
             randomNonNegativeInt(),
             randomNonNegativeInt(),
+            randomNonNegativeLong(),
             randomNonNegativeLong(),
             randomNonNegativeLong(),
             randomPartitioningStrategies(),
@@ -208,10 +213,11 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
         int sliceMax = instance.sliceMax();
         int current = instance.current();
         long rowsEmitted = instance.rowsEmitted();
+        long valuesLoaded = instance.valuesLoaded();
         long bytesRead = instance.bytesRead();
         Map<String, LuceneSliceQueue.PartitioningStrategy> partitioningStrategies = instance.partitioningStrategies();
         MinCompetitiveQuery.Status minCompetitive = instance.minCompetitive();
-        switch (between(0, 13)) {
+        switch (between(0, 14)) {
             case 0 -> processedSlices = randomValueOtherThan(processedSlices, ESTestCase::randomNonNegativeInt);
             case 1 -> processedQueries = randomValueOtherThan(processedQueries, LuceneSourceOperatorStatusTests::randomProcessedQueries);
             case 2 -> processedShards = randomValueOtherThan(processedShards, LuceneSourceOperatorStatusTests::randomProcessedShards);
@@ -231,6 +237,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             case 13 -> minCompetitive = minCompetitive == null
                 ? MinCompetitiveQueryStatusTests.simple()
                 : (randomBoolean() ? null : MinCompetitiveQueryStatusTests.simple());
+            case 14 -> valuesLoaded = randomValueOtherThan(valuesLoaded, ESTestCase::randomNonNegativeLong);
             default -> throw new UnsupportedOperationException();
         }
         return new LuceneSourceOperator.Status(
@@ -245,6 +252,7 @@ public class LuceneSourceOperatorStatusTests extends AbstractWireSerializingTest
             sliceMax,
             current,
             rowsEmitted,
+            valuesLoaded,
             bytesRead,
             partitioningStrategies,
             minCompetitive

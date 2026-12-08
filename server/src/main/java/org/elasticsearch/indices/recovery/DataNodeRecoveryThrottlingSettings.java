@@ -44,10 +44,11 @@ import java.util.function.IntConsumer;
 ///
 /// #### ⚠ WARNING: The master side throttling cannot yet be fully unbounded
 ///
-/// A cluster state that assigns too many shards to a single node stalls that node's cluster state applier
-/// (elasticsearch-team#5797). Until that is resolved, the master-side recovery limits
-/// ([#CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS]) must stay at or below [#MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT] by default.
-/// `DataNodeRecoveryThrottlingSettingsTests` checks the built-in defaults, and serverless checks its own default settings.
+/// This applies to both stateful and stateless clusters. A cluster state that assigns too many shards to a single node
+/// stalls that node's cluster state applier (elasticsearch-team#5797). Until that is resolved, the master-side recovery
+/// limits ([#CAPPED_MASTER_SIDE_RECOVERY_THROTTLING_SETTINGS]) must stay at or below [#MAX_DEFAULT_MASTER_SIDE_RECOVERY_LIMIT]
+/// by default. `DataNodeRecoveryThrottlingSettingsTests` checks the built-in defaults, and serverless checks its own
+/// default settings.
 ///
 /// Target (incoming) and source (outgoing) recovery throttling each use distinct levers.
 ///

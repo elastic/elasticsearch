@@ -11,6 +11,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener;
 import org.elasticsearch.xpack.core.esql.QueryMetricsListener.Outcome;
 
+import java.time.Clock;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumMap;
@@ -194,5 +195,49 @@ public class AtomicUsageAccumulatorTests extends ESTestCase {
 
     private static void accumulate(Map<Outcome, CpuComponents> into, UsageSnapshot snapshot) {
         snapshot.byOutcome().forEach((outcome, c) -> into.merge(outcome, c, CpuComponents::plus));
+    }
+
+    private static long cpuNanos(RecordedMetrics recorded, String outcome) {
+        return recorded.asyncCounter(UsageReportingMetrics.CPU_NANOS_TOTAL, Map.of(UsageReportingMetrics.OUTCOME_ATTRIBUTE, outcome));
+    }
+
+    /** The counter is a total since the start of the node: a drain must not reset it, or a rate computed from it would go negative. */
+    public void testTheCumulativeCpuIsMonotonicAcrossDrains() {
+        RecordedMetrics recorded = new RecordedMetrics(Clock.systemUTC());
+        AtomicUsageAccumulator accumulator = new AtomicUsageAccumulator(recorded.metrics);
+        assertThat(cpuNanos(recorded, "success"), equalTo(0L));
+
+        accumulator.record(Outcome.SUCCESS, metrics(1, 2, 3, 4));
+        accumulator.record(Outcome.FAILED, metrics(100, 0, 0, 0));
+        assertThat(cpuNanos(recorded, "success"), equalTo(10L));
+        assertThat(cpuNanos(recorded, "failed"), equalTo(100L));
+        assertThat(cpuNanos(recorded, "cancelled"), equalTo(0L));
+
+        accumulator.drain(NOW);
+        assertThat(cpuNanos(recorded, "success"), equalTo(10L));
+
+        accumulator.record(Outcome.SUCCESS, metrics(10, 0, 0, 0));
+        assertThat(cpuNanos(recorded, "success"), equalTo(20L));
+    }
+
+    /** A negative component counts as 0 in the sums, and so in the total, so that the metric agrees with what is drained. */
+    public void testNegativeValuesAreNotInTheCumulativeCpu() {
+        RecordedMetrics recorded = new RecordedMetrics(Clock.systemUTC());
+        AtomicUsageAccumulator accumulator = new AtomicUsageAccumulator(recorded.metrics);
+        accumulator.record(Outcome.SUCCESS, metrics(-5, 2, 3, -1));
+        assertThat(cpuNanos(recorded, "success"), equalTo(5L));
+        assertThat(accumulator.drain(NOW).byOutcome().get(Outcome.SUCCESS).totalNanos(), equalTo(5L));
+    }
+
+    /** What the queries recorded reaches the summary line as cumulative milliseconds, and a drain does not reset it. */
+    public void testRecordedCpuReachesTheTotalsOfTheMetricsAndSurvivesADrain() {
+        RecordedMetrics recorded = new RecordedMetrics(Clock.systemUTC());
+        AtomicUsageAccumulator accumulator = new AtomicUsageAccumulator(recorded.metrics);
+        accumulator.record(Outcome.SUCCESS, metrics(1_000_000, 2_000_000, 3_000_000, 4_000_000));
+        accumulator.record(Outcome.FAILED, metrics(5_000_000, 0, 0, 0));
+        assertThat(recorded.metrics.totals().recordedMillis(), equalTo(15L));
+
+        accumulator.drain(NOW);
+        assertThat(recorded.metrics.totals().recordedMillis(), equalTo(15L));
     }
 }

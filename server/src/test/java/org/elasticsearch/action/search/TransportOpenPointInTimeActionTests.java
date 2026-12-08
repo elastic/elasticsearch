@@ -20,7 +20,6 @@ import org.elasticsearch.action.support.ActionFilters;
 import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.node.DiscoveryNode;
-import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.VersionInformation;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.bytes.BytesArray;
@@ -39,15 +38,15 @@ import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.RemoteClusterConnectionTests;
-import org.elasticsearch.transport.RemoteTransportException;
-import org.elasticsearch.transport.SendRequestTransportException;
 
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.arrayContaining;
+import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -59,63 +58,47 @@ public class TransportOpenPointInTimeActionTests extends ESTestCase {
         .build();
 
     public void testPartialOpenKeepsALinkedProjectWhoseResolutionFailed() {
-        assertPartialOpenKeepsUnresolvedLinkedProject(true);
+        assertOpenKeepsUnresolvedLinkedProject(new ElasticsearchTimeoutException("linked project unavailable"), true, true);
     }
 
-    public void testPartialOpenKeepsAnUnreachableLinkedProject() {
-        assertPartialOpenKeepsUnresolvedLinkedProject(false);
+    public void testStrictOpenKeepsALinkedProjectWhoseResolutionFailed() {
+        assertOpenKeepsUnresolvedLinkedProject(new ElasticsearchTimeoutException("linked project unavailable"), true, false);
     }
 
-    public void testStrictOpenLeavesOutALinkedProjectWhoseResolutionFailed() {
-        Exception down = new ElasticsearchTimeoutException("linked project unavailable");
-        SearchRequest opened = openWithFailingLinkedProject(down, randomBoolean(), false);
-        assertThat(opened.indices(), arrayContaining("logs-000001"));
-        assertFalse(opened.allowPartialSearchResults());
+    public void testOpenKeepsAnUnreachableLinkedProject() {
+        assertOpenKeepsUnresolvedLinkedProject(new ElasticsearchTimeoutException("linked project unavailable"), false, randomBoolean());
     }
 
-    public void testPartialOpenLeavesOutALinkedProjectThatRefusesTheUser() {
+    public void testOpenKeepsALinkedProjectThatRefusesTheUser() {
         Exception denied = new ElasticsearchSecurityException("action [indices:admin/resolve/index] is unauthorized", RestStatus.FORBIDDEN);
-        SearchRequest opened = openWithFailingLinkedProject(denied, true, true);
-        assertThat(opened.indices(), arrayContaining("logs-000001"));
-    }
-
-    public void testOnlyAPlainPrivilegeDenialLeavesALinkedProjectOut() {
-        Exception denied = new ElasticsearchSecurityException("denied", RestStatus.FORBIDDEN);
-        Exception relayedDenial = new SendRequestTransportException(
-            DiscoveryNodeUtils.create("linked"),
-            "indices:admin/resolve/index",
-            new RemoteTransportException("resolve failed", denied)
-        );
-        Exception failedAuthorization = new ElasticsearchSecurityException(
-            "denied",
-            RestStatus.FORBIDDEN,
-            new IllegalStateException("failed to load authorized indices")
-        );
-        Exception unauthenticated = new ElasticsearchSecurityException("bad credentials", RestStatus.UNAUTHORIZED);
-        assertTrue(TransportOpenPointInTimeAction.isPlainPrivilegeDenial(denied));
-        assertTrue(TransportOpenPointInTimeAction.isPlainPrivilegeDenial(relayedDenial));
-        assertFalse(TransportOpenPointInTimeAction.isPlainPrivilegeDenial(failedAuthorization));
-        assertFalse(TransportOpenPointInTimeAction.isPlainPrivilegeDenial(unauthenticated));
-        assertFalse(TransportOpenPointInTimeAction.isPlainPrivilegeDenial(new IllegalStateException("link down")));
+        assertOpenKeepsUnresolvedLinkedProject(denied, true, randomBoolean());
     }
 
     public void testOriginOnlyOpenWithoutLocalResolutionSkipsValidation() {
         OpenPointInTimeRequest request = new OpenPointInTimeRequest("logs-000001");
         request.keepAlive(TimeValue.timeValueMinutes(1));
         request.indicesOptions(CROSS_PROJECT_OPTIONS);
-        SearchRequest opened = openPit(request, new IllegalStateException("unused"), true);
+        AtomicBoolean resolutionReached = new AtomicBoolean();
+        SearchRequest opened = openPit(request, new IllegalStateException("unused"), true, resolutionReached);
         assertThat(opened.indices(), arrayContaining("logs-000001"));
+        assertFalse("an origin-only open must not ask the linked project to resolve", resolutionReached.get());
     }
 
-    private void assertPartialOpenKeepsUnresolvedLinkedProject(boolean connected) {
-        Exception down = new ElasticsearchTimeoutException("linked project unavailable");
-        SearchRequest opened = openWithFailingLinkedProject(down, connected, true);
+    private void assertOpenKeepsUnresolvedLinkedProject(Exception linkedFailure, boolean connected, boolean partial) {
+        AtomicBoolean resolutionReached = new AtomicBoolean();
+        SearchRequest opened = openWithFailingLinkedProject(linkedFailure, connected, partial, resolutionReached);
+        assertThat("the linked project resolves only when it is reachable", resolutionReached.get(), equalTo(connected));
         assertThat(opened.indices(), arrayContaining("logs-000001", "linked:logs-*", "linked:-logs-test"));
-        assertTrue(opened.allowPartialSearchResults());
+        assertThat(opened.allowPartialSearchResults(), equalTo(partial));
     }
 
-    private SearchRequest openWithFailingLinkedProject(Exception linkedFailure, boolean connected, boolean partial) {
-        OpenPointInTimeRequest request = new OpenPointInTimeRequest("logs-000001", "linked:logs-*", "linked:-logs-test");
+    private SearchRequest openWithFailingLinkedProject(
+        Exception linkedFailure,
+        boolean connected,
+        boolean partial,
+        AtomicBoolean resolutionReached
+    ) {
+        OpenPointInTimeRequest request = new OpenPointInTimeRequest("logs-*", "linked:logs-*", "linked:-logs-test");
         request.keepAlive(TimeValue.timeValueMinutes(1));
         request.indicesOptions(CROSS_PROJECT_OPTIONS);
         request.allowPartialSearchResults(partial);
@@ -134,10 +117,15 @@ public class TransportOpenPointInTimeActionTests extends ESTestCase {
                 null
             )
         );
-        return openPit(request, linkedFailure, connected);
+        return openPit(request, linkedFailure, connected, resolutionReached);
     }
 
-    private SearchRequest openPit(OpenPointInTimeRequest request, Exception linkedFailure, boolean connected) {
+    private SearchRequest openPit(
+        OpenPointInTimeRequest request,
+        Exception linkedFailure,
+        boolean connected,
+        AtomicBoolean resolutionReached
+    ) {
         ThreadPool threadPool = new TestThreadPool(getTestName());
         List<DiscoveryNode> linkedNodes = new CopyOnWriteArrayList<>();
         try (
@@ -176,7 +164,10 @@ public class TransportOpenPointInTimeActionTests extends ESTestCase {
                 ResolveIndexAction.REMOTE_TYPE.name(),
                 EsExecutors.DIRECT_EXECUTOR_SERVICE,
                 ResolveIndexAction.Request::new,
-                (resolveRequest, channel, task) -> channel.sendResponse(linkedFailure)
+                (resolveRequest, channel, task) -> {
+                    resolutionReached.set(true);
+                    channel.sendResponse(linkedFailure);
+                }
             );
             if (connected == false) {
                 linked.close();

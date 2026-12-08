@@ -11,7 +11,6 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.action.ExternalPlanningReservation;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Nullability;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.ElementFields;
 import org.elasticsearch.xpack.esql.core.type.EsField;
@@ -104,8 +103,8 @@ public final class SchemaInterner {
 
     /**
      * Returns the canonical attribute list for {@code raw}: each column is the first instance kept for its key
-     * (name, type, nullability, synthetic — not {@code NameId}), and the sequence itself is the first list kept
-     * for that series of instances.
+     * (name, type, nullability, synthetic, element of a list of structs — not {@code NameId}), and the sequence itself is the
+     * first list kept for that series of instances.
      */
     public synchronized List<Attribute> canonicalize(List<Attribute> raw) {
         List<Attribute> existing = shapes.get(raw);
@@ -156,7 +155,7 @@ public final class SchemaInterner {
 
     private Attribute internColumn(Attribute raw) {
         // Two files' list of structs of one name are one column only when their elements are equal too.
-        ColumnKey key = new ColumnKey(raw.name(), raw.dataType(), raw.nullable(), raw.synthetic(), elementField(raw));
+        ColumnKey key = new ColumnKey(raw.name(), raw.dataType(), raw.nullable(), raw.synthetic(), ElementFields.of(raw));
         Attribute existing = columns.get(key);
         if (existing != null) {
             return existing;
@@ -168,13 +167,8 @@ public final class SchemaInterner {
 
     private static long columnBytes(Attribute column) {
         long bytes = HeapEstimates.columnBytes(column.name().length());
-        EsField element = elementField(column);
+        EsField element = ElementFields.of(column);
         return element == null ? bytes : bytes + ElementFields.estimatedBytes(element, HeapEstimates::columnBytes);
-    }
-
-    @Nullable
-    private static EsField elementField(Attribute column) {
-        return column instanceof ReferenceAttribute reference ? reference.elementField() : null;
     }
 
     private static long mappingBytes(ColumnMapping mapping) {

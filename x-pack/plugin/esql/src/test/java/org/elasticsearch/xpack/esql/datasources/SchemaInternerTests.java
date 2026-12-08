@@ -24,9 +24,11 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.HeapEstimates;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.lessThan;
@@ -212,14 +214,14 @@ public class SchemaInternerTests extends ESTestCase {
     /** Two lists of structs of one name are one interned column only when their elements are equal. */
     public void testInternerKeepsDifferentElementsApart() {
         SchemaInterner interner = new SchemaInterner(null, 0);
-        Attribute narrow = items(attribute("qty", DataType.INTEGER, Nullability.TRUE, false));
-        Attribute wide = items(attribute("qty", DataType.LONG, Nullability.TRUE, false));
+        Attribute narrow = items(ElementFields.value("qty", DataType.INTEGER));
+        Attribute wide = items(ElementFields.value("qty", DataType.LONG));
         assertSame(narrow, interner.canonicalize(List.of(narrow)).get(0));
         assertSame(wide, interner.canonicalize(List.of(wide)).get(0));
-        assertSame(narrow, interner.canonicalize(List.of(items(attribute("qty", DataType.INTEGER, Nullability.TRUE, false)))).get(0));
+        assertSame(narrow, interner.canonicalize(List.of(items(ElementFields.value("qty", DataType.INTEGER)))).get(0));
     }
 
-    private static Attribute items(Attribute... element) {
+    private static Attribute items(EsField field) {
         return new ReferenceAttribute(
             Source.EMPTY,
             null,
@@ -229,7 +231,7 @@ public class SchemaInternerTests extends ESTestCase {
             null,
             false,
             null,
-            ElementFields.of("items", List.of(element))
+            ElementFields.element("items", Map.of(field.getName(), field))
         );
     }
 }

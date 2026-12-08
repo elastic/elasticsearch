@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -1584,12 +1585,11 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertNotSame(infoA, infoB);
     }
 
-    /**
-     * File schemas share attribute instances across files, so {@link Attribute#equals(Object)} (which includes
-     * {@code NameId}) no longer matches the per-file inputs. Compare name, type, nullability, and synthetic.
-     */
     public void testStrictAcceptsListsOfStructsWithEqualElements() {
-        List<Attribute> schema = List.of(attr("id", DataType.LONG), items(attr("sku", DataType.KEYWORD), attr("qty", DataType.INTEGER)));
+        List<Attribute> schema = List.of(
+            attr("id", DataType.LONG),
+            items(ElementFields.value("sku", DataType.KEYWORD), ElementFields.value("qty", DataType.INTEGER))
+        );
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
 
@@ -1600,22 +1600,24 @@ public class SchemaReconciliationTests extends ESTestCase {
 
     /** What one element holds is part of the column, so strict refuses two files that disagree on it as on a column's type. */
     public void testStrictRejectsListsOfStructsWithDifferentElements() {
-        List<Attribute> schema1 = List.of(items(attr("sku", DataType.KEYWORD), attr("qty", DataType.INTEGER)));
-        List<Attribute> schema2 = List.of(items(attr("sku", DataType.KEYWORD), attr("qty", DataType.LONG)));
+        List<Attribute> schema1 = List.of(
+            items(ElementFields.value("sku", DataType.KEYWORD), ElementFields.value("qty", DataType.INTEGER))
+        );
+        List<Attribute> schema2 = List.of(items(ElementFields.value("sku", DataType.KEYWORD), ElementFields.value("qty", DataType.LONG)));
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
         Map<StoragePath, SourceMetadata> metadata = orderedMap(f1, meta(schema1), f2, meta(schema2));
 
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SchemaReconciliation.reconcileStrict(f1, metadata));
         assertEquals(
-            "[f2.parquet]: the elements of column [items] hold [qty:long, sku:keyword], in [f1.parquet] they hold "
-                + "[qty:integer, sku:keyword]; set [schema_resolution] to [union_by_name] to merge schemas",
+            "[f2.parquet]: column [items] is a list of structs of [qty:long, sku:keyword], in [f1.parquet] it is a list of structs "
+                + "of [qty:integer, sku:keyword]; set [schema_resolution] to [union_by_name] to merge schemas",
             e.getMessage()
         );
     }
 
     public void testStrictRejectsListOfStructsAgainstAnotherUnsupportedColumn() {
-        List<Attribute> schema1 = List.of(items(attr("sku", DataType.KEYWORD)));
+        List<Attribute> schema1 = List.of(items(ElementFields.value("sku", DataType.KEYWORD)));
         List<Attribute> schema2 = List.of(attr("items", DataType.UNSUPPORTED));
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
@@ -1624,14 +1626,16 @@ public class SchemaReconciliationTests extends ESTestCase {
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SchemaReconciliation.reconcileStrict(f1, metadata));
         assertThat(
             e.getMessage(),
-            containsString("the elements of column [items] hold no fields, in [f1.parquet] they hold [sku:keyword]")
+            containsString("column [items] is not a list of structs, in [f1.parquet] it is a list of structs of [sku:keyword]")
         );
     }
 
     /** Union merges two files' elements field by field, with the rule it applies to columns. */
     public void testUnionByNameMergesElementsFieldByField() {
-        List<Attribute> schema1 = List.of(items(attr("sku", DataType.KEYWORD), attr("qty", DataType.INTEGER)));
-        List<Attribute> schema2 = List.of(items(attr("qty", DataType.LONG), attr("color", DataType.KEYWORD)));
+        List<Attribute> schema1 = List.of(
+            items(ElementFields.value("sku", DataType.KEYWORD), ElementFields.value("qty", DataType.INTEGER))
+        );
+        List<Attribute> schema2 = List.of(items(ElementFields.value("qty", DataType.LONG), ElementFields.value("color", DataType.KEYWORD)));
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
 
@@ -1644,7 +1648,7 @@ public class SchemaReconciliationTests extends ESTestCase {
     }
 
     public void testUnionByNameKeepsElementOfAColumnOneFileLacks() {
-        List<Attribute> schema1 = List.of(attr("id", DataType.LONG), items(attr("sku", DataType.KEYWORD)));
+        List<Attribute> schema1 = List.of(attr("id", DataType.LONG), items(ElementFields.value("sku", DataType.KEYWORD)));
         List<Attribute> schema2 = List.of(attr("id", DataType.LONG));
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
@@ -1659,7 +1663,7 @@ public class SchemaReconciliationTests extends ESTestCase {
 
     /** A file whose column is some other unsupported type leaves the column without element fields. */
     public void testUnionByNameDropsElementWhenAFileHasNoListOfStructs() {
-        List<Attribute> schema1 = List.of(items(attr("sku", DataType.KEYWORD)));
+        List<Attribute> schema1 = List.of(items(ElementFields.value("sku", DataType.KEYWORD)));
         List<Attribute> schema2 = List.of(attr("items", DataType.UNSUPPORTED));
         StoragePath f1 = path("s3://b/f1.parquet");
         StoragePath f2 = path("s3://b/f2.parquet");
@@ -1671,7 +1675,56 @@ public class SchemaReconciliationTests extends ESTestCase {
         }
     }
 
-    private static Attribute items(Attribute... element) {
+    /** A struct and a value of one name merge to the value that keeps the struct's fields, in whichever order the files come. */
+    public void testUnionByNameStructAndValueInsideAnElementAreOrderIndependent() {
+        Attribute struct = items(ElementFields.struct("x", Map.of("y", ElementFields.value("y", DataType.KEYWORD))));
+        Attribute value = items(ElementFields.value("x", DataType.LONG));
+        for (List<Attribute> order : List.of(List.of(struct, value, value), List.of(value, value, struct), List.of(value, struct, value))) {
+            Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+            for (int i = 0; i < order.size(); i++) {
+                metadata.put(path("s3://b/f" + i + ".parquet"), meta(List.of(order.get(i))));
+            }
+            SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+            EsField x = elementOf(result.unifiedSchema().get(0)).getProperties().get("x");
+            assertEquals(order.toString(), DataType.LONG, x.getDataType());
+            assertEquals(order.toString(), DataType.KEYWORD, x.getProperties().get("y").getDataType());
+        }
+    }
+
+    /** The fields of every file's element count toward the cap of the merged schema, as each file's did when it was read. */
+    public void testUnionByNameCountsElementFieldsTowardTheCap() {
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            path("s3://b/f1.parquet"),
+            meta(List.of(items(ElementFields.value("a", DataType.LONG), ElementFields.value("b", DataType.LONG)))),
+            path("s3://b/f2.parquet"),
+            meta(List.of(items(ElementFields.value("c", DataType.LONG), ElementFields.value("d", DataType.LONG))))
+        );
+        // items and four element fields
+        SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING, new SchemaInterner(null, 0), 5);
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING, new SchemaInterner(null, 0), 4)
+        );
+        assertThat(e.getMessage(), containsString("the union of the files' columns has more than [4] columns"));
+    }
+
+    /** A list of structs and a value of one name inside an element are a conflict, as indices that disagree on a field are. */
+    public void testUnionByNameListOfStructsAndValueInsideAnElementConflict() {
+        Attribute list = items(ElementFields.collection("x", element(ElementFields.value("y", DataType.KEYWORD))));
+        Attribute value = items(ElementFields.value("x", DataType.LONG));
+        Map<StoragePath, SourceMetadata> metadata = orderedMap(
+            path("s3://b/f1.parquet"),
+            meta(List.of(list)),
+            path("s3://b/f2.parquet"),
+            meta(List.of(value))
+        );
+
+        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+
+        assertEquals("x:long|nested", ElementFields.describe(elementOf(result.unifiedSchema().get(0))));
+    }
+
+    private static Attribute items(EsField... fields) {
         return new ReferenceAttribute(
             Source.EMPTY,
             null,
@@ -1681,14 +1734,26 @@ public class SchemaReconciliationTests extends ESTestCase {
             null,
             false,
             null,
-            ElementFields.of("items", List.of(element))
+            element(fields)
         );
     }
 
-    private static EsField elementOf(Attribute column) {
-        return ((ReferenceAttribute) column).elementField();
+    private static EsField element(EsField... fields) {
+        Map<String, EsField> byName = new HashMap<>();
+        for (EsField field : fields) {
+            byName.put(field.getName(), field);
+        }
+        return ElementFields.element("items", byName);
     }
 
+    private static EsField elementOf(Attribute column) {
+        return ElementFields.of(column);
+    }
+
+    /**
+     * File schemas share attribute instances across files, so {@link Attribute#equals(Object)} (which includes
+     * {@code NameId}) no longer matches the per-file inputs. Compare name, type, nullability, and synthetic.
+     */
     private static void assertEqualsIgnoringIds(List<Attribute> expected, List<Attribute> actual) {
         assertEquals(expected.size(), actual.size());
         for (int i = 0; i < expected.size(); i++) {

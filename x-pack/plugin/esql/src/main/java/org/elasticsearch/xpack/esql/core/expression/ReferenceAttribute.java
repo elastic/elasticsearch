@@ -82,7 +82,7 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
     }
 
     /**
-     * @param elementField what one element of a dataset's list of structs holds, as {@code ElementFields} describes it, or
+     * @param elementField what one element of a dataset's list of structs holds, as {@code ElementFields} builds it, or
      *                     {@code null} for every other column. It is discovered with the schema and is not sent to other
      *                     nodes: nothing after analysis reads it.
      */
@@ -108,18 +108,13 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
         return valuesAnalyzer;
     }
 
-    /** What one element of this list of structs holds, or {@code null} when the column is no list of structs of a dataset. */
+    /**
+     * What one element of this list of structs holds, as discovered with a dataset's schema. {@code null} for every other column,
+     * and also wherever the description was not kept: after a copy from another node, or where the column was rebuilt.
+     */
     @Nullable
     public EsField elementField() {
         return elementField;
-    }
-
-    /** This column with {@code field} as what one element holds. */
-    public ReferenceAttribute withElementField(@Nullable EsField field) {
-        if (Objects.equals(field, elementField)) {
-            return this;
-        }
-        return new ReferenceAttribute(source(), qualifier(), name(), dataType(), nullable(), id(), synthetic(), valuesAnalyzer, field);
     }
 
     @Override

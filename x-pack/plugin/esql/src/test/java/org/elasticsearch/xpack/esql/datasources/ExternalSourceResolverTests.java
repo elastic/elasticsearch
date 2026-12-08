@@ -2504,7 +2504,10 @@ public class ExternalSourceResolverTests extends ESTestCase {
     public void testFirstFileWinsCarriesElementFieldsColdAndWarm() throws Exception {
         String anchorPath = "s3://bucket/data/a.parquet";
         String otherPath = "s3://bucket/data/b.parquet";
-        EsField element = ElementFields.of("items", List.of(attr("sku", DataType.KEYWORD), attr("qty", DataType.INTEGER)));
+        EsField element = ElementFields.element(
+            "items",
+            Map.of("sku", ElementFields.value("sku", DataType.KEYWORD), "qty", ElementFields.value("qty", DataType.INTEGER))
+        );
         Attribute items = new ReferenceAttribute(
             Source.EMPTY,
             null,

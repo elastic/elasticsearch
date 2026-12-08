@@ -4350,8 +4350,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
     }
 
     /**
-     * What one element of {@code group} holds when it is a list of structs, described by the same walk as the file's columns, so a
-     * field of the element has the type it would have as a column; {@code null} for any other group, or an element with no fields.
+     * What one element of {@code group} holds when it is a list of structs, described by the same rules as the file's columns: each
+     * field of the element has the type it would have as a column, and counts toward the width cap as a column does. {@code null}
+     * for any other group, or an element with no fields. The tree is built from the element's own structure, so a field name that
+     * contains a dot is one field.
      */
     @Nullable
     private EsField elementFields(GroupType group, String dottedPath, int depth, SchemaBudget budget) {
@@ -4359,11 +4361,46 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         if (element == null || element.isPrimitive() || element.getLogicalTypeAnnotation() != null) {
             return null;
         }
-        List<Attribute> fields = new ArrayList<>();
-        for (Type child : element.asGroupType().getFields()) {
-            collectAttributes(child, child.getName(), depth + 1, false, fields, budget);
+        Map<String, EsField> fields = describeFields(element.asGroupType(), dottedPath, depth + 1, budget);
+        return fields.isEmpty() ? null : ElementFields.element(dottedPath, fields);
+    }
+
+    private Map<String, EsField> describeFields(GroupType group, String dottedPath, int depth, SchemaBudget budget) {
+        Map<String, EsField> fields = new HashMap<>();
+        for (Type child : group.getFields()) {
+            EsField field = describeField(child, dottedPath + "." + child.getName(), depth, budget);
+            // Parquet does not stop a writer from repeating a name in one group; a reader cannot tell the two apart.
+            fields.merge(child.getName(), field, (a, b) -> ElementFields.value(a.getName(), DataType.UNSUPPORTED));
         }
-        return fields.isEmpty() ? null : ElementFields.of(dottedPath, fields);
+        return fields;
+    }
+
+    /** One field of an element, by the rules of {@link #collectAttributes} for a column. */
+    private EsField describeField(Type field, String dottedPath, int depth, SchemaBudget budget) {
+        if (budget.emitted() >= schemaMaxFields) {
+            throw ExternalClientException.schemaTooWide(schemaWidthMessage(schemaMaxFields));
+        }
+        budget.add(dottedPath);
+        String name = field.getName();
+        if (depth > MAX_STRUCT_FLATTENING_DEPTH) {
+            budget.emit();
+            return ElementFields.value(name, DataType.UNSUPPORTED);
+        }
+        if (field.isPrimitive()) {
+            budget.emit();
+            return ElementFields.value(name, convertParquetTypeToEsql(field));
+        }
+        GroupType group = field.asGroupType();
+        LogicalTypeAnnotation logical = group.getLogicalTypeAnnotation();
+        if (logical instanceof LogicalTypeAnnotation.ListLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.MapLogicalTypeAnnotation
+            || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
+            budget.emit();
+            DataType type = convertGroupTypeToEsql(group);
+            EsField element = type == DataType.UNSUPPORTED ? elementFields(group, dottedPath, depth, budget) : null;
+            return element == null ? ElementFields.value(name, type) : ElementFields.collection(name, element);
+        }
+        return ElementFields.struct(name, describeFields(group, dottedPath, depth + 1, budget));
     }
 
     /** The element type of a Parquet {@code LIST}, or {@code null} when {@code group} is no list Parquet's rules can read. */

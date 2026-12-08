@@ -180,11 +180,13 @@ public class SchemaCacheEntryTests extends ESTestCase {
 
     /** A warm resolve gives the element of a list of structs that the cold one did, and carries it in the weight. */
     public void testToAttributesPreservesElementFields() {
-        EsField element = ElementFields.of(
+        EsField element = ElementFields.element(
             "items",
-            List.of(
-                new ReferenceAttribute(Source.EMPTY, null, "sku", DataType.KEYWORD),
-                new ReferenceAttribute(Source.EMPTY, null, "dims.w", DataType.DOUBLE)
+            Map.of(
+                "sku",
+                ElementFields.value("sku", DataType.KEYWORD),
+                "dims",
+                ElementFields.struct("dims", Map.of("w", ElementFields.value("w", DataType.DOUBLE)))
             )
         );
         List<Attribute> schema = List.of(

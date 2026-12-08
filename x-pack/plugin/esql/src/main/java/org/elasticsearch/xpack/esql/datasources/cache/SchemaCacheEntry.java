@@ -270,11 +270,12 @@ public final class SchemaCacheEntry {
             types[i] = attr.dataType();
             nullabilities[i] = attr.nullable();
             synthetics[i] = attr.synthetic();
-            if (attr instanceof ReferenceAttribute reference && reference.elementField() != null) {
+            EsField element = ElementFields.of(attr);
+            if (element != null) {
                 if (elements == null) {
                     elements = new EsField[size];
                 }
-                elements[i] = reference.elementField();
+                elements[i] = element;
             }
         }
         return new SchemaCacheEntry(

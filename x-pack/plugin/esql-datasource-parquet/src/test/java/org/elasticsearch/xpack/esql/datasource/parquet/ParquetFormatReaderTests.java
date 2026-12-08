@@ -810,7 +810,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
             """);
         EsField element = ((ReferenceAttribute) byName(schemaOf(schema)).get("items")).elementField();
         assertNotNull(element);
-        assertEquals("dims.h:double, dims.w:double, parts:list of structs", ElementFields.describe(element));
+        assertEquals("dims.h:double, dims.w:double, parts:nested[name:keyword]", ElementFields.describe(element));
         EsField parts = element.getProperties().get("parts");
         assertTrue(ElementFields.isCollection(parts));
         assertEquals(DataType.KEYWORD, parts.getProperties().get("name").getDataType());
@@ -874,6 +874,45 @@ public class ParquetFormatReaderTests extends ESTestCase {
             () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(4).metadata(createStorageObject(parquetData))
         );
         assertThat(e.getMessage(), endsWith(ParquetFormatReader.schemaWidthMessage(4)));
+    }
+
+    /** A field name with a dot in it is one field of the element, as a column of that name is one column. */
+    public void testElementFieldNamedWithADotIsOneField() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .repeatedGroup()
+            .optionalGroup()
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("a")
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("a.b")
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named(".")
+            .named("element")
+            .named("list")
+            .named("items")
+            .named("test_schema");
+        EsField element = ((ReferenceAttribute) byName(schemaOf(schema)).get("items")).elementField();
+        assertNotNull(element);
+        assertEquals(List.of(".", "a", "a.b"), List.copyOf(element.getProperties().keySet()));
+    }
+
+    /** The legacy two-level list, whose repeated group is the element, describes its element as the standard list does. */
+    public void testLegacyTwoLevelListOfStructsDescribesItsElement() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group array {
+                  optional binary sku (UTF8);
+                  optional int32 qty;
+                }
+              }
+            }
+            """);
+        EsField element = ((ReferenceAttribute) byName(schemaOf(schema)).get("items")).elementField();
+        assertNotNull(element);
+        assertEquals("qty:integer, sku:keyword", ElementFields.describe(element));
     }
 
     private List<Attribute> schemaOf(MessageType schema) throws IOException {

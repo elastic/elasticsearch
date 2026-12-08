@@ -7,90 +7,106 @@
 
 package org.elasticsearch.xpack.esql.core.type;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.BinaryOperator;
 import java.util.function.IntToLongFunction;
 
 /**
- * What one element of a dataset's list of structs holds, as a tree of {@link EsField}s, the shape an index mapping has. A dataset
- * column carries it as {@link ReferenceAttribute#elementField()}, and this class is the only code that builds or reads that tree,
- * so the representation changes in one place.
+ * What one element of a dataset's list of structs holds, as a tree of {@link EsField}s in the forms index resolution gives a
+ * mapping. A dataset column carries it as {@link ReferenceAttribute#elementField()}, and this class is the only code that builds or
+ * reads that tree, so the representation changes in one place.
  * <ul>
  *     <li>The root is an {@link DataType#OBJECT} field named after the column; its properties are the element's fields.</li>
  *     <li>A struct inside the element is an {@link DataType#OBJECT} field whose properties are the struct's fields.</li>
- *     <li>A list of structs inside the element is an {@link UnsupportedEsField} whose properties are its own element's fields.</li>
- *     <li>Anything else is a leaf, of the type the same value has as a top-level column.</li>
+ *     <li>A list of structs inside the element is an {@link UnsupportedEsField} of the {@value #COLLECTION} type whose properties
+ *     are its own element's fields, as an index's nested field would be if read as an ordinary field.</li>
+ *     <li>A field that sources disagree on is an {@link InvalidMappedField}, as for indices that map a name differently.</li>
+ *     <li>Anything else is a value, of the type the same data has as a top-level column, unsupported where that is.</li>
  * </ul>
+ * Every map in a tree is unmodifiable, so a tree can be shared between queries.
  */
 public final class ElementFields {
+    /** The type name of a list of structs inside an element: the mapping type of the same structure in an index. */
+    public static final String COLLECTION = "nested";
+    private static final String STRUCT = "object";
+    private static final int DESCRIBED_FIELDS = 20;
+
     private ElementFields() {}
 
-    /**
-     * The element of the list of structs {@code column}, from the columns its element's fields give when read as a schema of their
-     * own: a struct's fields have dotted names, and a list of structs carries its own element field.
-     *
-     * @throws IllegalArgumentException when two fields have one name, or a name is both a field and a struct
-     */
-    public static EsField of(String column, List<Attribute> elementColumns) {
-        Map<String, EsField> roots = new TreeMap<>();
-        for (Attribute attribute : elementColumns) {
-            String[] parts = attribute.name().split("\\.");
-            Map<String, EsField> parent = roots;
-            for (int i = 0; i < parts.length - 1; i++) {
-                EsField node = parent.computeIfAbsent(parts[i], ElementFields::struct);
-                if (node.getDataType() != DataType.OBJECT) {
-                    throw conflict(column, attribute.name());
-                }
-                parent = node.getProperties();
-            }
-            String name = parts[parts.length - 1];
-            EsField leaf = leaf(name, attribute);
-            if (parent.putIfAbsent(name, leaf) != null) {
-                throw conflict(column, attribute.name());
-            }
-        }
-        return new EsField(column, DataType.OBJECT, freeze(roots), false, EsField.TimeSeriesFieldType.NONE);
+    /** The element of the list of structs {@code column}, holding {@code fields}. */
+    public static EsField element(String column, Map<String, EsField> fields) {
+        return struct(column, fields);
+    }
+
+    /** A struct inside an element, holding {@code fields}. */
+    public static EsField struct(String name, Map<String, EsField> fields) {
+        return new EsField(name, DataType.OBJECT, freeze(fields), false, EsField.TimeSeriesFieldType.NONE);
+    }
+
+    /** A list of structs inside an element, each of whose elements holds what {@code element} does. */
+    public static EsField collection(String name, EsField element) {
+        return new UnsupportedEsField(name, List.of(COLLECTION), null, element.getProperties());
+    }
+
+    /** A value inside an element, of {@code type}. */
+    public static EsField value(String name, DataType type) {
+        return type == DataType.UNSUPPORTED
+            ? new UnsupportedEsField(name, List.of(DataType.UNSUPPORTED.typeName()), null, Map.of())
+            : new EsField(name, type, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+    }
+
+    /** What one element of {@code column} holds, or {@code null} when the column carries no description of one. */
+    @Nullable
+    public static EsField of(Attribute column) {
+        return column instanceof ReferenceAttribute reference ? reference.elementField() : null;
     }
 
     /** Whether {@code field} is a list of structs inside an element. */
     public static boolean isCollection(EsField field) {
-        return field.getDataType() == DataType.UNSUPPORTED && field.getProperties().isEmpty() == false;
+        return field instanceof UnsupportedEsField unsupported && unsupported.getOriginalTypes().equals(List.of(COLLECTION));
     }
 
     /**
-     * The element two files give for one column under {@code union_by_name}: the fields of both, a field both have of the type
-     * {@code widen} gives for its two types, as a top-level column's is. A name that is a struct or a list of structs in one and
-     * something else in the other is an unsupported field, as a name that indices map differently is.
+     * The element two sources give for one column under {@code union_by_name}, merged field by field as columns are: a field only
+     * one has is kept, two values of one name get the type {@code widen} gives a column for their two types, and a struct and a
+     * value of one name are one field of the value's type that still holds the struct's fields, as index resolution keeps a field
+     * that another index maps as an object. A list of structs and anything else of one name are a conflict, which stays one
+     * whatever else is merged into it.
      */
     public static EsField union(EsField a, EsField b, BinaryOperator<DataType> widen) {
-        return new EsField(a.getName(), DataType.OBJECT, freeze(unionProperties(a, b, widen)), false, EsField.TimeSeriesFieldType.NONE);
+        return struct(a.getName(), unionFields(a.getProperties(), b.getProperties(), widen));
     }
 
-    /** The fields of an element and their types, as {@code name:type} by full dotted name, for a message. */
+    /** The fields of {@code element} and their types as {@code name:type} by dotted name, at most twenty, for a message. */
     public static String describe(EsField element) {
         StringBuilder out = new StringBuilder();
-        describe(element.getProperties(), "", out);
+        int[] described = new int[2];
+        describe(element.getProperties(), "", out, described);
+        if (described[1] > described[0]) {
+            out.append(", and ").append(described[1] - described[0]).append(" more");
+        }
         return out.toString();
     }
 
-    private static void describe(Map<String, EsField> properties, String prefix, StringBuilder out) {
-        for (EsField field : properties.values()) {
-            String name = prefix + field.getName();
-            if (field.getDataType() == DataType.OBJECT) {
-                describe(field.getProperties(), name + ".", out);
-                continue;
+    /** The fields {@code element} describes, every value and every list of structs, as a schema's width counts them. */
+    public static int fieldCount(EsField element) {
+        int count = 0;
+        for (EsField field : element.getProperties().values()) {
+            if (field.getDataType() != DataType.OBJECT) {
+                count++;
             }
-            if (out.isEmpty() == false) {
-                out.append(", ");
-            }
-            out.append(name).append(':').append(isCollection(field) ? "list of structs" : field.getDataType().typeName());
+            count += fieldCount(field);
         }
+        return count;
     }
 
     /** The heap that {@code field} retains, charging {@code perName} for the name of every node. */
@@ -102,9 +118,9 @@ public final class ElementFields {
         return bytes;
     }
 
-    private static Map<String, EsField> unionProperties(EsField a, EsField b, BinaryOperator<DataType> widen) {
-        Map<String, EsField> merged = new TreeMap<>(a.getProperties());
-        for (EsField other : b.getProperties().values()) {
+    private static Map<String, EsField> unionFields(Map<String, EsField> a, Map<String, EsField> b, BinaryOperator<DataType> widen) {
+        Map<String, EsField> merged = new TreeMap<>(a);
+        for (EsField other : b.values()) {
             merged.merge(other.getName(), other, (mine, theirs) -> unionField(mine, theirs, widen));
         }
         return merged;
@@ -114,59 +130,74 @@ public final class ElementFields {
         if (a.equals(b)) {
             return a;
         }
-        boolean aHolds = holdsFields(a);
-        boolean bHolds = holdsFields(b);
-        if (aHolds && bHolds && a.getDataType() == b.getDataType()) {
-            Map<String, EsField> properties = freeze(unionProperties(a, b, widen));
-            return a.getDataType() == DataType.OBJECT
-                ? new EsField(a.getName(), DataType.OBJECT, properties, false, EsField.TimeSeriesFieldType.NONE)
-                : new UnsupportedEsField(a.getName(), List.of(DataType.UNSUPPORTED.typeName()), null, properties);
+        if (a instanceof InvalidMappedField || b instanceof InvalidMappedField || isCollection(a) != isCollection(b)) {
+            return conflict(a, b);
         }
-        if (aHolds || bHolds) {
-            return new UnsupportedEsField(a.getName(), List.of(DataType.UNSUPPORTED.typeName()));
+        Map<String, EsField> fields = unionFields(a.getProperties(), b.getProperties(), widen);
+        if (isCollection(a)) {
+            return new UnsupportedEsField(a.getName(), List.of(COLLECTION), null, freeze(fields));
         }
-        DataType type = widen.apply(a.getDataType(), b.getDataType());
+        if (a.getDataType() == DataType.OBJECT && b.getDataType() == DataType.OBJECT) {
+            return struct(a.getName(), fields);
+        }
+        DataType type = a.getDataType() == DataType.OBJECT ? b.getDataType()
+            : b.getDataType() == DataType.OBJECT ? a.getDataType()
+            : widen.apply(a.getDataType(), b.getDataType());
         return type == DataType.UNSUPPORTED
-            ? new UnsupportedEsField(a.getName(), List.of(DataType.UNSUPPORTED.typeName()))
-            : new EsField(a.getName(), type, Map.of(), false, EsField.TimeSeriesFieldType.NONE);
+            ? new UnsupportedEsField(a.getName(), List.of(DataType.UNSUPPORTED.typeName()), null, freeze(fields))
+            : new EsField(a.getName(), type, freeze(fields), false, EsField.TimeSeriesFieldType.NONE);
     }
 
-    private static boolean holdsFields(EsField field) {
-        return field.getDataType() == DataType.OBJECT || isCollection(field);
-    }
-
-    private static EsField leaf(String name, Attribute attribute) {
-        EsField inner = attribute instanceof ReferenceAttribute reference ? reference.elementField() : null;
-        if (inner != null) {
-            return new UnsupportedEsField(name, List.of(DataType.UNSUPPORTED.typeName()), null, inner.getProperties());
+    private static EsField conflict(EsField a, EsField b) {
+        Set<String> types = new TreeSet<>();
+        types.addAll(typesOf(a));
+        types.addAll(typesOf(b));
+        Map<String, Set<String>> typesToSources = new TreeMap<>();
+        for (String type : types) {
+            typesToSources.put(type, Set.of());
         }
-        if (attribute.dataType() == DataType.UNSUPPORTED) {
-            return new UnsupportedEsField(name, List.of(DataType.UNSUPPORTED.typeName()));
+        return new InvalidMappedField(a.getName(), Collections.unmodifiableMap(typesToSources), Map.of());
+    }
+
+    private static Set<String> typesOf(EsField field) {
+        if (field instanceof InvalidMappedField invalid) {
+            return invalid.getTypesToIndices().keySet();
         }
-        return new EsField(name, attribute.dataType(), Map.of(), false, EsField.TimeSeriesFieldType.NONE);
-    }
-
-    private static EsField struct(String name) {
-        return new EsField(name, DataType.OBJECT, new TreeMap<>(), false, EsField.TimeSeriesFieldType.NONE);
-    }
-
-    /** Makes every level of a tree built here unmodifiable, so a cached tree is safe to share between queries. */
-    private static Map<String, EsField> freeze(Map<String, EsField> properties) {
-        Map<String, EsField> frozen = new TreeMap<>();
-        for (EsField field : properties.values()) {
-            frozen.put(field.getName(), field.getProperties().isEmpty() ? field : withProperties(field, freeze(field.getProperties())));
+        if (isCollection(field)) {
+            return Set.of(COLLECTION);
         }
-        return Collections.unmodifiableMap(frozen);
+        return Set.of(field.getDataType() == DataType.OBJECT ? STRUCT : field.getDataType().typeName());
     }
 
-    private static EsField withProperties(EsField field, Map<String, EsField> properties) {
-        if (field instanceof UnsupportedEsField) {
-            return new UnsupportedEsField(field.getName(), List.of(DataType.UNSUPPORTED.typeName()), null, properties);
+    private static void describe(Map<String, EsField> fields, String prefix, StringBuilder out, int[] described) {
+        for (EsField field : fields.values()) {
+            String name = prefix + field.getName();
+            if (field.getDataType() != DataType.OBJECT) {
+                described[1]++;
+                if (described[0] < DESCRIBED_FIELDS) {
+                    described[0]++;
+                    if (out.isEmpty() == false) {
+                        out.append(", ");
+                    }
+                    out.append(name).append(':').append(typeName(field));
+                    if (isCollection(field)) {
+                        out.append('[').append(describe(field)).append(']');
+                        continue;
+                    }
+                }
+            }
+            describe(field.getProperties(), name + ".", out, described);
         }
-        return new EsField(field.getName(), field.getDataType(), properties, false, EsField.TimeSeriesFieldType.NONE);
     }
 
-    private static IllegalArgumentException conflict(String column, String name) {
-        return new IllegalArgumentException("the element of [" + column + "] has more than one field [" + name + "]");
+    private static String typeName(EsField field) {
+        if (field instanceof InvalidMappedField invalid) {
+            return String.join("|", invalid.getTypesToIndices().keySet());
+        }
+        return isCollection(field) ? COLLECTION : field.getDataType().typeName();
+    }
+
+    private static Map<String, EsField> freeze(Map<String, EsField> fields) {
+        return fields.isEmpty() ? Map.of() : Collections.unmodifiableMap(new TreeMap<>(fields));
     }
 }

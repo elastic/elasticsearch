@@ -18,6 +18,9 @@ Projects missing from `assignment.json` (for example ones added since it was gen
 hash of their path, so the assignment only needs regenerating to keep the parts balanced, never to keep them correct. The
 part job that runs such a project logs a warning naming it.
 
+When part tasks are requested, a test task only runs if its own project's home part is requested, so a test task that
+another project's `check` depends on still runs in exactly one part.
+
 When the part count changes, every pipeline that runs `checkPartN` must list all parts.
 
 ## Refreshing

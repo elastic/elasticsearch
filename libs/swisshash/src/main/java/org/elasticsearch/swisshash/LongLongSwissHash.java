@@ -95,6 +95,9 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     private SmallCore smallCore;
     private BigCore bigCore;
     private long usedBytesByKeyPages = 0;
+    private long found = 0;
+    /** Whether no key was stored twice; false once keys were appended without looking them up. */
+    private boolean distinct = true;
     private final int bulkThreshold;
     private final List<Releasable> toClose = new ArrayList<>();
 
@@ -168,6 +171,30 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
             bigCore.grow(Math.toIntExact(needed + 1));
         }
         bigCore.batchAdd(key1s, key2s, ids, length);
+    }
+
+    public int appendAcceptDuplicates(final long key1, final long key2) {
+        assert distinct == false : "ensureCapacityForKeysOnly must be called first";
+        final long keyOffset = (long) size * KEY_SIZE;
+        final int keyPageOffset = Math.toIntExact(keyOffset >> PAGE_SHIFT);
+        final int keyPageMask = Math.toIntExact(keyOffset & PAGE_MASK);
+        final byte[] page = keyPages[keyPageOffset];
+        LONG_HANDLE.set(page, keyPageMask, key1);
+        LONG_HANDLE.set(page, keyPageMask + Long.BYTES, key2);
+        return size++;
+    }
+
+    public void ensureCapacityForKeysOnly(int newKeys) {
+        distinct = false;
+        final int keyPagesNeeded = pagesNeeded(size + newKeys, KEY_SIZE);
+        if (keyPagesNeeded <= keyPages.length) {
+            return;
+        }
+        var initialKeyPages = keyPages;
+        keyPages = new byte[keyPagesNeeded][];
+        for (int i = 0; i < keyPagesNeeded; i++) {
+            keyPages[i] = (i < initialKeyPages.length) ? initialKeyPages[i] : grabKeyPage();
+        }
     }
 
     @Override
@@ -286,6 +313,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                 if (currentId >= 0) {
                     final int keyOffset = keyOffset(currentId);
                     if (key1(keyOffset) == key1 && key2(keyOffset) == key2) {
+                        found++;
                         return -1 - currentId;
                     }
                     slot = slot(slot + 1);
@@ -546,6 +574,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
                     if ((int) packed == storedHash) {
                         final int id = (int) (packed >>> 32);
                         if (equalKeys(keyOffset(id), key1, key2)) {
+                            ++found;
                             return -1 - id;
                         }
                     }
@@ -680,12 +709,12 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         /**
          * Returns {@code true} if every key was appended, allowing the caller to apply append-only optimizations.
          */
-        boolean mergeKeys(long[] keys, int[] ids, int len) {
+        boolean mergeKeys(long[] keys, int[] ids, int len, boolean distinct) {
             Objects.checkFromIndexSize(0, len, keys.length / 2);
             Objects.checkFromIndexSize(0, len, ids.length);
 
             final int preSize = size;
-            if (preSize == 0) {
+            if (preSize == 0 && distinct) {
                 appendKeys(keys, ids, len);
                 return true;
             }
@@ -817,8 +846,11 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     static final class LongLongPartitionedHashKeys implements PartitionedHashKeys {
         final int[] partitionCounts;
         final long[][] partitionKeys;
+        /** Whether no key appears twice; the table combining the partitions must look every key up otherwise. */
+        final boolean distinct;
 
-        LongLongPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount) {
+        LongLongPartitionedHashKeys(CircuitBreaker breaker, int estimatePartitionCount, boolean distinct) {
+            this.distinct = distinct;
             estimatePartitionCount = ArrayUtil.oversize(estimatePartitionCount, Long.BYTES * 2);
             long usedBytes = (long) NUM_PARTITIONS * Integer.BYTES + (long) NUM_PARTITIONS * estimatePartitionCount * Long.BYTES * 2;
             breaker.addEstimateBytesAndMaybeBreak(usedBytes, "LongLongSwissHash#partition");
@@ -899,7 +931,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         int pageIndex = 0;
         byte[] keyPage = keyPages[0];
         int indexInPage = 0;
-        var partitionedKeys = new LongLongPartitionedHashKeys(breaker, Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1));
+        var partitionedKeys = new LongLongPartitionedHashKeys(breaker, Math.max(Math.ceilDiv(size, NUM_PARTITIONS), 1), distinct);
         final int[] partitionOffsets = partitionedKeys.partitionCounts;
         boolean success = false;
         try {
@@ -962,7 +994,7 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
         if (smallCore != null) {
             return smallCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
         } else {
-            return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition);
+            return bigCore.mergeKeys(subKeys.partitionKeys[partitionIndex], resultIds, keysInPartition, subKeys.distinct);
         }
     }
 
@@ -989,10 +1021,16 @@ public class LongLongSwissHash extends SwissHash implements LongLongHashTable, P
     public void clear() {
         size = 0;
         growCount = 0;
+        found = 0;
+        distinct = true;
         if (smallCore != null) {
             smallCore.clear();
         } else {
             bigCore.clear();
         }
+    }
+
+    public long found() {
+        return found;
     }
 }

@@ -723,3 +723,13 @@ tests:
   - :x-pack:qa:multi-project:core-rest-tests-with-multiple-projects:yamlRestTest
   method: test {yaml=search/612_columnar_null_only_documents/exists matches only documents with a non-null value on a keyword field after a merge}
   issue: https://github.com/elastic/elasticsearch/issues/169275
+- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
+  tasks:
+  - :qa:rolling-upgrade:v9.5.8#bwcTest
+  method: testNullElements {upgradedNodes=1}
+  issue: https://github.com/elastic/elasticsearch/issues/169296
+- class: org.elasticsearch.xpack.ml.inference.ingest.IngestModelMemoryServiceTests
+  tasks:
+  - :x-pack:plugin:ml:test
+  method: testDeletedResolvedDfaModelShouldZeroOnPeriodicRevalidation
+  issue: https://github.com/elastic/elasticsearch/issues/169309

@@ -685,3 +685,90 @@ tests:
   method: "test {yaml=mapping/90_columnar_ignore_dynamic_beyond_limit/columnar: dynamic field beyond the limit is dropped and recorded in _ignored with
     ignore_dynamic_beyond_limit}"
   issue: https://github.com/elastic/elasticsearch/issues/169144
+- class: org.elasticsearch.packaging.test.ArchiveGenerateInitialCredentialsTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-linux-archive
+  method: test30NoAutogenerationWhenDaemonized
+  issue: https://github.com/elastic/elasticsearch/issues/169153
+- class: org.elasticsearch.packaging.test.BootstrapCheckTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-docker
+  - :qa:packaging:destructiveDistroTest.default-dockerIronBank
+  - :qa:packaging:destructiveDistroTest.default-dockerWolfi
+  - :qa:packaging:destructiveDistroTest.default-rpm
+  method: test10Install
+  issue: https://github.com/elastic/elasticsearch/issues/169155
+- class: org.elasticsearch.packaging.test.DockerTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-dockerCloudEss
+  - :qa:packaging:destructiveDistroTest.default-dockerIronBank
+  method: test010Install
+  issue: https://github.com/elastic/elasticsearch/issues/169160
+- class: org.elasticsearch.packaging.test.CertGenCliTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-deb
+  method: test10Install
+  issue: https://github.com/elastic/elasticsearch/issues/169157
+- class: org.elasticsearch.packaging.test.DockerTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-docker
+  - :qa:packaging:destructiveDistroTest.default-dockerCloudEss
+  - :qa:packaging:destructiveDistroTest.default-dockerIronBank
+  - :qa:packaging:destructiveDistroTest.default-dockerWolfi
+  method: test011SecurityEnabledStatus
+  issue: https://github.com/elastic/elasticsearch/issues/169165
+- class: org.elasticsearch.packaging.test.ArchiveGenerateInitialCredentialsTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-linux-archive
+  method: test10Install
+  issue: https://github.com/elastic/elasticsearch/issues/169172
+- class: org.elasticsearch.packaging.test.BootstrapCheckTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-docker
+  method: test20RunWithBootstrapChecks
+  issue: https://github.com/elastic/elasticsearch/issues/169176
+- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
+  tasks:
+  - :server:internalClusterTest
+  method: testDocumentFromTranslogWithoutRoomInBreakerFailsAlone
+  issue: https://github.com/elastic/elasticsearch/issues/169181
+- class: org.elasticsearch.get.MultiGetCircuitBreakerIT
+  tasks:
+  - :server:internalClusterTest
+  method: testDocumentWithoutRoomInBreakerFailsAlone
+  issue: https://github.com/elastic/elasticsearch/issues/169026
+- class: org.elasticsearch.datastreams.TSDBSyntheticIdsIT
+  tasks:
+  - :modules:data-streams:internalClusterTest
+  method: testSyntheticId
+  issue: https://github.com/elastic/elasticsearch/issues/169184
+- class: org.elasticsearch.xpack.remotecluster.RemoteClusterSecurityEsqlIT
+  tasks:
+  - :x-pack:plugin:security:qa:multi-cluster:javaRestTest
+  method: testCrossClusterAsyncQuery
+  issue: https://github.com/elastic/elasticsearch/issues/169188
+- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
+  method: test {yaml=esql/280_unmapped_load_fork/two-branches-multi-index-wildcard}
+  issue: https://github.com/elastic/elasticsearch/issues/169190
+- class: org.elasticsearch.xpack.esql.qa.mixed.EsqlClientYamlIT
+  tasks:
+  - :x-pack:plugin:esql:qa:server:mixed-cluster:v9.6.1#yamlRestTest
+  method: test {yaml=esql/40_tsdb/load a document}
+  issue: https://github.com/elastic/elasticsearch/issues/169194
+- class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
+  tasks:
+  - :qa:mixed-cluster:v9.6.1#yamlRestTest
+  method: test {yaml=search/340_flattened/Prefix and case-insensitive queries on keyed flattened fields in columnar}
+  issue: https://github.com/elastic/elasticsearch/issues/169198
+- class: org.elasticsearch.xpack.test.rest.XPackRestIT
+  tasks:
+  - :x-pack:plugin:yamlRestTest
+  method: test {yaml=esql/281_unmapped_load_subqueries_views/load warns when a view's output null-fills a field the view would have loaded}
+  issue: https://github.com/elastic/elasticsearch/issues/169200
+- class: org.elasticsearch.xpack.esql.action.StoredStreamPageProducerIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testAFailedStreamIsNotReportedAsFailedBeforeItsRowsAreReadable
+  issue: https://github.com/elastic/elasticsearch/issues/169130

@@ -78,6 +78,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiPredicate;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -653,7 +654,7 @@ final class ParquetPushedExpressions {
      * {@code double}, so a declared {@code keyword} over it reads the rendered number ({@code "12.34"}) while its
      * statistics hold the unscaled two's-complement integer, and a pushed keyword bound would prune matching row groups.
      */
-    private static boolean binaryStatsHoldKeyword(MessageType schema, String columnName) {
+    static boolean binaryStatsHoldKeyword(MessageType schema, String columnName) {
         PrimitiveType primitive = resolveNestedPrimitive(schema, columnName);
         return primitive != null
             && primitive.getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.BINARY
@@ -1528,6 +1529,72 @@ final class ParquetPushedExpressions {
             collectColumnNames(expr, names);
         }
         return names;
+    }
+
+    /**
+     * Column and per-dictionary-entry matcher for a positive {@link StartsWith}, {@link EndsWith},
+     * {@link Contains}, or {@link WildcardLike} leaf, or {@code null} when this leaf cannot drop a
+     * row group by itself. Same bytes the late-mat evaluator tests. An empty needle matches every
+     * non-null value, so it is not a probe. A virtual column is not a probe: the file may hold a
+     * physical column of the same name while ES|QL reads the virtual value.
+     */
+    @Nullable
+    DictionaryProbe dictionaryProbe(Expression expr) {
+        if (expr instanceof StartsWith sw) {
+            return needleProbe(keywordName(sw.singleValueField()), sw.prefix(), ByteMatchers::startsWith);
+        }
+        if (expr instanceof EndsWith ew) {
+            return needleProbe(keywordName(ew.singleValueField()), ew.suffix(), ByteMatchers::endsWith);
+        }
+        if (expr instanceof Contains c) {
+            return needleProbe(keywordName(c.singleValueField()), c.substr(), ByteMatchers::containsLiteral);
+        }
+        if (expr instanceof WildcardLike wl) {
+            String column = keywordName(wl.field());
+            if (column == null) {
+                return null;
+            }
+            CompiledWildcard compiled = automatonFor(wl);
+            if (compiled.matcher == null || compiled.matchesAll) {
+                return null;
+            }
+            return new DictionaryProbe(column, matcherFor(compiled));
+        }
+        return null;
+    }
+
+    /**
+     * A string dictionary probe: the keyword column name and the matcher applied to each sanitized entry.
+     */
+    record DictionaryProbe(String column, Predicate<BytesRef> matcher) {}
+
+    @Nullable
+    private static String keywordName(Expression field) {
+        if (field instanceof NamedExpression ne && ne.dataType() == DataType.KEYWORD && PushdownPredicates.isVirtualColumn(ne) == false) {
+            return ne.name();
+        }
+        return null;
+    }
+
+    @Nullable
+    private static DictionaryProbe needleProbe(@Nullable String column, Expression literal, BiPredicate<BytesRef, BytesRef> op) {
+        if (column == null || literal instanceof Literal == false) {
+            return null;
+        }
+        Predicate<BytesRef> matcher = needleMatcher(literalValueOf(literal), op);
+        return matcher == null ? null : new DictionaryProbe(column, matcher);
+    }
+
+    @Nullable
+    private static Predicate<BytesRef> needleMatcher(@Nullable Object literal, BiPredicate<BytesRef, BytesRef> op) {
+        if (literal == null) {
+            return null;
+        }
+        BytesRef needle = toByteRef(literal);
+        if (needle.length == 0) {
+            return null;
+        }
+        return value -> op.test(value, needle);
     }
 
     /**

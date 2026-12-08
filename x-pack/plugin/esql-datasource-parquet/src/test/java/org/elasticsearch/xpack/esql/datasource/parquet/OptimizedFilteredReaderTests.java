@@ -8,14 +8,20 @@
 package org.elasticsearch.xpack.esql.datasource.parquet;
 
 import org.apache.lucene.util.BytesRef;
+import org.apache.parquet.ParquetReadOptions;
+import org.apache.parquet.column.ParquetProperties;
+import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.conf.PlainParquetConfiguration;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterApi;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
+import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.hadoop.metadata.BlockMetaData;
+import org.apache.parquet.hadoop.metadata.ColumnChunkMetaData;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.io.OutputFile;
 import org.apache.parquet.io.PositionOutputStream;
@@ -26,6 +32,7 @@ import org.apache.parquet.schema.Type;
 import org.apache.parquet.schema.Types;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.BigArrays;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.BlockFactory;
@@ -43,6 +50,7 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.datasources.cache.FooterByteCache;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectBufferFactory;
 import org.elasticsearch.xpack.esql.datasources.spi.DirectReadBuffer;
@@ -51,6 +59,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageIdentity;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.Contains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Not;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
@@ -67,7 +76,9 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -76,6 +87,7 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.DOUBLE;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 
 /**
  * Integration tests verifying that the optimized reader produces correct results when
@@ -931,9 +943,256 @@ public class OptimizedFilteredReaderTests extends ESTestCase {
         return outputStream.toByteArray();
     }
 
+    /**
+     * A dictionary-encoded row group whose values do not contain the needle is dropped during
+     * row-group filtering. The matching rows are still returned. Contains has no statistics
+     * translation, so a drop here is the dictionary probe.
+     */
+    public void testContainsDropsDictionaryMissRowGroup() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("url")
+            .required(BINARY)
+            .named("pad")
+            .named("dict_drop");
+        byte[] pad = new byte[32];
+        byte[] parquetData = writeRowGroups(schema, 1024 * 1024L, 8, groupFactory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                groups.add(
+                    groupFactory.newGroup().append("url", "https://example.com/" + (i % 3)).append("pad", Binary.fromConstantByteArray(pad))
+                );
+            }
+            for (int i = 0; i < 4; i++) {
+                groups.add(
+                    groupFactory.newGroup().append("url", "https://google.com/" + i).append("pad", Binary.fromConstantByteArray(pad))
+                );
+            }
+            return groups;
+        });
+
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new Contains(
+                    Source.EMPTY,
+                    new ReferenceAttribute(Source.EMPTY, "url", DataType.KEYWORD),
+                    new Literal(Source.EMPTY, new BytesRef("google"), DataType.KEYWORD)
+                )
+            )
+        );
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
+        ParquetReaderCounters counters = (ParquetReaderCounters) reader.newReadCounters();
+        int rows;
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder().batchSize(1024).readCounters(counters).build()
+            )
+        ) {
+            rows = 0;
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertThat(rows, equalTo(4));
+
+        ParquetReadOptions options = ParquetReadOptions.builder(new PlainParquetConfiguration()).build();
+        try (
+            ParquetFileReader footer = ParquetFileReader.open(
+                new ParquetStorageObjectAdapter(
+                    createStorageObject(parquetData),
+                    FooterByteCache.fromSettings(Settings.EMPTY),
+                    blockFactory.breaker()
+                ),
+                options
+            )
+        ) {
+            List<BlockMetaData> blocks = footer.getRowGroups();
+            assertThat(blocks.size(), greaterThan(1));
+            int missed = 0;
+            for (BlockMetaData block : blocks) {
+                ColumnChunkMetaData url = null;
+                for (ColumnChunkMetaData col : block.getColumns()) {
+                    if (col.getPath().toDotString().equals("url")) {
+                        url = col;
+                    }
+                }
+                assertNotNull(url);
+                if (url.hasDictionaryPage() == false
+                    || (url.getEncodingStats() != null && url.getEncodingStats().hasNonDictionaryEncodedPages())) {
+                    continue;
+                }
+                Statistics<?> stats = url.getStatistics();
+                if (stats == null || stats.hasNonNullValue() == false) {
+                    continue;
+                }
+                String min = ((Binary) stats.genericGetMin()).toStringUsingUTF8();
+                String max = ((Binary) stats.genericGetMax()).toStringUsingUTF8();
+                if (min.contains("google") || max.contains("google")) {
+                    continue;
+                }
+                missed++;
+            }
+            assertThat("expected a dictionary-encoded row group with no google value", missed, greaterThan(0));
+            ParquetReaderStatus status = counters.snapshot();
+            assertThat(status.rowGroupsTotal(), equalTo((long) blocks.size()));
+            assertThat(status.rowGroupsKept(), equalTo((long) blocks.size() - missed));
+        }
+    }
+
+    /**
+     * A contains probe must not take the place of a sibling equality's dictionary probe.
+     * The url dictionary contains the needle, so only the equality can drop the group, and only
+     * if its dictionary page is still read.
+     */
+    public void testStringProbeLeavesSiblingDictionaryProbeInPlace() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(INT32)
+            .named("id")
+            .required(BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("url")
+            .required(BINARY)
+            .named("pad")
+            .named("sibling_dict");
+        // Larger than the footer tail, so the id dictionary page is pre-warmed rather than skipped.
+        byte[] pad = new byte[512];
+        int[] ids = new int[] { 0, 2, 3 };
+        byte[] parquetData = writeRowGroups(schema, 64L * 1024 * 1024, 1000, groupFactory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < 250; i++) {
+                byte[] rowPad = pad.clone();
+                rowPad[0] = (byte) i;
+                rowPad[1] = (byte) (i >>> 8);
+                groups.add(
+                    groupFactory.newGroup()
+                        .append("id", ids[i % ids.length])
+                        .append("url", "https://google.com/" + (i % 5))
+                        .append("pad", Binary.fromConstantByteArray(rowPad))
+                );
+            }
+            return groups;
+        });
+        ReferenceAttribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER);
+        ReferenceAttribute url = new ReferenceAttribute(Source.EMPTY, "url", DataType.KEYWORD);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new Contains(Source.EMPTY, url, new Literal(Source.EMPTY, new BytesRef("google"), DataType.KEYWORD)),
+                new Equals(Source.EMPTY, id, new Literal(Source.EMPTY, 1, DataType.INTEGER), null)
+            )
+        );
+        Map<String, Integer> decoded = new HashMap<>();
+        DictionaryPruning.decodedPagesForTests.set(decoded);
+        try {
+            ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
+            ParquetReaderCounters counters = (ParquetReaderCounters) reader.newReadCounters();
+            int rows = 0;
+            try (
+                CloseableIterator<Page> iter = reader.read(
+                    createStorageObject(parquetData),
+                    FormatReadContext.builder().batchSize(1024).readCounters(counters).build()
+                )
+            ) {
+                while (iter.hasNext()) {
+                    Page page = iter.next();
+                    rows += page.getPositionCount();
+                    page.releaseBlocks();
+                }
+            }
+            assertThat(rows, equalTo(0));
+            assertThat(counters.snapshot().rowGroupsKept(), equalTo(0L));
+            assertThat(decoded.getOrDefault("id", 0), greaterThan(0));
+        } finally {
+            DictionaryPruning.decodedPagesForTests.remove();
+        }
+    }
+
+    /**
+     * Contains that misses, AND a comparison statistics already accept. The comparison keeps a
+     * FilterPredicate, so the miss group is dropped only if the string dictionary was fetched
+     * alongside it.
+     */
+    public void testContainsDropsWhenFilterPredicateKeepsTheGroup() throws IOException {
+        MessageType schema = Types.buildMessage()
+            .required(INT32)
+            .named("id")
+            .required(BINARY)
+            .as(LogicalTypeAnnotation.stringType())
+            .named("url")
+            .named("dict_and_range");
+        byte[] parquetData = writeRowGroups(schema, 1024 * 1024L, 8, groupFactory -> {
+            List<Group> groups = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                groups.add(groupFactory.newGroup().append("id", 1).append("url", "https://example.com/" + (i % 3)));
+            }
+            for (int i = 0; i < 4; i++) {
+                groups.add(groupFactory.newGroup().append("id", 1).append("url", "https://google.com/" + i));
+            }
+            return groups;
+        });
+        ReferenceAttribute id = new ReferenceAttribute(Source.EMPTY, "id", DataType.INTEGER);
+        ReferenceAttribute url = new ReferenceAttribute(Source.EMPTY, "url", DataType.KEYWORD);
+        ParquetPushedExpressions pushed = new ParquetPushedExpressions(
+            List.of(
+                new Contains(Source.EMPTY, url, new Literal(Source.EMPTY, new BytesRef("google"), DataType.KEYWORD)),
+                new GreaterThanOrEqual(Source.EMPTY, id, new Literal(Source.EMPTY, 0, DataType.INTEGER), null)
+            )
+        );
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory, true).withPushedFilter(pushed);
+        ParquetReaderCounters counters = (ParquetReaderCounters) reader.newReadCounters();
+        int rows = 0;
+        try (
+            CloseableIterator<Page> iter = reader.read(
+                createStorageObject(parquetData),
+                FormatReadContext.builder().batchSize(1024).readCounters(counters).build()
+            )
+        ) {
+            while (iter.hasNext()) {
+                Page page = iter.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        assertThat(rows, equalTo(4));
+        assertThat(counters.snapshot().rowGroupsTotal(), equalTo(2L));
+        assertThat(counters.snapshot().rowGroupsKept(), equalTo(1L));
+    }
+
     @FunctionalInterface
     interface GroupCreator {
         List<Group> create(SimpleGroupFactory factory);
+    }
+
+    private byte[] writeRowGroups(MessageType schema, long rowGroupSize, int rowGroupRowCountLimit, GroupCreator groupCreator)
+        throws IOException {
+        ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
+        OutputFile outputFile = createOutputFile(outputStream);
+        SimpleGroupFactory groupFactory = new SimpleGroupFactory(schema);
+        List<Group> groups = groupCreator.create(groupFactory);
+        PlainParquetConfiguration conf = new PlainParquetConfiguration();
+        conf.set("parquet.enable.dictionary", "true");
+        try (
+            ParquetWriter<Group> writer = ExampleParquetWriter.builder(outputFile)
+                .withConf(conf)
+                .withCodecFactory(new PlainCompressionCodecFactory())
+                .withType(schema)
+                .withWriterVersion(ParquetProperties.WriterVersion.PARQUET_2_0)
+                .withRowGroupSize(rowGroupSize)
+                .withRowGroupRowCountLimit(rowGroupRowCountLimit)
+                .withPageSize(8 * 1024)
+                .withDictionaryPageSize(64 * 1024)
+                .withDictionaryEncoding(true)
+                .withCompressionCodec(CompressionCodecName.UNCOMPRESSED)
+                .build()
+        ) {
+            for (Group group : groups) {
+                writer.write(group);
+            }
+        }
+        return outputStream.toByteArray();
     }
 
     private byte[] createParquetFile(MessageType schema, GroupCreator groupCreator) throws IOException {

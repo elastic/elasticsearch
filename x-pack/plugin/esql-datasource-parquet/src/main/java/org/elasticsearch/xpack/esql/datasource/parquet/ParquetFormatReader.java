@@ -3109,9 +3109,11 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         // ParquetStorageObjectAdapter#refillWholeFileFooter for why nothing else on this path would.
         adapter.refillWholeFileFooter();
         List<BlockMetaData> blocks = reader.getRowGroups();
+        MessageType fileSchema = reader.getFileMetaData().getSchema();
         boolean[] dictUseful = null;
         boolean[] bloomUseful = null;
         List<Set<String>> dictionaryColumns = null;
+        boolean[] statsSurvivors = null;
         // Footer-only STATISTICS, then preload dictionary/bloom only where those levels can still
         // drop a group. Dictionary pages are the columns DictionaryPruning selects: a range whose
         // bounds do not already decide the leaf, and a large dictionary. An exact bound that
@@ -3124,12 +3126,42 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             && predicateColumnPaths != null
             && filterPredicate != null
             && skipFilterLevelUsefulness == false) {
-            boolean[] statsSurvivors = new boolean[blocks.size()];
+            statsSurvivors = new boolean[blocks.size()];
             markSurvivors(blocks, filterRowGroups(ROW_GROUP_FILTER_LEVELS_STATISTICS_ONLY, recordFilter, blocks, reader), statsSurvivors);
             dictUseful = new boolean[blocks.size()];
             bloomUseful = new boolean[blocks.size()];
             dictionaryColumns = new ArrayList<>(Collections.nCopies(blocks.size(), Set.<String>of()));
             FilterLevelUsefulness.fill(filterPredicate, blocks, statsSurvivors, dictUseful, bloomUseful, dictionaryColumns);
+        }
+        // String predicates that are not a FilterPredicate (and StartsWith, whose range AND is not
+        // tested per dictionary entry) need their own dictionary pages. Kept off DictionaryPruning's
+        // column set: that set is all-or-nothing per group, so a string page that was not fetched
+        // would skip the FilterPredicate probe too.
+        List<Set<String>> stringColumns = stringProbeColumns(blocks, fileSchema, statsSurvivors);
+        List<Set<String>> fetchDictionaryColumns = dictionaryColumns;
+        boolean[] fetchDictUseful = dictUseful;
+        if (stringColumns != null && dictionaryColumns != null) {
+            fetchDictionaryColumns = new ArrayList<>(blocks.size());
+            fetchDictUseful = Arrays.copyOf(dictUseful, dictUseful.length);
+            for (int i = 0; i < blocks.size(); i++) {
+                Set<String> extra = stringColumns.get(i);
+                if (extra.isEmpty()) {
+                    fetchDictionaryColumns.add(dictionaryColumns.get(i));
+                } else {
+                    Set<String> union = new HashSet<>(dictionaryColumns.get(i));
+                    union.addAll(extra);
+                    fetchDictionaryColumns.add(union);
+                    fetchDictUseful[i] = true;
+                }
+            }
+        } else if (stringColumns != null && filterPredicate == null) {
+            fetchDictionaryColumns = stringColumns;
+            fetchDictUseful = new boolean[blocks.size()];
+            for (int i = 0; i < blocks.size(); i++) {
+                fetchDictUseful[i] = stringColumns.get(i).isEmpty() == false;
+            }
+            // Nothing on this path reads a bloom page. A null mask would fetch every predicate column's.
+            bloomUseful = new boolean[blocks.size()];
         }
         PreloadedRowGroupMetadata preloadedMetadata = PreloadedRowGroupMetadata.preload(
             reader,
@@ -3143,9 +3175,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             footerBytes,
             QueryAdmission.DEFAULT_ACQUIRE_TIMEOUT_MS,
             externalIoThreads,
-            dictUseful,
+            fetchDictUseful,
             bloomUseful,
-            dictionaryColumns
+            fetchDictionaryColumns
         );
         boolean metadataHandedOff = false;
         try {
@@ -3162,7 +3194,10 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                     dictionaryColumns,
                     preloadedMetadata.preWarmedChunks(),
                     fileLocation,
-                    counters
+                    counters,
+                    fileSchema,
+                    pushedExpressions,
+                    stringColumns
                 );
             } finally {
                 // Detach the pre-warmed chunks from the adapter so subsequent reads on any
@@ -3239,7 +3274,6 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             // The integration regression test
             // OptimizedFilteredReaderTests.testPushedExpressionsLikeWithStatsTrivialEqDoesNotLeak
             // and the unit tests in ParquetPushedExpressionsTests cover this contract.
-            MessageType fileSchema = reader.getFileMetaData().getSchema();
             FilterPredicate triviallyPassesPredicate = pushedExpressions != null
                 && filterPredicate != null
                 && (pushedExpressions == null || pushedExpressions.hasYesConjunctOutsideFilterPredicate(fileSchema) == false)
@@ -3441,12 +3475,17 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         @Nullable List<Set<String>> dictionaryColumns,
         NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
         String fileLocation,
-        @Nullable ParquetReaderCounters counters
+        @Nullable ParquetReaderCounters counters,
+        MessageType fileSchema,
+        @Nullable ParquetPushedExpressions pushedExpressions,
+        @Nullable List<Set<String>> stringColumns
     ) {
         if (FilterCompat.isFilteringRequired(recordFilter) == false) {
-            return null;
+            return stringDictionarySurvivors(reader, blocks, preWarmedChunks, counters, fileSchema, pushedExpressions, stringColumns);
         }
         if (filterPredicate == null) {
+            // Legacy FilterCompat only. Pushed expressions set the record filter to NOOP when they
+            // do not translate, so a string probe never arrives here.
             return computeSurvivingRowGroupsWithoutPredicate(
                 reader,
                 blocks,
@@ -3501,6 +3540,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 }
             }
         }
+        dropStringDictionaryMisses(flags, reader, blocks, preWarmedChunks, fileSchema, pushedExpressions, stringColumns);
         if (dictionarySkipped > 0) {
             logger.debug(
                 "Skipped DICTIONARY row-group filtering for [{}] of [{}] row groups in [{}]",
@@ -3589,6 +3629,89 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             counters.addRowGroupsDictionaryFilterSkipped(dictionarySkipped);
         }
         return flags;
+    }
+
+    /**
+     * Row-group survival when there is no record filter. A string dictionary probe can still drop
+     * groups; otherwise every group survives and the result stays {@code null} (the iterator's
+     * "no filter" signal).
+     */
+    @Nullable
+    private static boolean[] stringDictionarySurvivors(
+        ParquetFileReader reader,
+        List<BlockMetaData> blocks,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        @Nullable ParquetReaderCounters counters,
+        MessageType fileSchema,
+        @Nullable ParquetPushedExpressions pushedExpressions,
+        @Nullable List<Set<String>> stringColumns
+    ) {
+        // Null when no group has a probe column. Other files in the same query then report no
+        // row-group filter counts; only a file that can drop is counted.
+        if (stringColumns == null) {
+            return null;
+        }
+        boolean[] flags = new boolean[blocks.size()];
+        Arrays.fill(flags, true);
+        dropStringDictionaryMisses(flags, reader, blocks, preWarmedChunks, fileSchema, pushedExpressions, stringColumns);
+        if (counters != null) {
+            for (boolean kept : flags) {
+                counters.addRowGroupFiltered(kept);
+            }
+        }
+        return flags;
+    }
+
+    /**
+     * Clears groups whose fully dictionary-encoded string column has no matching entry. Groups
+     * already rejected are left alone. A page that was not pre-warmed is not read. {@code stringColumns}
+     * is the set already chosen for preload, so this does not walk the expression again to decide
+     * whether a group has a probe.
+     */
+    private static void dropStringDictionaryMisses(
+        boolean[] flags,
+        ParquetFileReader reader,
+        List<BlockMetaData> blocks,
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> preWarmedChunks,
+        MessageType fileSchema,
+        @Nullable ParquetPushedExpressions pushedExpressions,
+        @Nullable List<Set<String>> stringColumns
+    ) {
+        if (pushedExpressions == null || stringColumns == null) {
+            return;
+        }
+        for (int i = 0; i < blocks.size(); i++) {
+            if (flags[i] == false || stringColumns.get(i).isEmpty()) {
+                continue;
+            }
+            final int group = i;
+            try (DictionaryPageReadStore dictionaries = reader.getDictionaryReader(blocks.get(group))) {
+                if (StringDictionaryPruning.canDrop(pushedExpressions, fileSchema, blocks.get(group), dictionaries, preWarmedChunks)) {
+                    flags[group] = false;
+                }
+            } catch (RuntimeException e) {
+                logger.debug(() -> Strings.format("string dictionary probe failed for row group [%s]", group), e);
+            }
+        }
+    }
+
+    @Nullable
+    private List<Set<String>> stringProbeColumns(List<BlockMetaData> blocks, MessageType fileSchema, @Nullable boolean[] statsSurvivors) {
+        if (pushedExpressions == null) {
+            return null;
+        }
+        List<Set<String>> columns = new ArrayList<>(blocks.size());
+        boolean any = false;
+        for (int i = 0; i < blocks.size(); i++) {
+            Set<String> probed = statsSurvivors != null && statsSurvivors[i] == false
+                ? Set.of()
+                : StringDictionaryPruning.columns(pushedExpressions, fileSchema, blocks.get(i));
+            if (probed.isEmpty() == false) {
+                any = true;
+            }
+            columns.add(probed);
+        }
+        return any ? columns : null;
     }
 
     private static List<BlockMetaData> filterRowGroups(

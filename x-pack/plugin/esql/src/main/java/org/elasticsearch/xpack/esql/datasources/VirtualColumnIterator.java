@@ -59,6 +59,12 @@ final class VirtualColumnIterator implements CloseableIterator<Page> {
      * per-record token.
      */
     private final int recordRefOutputIndex;
+    /**
+     * Blocks at the end of the incoming page that are no column of {@link #fullOutput}, carried after it as they are:
+     * the element columns of the read's {@code NestedRead}s. A read with any emits exactly its data columns and these,
+     * so a page of any other width is refused rather than trimmed. {@code 0} for a read without any.
+     */
+    private final int trailingBlocks;
 
     VirtualColumnIterator(
         CloseableIterator<Page> delegate,
@@ -67,6 +73,18 @@ final class VirtualColumnIterator implements CloseableIterator<Page> {
         Map<String, Object> partitionValues,
         BlockFactory blockFactory
     ) {
+        this(delegate, fullOutput, partitionColumnNames, partitionValues, blockFactory, 0);
+    }
+
+    VirtualColumnIterator(
+        CloseableIterator<Page> delegate,
+        List<Attribute> fullOutput,
+        Set<String> partitionColumnNames,
+        Map<String, Object> partitionValues,
+        BlockFactory blockFactory,
+        int trailingBlocks
+    ) {
+        Check.isTrue(trailingBlocks >= 0, "trailingBlocks cannot be negative");
         Check.notNull(delegate, "delegate cannot be null");
         Check.isTrue(fullOutput != null && fullOutput.isEmpty() == false, "fullOutput cannot be null or empty");
         Check.notNull(partitionColumnNames, "partitionColumnNames cannot be null");
@@ -75,6 +93,7 @@ final class VirtualColumnIterator implements CloseableIterator<Page> {
         this.fullOutput = fullOutput;
         this.partitionValues = partitionValues != null ? partitionValues : Map.of();
         this.blockFactory = blockFactory;
+        this.trailingBlocks = trailingBlocks;
 
         List<Integer> dataIdxList = new ArrayList<>();
         List<Integer> partIdxList = new ArrayList<>();
@@ -152,23 +171,36 @@ final class VirtualColumnIterator implements CloseableIterator<Page> {
      * blocks the producer emitted beyond the configured projection are released here so the
      * iterator never silently drops a refcount. On failure both the partial constant-block
      * allocations and the input page's blocks are released so the caller does not have to
-     * clean up the input page separately.
+     * clean up the input page separately. The {@link #trailingBlocks} follow the output as they are.
      */
     Page inject(Page dataPage) {
+        if (trailingBlocks > 0 && dataPage.getBlockCount() != dataColumnIndices.length + trailingBlocks) {
+            int produced = dataPage.getBlockCount();
+            dataPage.releaseBlocks();
+            throw new IllegalStateException(
+                "format reader produced "
+                    + produced
+                    + " blocks, projection expects "
+                    + dataColumnIndices.length
+                    + " and "
+                    + trailingBlocks
+                    + " trailing"
+            );
+        }
         if (partitionColumnIndices.length == 0) {
             // Any extra blocks the producer emitted beyond what we project would otherwise leak
             // when the dataPage reference is dropped without releaseBlocks(). Forward as-is when
             // the block count matches; otherwise rebuild a tightly-projected page and release the
             // surplus blocks.
             int producedBlocks = dataPage.getBlockCount();
-            if (producedBlocks == dataColumnIndices.length) {
+            if (producedBlocks == dataColumnIndices.length + trailingBlocks) {
                 return dataPage;
             }
             return projectAndReleaseSurplus(dataPage);
         }
 
         int positions = dataPage.getPositionCount();
-        Block[] blocks = new Block[fullOutput.size()];
+        Block[] blocks = new Block[fullOutput.size() + trailingBlocks];
 
         int producedBlocks = dataPage.getBlockCount();
         int expectedDataBlocks = dataColumnIndices.length;
@@ -183,6 +215,9 @@ final class VirtualColumnIterator implements CloseableIterator<Page> {
         int dataBlockIdx = 0;
         for (int idx : dataColumnIndices) {
             blocks[idx] = dataPage.getBlock(dataBlockIdx++);
+        }
+        for (int t = 0; t < trailingBlocks; t++) {
+            blocks[fullOutput.size() + t] = dataPage.getBlock(expectedDataBlocks + t);
         }
 
         int partitionBlocksAllocated = 0;
@@ -205,7 +240,8 @@ final class VirtualColumnIterator implements CloseableIterator<Page> {
             // projection list was empty). Release the surplus only on the success path: in the catch
             // arm below, {@link Page#releaseBlocks} on dataPage closes every block in the page —
             // including these — so an early surplus close here would double-close on failure.
-            if (producedBlocks > expectedDataBlocks) {
+            // A read with trailing blocks has none: its width was checked above.
+            if (producedBlocks > expectedDataBlocks + trailingBlocks) {
                 for (int i = expectedDataBlocks; i < producedBlocks; i++) {
                     Block extra = dataPage.getBlock(i);
                     if (extra != null) {

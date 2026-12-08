@@ -11,7 +11,9 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /**
@@ -113,6 +115,12 @@ import java.util.function.Consumer;
  *                         {@code max_error_ratio} budget is enforced against the combined total rather than
  *                         independently per layer. {@code null} for text-based readers (CSV, NDJSON) and
  *                         for non-{@code SKIP_ROW} policies.
+ * @param nestedReads      the collections to read beside the rows, each into {@link NestedRead#blocks()} blocks in
+ *                         the {@link NestedElementColumns} layout, in list order, directly after the projected columns
+ *                         and ending the page: with any, the reader emits no block beyond the projection and these.
+ *                         Empty for a read without any; never {@code null}. Only a reader whose
+ *                         {@link FormatReader#supportsNestedRead()} says so may be handed one. Every other parameter
+ *                         keeps its meaning: rows are the file's rows.
  */
 public record FormatReadContext(
     List<String> projectedColumns,
@@ -135,7 +143,8 @@ public record FormatReadContext(
     @Nullable List<String> fileHeaderColumns,
     @Nullable CircuitBreaker breaker,
     @Nullable SharedErrorBudget sharedErrorBudget,
-    @Nullable FormatReadCounters readCounters
+    @Nullable FormatReadCounters readCounters,
+    List<NestedRead> nestedReads
 ) {
 
     /**
@@ -156,12 +165,30 @@ public record FormatReadContext(
         if (statsMaxExtremumBytes < 0) {
             statsMaxExtremumBytes = DEFAULT_MAX_EXTREMUM_BYTES;
         }
+        nestedReads = checkNestedReads(nestedReads);
+    }
+
+    /**
+     * {@code reads} as an immutable list, empty for {@code null}; refuses two reads of one collection, whose blocks
+     * would be indistinguishable.
+     */
+    static List<NestedRead> checkNestedReads(@Nullable List<NestedRead> reads) {
+        if (reads == null || reads.isEmpty()) {
+            return List.of();
+        }
+        Set<String> paths = new HashSet<>();
+        for (NestedRead read : reads) {
+            if (paths.add(read.path()) == false) {
+                throw new IllegalArgumentException("collection [" + read.path() + "] is read twice");
+            }
+        }
+        return List.copyOf(reads);
     }
 
     /**
      * Creates a minimal context for the common non-split case. Leaves {@code errorPolicy} as
      * {@code null} so the reader falls back to its own default — typically the policy resolved
-     * from the user's {@code WITH} options via {@link FormatReader#withConfig}, or the
+     * from the dataset's options via {@link FormatReader#withConfig}, or the
      * {@link FormatReader#defaultErrorPolicy()} when no user options are set. Callers that need
      * to override the policy should use {@link #builder()} or {@link #withErrorPolicy(ErrorPolicy)}.
      */
@@ -194,7 +221,8 @@ public record FormatReadContext(
             fileHeaderColumns,
             breaker,
             sharedErrorBudget,
-            readCounters
+            readCounters,
+            nestedReads
         );
     }
 
@@ -223,7 +251,8 @@ public record FormatReadContext(
             fileHeaderColumns,
             breaker,
             sharedErrorBudget,
-            readCounters
+            readCounters,
+            nestedReads
         );
     }
 
@@ -252,7 +281,8 @@ public record FormatReadContext(
             fileHeaderColumns,
             breaker,
             sharedErrorBudget,
-            readCounters
+            readCounters,
+            nestedReads
         );
     }
 
@@ -265,7 +295,7 @@ public record FormatReadContext(
         private int batchSize;
         private int rowLimit = FormatReader.NO_LIMIT;
         // Defaults to null so the reader falls back to its own resolved policy
-        // (typically the WITH-options policy from withConfig). Callers that want to override
+        // (typically the dataset-options policy from withConfig). Callers that want to override
         // explicitly should call errorPolicy(...).
         private ErrorPolicy errorPolicy = null;
         private boolean firstSplit = true;
@@ -292,6 +322,7 @@ public record FormatReadContext(
         private SharedErrorBudget sharedErrorBudget = null;
         @Nullable
         private FormatReadCounters readCounters = null;
+        private List<NestedRead> nestedReads = List.of();
 
         private Builder() {}
 
@@ -431,6 +462,12 @@ public record FormatReadContext(
             return this;
         }
 
+        /** The collections to read beside the rows; see {@link FormatReadContext#nestedReads()}. */
+        public Builder nestedReads(List<NestedRead> nestedReads) {
+            this.nestedReads = nestedReads;
+            return this;
+        }
+
         public Builder readCounters(@Nullable FormatReadCounters readCounters) {
             this.readCounters = readCounters;
             return this;
@@ -461,7 +498,8 @@ public record FormatReadContext(
                 fileHeaderColumns,
                 breaker,
                 sharedErrorBudget,
-                readCounters
+                readCounters,
+                nestedReads
             );
         }
     }

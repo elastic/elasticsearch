@@ -87,8 +87,9 @@ public interface SourceFunction {
      * stand in two places: one page is released by whichever consumer reads it first, and one set of attribute
      * ids would sit under two parents. Both are checked rather than taken on trust, and a new wrapper around a held
      * page or a held column list is refused, naming the function, exactly as returning the same relation twice is.
-     * That holds for a relation the engine completes as well: what runs downstream keys a leaf by identity and pairs it with a scope that
-     * varies per place, so one object at two places is resolved once and the other place inherits that answer.
+     * That holds for a relation the engine completes as well: what runs downstream keys a leaf by identity and pairs
+     * it with a scope that varies per place, so one object at two places is resolved once and the other place
+     * inherits that answer.
      * <p>
      * One requirement comes back onto a function that materializes its rows, and it is not a promise: build the
      * page on {@code PlannerUtils.NON_BREAKING_BLOCK_FACTORY}, as the facility's own test functions do. The page

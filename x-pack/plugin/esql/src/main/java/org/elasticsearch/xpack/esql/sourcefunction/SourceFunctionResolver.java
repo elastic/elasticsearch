@@ -7,10 +7,12 @@
 package org.elasticsearch.xpack.esql.sourcefunction;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.metadata.ViewMetadata;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -70,6 +72,7 @@ public class SourceFunctionResolver {
 
     private final SourceFunctionRegistry registry;
     private final Executor executor;
+    private final ThreadContext threadContext;
 
     /**
      * @param executor the pool planning continues on. A function may complete its listener from anywhere - a
@@ -77,10 +80,14 @@ public class SourceFunctionResolver {
      *                 {@code search_coordination} - and the caller resumes planning on {@code search} and asserts
      *                 it. Making that the facility's business rather than each function's is the difference
      *                 between a contract and a thing every function has to remember.
+     * @param threadContext the request's context, for the same reason: a function completing on a thread that never
+     *                 had it, such as a storage client's I/O thread, would otherwise resume planning without the
+     *                 caller's authentication and headers.
      */
-    public SourceFunctionResolver(SourceFunctionRegistry registry, Executor executor) {
+    public SourceFunctionResolver(SourceFunctionRegistry registry, Executor executor, ThreadContext threadContext) {
         this.registry = registry;
         this.executor = executor;
+        this.threadContext = threadContext;
     }
 
     /**
@@ -89,17 +96,8 @@ public class SourceFunctionResolver {
      */
     public void resolveSourceFunctions(LogicalPlan parsed, ProjectMetadata projectMetadata, ActionListener<LogicalPlan> listener) {
         List<UnresolvedSourceFunctionRelation> leaves = new ArrayList<>();
-        // Every place a call appears, not every call a user wrote. A plan reaches one leaf from more than one
-        // parent two ways. FORK hands every branch the one plan above it -- LogicalPlanBuilder#visitForkCommand
-        // applies each branch's factory to the same input -- so FROM f("x") | FORK (..) (..) walks down to one
-        // leaf once per branch. And LetResolver splices a bound plan in by reference rather than by copy, so a
-        // LET naming a call and referenced twice arrives the same way. Each of those places is asked on its own.
-        //
-        // Which is what the rest of the pipeline already does with a fork: Mapper#mapMergePlan maps every branch
-        // into its own fragment, so an EVAL above one runs per branch too, and two branches over an index scan it
-        // separately. Asking per place rather than once is also what lets a returned relation be installed
-        // untouched -- nothing is shared, so nothing has to be made safe to share, and the facility needs no
-        // opinion about what a function handed back.
+        // Every place a call appears, not every call written: FORK and LET reach one leaf from several parents, and
+        // each place is asked on its own, as SourceFunction#toRelation explains.
         parsed.forEachDown(node -> {
             if (node instanceof UnresolvedSourceFunctionRelation leaf) {
                 leaves.add(leaf);
@@ -154,9 +152,15 @@ public class SourceFunctionResolver {
         // last ref, so anything run before the fork runs on that function's thread - a transport worker, for a
         // function backed by a client call - and outside the metering this listener installs. Walking the plan is
         // planning work, so it belongs on the pool planning continues on, which is what the executor names.
+        // The caller's context is restored around the continuation, whichever thread released the last ref.
         ActionListener<Void> onPlanningPool = new ThreadedActionListener<>(
             executor,
-            PlanningCpuTracker.inheritMeteredCpu(listener.map(ignored -> substitute(parsed, leaves, functions, relations, projectMetadata)))
+            new ContextPreservingActionListener<>(
+                threadContext.newRestorableContext(false),
+                PlanningCpuTracker.inheritMeteredCpu(
+                    listener.map(ignored -> substitute(parsed, leaves, functions, relations, projectMetadata))
+                )
+            )
         );
         try (var refs = new RefCountingListener(onPlanningPool)) {
             for (int i = 0; i < leaves.size(); i++) {

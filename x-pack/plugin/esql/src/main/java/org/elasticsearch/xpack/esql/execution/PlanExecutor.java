@@ -131,7 +131,11 @@ public class PlanExecutor {
             null,
             null,
             null,
-            new SourceFunctionResolver(new SourceFunctionRegistry(List.of()), EsExecutors.DIRECT_EXECUTOR_SERVICE)
+            new SourceFunctionResolver(
+                new SourceFunctionRegistry(List.of()),
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new ThreadContext(Settings.EMPTY)
+            )
         );
     }
 

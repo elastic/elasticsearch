@@ -705,7 +705,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         }
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(sourceFunctions(), snapshotOnly),
-            services.threadPool().executor(ThreadPool.Names.SEARCH)
+            services.threadPool().executor(ThreadPool.Names.SEARCH),
+            services.threadPool().getThreadContext()
         );
         Set<String> secretNames = new HashSet<>();
         allDataSourcePlugins.forEach(p -> secretNames.addAll(p.datasourceSecretSettingNames()));

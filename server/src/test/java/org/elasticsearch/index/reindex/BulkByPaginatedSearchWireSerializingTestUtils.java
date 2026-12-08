@@ -15,6 +15,7 @@ import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.search.SearchModule;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
@@ -121,6 +122,9 @@ public final class BulkByPaginatedSearchWireSerializingTestUtils {
             return false;
         }
         if (resumeInfosEqual(firstRequest.getResumeInfo(), secondRequest.getResumeInfo()) == false) {
+            return false;
+        }
+        if (Objects.equals(firstRequest.getBulkMaxSize(), secondRequest.getBulkMaxSize()) == false) {
             return false;
         }
         return arraysEqual(firstRequest.getSourceIndicesForDescription(), secondRequest.getSourceIndicesForDescription());
@@ -284,6 +288,7 @@ public final class BulkByPaginatedSearchWireSerializingTestUtils {
         if (ESTestCase.randomBoolean()) {
             request.setSourceIndicesForDescription(new String[] { "idx1", "idx2" });
         }
+        request.setBulkMaxSize(randomBulkMaxSizeOrNull());
         if (request.getMaxDocs() != AbstractBulkByPaginatedSearchRequest.MAX_DOCS_ALL_MATCHES
             && request.getMaxDocs() < request.getSlices()) {
             request.setMaxDocs(request.getSlices());
@@ -298,7 +303,7 @@ public final class BulkByPaginatedSearchWireSerializingTestUtils {
         AbstractBulkByPaginatedSearchRequest<?> originalRequest,
         AbstractBulkByPaginatedSearchRequest<?> mutatedRequest
     ) {
-        switch (ESTestCase.between(0, 14)) {
+        switch (ESTestCase.between(0, 15)) {
             case 0 -> {
                 do {
                     mutatedRequest.getSearchRequest().indices(ESTestCase.randomAlphaOfLength(12));
@@ -364,8 +369,28 @@ public final class BulkByPaginatedSearchWireSerializingTestUtils {
                     } while (Arrays.equals(originalIndices, mutatedRequest.getSourceIndicesForDescription()));
                 }
             }
+            case 15 -> mutatedRequest.setBulkMaxSize(
+                ESTestCase.randomValueOtherThan(
+                    originalRequest.getBulkMaxSize(),
+                    BulkByPaginatedSearchWireSerializingTestUtils::randomBulkMaxSizeOrNull
+                )
+            );
             default -> throw new AssertionError();
         }
+    }
+
+    /**
+     * A random valid {@code bulk_max_size}, or null when the request leaves it unset.
+     */
+    public static ByteSizeValue randomBulkMaxSizeOrNull() {
+        return ESTestCase.randomBoolean() ? null : randomBulkMaxSize();
+    }
+
+    /**
+     * A random valid (greater than zero) {@code bulk_max_size}.
+     */
+    public static ByteSizeValue randomBulkMaxSize() {
+        return ByteSizeValue.ofBytes(ESTestCase.randomLongBetween(1, 1L << 30));
     }
 
     /**

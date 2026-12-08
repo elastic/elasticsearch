@@ -20,6 +20,7 @@ import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.settings.SecureString;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.core.Predicates;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.SliceIndexing;
@@ -333,6 +334,38 @@ public class ReindexRequestTests extends AbstractBulkByPaginatedSearchRequestTes
         reindex.setSlices(between(2, Integer.MAX_VALUE));
         ActionRequestValidationException e = reindex.validate();
         assertEquals("Validation Failed: 1: can't specify both manual and automatic slicing at the same time;", e.getMessage());
+    }
+
+    /**
+     * Assert validation fails with the bulkMaxSize message when bulk_max_size is zero, since a bulk can't be bounded to no bytes.
+     */
+    public void testValidateRejectsZeroBulkMaxSize() {
+        ReindexRequest reindex = newRequest();
+        reindex.setBulkMaxSize(ByteSizeValue.ZERO);
+        ActionRequestValidationException e = reindex.validate();
+        assertEquals("Validation Failed: 1: bulkMaxSize must be greater than 0 if it is set but it was [0b];", e.getMessage());
+    }
+
+    /**
+     * Assert validation fails with the bulkMaxSize message when bulk_max_size is negative.
+     */
+    public void testValidateRejectsNegativeBulkMaxSize() {
+        ReindexRequest reindex = newRequest();
+        reindex.setBulkMaxSize(ByteSizeValue.MINUS_ONE);
+        ActionRequestValidationException e = reindex.validate();
+        assertEquals("Validation Failed: 1: bulkMaxSize must be greater than 0 if it is set but it was [-1b];", e.getMessage());
+    }
+
+    public void testValidateAcceptsAbsentBulkMaxSize() {
+        ReindexRequest reindex = newRequest();
+        reindex.setBulkMaxSize(null);
+        assertNull(reindex.validate());
+    }
+
+    public void testValidateAcceptsPositiveBulkMaxSize() {
+        ReindexRequest reindex = newRequest();
+        reindex.setBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize());
+        assertNull(reindex.validate());
     }
 
     @Override

@@ -9,12 +9,14 @@
 
 package org.elasticsearch.index.reindex;
 
+import org.elasticsearch.TransportVersion;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
 import org.elasticsearch.test.AbstractWireSerializingTestCase;
+import org.elasticsearch.test.TransportVersionUtils;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -54,6 +56,23 @@ public class DeleteByQueryRequestWireSerializingTests extends AbstractWireSerial
         DeleteByQueryRequest mutatedRequest = copyInstance(instance).request;
         mutateAbstractBulkByPaginatedSearchRequest(originalRequest, mutatedRequest);
         return new Wrapper(mutatedRequest);
+    }
+
+    /**
+     * Assert bulk_max_size reads back as null and every other field is unchanged when the request is sent to a node older than
+     * the field.
+     */
+    public void testBulkMaxSizeIsDroppedBeforeTransportVersion() throws IOException {
+        Wrapper original = createTestInstance();
+        original.request.setBulkMaxSize(BulkByPaginatedSearchWireSerializingTestUtils.randomBulkMaxSize());
+        TransportVersion version = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("reindex_bulk_max_size"));
+
+        Wrapper tripped = copyInstance(original, version);
+
+        assertNull(tripped.request.getBulkMaxSize());
+        Wrapper expected = copyInstance(original);
+        expected.request.setBulkMaxSize(null);
+        assertEquals(expected, tripped);
     }
 
     static final class Wrapper implements Writeable {

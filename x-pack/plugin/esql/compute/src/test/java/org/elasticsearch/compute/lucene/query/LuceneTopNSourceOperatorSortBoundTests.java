@@ -7,11 +7,13 @@
 
 package org.elasticsearch.compute.lucene.query;
 
+import org.apache.lucene.codecs.lucene90.Lucene90DocValuesFormat;
 import org.apache.lucene.document.Field;
 import org.apache.lucene.document.LongPoint;
 import org.apache.lucene.document.SortedNumericDocValuesField;
 import org.apache.lucene.document.StringField;
 import org.apache.lucene.index.DirectoryReader;
+import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.IndexWriterConfig;
@@ -62,6 +64,7 @@ import org.elasticsearch.compute.test.TestResultPageSinkOperator;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.mapper.DateFieldMapper;
+import org.elasticsearch.index.mapper.IndexType;
 import org.elasticsearch.index.mapper.MappedFieldType;
 import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.sort.FieldSortBuilder;
@@ -88,6 +91,9 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.not;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -168,7 +174,7 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         boolean descending = randomBoolean();
         int limit = between(1, 50);
         Sort sort = sort(descending, false);
-        try (Shard shard = new Shard(List.of(new Segment(0, 999, between(limit, 500))), false, sort)) {
+        try (Shard shard = new Shard(List.of(new Segment(0, 999, between(limit, 500))), false, sort, 0)) {
             ShardContext ctx = shard.context(0, sort);
             var provider = new LuceneTopNSourceOperator.PerShardCollectorProvider(limit, false, sorts(descending, false));
             var collector = provider.newPerShardCollector(ctx, true);
@@ -240,6 +246,135 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         }
     }
 
+    public void testSkipBlocks() throws IOException {
+        boolean descending = randomBoolean();
+        int limit = between(1, 20);
+        int interval = between(2, 64);
+        int count = between(limit + 3 * interval, limit + 40 * interval);
+        // The values go from the worst to the best
+        Segment segment = descending ? new Segment(0, count - 1, count) : new Segment(count - 1, 0, count);
+        // After the first block, and with limit documents that are at least as good. The last document of a block has its
+        // best value, so that block ties with the bound and must stay.
+        int boundDoc = randomBoolean() ? between(interval, count - limit) : between(2, (count - limit + 1) / interval) * interval - 1;
+        long bound = descending ? boundDoc : count - 1 - boundDoc;
+        try (Shard shard = new Shard(List.of(segment), false, null, interval)) {
+            SharedSortBound sortBound = new SharedSortBound(1);
+            sortBound.offer(FIELD, descending == false, DateFieldMapper.Resolution.MILLISECONDS, bound);
+            List<AtomicInteger> scored = new CopyOnWriteArrayList<>();
+            Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, s) -> scored.add(s));
+            var factory = factory(
+                List.of(shard.context(0, sort(descending, false))),
+                query,
+                DataPartitioning.SHARD,
+                1,
+                limit,
+                sorts(descending, false),
+                sortBound
+            );
+            List<Long> emitted = emittedValues(runDrivers(factory, 1), List.of(shard.reader));
+
+            int canBeatBound = 0;
+            DocValuesSkipper skipper = shard.reader.leaves().getFirst().reader().getDocValuesSkipper(FIELD);
+            for (skipper.advance(0); skipper.minDocID(0) != DocIdSetIterator.NO_MORE_DOCS; skipper.advance(skipper.maxDocID(0) + 1)) {
+                if (descending ? skipper.maxValue(0) >= bound : skipper.minValue(0) <= bound) {
+                    canBeatBound += skipper.docCount(0);
+                }
+            }
+            assertThat(canBeatBound, lessThanOrEqualTo(count - interval));
+            // A driver that moves to another thread builds the scorer again, on a document the last one already reached
+            int reached = scored.stream().mapToInt(AtomicInteger::get).sum();
+            assertThat(reached, greaterThanOrEqualTo(canBeatBound));
+            assertThat(reached, lessThan(canBeatBound + scored.size()));
+            List<Long> expected = values(
+                new IndexSearcher(shard.reader).search(Queries.ALL_DOCS_INSTANCE, limit, sort(descending, false)).scoreDocs
+            );
+            emitted.sort(descending ? Comparator.reverseOrder() : Comparator.naturalOrder());
+            assertThat(emitted, equalTo(expected));
+        }
+    }
+
+    public void testSkipSegmentWithoutValuesWhenMissingValuesSortLast() throws IOException {
+        IndexWriterConfig config = new IndexWriterConfig(new MockAnalyzer(random())).setCodec(TestUtil.getDefaultCodec())
+            .setMergePolicy(NoMergePolicy.INSTANCE);
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, config)) {
+            writer.addDocument(List.of());
+            writer.flush();
+            writer.addDocument(List.of(SortedNumericDocValuesField.indexedField(FIELD, 10)));
+            try (IndexReader reader = DirectoryReader.open(writer)) {
+                SharedSortBound sortBound = new SharedSortBound(1);
+                sortBound.offer(FIELD, false, DateFieldMapper.Resolution.MILLISECONDS, 10);
+                List<AtomicInteger> missingSegmentScorers = new CopyOnWriteArrayList<>();
+                Query query = new ProbingQuery(Queries.ALL_DOCS_INSTANCE, (leaf, scored) -> {
+                    if (leaf.ord == 0) {
+                        missingSegmentScorers.add(scored);
+                    }
+                });
+                var factory = factory(
+                    List.of(shardContext(reader, 0, sort(true, false), true)),
+                    query,
+                    DataPartitioning.SHARD,
+                    1,
+                    1,
+                    sorts(true, false),
+                    sortBound
+                );
+                assertThat(emittedValues(runDrivers(factory, 1), List.of(reader)), equalTo(List.of(10L)));
+                assertThat(missingSegmentScorers.stream().mapToInt(AtomicInteger::get).sum(), equalTo(0));
+            }
+        }
+    }
+
+    public void testNotSkipBlockWhenMissingValuesSortFirst() throws IOException {
+        boolean descending = randomBoolean();
+        int interval = between(2, 64);
+        int count = between(4 * interval, 40 * interval);
+        int missingDoc = between(0, interval - 1);
+        long bound = descending ? count - 1 : 0;
+        IndexWriterConfig config = new IndexWriterConfig(new MockAnalyzer(random())).setCodec(
+            TestUtil.alwaysDocValuesFormat(new Lucene90DocValuesFormat(interval))
+        );
+        try (Directory directory = newDirectory(); IndexWriter writer = new IndexWriter(directory, config)) {
+            for (int d = 0; d < count; d++) {
+                long value = descending ? d : count - 1 - d;
+                writer.addDocument(d == missingDoc ? List.of() : List.of(SortedNumericDocValuesField.indexedField(FIELD, value)));
+            }
+            try (IndexReader reader = DirectoryReader.open(writer)) {
+                Sort sort = new Sort(
+                    new SortedNumericSortField(
+                        FIELD,
+                        SortField.Type.LONG,
+                        descending,
+                        SortedNumericSelector.Type.MIN,
+                        descending ? Long.MAX_VALUE : Long.MIN_VALUE
+                    )
+                );
+                List<SortBuilder<?>> sorts = List.of(
+                    new FieldSortBuilder(FIELD).order(descending ? SortOrder.DESC : SortOrder.ASC).missing("_first")
+                );
+                SharedSortBound sortBound = new SharedSortBound(1);
+                sortBound.offer(FIELD, descending == false, DateFieldMapper.Resolution.MILLISECONDS, bound);
+                var factory = factory(
+                    List.of(shardContext(reader, 0, sort, true)),
+                    Queries.ALL_DOCS_INSTANCE,
+                    DataPartitioning.SHARD,
+                    1,
+                    between(1, 20),
+                    sorts,
+                    sortBound
+                );
+                List<Integer> emitted = new ArrayList<>();
+                for (Page page : runDrivers(factory, 1)) {
+                    DocVector docs = page.<DocBlock>getBlock(0).asVector();
+                    for (int p = 0; p < page.getPositionCount(); p++) {
+                        emitted.add(docs.docs().getInt(p));
+                    }
+                    page.releaseBlocks();
+                }
+                assertThat(emitted, hasItem(missingDoc));
+            }
+        }
+    }
+
     /**
      * A driver offers the bottom of its queue as soon as it is full, not only once it emits its top N. Here the segment it
      * reads first fills its queue, so the bound already skips the second segment when the driver gets its scorer.
@@ -291,7 +426,7 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
         try {
             List<ShardContext> contexts = new ArrayList<>();
             for (int s = 0; s < numShards; s++) {
-                Shard shard = new Shard(randomSegments(), randomBoolean());
+                Shard shard = new Shard(randomSegments(), randomBoolean(), null, randomBoolean() ? 0 : between(2, 64));
                 shards.add(shard);
                 contexts.add(shard.context(s, sort));
             }
@@ -343,18 +478,22 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
 
     /**
      * A shard with one segment per {@link Segment}, in the order given or newest first, and sorted by {@code indexSort}.
+     * The field has points, or a doc values skipper with blocks of {@code skipInterval} documents if that isn't 0.
      */
     private static class Shard implements Closeable {
         private final Directory directory = newDirectory();
         private final IndexReader reader;
+        private final boolean skipper;
 
         Shard(List<Segment> segments, boolean newestFirst) throws IOException {
-            this(segments, newestFirst, null);
+            this(segments, newestFirst, null, 0);
         }
 
-        Shard(List<Segment> segments, boolean newestFirst, @Nullable Sort indexSort) throws IOException {
-            IndexWriterConfig config = new IndexWriterConfig(new MockAnalyzer(random())).setCodec(TestUtil.getDefaultCodec())
-                .setMergePolicy(NoMergePolicy.INSTANCE);
+        Shard(List<Segment> segments, boolean newestFirst, @Nullable Sort indexSort, int skipInterval) throws IOException {
+            skipper = skipInterval != 0;
+            IndexWriterConfig config = new IndexWriterConfig(new MockAnalyzer(random())).setCodec(
+                skipper ? TestUtil.alwaysDocValuesFormat(new Lucene90DocValuesFormat(skipInterval)) : TestUtil.getDefaultCodec()
+            ).setMergePolicy(NoMergePolicy.INSTANCE);
             if (indexSort != null) {
                 config.setIndexSort(indexSort);
             }
@@ -373,8 +512,12 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
                     for (int d = 0; d < segment.count; d++) {
                         long value = segment.count == 1 ? segment.min : segment.min + (segment.max - segment.min) * d / (segment.count - 1);
                         List<IndexableField> doc = new ArrayList<>();
-                        doc.add(new LongPoint(FIELD, value));
-                        doc.add(new SortedNumericDocValuesField(FIELD, value));
+                        if (skipper) {
+                            doc.add(SortedNumericDocValuesField.indexedField(FIELD, value));
+                        } else {
+                            doc.add(new LongPoint(FIELD, value));
+                            doc.add(new SortedNumericDocValuesField(FIELD, value));
+                        }
                         doc.add(new SortedNumericDocValuesField(SECOND_FIELD, randomLong()));
                         doc.add(new StringField("k", randomFrom("a", "b"), Field.Store.NO));
                         writer.addDocument(doc);
@@ -390,25 +533,41 @@ public class LuceneTopNSourceOperatorSortBoundTests extends ComputeTestCase {
          * The context of the shard, which sorts by {@code sort}, whatever sort it is asked for.
          */
         ShardContext context(int index, Sort sort) {
-            return new LuceneSourceOperatorTests.MockShardContext(reader, index) {
-                @Override
-                public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts) {
-                    DocValueFormat[] formats = new DocValueFormat[sort.getSort().length];
-                    Arrays.fill(formats, DocValueFormat.RAW);
-                    return Optional.of(new SortAndFormats(sort, formats));
-                }
-
-                @Override
-                public MappedFieldType fieldType(String name) {
-                    return FIELD.equals(name) ? new DateFieldMapper.DateFieldType(FIELD) : null;
-                }
-            };
+            return shardContext(reader, index, sort, skipper);
         }
 
         @Override
         public void close() throws IOException {
             IOUtils.close(reader, directory);
         }
+    }
+
+    private static ShardContext shardContext(IndexReader reader, int index, Sort sort, boolean skipper) {
+        MappedFieldType fieldType = skipper
+            ? new DateFieldMapper.DateFieldType(
+                FIELD,
+                IndexType.skippers(),
+                false,
+                DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER,
+                DateFieldMapper.Resolution.MILLISECONDS,
+                null,
+                null,
+                Map.of()
+            )
+            : new DateFieldMapper.DateFieldType(FIELD);
+        return new LuceneSourceOperatorTests.MockShardContext(reader, index) {
+            @Override
+            public Optional<SortAndFormats> buildSort(List<SortBuilder<?>> sorts) {
+                DocValueFormat[] formats = new DocValueFormat[sort.getSort().length];
+                Arrays.fill(formats, DocValueFormat.RAW);
+                return Optional.of(new SortAndFormats(sort, formats));
+            }
+
+            @Override
+            public MappedFieldType fieldType(String name) {
+                return FIELD.equals(name) ? fieldType : null;
+            }
+        };
     }
 
     private static Sort sort(boolean descending, boolean secondKey) {

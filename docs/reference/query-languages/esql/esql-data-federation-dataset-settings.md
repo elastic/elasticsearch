@@ -187,7 +187,7 @@ $$$error-mode$$$
     `null_field` keeps a row only when the failure can be attributed to a single value. This applies to every format, including Parquet. When a failure affects the row's structure, `null_field` drops the row, as `skip_row` does. For example, an NDJSON line that isn't valid JSON is dropped, and so is a CSV row that can't be split into fields, or one with more fields than the file's header width. When the dataset's columns were inferred from another file with fewer columns, a row with more fields than that file's header is dropped too.
 
     {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
-    An NDJSON line that isn't exactly one record, such as a line with two objects or a record that continues onto the next line, is dropped too.
+    An NDJSON line that isn't exactly one record is dropped too. Examples are a line with two objects or a record that continues onto the next line, such as a pretty-printed object.
 
     {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview`
     A CSV row with *fewer* fields than the file's header width is dropped as well; earlier versions read its missing fields as `null` and reported nothing. Setting [`pad_short_rows`](#csv-pad-short-rows) keeps that reading, with a warning naming the row.

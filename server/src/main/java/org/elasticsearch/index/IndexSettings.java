@@ -30,6 +30,7 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.CachedSupplier;
 import org.elasticsearch.common.util.FeatureFlag;
 import org.elasticsearch.core.Booleans;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.codec.CodecService;
 import org.elasticsearch.index.codec.bloomfilter.SyntheticIdBloomFilterSettings;
@@ -1808,6 +1809,8 @@ public final class IndexSettings {
     private final boolean useTimeSeriesDocValuesFormatLargeBinaryBlockSize;
     private final boolean timeSeriesEs95CodecEnabled;
     private final boolean binaryNumericDocValues;
+    private final boolean columnarMembershipFilterSupported;
+    private final boolean columnarMembershipFilterEnabled;
     private final int columnarMembershipFilterBitsPerValue;
     private final boolean useEs812PostingsFormat;
     private final boolean disableSequenceNumbers;
@@ -2047,12 +2050,11 @@ public final class IndexSettings {
         timeSeriesEs95CodecEnabled = scopedSettings.get(TIME_SERIES_ES95_CODEC_ENABLED_SETTING);
         binaryNumericDocValues = BINARY_NUMERIC_DOC_VALUES_FEATURE_FLAG.isEnabled()
             && scopedSettings.get(BINARY_NUMERIC_DOC_VALUES_ENABLED_SETTING);
-        columnarMembershipFilterBitsPerValue = COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
+        columnarMembershipFilterSupported = COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()
             && mode.isStrictColumnar()
-            && version.onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER)
-            && scopedSettings.get(COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING)
-                ? scopedSettings.get(COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING)
-                : 0;
+            && version.onOrAfter(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER);
+        columnarMembershipFilterEnabled = scopedSettings.get(COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING);
+        columnarMembershipFilterBitsPerValue = scopedSettings.get(COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING);
         useEs812PostingsFormat = scopedSettings.get(USE_ES_812_POSTINGS_FORMAT);
         intraMergeParallelismEnabled = scopedSettings.get(INTRA_MERGE_PARALLELISM_ENABLED_SETTING);
         useTimeSeriesSyntheticId = scopedSettings.get(SYNTHETIC_ID);
@@ -2963,12 +2965,29 @@ public final class IndexSettings {
     }
 
     /**
-     * @return the bits a value spends in a string column's Bloom filters, or zero for an index that writes none: one that is
-     *         not strict columnar, was created before {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}, turns them off, or runs
-     *         while the {@code columnar_membership_filter} feature flag is off
+     * @return whether this index can write Bloom filters in its string columns at all: it is strict columnar, was created on or
+     *         after {@link IndexVersions#COLUMNAR_MEMBERSHIP_FILTER}, and runs with the {@code columnar_membership_filter} feature flag
+     */
+    public boolean columnarMembershipFilterSupported() {
+        return columnarMembershipFilterSupported;
+    }
+
+    /**
+     * @return the bits a value spends in a string column's Bloom filters when the field does not choose, or zero for an index
+     *         that writes none by default: one that does not support them, or that turns them off
      */
     public int columnarMembershipFilterBitsPerValue() {
-        return columnarMembershipFilterBitsPerValue;
+        return columnarMembershipFilterBitsPerValue(null);
+    }
+
+    /**
+     * @param fieldChoice the {@code bloom_filter} mapping parameter of the field, or {@code null} when it is not set, which leaves
+     *                    the choice to the index setting
+     * @return the bits a value spends in the field's Bloom filters, or zero for a field that writes none
+     */
+    public int columnarMembershipFilterBitsPerValue(@Nullable Boolean fieldChoice) {
+        final boolean enabled = fieldChoice != null ? fieldChoice : columnarMembershipFilterEnabled;
+        return columnarMembershipFilterSupported && enabled ? columnarMembershipFilterBitsPerValue : 0;
     }
 
     /**

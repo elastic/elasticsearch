@@ -475,6 +475,14 @@ public class PerFieldFormatSupplier {
             };
         }
 
+        /** The {@code bloom_filter} the named field's mapping sets, or {@code null} when it sets none, as for a field with no mapper. */
+        @Nullable
+        private Boolean bloomFilterOf(final String field) {
+            return mapperService.mappingLookup().getMapper(field) instanceof FieldMapper fieldMapper
+                ? fieldMapper.columnarBloomFilter()
+                : null;
+        }
+
         /**
          * How a string column is written, asked once per field by the codec. A field that is not stored as one is
          * never asked, and asking about one fails rather than guessing the options. The primary field of the index sort
@@ -491,7 +499,7 @@ public class PerFieldFormatSupplier {
             // The primary sort field is in order, which its bounds already serve; a filter would not be written for it.
             final StringColumnOptions options = indexSettings.getIndexSortConfig().hasPrimarySortOnField(field)
                 ? fieldOptions.withPlainSkipIndex(true)
-                : fieldOptions.withMembershipFilter(indexSettings.columnarMembershipFilterBitsPerValue());
+                : fieldOptions.withMembershipFilter(indexSettings.columnarMembershipFilterBitsPerValue(bloomFilterOf(field)));
             if (mapperService.getIndexSettings().getMode() != IndexMode.VECTORDB_COLUMNAR) {
                 return options;
             }

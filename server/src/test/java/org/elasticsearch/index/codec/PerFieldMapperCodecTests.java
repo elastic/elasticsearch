@@ -1067,6 +1067,68 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         }
     }
 
+    public void testBloomFilterMappingParameterWinsOverTheIndexSetting() throws IOException {
+        assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
+        final String mapping = """
+            {
+                "properties": {
+                    "host": { "type": "keyword" },
+                    "on": { "type": "keyword", "bloom_filter": true },
+                    "off": { "type": "keyword", "bloom_filter": false },
+                    "unset": { "type": "keyword" },
+                    "ip_on": { "type": "ip", "bloom_filter": true },
+                    "ip_off": { "type": "ip", "bloom_filter": false },
+                    "ip_unset": { "type": "ip" }
+                }
+            }
+            """;
+        for (Boolean setting : new Boolean[] { null, true, false }) {
+            final int bits = between(4, 32);
+            final Settings.Builder settings = Settings.builder()
+                .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR)
+                .put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_BITS_PER_VALUE_SETTING.getKey(), bits)
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.randomVersionBetween(IndexVersions.COLUMNAR_MEMBERSHIP_FILTER, IndexVersion.current())
+                )
+                .putList(IndexSortConfig.INDEX_SORT_FIELD_SETTING.getKey(), "host");
+            if (setting != null) {
+                settings.put(IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_ENABLED_SETTING.getKey(), setting);
+            }
+            final boolean defaultEnabled = setting != Boolean.FALSE;
+            final MapperService mapperService = MapperTestUtils.newMapperService(
+                xContentRegistry(),
+                createTempDir(),
+                settings.build(),
+                "test"
+            );
+            mapperService.merge("type", new CompressedXContent(mapping), MapperService.MergeReason.MAPPING_UPDATE);
+            final PerFieldFormatSupplier supplier = new PerFieldFormatSupplier(mapperService, BigArrays.NON_RECYCLING_INSTANCE, null);
+            final Map<String, Integer> expected = Map.of(
+                "on",
+                bits,
+                "off",
+                0,
+                "unset",
+                defaultEnabled ? bits : 0,
+                "ip_on",
+                bits,
+                "ip_off",
+                0,
+                "ip_unset",
+                defaultEnabled ? bits : 0
+            );
+            for (Map.Entry<String, Integer> field : expected.entrySet()) {
+                final StringColumnOptions options = supplier.columnarFields().stringOptions(field.getKey(), ColumnarFieldType.STRING);
+                assertEquals(
+                    field.getKey() + " with the index setting " + setting,
+                    field.getValue().intValue(),
+                    options.membershipBitsPerValue()
+                );
+            }
+        }
+    }
+
     public void testMembershipFiltersAreOnByDefaultOnlyWhereTheyCanBeRead() throws IOException {
         assumeTrue("behind a feature flag", IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled());
         final IndexVersion filterVersion = IndexVersionUtils.randomVersionBetween(

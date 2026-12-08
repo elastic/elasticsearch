@@ -11,8 +11,10 @@ package org.elasticsearch.index.mapper;
 
 import org.elasticsearch.features.FeatureSpecification;
 import org.elasticsearch.features.NodeFeature;
+import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.mapper.vectors.DenseVectorAutoCalibrate;
 
+import java.util.HashSet;
 import java.util.Set;
 
 /**
@@ -49,6 +51,9 @@ public class MapperFeatures implements FeatureSpecification {
     public static final NodeFeature ID_FIELD_MODE_MAPPING_ATTRIBUTE = new NodeFeature("mapper.id_field.mode_mapping_attribute");
     public static final NodeFeature ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE = new NodeFeature(
         "mapper.id_field.bloom_filter_mapping_attribute"
+    );
+    public static final NodeFeature COLUMNAR_STRING_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE = new NodeFeature(
+        "mapper.columnar_string_field.bloom_filter_mapping_attribute"
     );
     public static final NodeFeature FLATTENED_MAPPED_SUBFIELDS_FEATURE = new NodeFeature("mapper.flattened.mapped_subfields");
     public static final NodeFeature FLATTENED_PASSTHROUGH_FEATURE = new NodeFeature("mapper.flattened.passthrough");
@@ -229,14 +234,21 @@ public class MapperFeatures implements FeatureSpecification {
 
     @Override
     public Set<NodeFeature> getFeatures() {
-        return Set.of(
-            TSDB_METRIC_TEMPORALITY_SUPPORT,
-            TSDB_TSID_PREFIXED_DIMENSIONS,
-            DenseVectorAutoCalibrate.AUTO_CALIBRATE_PROFILES,
-            COMBINE_DYNAMIC_MAPPING_UPDATES,
-            BBQ_DISK_UPDATABLE_AUTO_CALIBRATE,
-            ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE
+        final Set<NodeFeature> features = new HashSet<>(
+            Set.of(
+                TSDB_METRIC_TEMPORALITY_SUPPORT,
+                TSDB_TSID_PREFIXED_DIMENSIONS,
+                DenseVectorAutoCalibrate.AUTO_CALIBRATE_PROFILES,
+                COMBINE_DYNAMIC_MAPPING_UPDATES,
+                BBQ_DISK_UPDATABLE_AUTO_CALIBRATE,
+                ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE
+            )
         );
+        // The parameter is rejected while the feature flag of the filters is off.
+        if (IndexSettings.COLUMNAR_MEMBERSHIP_FILTER_FEATURE_FLAG.isEnabled()) {
+            features.add(COLUMNAR_STRING_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE);
+        }
+        return Set.copyOf(features);
     }
 
     @Override

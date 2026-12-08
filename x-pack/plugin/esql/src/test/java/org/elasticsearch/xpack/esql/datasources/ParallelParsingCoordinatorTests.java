@@ -1806,6 +1806,27 @@ public class ParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
+     * An unpinned file-leading split under an empty projection resolves the file's schema through a reader carrying no
+     * schema, so {@code schema_max_fields} bounds it. The reader a read is configured with carries the query's
+     * projection, which {@link CsvFormatReader} would take for a settled schema and bound only by the ceiling.
+     */
+    public void testParallelReadEmptyProjectionUnpinnedResolveIsHeldToTheColumnCap() throws Exception {
+        StorageObject obj = new InMemoryStorageObject("a,b,c\n1,2,3\n".getBytes(StandardCharsets.UTF_8));
+        SegmentableFormatReader capped = new CsvFormatReader(blockFactory()).withSchemaMaxFields(2)
+            .withSchema(List.of(new ReferenceAttribute(Source.EMPTY, "a", DataType.INTEGER)));
+        ExecutorService exec = Executors.newFixedThreadPool(2);
+        try {
+            ExternalClientException e = expectThrows(
+                ExternalClientException.class,
+                () -> ParallelParsingCoordinator.parallelRead(capped, obj, List.of(), 500, 2, exec)
+            );
+            assertThat(e.getMessage(), Matchers.containsString("more than [2] columns"));
+        } finally {
+            exec.shutdown();
+        }
+    }
+
+    /**
      * COUNT(*) on a file-leading split already carries the coordinator pin. Execution must not call
      * {@code metadata()} (CsvFormatReader.metadata opens no-arg {@code newStream()}). File width then
      * comes from {@code FormatReadContext.readSchema}; this test does not wrap the reader to observe

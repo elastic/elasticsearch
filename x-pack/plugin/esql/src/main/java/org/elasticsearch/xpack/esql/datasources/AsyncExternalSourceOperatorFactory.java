@@ -3031,7 +3031,8 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                         if (cachedSchema == null) {
                             StorageObject schemaObj = FileSplitProvider.newObjectForFile(storageProvider, fileSplit);
                             attachStorageMetrics(schemaObj);
-                            SourceMetadata meta = fileReader.metadata(schemaObj);
+                            // Resolve without the projection fileReader carries, so schema_max_fields bounds it.
+                            SourceMetadata meta = fileReader.withSchema(null).metadata(schemaObj);
                             foldObjectMetrics(state.buffer, schemaObj);
                             if (meta != null && meta.schema() != null && meta.schema().isEmpty() == false) {
                                 cachedSchema = meta.schema();

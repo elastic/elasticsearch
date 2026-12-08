@@ -551,7 +551,9 @@ public final class ParallelParsingCoordinator {
             if (readSchema != null && readSchema.isEmpty() == false) {
                 parallelReader = (SegmentableFormatReader) parallelReader.withSchema(readSchema);
             } else {
-                var meta = parallelReader.metadata(storageObject);
+                // Resolve through a reader carrying no schema: the one configured for this read carries the query's
+                // projection, which a text reader would take for a settled schema and bound only by the ceiling.
+                var meta = parallelReader.withSchema(null).metadata(storageObject);
                 if (meta != null && meta.schema() != null && meta.schema().isEmpty() == false) {
                     parallelReader = (SegmentableFormatReader) parallelReader.withSchema(meta.schema());
                 }

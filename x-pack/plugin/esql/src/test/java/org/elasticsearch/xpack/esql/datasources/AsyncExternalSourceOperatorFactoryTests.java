@@ -1458,7 +1458,30 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         assertEquals("read() still emits a page", 1, formatReader.readCalls());
     }
 
+    /**
+     * An unpinned split resolves the file's schema through a reader carrying no schema rather than through the one the
+     * factory was configured with, which carries the query's projection: a text reader would take that for a settled
+     * schema and bound the resolve only by the ceiling instead of {@code schema_max_fields}.
+     */
+    public void testEmptyProjectionNonLeadingSplitResolvesWithoutTheProjection() throws Exception {
+        CountingBindAndSplitReader unconfigured = new CountingBindAndSplitReader();
+        CountingBindAndSplitReader configured = (CountingBindAndSplitReader) unconfigured.withSchema(
+            List.of(ref("projected", DataType.KEYWORD))
+        );
+        runEmptyProjectionNonLeadingMacroSplit((List<Attribute>) null, configured);
+
+        assertEquals(1, unconfigured.metadataCalls());
+        assertNull("the resolve must not carry the projection", unconfigured.schemaCarriedAtMetadata());
+    }
+
     private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(List<Attribute> readSchema) throws Exception {
+        return runEmptyProjectionNonLeadingMacroSplit(readSchema, new CountingBindAndSplitReader());
+    }
+
+    private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(
+        List<Attribute> readSchema,
+        CountingBindAndSplitReader formatReader
+    ) throws Exception {
         StoragePath path = StoragePath.of("s3://bucket/data.csv");
         FileSplit split = FileSplit.withReadSchema(
             "file",
@@ -1474,7 +1497,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             null,
             readSchema
         );
-        return runEmptyProjectionNonLeadingMacroSplit(split);
+        return runEmptyProjectionNonLeadingMacroSplit(split, formatReader);
     }
 
     /**
@@ -1510,7 +1533,11 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
     }
 
     private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(FileSplit split) throws Exception {
-        CountingBindAndSplitReader formatReader = new CountingBindAndSplitReader();
+        return runEmptyProjectionNonLeadingMacroSplit(split, new CountingBindAndSplitReader());
+    }
+
+    private CountingBindAndSplitReader runEmptyProjectionNonLeadingMacroSplit(FileSplit split, CountingBindAndSplitReader formatReader)
+        throws Exception {
         DriverContext driverContext = mock(DriverContext.class);
         when(driverContext.blockFactory()).thenReturn(TEST_BLOCK_FACTORY);
         doAnswer(inv -> null).when(driverContext).addAsyncAction();
@@ -8453,6 +8480,8 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
 
         private final AtomicInteger metadataCalls;
         private final AtomicInteger readCalls;
+        /** The schema the instance {@code metadata()} ran on carried, shared with every {@code withSchema} copy. */
+        private final AtomicReference<List<Attribute>> schemaCarriedAtMetadata;
         private volatile List<Attribute> withSchemaReceived;
         private volatile boolean replaced;
 
@@ -8461,8 +8490,21 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         }
 
         CountingBindAndSplitReader(AtomicInteger metadataCalls, AtomicInteger readCalls) {
+            this(metadataCalls, readCalls, new AtomicReference<>());
+        }
+
+        private CountingBindAndSplitReader(
+            AtomicInteger metadataCalls,
+            AtomicInteger readCalls,
+            AtomicReference<List<Attribute>> schemaCarriedAtMetadata
+        ) {
             this.metadataCalls = metadataCalls;
             this.readCalls = readCalls;
+            this.schemaCarriedAtMetadata = schemaCarriedAtMetadata;
+        }
+
+        List<Attribute> schemaCarriedAtMetadata() {
+            return schemaCarriedAtMetadata.get();
         }
 
         int metadataCalls() {
@@ -8480,6 +8522,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
+            schemaCarriedAtMetadata.set(withSchemaReceived);
             return new SourceMetadata() {
                 @Override
                 public List<Attribute> schema() {
@@ -8503,7 +8546,7 @@ public class AsyncExternalSourceOperatorFactoryTests extends ESTestCase {
             withSchemaReceived = schema;
             // A distinct instance: production must assign fileReader = withSchema(...). Returning this
             // would let a dropped assignment still pass, because the original would both record and read.
-            CountingBindAndSplitReader next = new CountingBindAndSplitReader(metadataCalls, readCalls);
+            CountingBindAndSplitReader next = new CountingBindAndSplitReader(metadataCalls, readCalls, schemaCarriedAtMetadata);
             next.withSchemaReceived = schema;
             replaced = true;
             return next;

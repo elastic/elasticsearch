@@ -92,6 +92,8 @@ PUT my-index/_doc/2
 Unlike most other data types, dense vectors are always single-valued. It is not possible to store multiple values in one `dense_vector` field.
 ::::
 
+After you index embeddings, [confirm that your vectors are searchable](docs-content://solutions/search/vector/knn/troubleshoot-knn-search.md#verify-embeddings-stored).
+
 ## Index vectors for kNN search [index-vectors-knn-search]
 
 A *k-nearest neighbor* (kNN) search finds the *k* nearest vectors to a query vector, as measured by a similarity metric.
@@ -509,6 +511,8 @@ $$$dense-vector-element-type$$$
 `dims`
 :   (Optional, integer) Number of vector dimensions. Can’t exceed `4096`. If `dims` is not specified, it will be set to the length of the first vector added to the field.
 
+    {applies_to}`stack: ga 9.7` {applies_to}`serverless: ga` For indices created in 9.7 or later, `dims` can only be inferred from a vector provided as an array of numbers.
+
 `index`
 :   (Optional, Boolean) If `true`, you can search this field using the [knn query](/reference/query-languages/query-dsl/query-dsl-knn-query.md) or [knn in _search](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search) . Defaults to `true`.
 
@@ -645,6 +649,8 @@ $$$dense-vector-index-options$$$
 ## Synthetic `_source` [dense-vector-synthetic-source]
 
 `dense_vector` fields support [synthetic `_source`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source) .
+
+{applies_to}`stack: ga 9.7` When `index.mapping.exclude_source_vectors` is enabled, [`synthetic_source_keep`](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source-keep) set on a `dense_vector` field is ignored. This means you can no longer avoid [synthetic `_source` modifications](/reference/elasticsearch/mapping-reference/mapping-source-field.md#synthetic-source-modifications) for that field: the vector is [rehydrated](#rehydration-and-precision) from its internal format. To keep the original vector values, set `index.mapping.exclude_source_vectors` to `false` when you create the index.
 
 
 ## Indexing and searching bit vectors [dense-vector-index-bit]

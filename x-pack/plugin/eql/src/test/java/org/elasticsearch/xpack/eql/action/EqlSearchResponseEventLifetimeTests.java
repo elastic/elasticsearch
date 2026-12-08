@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.eql.action;
 
-import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.bytes.ReleasableBytesReference;
@@ -52,7 +51,7 @@ public class EqlSearchResponseEventLifetimeTests extends ESTestCase {
             new EqlSearchResponse.Hits(Collections.singletonList(event), null, null),
             0,
             false,
-            ShardSearchFailure.EMPTY_ARRAY
+            List.of()
         );
         assertTrue(response.hasReferences());
         assertTrue(response.decRef());

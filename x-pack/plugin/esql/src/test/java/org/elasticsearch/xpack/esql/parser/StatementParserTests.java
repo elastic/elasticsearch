@@ -1478,7 +1478,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     private static final int DEFAULT_MAX_COMMAND_COUNT = EsqlFlags.ESQL_MAX_COMMAND_COUNT.getDefault(Settings.EMPTY);
 
     public void testDeepSubqueryFailsMaxCommandCount() {
-        assumeTrue("Requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         String pipes = " | where a > 0".repeat(DEFAULT_MAX_COMMAND_COUNT);
         query("from foo, (from bar" + pipes + ")");
         expectThrows(
@@ -1530,15 +1529,75 @@ public class StatementParserTests extends AbstractStatementParserTests {
         );
     }
 
+    private static void parseWithParserLimits(String query, int maxBinaryOperatorsPerExpression, int maxParenthesesCount) {
+        TEST_PARSER.parse(
+            query,
+            new QueryParams(),
+            new InferenceSettings(Settings.EMPTY),
+            QueryPragmas.EMPTY,
+            EsqlFlags.withParserLimits(maxBinaryOperatorsPerExpression, maxParenthesesCount)
+        );
+    }
+
+    private static void expectParserLimitError(String query, int maxBinaryOperatorsPerExpression, int maxParenthesesCount, String message) {
+        expectThrows(
+            ParsingException.class,
+            containsString(message),
+            () -> parseWithParserLimits(query, maxBinaryOperatorsPerExpression, maxParenthesesCount)
+        );
+    }
+
+    public void testMaxBinaryOperatorsIsConfigurable() {
+        String query = "row x = 1 + 1 + 1";
+        parseWithParserLimits(query, 2, MAX_PARENTHESES_COUNT);
+        // the message reports the configured limit, not the default, and the setting to change it
+        expectParserLimitError(
+            query,
+            1,
+            MAX_PARENTHESES_COUNT,
+            "ES|QL statement exceeded the maximum number of binary operators allowed between commas or pipes (1), "
+                + "set by the [esql.query.max_binary_operators_per_expression] cluster setting"
+        );
+    }
+
+    public void testMaxParenthesesCountIsConfigurable() {
+        String query = "row x = abs(abs(1))";
+        // the parser allows half of the count of opening and closing parentheses, rounded down: 4 -> 2, 5 -> 2, 3 -> 1
+        parseWithParserLimits(query, MAX_BINARY_OPERATORS, 4);
+        parseWithParserLimits(query, MAX_BINARY_OPERATORS, 5);
+        expectParserLimitError(
+            query,
+            MAX_BINARY_OPERATORS,
+            3,
+            "ES|QL statement exceeded the maximum number of left parentheses allowed in an expression (1), "
+                + "which is half of the [esql.query.max_parentheses_count] cluster setting"
+        );
+        expectParserLimitError(query, MAX_BINARY_OPERATORS, 2, "maximum number of left parentheses allowed in an expression (1)");
+    }
+
+    public void testConfiguredLimitsAreResetBySeparators() {
+        // each segment between the commas and the pipes has at most 3 operators and 2 left parentheses
+        parseWithParserLimits("from test | eval a = 1 + 1 + 1, b = abs(abs(1)) | where abs(abs(x)) > 0 and x > 0", 3, 4);
+        // without a separator the same operators and parentheses are over the limit
+        expectParserLimitError(
+            "from test | eval a = 1 + 1 + 1 + 1 + 1",
+            3,
+            MAX_PARENTHESES_COUNT,
+            "maximum number of binary operators allowed between commas or pipes (3)"
+        );
+        expectParserLimitError(
+            "from test | eval a = abs(abs(abs(1)))",
+            MAX_BINARY_OPERATORS,
+            4,
+            "maximum number of left parentheses allowed in an expression (2)"
+        );
+    }
+
     private static final String MAX_BINARY_OPERATORS_ERROR =
-        "ES|QL statement exceeded the maximum number of binary operators allowed between commas or pipes ("
-            + EsqlParser.MAX_BINARY_OPERATORS
-            + ")";
+        "ES|QL statement exceeded the maximum number of binary operators allowed between commas or pipes (" + MAX_BINARY_OPERATORS + ")";
 
     private static final String MAX_LEFT_PARENTHESES_ERROR =
-        "ES|QL statement exceeded the maximum number of left parentheses allowed in an expression ("
-            + EsqlParser.MAX_LEFT_PARENTHESES
-            + ")";
+        "ES|QL statement exceeded the maximum number of left parentheses allowed in an expression (" + MAX_LEFT_PARENTHESES + ")";
 
     private static final String MAX_EXPRESSION_DEPTH_ERROR = "ES|QL statement exceeded the maximum expression depth allowed ("
         + ExpressionBuilder.MAX_EXPRESSION_DEPTH
@@ -1577,19 +1636,41 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFlatOperatorChainFailsMaxBinaryOperators() {
-        expectError("row x = 0" + " + 0".repeat(EsqlParser.MAX_BINARY_OPERATORS + 1), MAX_BINARY_OPERATORS_ERROR);
-        expectError("from test | eval y = a" + " - a".repeat(EsqlParser.MAX_BINARY_OPERATORS + 1), MAX_BINARY_OPERATORS_ERROR);
-        expectError("from test | where a > 0" + " and a > 0".repeat(EsqlParser.MAX_BINARY_OPERATORS), MAX_BINARY_OPERATORS_ERROR);
-        expectError("from test | eval y = a" + "::long".repeat(EsqlParser.MAX_BINARY_OPERATORS + 1), MAX_BINARY_OPERATORS_ERROR);
+        expectError("row x = 0" + " + 0".repeat(MAX_BINARY_OPERATORS + 1), MAX_BINARY_OPERATORS_ERROR);
+        expectError("from test | eval y = a" + " - a".repeat(MAX_BINARY_OPERATORS + 1), MAX_BINARY_OPERATORS_ERROR);
+        expectError("from test | where a > 0" + " and a > 0".repeat(MAX_BINARY_OPERATORS), MAX_BINARY_OPERATORS_ERROR);
+        expectError("from test | eval y = a" + "::long".repeat(MAX_BINARY_OPERATORS + 1), MAX_BINARY_OPERATORS_ERROR);
     }
+
+    /** The levels of the largest balanced tree that {@link #SMALL_PARENTHESES_COUNT} accepts: 2^3 - 1 = 7 left parentheses. */
+    private static final int SMALL_TREE_LEVELS = 3;
+
+    /** A lowered {@link EsqlFlags#ESQL_MAX_PARENTHESES_COUNT}, which allows 8 left parentheses. */
+    private static final int SMALL_PARENTHESES_COUNT = 16;
+
+    private static final String SMALL_LEFT_PARENTHESES_ERROR = "exceeded the maximum number of left parentheses allowed in an expression ("
+        + SMALL_PARENTHESES_COUNT / 2
+        + ")";
 
     public void testBalancedOperatorTreeFailsMaxLeftParentheses() {
         // Reproduces https://github.com/elastic/esql-planning/issues/2297: shallow parenthesis nesting, but a huge number of operators
         expectError("from test | eval y = " + balancedAdditionTree(17) + " | keep y", MAX_LEFT_PARENTHESES_ERROR);
         // 2^10 - 1 = 1023 parentheses
         expectError("from test | eval y = " + balancedAdditionTree(10), MAX_LEFT_PARENTHESES_ERROR);
-        // 2^8 - 1 = 255 parentheses
-        query("from test | eval y = " + balancedAdditionTree(8) + " | keep y");
+        // A small tree under a lowered limit covers the same boundary as a tree just below the default limit. Parsing a tree of 255
+        // parentheses, as the default limit would allow, makes ANTLR allocate about 1 GB and keep hundreds of MB alive, which is
+        // too much for the heap of the test JVM
+        parseWithParserLimits(
+            "from test | eval y = " + balancedAdditionTree(SMALL_TREE_LEVELS) + " | keep y",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT
+        );
+        expectParserLimitError(
+            "from test | eval y = " + balancedAdditionTree(SMALL_TREE_LEVELS + 1) + " | keep y",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT,
+            SMALL_LEFT_PARENTHESES_ERROR
+        );
     }
 
     public void testBalancedFunctionCallTreeFailsMaxLeftParentheses() {
@@ -1607,20 +1688,15 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testLeftParenthesesUpToMaxAreAccepted() {
-        query("row x = coalesce(" + functionCalls(EsqlParser.MAX_LEFT_PARENTHESES - 1) + ")");
-        expectError("row x = coalesce(" + functionCalls(EsqlParser.MAX_LEFT_PARENTHESES) + ")", MAX_LEFT_PARENTHESES_ERROR);
+        query("row x = coalesce(" + functionCalls(MAX_LEFT_PARENTHESES - 1) + ")");
+        expectError("row x = coalesce(" + functionCalls(MAX_LEFT_PARENTHESES) + ")", MAX_LEFT_PARENTHESES_ERROR);
     }
 
     public void testLeftParenthesesAreResetByTopLevelCommaAndPipe() {
         // Fields of a command are independent
-        query(
-            "row "
-                + IntStream.range(0, 5 * EsqlParser.MAX_LEFT_PARENTHESES)
-                    .mapToObj(i -> "x" + i + " = abs(1)")
-                    .collect(Collectors.joining(", "))
-        );
+        query("row " + IntStream.range(0, 5 * MAX_LEFT_PARENTHESES).mapToObj(i -> "x" + i + " = abs(1)").collect(Collectors.joining(", ")));
         // Commands are independent
-        String calls = functionCalls(EsqlParser.MAX_LEFT_PARENTHESES - 1);
+        String calls = functionCalls(MAX_LEFT_PARENTHESES - 1);
         query("from test | eval a = coalesce(" + calls + ") | eval b = coalesce(" + calls + ") | keep a, b");
         // A pipe or a comma inside parentheses do not reset the count of the enclosing expression
         expectError("from test | eval a = coalesce(" + calls + ", " + calls + ")", MAX_LEFT_PARENTHESES_ERROR);
@@ -1629,45 +1705,51 @@ public class StatementParserTests extends AbstractStatementParserTests {
 
     public void testBinaryOperatorCountIsResetByComma() {
         // Fields of a command are independent expressions, so any number of them is fine
-        query("row " + fieldsWithOneOperatorEach("x", 5 * EsqlParser.MAX_BINARY_OPERATORS));
-        query("from test | eval " + fieldsWithOneOperatorEach("x", 5 * EsqlParser.MAX_BINARY_OPERATORS) + " | keep x0");
+        query("row " + fieldsWithOneOperatorEach("x", 5 * MAX_BINARY_OPERATORS));
+        query("from test | eval " + fieldsWithOneOperatorEach("x", 5 * MAX_BINARY_OPERATORS) + " | keep x0");
         // Arguments of a function call are independent expressions too
         query("row x = coalesce(" + IntStream.range(0, 2300).mapToObj(i -> "1 + 1").collect(Collectors.joining(", ")) + ")");
         // COUNT(*) is conservatively counted as a multiplication
         query(
             "from test | stats "
-                + IntStream.range(0, 5 * EsqlParser.MAX_BINARY_OPERATORS)
-                    .mapToObj(i -> "c" + i + " = count(*)")
-                    .collect(Collectors.joining(", "))
+                + IntStream.range(0, 5 * MAX_BINARY_OPERATORS).mapToObj(i -> "c" + i + " = count(*)").collect(Collectors.joining(", "))
         );
-        // Two big trees in two fields are accepted, the same trees in one expression are not
-        String tree = balancedAdditionTree(8);
-        query("from test | eval x = " + tree + ", y = " + tree);
-        expectError("from test | eval x = " + tree + " + " + tree, MAX_LEFT_PARENTHESES_ERROR);
+        // Two trees in two fields are accepted, the same trees in one expression are not. The limit is lowered so that the trees stay
+        // small, see testBalancedOperatorTreeFailsMaxLeftParentheses
+        String tree = balancedAdditionTree(SMALL_TREE_LEVELS);
+        parseWithParserLimits("from test | eval x = " + tree + ", y = " + tree, MAX_BINARY_OPERATORS, SMALL_PARENTHESES_COUNT);
+        expectParserLimitError(
+            "from test | eval x = " + tree + " + " + tree,
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT,
+            SMALL_LEFT_PARENTHESES_ERROR
+        );
     }
 
     public void testBinaryOperatorCountIsResetByPipe() {
-        String tree = balancedAdditionTree(8);
+        // The limit of the left parentheses is lowered so that the trees stay small, see testBalancedOperatorTreeFailsMaxLeftParentheses
+        String tree = balancedAdditionTree(SMALL_TREE_LEVELS);
         // Each command is below the limit while the statement total is above it
-        query("from test | eval x = " + tree + " | eval y = " + tree + " | eval z = " + tree + " | keep x");
-        String conditions = " and a > 0".repeat(EsqlParser.MAX_BINARY_OPERATORS / 4);
+        parseWithParserLimits(
+            "from test | eval x = " + tree + " | eval y = " + tree + " | eval z = " + tree + " | keep x",
+            MAX_BINARY_OPERATORS,
+            SMALL_PARENTHESES_COUNT
+        );
+        String conditions = " and a > 0".repeat(MAX_BINARY_OPERATORS / 4);
         query("from test | where a > 0" + conditions + " | where a > 0" + conditions + " | where a > 0" + conditions);
     }
 
     public void testNestedPipeDoesNotResetBinaryOperatorCount() {
         // Each half is below the limit, the subquery between them must not hide the operators of the enclosing WHERE
-        String conditions = " and a > 0".repeat(EsqlParser.MAX_BINARY_OPERATORS * 2 / 5);
+        String conditions = " and a > 0".repeat(MAX_BINARY_OPERATORS * 2 / 5);
         expectError("from test | where a > 0" + conditions + " and x in (from sub | keep x)" + conditions, MAX_BINARY_OPERATORS_ERROR);
     }
 
     public void testOperatorsWithoutSeparatorFailMaxBinaryOperators() {
         // The function call does not hide the operators from the check, because they are not separated by a comma
-        expectError("from test | eval x = abs(a" + " + a".repeat(EsqlParser.MAX_BINARY_OPERATORS + 1) + ")", MAX_BINARY_OPERATORS_ERROR);
+        expectError("from test | eval x = abs(a" + " + a".repeat(MAX_BINARY_OPERATORS + 1) + ")", MAX_BINARY_OPERATORS_ERROR);
         expectError(
-            "from test | where abs(a"
-                + " + a".repeat(EsqlParser.MAX_BINARY_OPERATORS / 2)
-                + ") > 0"
-                + " and a > 0".repeat(EsqlParser.MAX_BINARY_OPERATORS / 2),
+            "from test | where abs(a" + " + a".repeat(MAX_BINARY_OPERATORS / 2) + ") > 0" + " and a > 0".repeat(MAX_BINARY_OPERATORS / 2),
             MAX_BINARY_OPERATORS_ERROR
         );
     }
@@ -1676,8 +1758,9 @@ public class StatementParserTests extends AbstractStatementParserTests {
         // The parser would work on everything before the invalid character, so the limits must hold for that part
         List<String> invalidEnds = List.of(" | keep \u00c5", " \"unterminated", " /* unterminated");
         for (String end : invalidEnds) {
-            expectError("row x = 0" + " + 0".repeat(EsqlParser.MAX_BINARY_OPERATORS + 1) + end, MAX_BINARY_OPERATORS_ERROR);
-            expectError("from test | eval y = " + balancedAdditionTree(17) + end, MAX_LEFT_PARENTHESES_ERROR);
+            expectError("row x = 0" + " + 0".repeat(MAX_BINARY_OPERATORS + 1) + end, MAX_BINARY_OPERATORS_ERROR);
+            // 2^11 - 1 = 2047 parentheses, well over the limit while the lexed tokens stay small
+            expectError("from test | eval y = " + balancedAdditionTree(11) + end, MAX_LEFT_PARENTHESES_ERROR);
             expectError("row x = " + balancedFunctionCallTree(10) + end, MAX_LEFT_PARENTHESES_ERROR);
             expectError(
                 "row x = "
@@ -1705,7 +1788,7 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testOperatorLikeTokensInStringsAndCommentsAreNotCounted() {
-        String plusses = "+".repeat(EsqlParser.MAX_BINARY_OPERATORS + 1);
+        String plusses = "+".repeat(MAX_BINARY_OPERATORS + 1);
         query("row x = \"" + plusses + "\"");
         query("row x = 1 // " + plusses);
         query("row x = 1 /* " + plusses + " */");
@@ -4089,7 +4172,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullAllFields() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         LogicalPlan plan = processingCommand("fillnull DEFAULT ON *");
         assertEquals(FillNull.class, plan.getClass());
         FillNull fillNull = (FillNull) plan;
@@ -4098,7 +4180,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithValue() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         LogicalPlan plan = processingCommand("fillnull 0 ON *");
         assertEquals(FillNull.class, plan.getClass());
         FillNull fillNull = (FillNull) plan;
@@ -4109,7 +4190,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullNamedFields() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         LogicalPlan plan = processingCommand("fillnull DEFAULT ON a, b");
         assertEquals(FillNull.class, plan.getClass());
         FillNull fillNull = (FillNull) plan;
@@ -4120,7 +4200,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithValueAndFields() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         LogicalPlan plan = processingCommand("fillnull \"N/A\" ON status, category");
         assertEquals(FillNull.class, plan.getClass());
         FillNull fillNull = (FillNull) plan;
@@ -4134,7 +4213,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithNullValue() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         LogicalPlan plan = processingCommand("fillnull null ON a");
         assertEquals(FillNull.class, plan.getClass());
         FillNull fillNull = (FillNull) plan;
@@ -4147,7 +4225,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithDecimalValue() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         LogicalPlan plan = processingCommand("fillnull 1.5 ON a");
         assertEquals(FillNull.class, plan.getClass());
         FillNull fillNull = (FillNull) plan;
@@ -4160,7 +4237,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithBooleanValue() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         for (boolean expected : new boolean[] { true, false }) {
             LogicalPlan plan = processingCommand("fillnull " + expected + " ON a");
             assertEquals(FillNull.class, plan.getClass());
@@ -4175,7 +4251,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithPositionalParameter() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         LogicalPlan plan = query("row a = 1 | fillnull ? ON a", new QueryParams(List.of(paramAsConstant(null, "missing"))));
         FillNull fillNull = as(plan, FillNull.class);
         Literal lit = as(fillNull.fillValue(), Literal.class);
@@ -4186,7 +4261,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithNamedParameter() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         LogicalPlan plan = query("row a = 1 | fillnull ?fill ON a", new QueryParams(List.of(paramAsConstant("fill", 42))));
         FillNull fillNull = as(plan, FillNull.class);
         Literal lit = as(fillNull.fillValue(), Literal.class);
@@ -4197,7 +4271,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithNullParameterFails() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         String error = "] is null, cannot be used as a FILLNULL value; use FILLNULL NULL to leave nulls unchanged";
         List<QueryParam> nullNamed = List.of(paramAsConstant("fill", null));
         List<QueryParam> nullUnnamed = List.of(paramAsConstant(null, null));
@@ -4208,7 +4281,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWithUnknownParameterIsNotReportedAsNull() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         ParsingException e = expectThrows(
             ParsingException.class,
             () -> query("row a = 1 | fillnull ?fill ON a", new QueryParams(List.of(paramAsConstant("fil", 0))))
@@ -4218,7 +4290,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullExplicitDefaultKeyword() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         FillNull fillNull = as(processingCommand("fillnull DEFAULT ON a"), FillNull.class);
         assertNull(fillNull.fillValue());
         assertEquals(1, fillNull.targetFields().size());
@@ -4226,7 +4297,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullWildcardPatternTarget() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         FillNull fillNull = as(processingCommand("fillnull 0 ON a*"), FillNull.class);
         assertThat(fillNull.fillValue(), instanceOf(Literal.class));
         assertEquals(0, ((Literal) fillNull.fillValue()).value());
@@ -4235,7 +4305,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullStarMixedWithNamesIsAllColumns() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         // `*` co-listed with names/patterns selects every column regardless of position, but the co-listed names are
         // retained so the analyzer still resolves them and reports a typo like any other command would.
         for (String targets : new String[] { "*, first_name", "first_name, *", "*, a*", "a, *, b*" }) {
@@ -4260,23 +4329,30 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testFillNullMissingOnFails() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         expectThrows(ParsingException.class, () -> processingCommand("fillnull 0 a"));
     }
 
     public void testFillNullMissingValueFails() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         expectThrows(ParsingException.class, () -> processingCommand("fillnull ON a"));
     }
 
     public void testFillNullMissingFieldsFails() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         expectThrows(ParsingException.class, () -> processingCommand("fillnull 0"));
     }
 
-    public void testFillNullNotInReleaseBuild() {
-        assumeFalse("only runs on release build", EsqlCapabilities.Cap.FILLNULL.isEnabled());
-        expectThrows(ParsingException.class, containsString("mismatched input 'FILLNULL'"), () -> query("FROM foo | FILLNULL"));
+    /**
+     * The other FILLNULL tests use the build's default parser, which has the dev version on in a snapshot build, so they would still
+     * pass if the lexer or parser gated FILLNULL behind the dev version again. This one pins the release behaviour.
+     */
+    public void testFillNullParsedInProductionBuild() {
+        EsqlParser prodParser = new EsqlParser(new EsqlConfig(false, TEST_FUNCTION_REGISTRY));
+
+        FillNull fillNull = as(prodParser.parseQuery("row a = 1 | fillnull 0 ON a"), FillNull.class);
+        assertThat(((Literal) fillNull.fillValue()).value(), equalTo(0));
+        assertThat(fillNull.targetFields(), hasSize(1));
+        assertThat(fillNull.targetFields().get(0), equalToIgnoringIds(attribute("a")));
+
+        assertThat(prodParser.parseQuery("FROM foo* | FORK (WHERE a < 1) (FILLNULL DEFAULT ON *) | KEEP a"), instanceOf(Keep.class));
     }
 
     public void testValidFork() {
@@ -4524,7 +4600,6 @@ public class StatementParserTests extends AbstractStatementParserTests {
     }
 
     public void testForkWithBareFillNull() {
-        assumeTrue("requires FILLNULL capability", EsqlCapabilities.Cap.FILLNULL.isEnabled());
         assertThat(query("FROM foo* | FORK (WHERE a < 1) (WHERE a < 1 | FILLNULL DEFAULT ON *) | KEEP a"), instanceOf(Keep.class));
         assertThat(query("FROM foo* | FORK (SORT a) (FILLNULL DEFAULT ON *) | KEEP a"), instanceOf(Keep.class));
         assertThat(query("FROM foo* | FORK (WHERE a < 1 | FILLNULL 0 ON *) (FILLNULL DEFAULT ON a) | KEEP a"), instanceOf(Keep.class));

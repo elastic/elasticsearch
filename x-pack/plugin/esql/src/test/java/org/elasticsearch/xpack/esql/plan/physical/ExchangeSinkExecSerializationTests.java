@@ -100,8 +100,9 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  1169302b - added single valued flag to EsField (1 byte per field)
          *  1169303b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
          *  1169904b - added time-series stats to IndexProperties (1 byte per index for the absent stats)
+         *  1170404b - added always-null flag to UnsupportedAttribute (1 byte per serialized UnsupportedAttribute)
          */
-        testManyTypeConflicts(false, ByteSizeValue.ofBytes(1169904L));
+        testManyTypeConflicts(false, ByteSizeValue.ofBytes(1170404L));
     }
 
     /**
@@ -134,8 +135,9 @@ public class ExchangeSinkExecSerializationTests extends AbstractPhysicalPlanSeri
          *  2320926b - added exchange reference to ExchangeSinkExec (1 byte for the absent reference)
          *  2321527b - added time-series stats to IndexProperties (1 byte per index for the absent stats)
          *  1916213b - send only the leaf name of FieldAttributes that have a parent
+         *  1917213b - added always-null flag to UnsupportedAttribute (1 byte per serialized UnsupportedAttribute)
          */
-        testManyTypeConflicts(true, ByteSizeValue.ofBytes(1916213L));
+        testManyTypeConflicts(true, ByteSizeValue.ofBytes(1917213L));
     }
 
     private void testManyTypeConflicts(boolean withParent, ByteSizeValue expected) throws IOException {

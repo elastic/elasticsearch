@@ -18,6 +18,10 @@ import org.elasticsearch.cluster.metadata.IndexReshardingState;
 import org.elasticsearch.cluster.metadata.Metadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
+import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.RoutingTable;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
+import org.elasticsearch.cluster.routing.TestShardRouting;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
@@ -575,6 +579,12 @@ public class SplitSourceServiceTests extends ESTestCase {
             .put(SplitSourceService.RESHARD_SPLIT_MAX_CONCURRENT_HANDOFF_PERCENTAGE.getKey(), maxConcurrentHandoffPercentage)
             .build();
         var indexMetadata = IndexMetadata.builder(baseIndexMetadata).reshardingMetadata(reshardingMetadata).build();
+        var indexRoutingTable = IndexRoutingTable.builder(indexMetadata.getIndex());
+        for (int shard = 0; shard < reshardingMetadata.getSplit().shardCountAfter(); shard++) {
+            indexRoutingTable.addShard(
+                TestShardRouting.newShardRouting(new ShardId(indexMetadata.getIndex(), shard), "node", true, ShardRoutingState.STARTED)
+            );
+        }
         ClusterServiceUtils.setState(
             clusterService,
             ClusterState.builder(ClusterName.DEFAULT)
@@ -583,6 +593,7 @@ public class SplitSourceServiceTests extends ESTestCase {
                         .persistentSettings(persistentSettings)
                         .put(ProjectMetadata.builder(projectId).put(indexMetadata, true).build())
                 )
+                .putRoutingTable(projectId, RoutingTable.builder().add(indexRoutingTable).build())
                 .build()
         );
     }

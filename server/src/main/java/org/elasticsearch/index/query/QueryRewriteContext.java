@@ -581,6 +581,15 @@ public class QueryRewriteContext {
     }
 
     /**
+     * Returns {@code listener} wrapped to keep the values that the lookups of this rewrite resolve charged until it completes, for a
+     * caller that keeps using the rewritten query after the rewrite, such as to send it to the shards. Has to be called before the
+     * rewrite starts, since the rewrite releases the charge once it completes unless something else holds it.
+     */
+    public <T> ActionListener<T> holdLookupsUntilCompleted(ActionListener<T> listener) {
+        return lookupReservation == null ? listener : ActionListener.releaseBefore(lookupReservation.hold(), listener);
+    }
+
+    /**
      * Records failures of search phases that ran as part of this rewrite, for example a reranker that failed in a search run by a
      * compound retriever. They did not fail the search, and are added to the final search response by the coordinating node.
      */

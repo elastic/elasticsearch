@@ -25,6 +25,7 @@ import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.index.Index;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.rest.action.search.SearchResponseMetrics;
@@ -148,18 +149,19 @@ public class TransportSearchShardsAction extends TransportAction<SearchShardsReq
         }
 
         // Set CCS minimize round-trips to null since search shards requests are guaranteed to only reference local indices
+        final QueryRewriteContext rewriteContext = searchService.getRewriteContext(
+            timeProvider::absoluteStartMillis,
+            clusterState.getMinTransportVersion(),
+            searchShardsRequest.clusterAlias(),
+            resolvedIndices,
+            null,
+            null
+        );
         Rewriteable.rewriteAndFetch(
             original,
-            searchService.getRewriteContext(
-                timeProvider::absoluteStartMillis,
-                clusterState.getMinTransportVersion(),
-                searchShardsRequest.clusterAlias(),
-                resolvedIndices,
-                null,
-                null
-            ),
+            rewriteContext,
             threadPool.executor(ThreadPool.Names.SEARCH_COORDINATION),
-            listener.delegateFailureAndWrap((delegate, searchRequest) -> {
+            rewriteContext.holdLookupsUntilCompleted(listener).delegateFailureAndWrap((delegate, searchRequest) -> {
                 Index[] concreteIndices = resolvedIndices.getConcreteLocalIndices();
                 TransportSearchAction.validateAndResolveSearchSliceRouting(
                     searchRequest,

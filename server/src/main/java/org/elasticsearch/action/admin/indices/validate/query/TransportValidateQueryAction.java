@@ -37,6 +37,7 @@ import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.query.ParsedQuery;
+import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.QueryShardException;
 import org.elasticsearch.index.query.Rewriteable;
 import org.elasticsearch.indices.IndexClosedException;
@@ -108,17 +109,28 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
             request.nowInMillis
         );
 
+        // We can safely set the cluster alias and CCS minimize round-trips to null because the validate endpoint can only reference
+        // local indices
+        final QueryRewriteContext rewriteContext = searchService.getRewriteContext(
+            timeProvider,
+            clusterService.state().getMinTransportVersion(),
+            null,
+            resolvedIndices,
+            null,
+            null
+        );
+        final ActionListener<ValidateQueryResponse> responseListener = rewriteContext.holdLookupsUntilCompleted(listener);
         ActionListener<org.elasticsearch.index.query.QueryBuilder> rewriteListener = ActionListener.wrap(rewrittenQuery -> {
             request.query(rewrittenQuery);
-            super.doExecute(task, request, listener);
+            super.doExecute(task, request, responseListener);
         }, ex -> {
             if (ex instanceof IndexNotFoundException || ex instanceof IndexClosedException) {
-                listener.onFailure(ex);
+                responseListener.onFailure(ex);
                 return;
             }
             List<QueryExplanation> explanations = new ArrayList<>();
             explanations.add(new QueryExplanation(null, QueryExplanation.RANDOM_SHARD, false, null, ex.getMessage()));
-            listener.onResponse(
+            responseListener.onResponse(
                 new ValidateQueryResponse(
                     false,
                     explanations,
@@ -134,18 +146,9 @@ public class TransportValidateQueryAction extends TransportBroadcastAction<
         if (request.query() == null) {
             rewriteListener.onResponse(request.query());
         } else {
-            // We can safely set the cluster alias and CCS minimize round-trips to null because the validate endpoint can only reference
-            // local indices
             Rewriteable.rewriteAndFetch(
                 request.query(),
-                searchService.getRewriteContext(
-                    timeProvider,
-                    clusterService.state().getMinTransportVersion(),
-                    null,
-                    resolvedIndices,
-                    null,
-                    null
-                ),
+                rewriteContext,
                 transportService.getThreadPool().executor(ThreadPool.Names.SEARCH),
                 rewriteListener
             );

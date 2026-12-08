@@ -15,14 +15,19 @@ import org.elasticsearch.action.ActionFuture;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.admin.indices.validate.query.ValidateQueryAction;
 import org.elasticsearch.action.admin.indices.validate.query.ValidateQueryResponse;
 import org.elasticsearch.action.explain.ExplainResponse;
+import org.elasticsearch.action.explain.TransportExplainAction;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.search.MultiSearchResponse;
 import org.elasticsearch.action.search.SearchQueryThenFetchAsyncAction;
+import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.search.SearchResponse;
+import org.elasticsearch.action.search.SearchShardsRequest;
 import org.elasticsearch.action.search.SearchTransportService;
 import org.elasticsearch.action.search.TransportSearchAction;
+import org.elasticsearch.action.search.TransportSearchShardsAction;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilterChain;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
@@ -41,6 +46,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskInfo;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.TransportService;
 import org.junit.Before;
@@ -51,6 +57,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
@@ -89,7 +97,7 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
 
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
-        return List.of(FetchTrackingPlugin.class);
+        return List.of(FetchTrackingPlugin.class, MockTransportService.TestPlugin.class);
     }
 
     @Override
@@ -134,6 +142,39 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
             sameLookup.should(new TermsQueryBuilder("id", lookup));
         }
         assertThat(chargedWhileTheQueryWaits(sameLookup) - chargedWithoutLookups, equalTo(chargedPerLookup));
+    }
+
+    /**
+     * Explain, validate query and search shards also send the rewritten query on to the shards, so they keep the values of its lookups
+     * charged in the same way, until they respond.
+     */
+    public void testLookupValuesStayChargedUntilOtherApisRespond() throws Exception {
+        startCluster();
+        long chargedPerLookup = chargedWhileTheQueryWaits(lookups(1)) - chargedWhileTheQueryWaits(QueryBuilders.termQuery("id", "id-0"));
+        assertThat(chargedPerLookup, greaterThan(0L));
+        int lookups = between(1, LOOKUP_DOCS);
+
+        assertLookupsChargedWhileTheShardRequestWaits(
+            TransportExplainAction.TYPE.name() + "[s]",
+            lookups,
+            chargedPerLookup,
+            query -> client(coordinatingNode).prepareExplain(INDEX, "1").setQuery(query).execute()
+        );
+        assertLookupsChargedWhileTheShardRequestWaits(
+            ValidateQueryAction.NAME + "[s]",
+            lookups,
+            chargedPerLookup,
+            query -> client(coordinatingNode).admin().indices().prepareValidateQuery(INDEX).setQuery(query).execute()
+        );
+        assertLookupsChargedWhileTheShardRequestWaits(
+            SearchTransportService.QUERY_CAN_MATCH_NODE_NAME,
+            lookups,
+            chargedPerLookup,
+            query -> client(coordinatingNode).execute(
+                TransportSearchShardsAction.TYPE,
+                new SearchShardsRequest(new String[] { INDEX }, SearchRequest.DEFAULT_INDICES_OPTIONS, query, null, null, true, null)
+            )
+        );
     }
 
     /**
@@ -350,6 +391,51 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         }
         assertHitCount(search, 1L);
         assertBusy(() -> assertThat("released once the search responds", breaker.getUsed(), equalTo(before)));
+        return charged;
+    }
+
+    /**
+     * Checks that a request that {@code send} sends for a query of {@code lookups} lookups keeps their values charged on the coordinating
+     * node while the data node holds back its shard request {@code shardAction}.
+     */
+    private void assertLookupsChargedWhileTheShardRequestWaits(
+        String shardAction,
+        int lookups,
+        long chargedPerLookup,
+        Function<QueryBuilder, ActionFuture<?>> send
+    ) throws Exception {
+        long chargedWithoutLookups = chargedWhileTheShardRequestWaits(shardAction, () -> send.apply(QueryBuilders.termQuery("id", "id-0")));
+        long charged = chargedWhileTheShardRequestWaits(shardAction, () -> send.apply(lookups(lookups)));
+        assertThat(shardAction, charged - chargedWithoutLookups, equalTo(lookups * chargedPerLookup));
+    }
+
+    /**
+     * Sends a request with {@code send} and returns what the request breaker of the coordinating node holds for it while the data node
+     * holds back its shard request {@code shardAction}. The charge is released once the request responds.
+     */
+    private long chargedWhileTheShardRequestWaits(String shardAction, Supplier<ActionFuture<?>> send) throws Exception {
+        CircuitBreaker breaker = requestBreaker(coordinatingNode);
+        long before = breaker.getUsed();
+        CountDownLatch received = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        MockTransportService dataNodeTransport = MockTransportService.getInstance(dataNode);
+        dataNodeTransport.addRequestHandlingBehavior(shardAction, (handler, request, channel, task) -> {
+            received.countDown();
+            safeAwait(release);
+            handler.messageReceived(request, channel, task);
+        });
+        ActionFuture<?> response;
+        long charged;
+        try {
+            response = send.get();
+            safeAwait(received);
+            charged = breaker.getUsed() - before;
+        } finally {
+            release.countDown();
+            dataNodeTransport.clearAllRules();
+        }
+        safeGet(response);
+        assertBusy(() -> assertThat("released once the request responds", breaker.getUsed(), equalTo(before)));
         return charged;
     }
 

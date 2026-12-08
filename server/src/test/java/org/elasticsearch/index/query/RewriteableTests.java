@@ -191,6 +191,39 @@ public class RewriteableTests extends ESTestCase {
         assertEquals(0L, breaker.getUsed());
     }
 
+    /**
+     * A listener from {@link QueryRewriteContext#holdLookupsUntilCompleted} keeps what the lookups of the rewrite reserve charged after
+     * the rewrite has completed, until it completes itself.
+     */
+    public void testHoldLookupsUntilCompleted() {
+        CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(1));
+        QueryRewriteContext context = new QueryRewriteContext(null, null, null);
+        context.setLookupReservation(new LookupReservation(breaker));
+        int rounds = between(1, Rewriteable.MAX_REWRITE_ROUNDS);
+        long bytesPerRound = randomLongBetween(1, 1000);
+
+        PlainActionFuture<ReservingTestRewriteable> future = new PlainActionFuture<>();
+        ActionListener<ReservingTestRewriteable> heldListener = context.holdLookupsUntilCompleted(future);
+        PlainActionFuture<ReservingTestRewriteable> rewritten = new PlainActionFuture<>();
+        Rewriteable.rewriteAndFetch(new ReservingTestRewriteable(rounds, bytesPerRound, breaker), context, rewritten);
+        ReservingTestRewriteable result = safeGet(rewritten);
+        assertEquals(rounds * bytesPerRound, breaker.getUsed());
+
+        if (randomBoolean()) {
+            heldListener.onResponse(result);
+            safeGet(future);
+        } else {
+            heldListener.onFailure(new IllegalStateException("failed after the rewrite"));
+            expectThrows(IllegalStateException.class, future::actionGet);
+        }
+        assertEquals(0L, breaker.getUsed());
+    }
+
+    public void testHoldLookupsUntilCompletedWithoutReservation() {
+        ActionListener<Void> listener = ActionListener.noop();
+        assertSame(listener, new QueryRewriteContext(null, null, null).holdLookupsUntilCompleted(listener));
+    }
+
     public void testRewriteList() throws IOException {
         QueryRewriteContext context = new QueryRewriteContext(null, null, null);
         List<TestRewriteable> rewriteableList = new ArrayList<>();

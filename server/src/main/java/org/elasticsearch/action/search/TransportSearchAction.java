@@ -83,7 +83,6 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexNotFoundException;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.SliceIndexing;
-import org.elasticsearch.index.query.LookupReservation;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
 import org.elasticsearch.index.query.Rewriteable;
@@ -582,10 +581,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
 
         // The values that the lookups of the query resolve are part of the rewritten request, so they stay charged until the search
         // responds.
-        final LookupReservation lookups = rewriteContext.lookupReservation();
-        final ActionListener<SearchResponse> responseListener = lookups == null
-            ? originalListener
-            : ActionListener.releaseBefore(lookups.hold(), originalListener);
+        final ActionListener<SearchResponse> responseListener = rewriteContext.holdLookupsUntilCompleted(originalListener);
 
         // Searches run during the rewrite, such as those of compound retrievers, record their phase failures on the rewrite context.
         final ActionListener<SearchResponse> listenerWithRewriteFailures = responseListener.delegateFailureAndWrap((l, response) -> {

@@ -568,7 +568,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         var maxDocs = between(1, 100);
         testRequest.setMaxDocs(maxDocs);
 
-        // when receiving bulk response for a page that has no hits left, short of max_docs so the max_docs check doesn't finish the job
+        // Stay under max_docs so only the no-cursor check can finish the job
         var responses = randomArray(0, maxDocs - 1, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
         var action = new DummyAsyncBulkByPaginatedSearchAction();
         var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
@@ -596,9 +596,9 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      * Assert the job completes without error when a no-scroll page has every hit skipped by {@code accept}.
      */
     public void testNoScrollPageOfOnlyNoopsCompletes() {
-        final boolean usePit = configurePitOrScroll();
+        configurePitOrScroll();
         final int pageSize = between(1, 20);
-        final var page = noScrollPage(usePit, pageSize);
+        final var page = noScrollPage(pageSize);
         final var action = actionSkipping(Set.copyOf(page.hitIds()));
 
         action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
@@ -614,11 +614,11 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
      * {@code max_docs} is skipped.
      */
     public void testNoScrollPageLargerThanMaxDocsWithNoopAmongFirstHitsProcessesMaxDocs() {
-        final boolean usePit = configurePitOrScroll();
+        configurePitOrScroll();
         final int maxDocs = between(1, 10);
         final int pageSize = maxDocs + between(1, 10);
         testRequest.setMaxDocs(maxDocs);
-        final var page = noScrollPage(usePit, pageSize);
+        final var page = noScrollPage(pageSize);
         final var action = actionSkipping(Set.of(page.hitIds().get(between(0, maxDocs - 1))));
 
         action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
@@ -629,13 +629,14 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * Assert the job finishes after a no-scroll page with fewer hits than the page size when no {@code max_docs} is set.
+     * Assert the job finishes after a no-scroll page with fewer hits than the page size when no {@code max_docs} is set. It guards the
+     * moved finish path for a short page and doesn't prove the original failure.
      */
     public void testNoScrollPageWithFewerHitsThanPageSizeFinishesAfterThePage() {
-        final boolean usePit = configurePitOrScroll();
+        configurePitOrScroll();
         final int hitCount = between(1, 20);
         testRequest.getSearchRequest().source().size(hitCount + between(1, 100));
-        final var page = noScrollPage(usePit, hitCount);
+        final var page = noScrollPage(hitCount);
         final var action = actionSkipping(Set.of());
 
         action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
@@ -683,20 +684,12 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         AtomicBoolean nextPageRequested
     ) {}
 
-    private NoScrollPage noScrollPage(boolean usePit, int hitCount) {
+    private NoScrollPage noScrollPage(int hitCount) {
         final List<PaginatedHitSource.BasicHit> hits = new ArrayList<>();
         for (int i = 0; i < hitCount; i++) {
             hits.add(new PaginatedHitSource.BasicHit("idx", "id-" + i, -1).setSource(new BytesArray("{}"), XContentType.JSON));
         }
-        final var response = createPaginatedResponse(
-            usePit,
-            false,
-            emptyList(),
-            hitCount,
-            hits,
-            null,
-            usePit ? new Object[] { "sa" } : null
-        );
+        final var response = createPaginatedResponse(false, false, emptyList(), hitCount, hits, null, null);
         final var nextPageRequested = new AtomicBoolean();
         final var consumable = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {
@@ -2535,8 +2528,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
     }
 
     /**
-     * When PIT relocation is requested but search_after values are missing (the action has no pagination state),
-     * verifies that an {@link IllegalStateException} is thrown with an appropriate message.
+     * Assert an {@link IllegalStateException} is thrown when PIT relocation is requested and the response has no search_after values. The
+     * state is set up directly because a real page copies its search_after values onto the source, so this proves a defensive guard.
      */
     public void testNotifyDoneRelocationWithPITFailsWhenSearchAfterMissing() {
         configurePitOrScroll(true);

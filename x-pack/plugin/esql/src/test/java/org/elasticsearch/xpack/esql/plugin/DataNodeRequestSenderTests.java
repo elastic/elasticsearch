@@ -15,10 +15,27 @@ import org.elasticsearch.action.OriginalIndices;
 import org.elasticsearch.action.search.SearchRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.SubscribableListener;
+import org.elasticsearch.cluster.ClusterName;
+import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.Metadata;
+import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
+import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.cluster.node.VersionInformation;
+import org.elasticsearch.cluster.project.ProjectResolver;
+import org.elasticsearch.cluster.project.TestProjectResolvers;
+import org.elasticsearch.cluster.routing.AllocationId;
+import org.elasticsearch.cluster.routing.GlobalRoutingTable;
+import org.elasticsearch.cluster.routing.IndexRoutingTable;
+import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
+import org.elasticsearch.cluster.routing.RoutingTable;
+import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.ShardRoutingState;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
+import org.elasticsearch.cluster.routing.TestShardRouting;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.breaker.CircuitBreaker.Durability;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
@@ -28,6 +45,7 @@ import org.elasticsearch.common.util.concurrent.EsRejectedExecutionException;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.operator.DriverCompletionInfo;
 import org.elasticsearch.compute.test.ComputeTestCase;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 import org.elasticsearch.index.SliceSelection;
 import org.elasticsearch.index.shard.ShardId;
@@ -37,9 +55,15 @@ import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelHelper;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.telemetry.InstrumentType;
+import org.elasticsearch.telemetry.Measurement;
+import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.FixedExecutorBuilder;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -48,8 +72,11 @@ import org.elasticsearch.transport.NodeNotConnectedException;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.CopyState;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeFailure;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeListener;
+import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.SentCopy;
+import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.ShardCopy;
 import org.junit.After;
 import org.junit.Before;
 
@@ -75,6 +102,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static java.util.stream.Collectors.toMap;
@@ -84,12 +112,14 @@ import static org.elasticsearch.cluster.node.DiscoveryNodeRole.DATA_HOT_NODE_ROL
 import static org.elasticsearch.cluster.node.DiscoveryNodeRole.DATA_WARM_NODE_ROLE;
 import static org.elasticsearch.core.TimeValue.timeValueNanos;
 import static org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeRequest;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasKey;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.in;
 import static org.hamcrest.Matchers.instanceOf;
@@ -104,7 +134,10 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     private static final int DEFAULT_RESOLUTION_ATTEMPTS = 10;
 
     private ThreadPool threadPool;
+    private ClusterService clusterService;
     private Executor executor = null;
+    /** The version of the last state built by {@link #routingState}, so that every state published is newer than the one before. */
+    private final AtomicLong stateVersion = new AtomicLong();
 
     private final DiscoveryNode node1 = DiscoveryNodeUtils.builder("node-1").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
     private final DiscoveryNode node2 = DiscoveryNodeUtils.builder("node-2").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
@@ -129,13 +162,18 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             settings,
             MeterRegistry.NOOP,
             (s, allocatedProcessors) -> Map.of(),
-            new FixedExecutorBuilder(Settings.EMPTY, ThreadPool.Names.SEARCH, numThreads, 1024, "", EsExecutors.TaskTrackingConfig.DEFAULT)
+            new FixedExecutorBuilder(Settings.EMPTY, ThreadPool.Names.SEARCH, numThreads, 1024, "", EsExecutors.TaskTrackingConfig.DEFAULT),
+            // This pool is built without the default executors, so it has no generic one of its own, which the cluster service runs on.
+            new FixedExecutorBuilder(Settings.EMPTY, ThreadPool.Names.GENERIC, numThreads, 1024, "", EsExecutors.TaskTrackingConfig.DEFAULT)
         );
         executor = threadPool.executor(ThreadPool.Names.SEARCH);
+        clusterService = ClusterServiceUtils.createClusterService(threadPool);
+        stateVersion.set(clusterService.state().version());
     }
 
     @After
     public void shutdownThreadPool() {
+        clusterService.close();
         terminate(threadPool);
     }
 
@@ -341,6 +379,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         var targetShards = List.of(targetShard(shard1, node1), targetShard(shard2, node2));
         long cpuNanos = between(1, 1_000_000);
         DriverCompletionInfo succeeded = new DriverCompletionInfo(
+            0,
             0,
             0,
             0,
@@ -1107,30 +1146,20 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         CancellableTask task = newTask();
         Exception lostConnection = randomLostConnection(node1);
         boolean allowPartialResults = randomBoolean();
-        PlainActionFuture<ComputeResponse> future = new PlainActionFuture<>();
-        newSender(
-            SliceSelection.UNSPECIFIED,
-            allowPartialResults,
-            -1,
-            List.of(targetShard(shard1, node1)),
-            DEFAULT_RESOLUTION_ATTEMPTS,
-            task,
-            shardIds -> {
-                resolutions.incrementAndGet();
-                return Map.of(shard1.shardId(), List.of(node2));
-            },
-            (node, shardIds, aliasFilters, listener) -> {
-                sent.add(nodeRequest(node, shardIds));
-                if (node.equals(node1)) {
-                    runWithDelay(() -> {
-                        TaskCancelHelper.cancel(task, "test");
-                        listener.onFailure(lostConnection, false);
-                    });
-                } else {
-                    runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
-                }
+        PlainActionFuture<ComputeResponse> future = setup(List.of(targetShard(shard1, node1)), (node, shardIds, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shardIds));
+            if (node.equals(node1)) {
+                runWithDelay(() -> {
+                    TaskCancelHelper.cancel(task, "test");
+                    listener.onFailure(lostConnection, false);
+                });
+            } else {
+                runWithDelay(() -> listener.onResponse(new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())));
             }
-        ).startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {}, usage -> {}, future);
+        }).task(task).allowPartialResults(allowPartialResults).resolver(shardIds -> {
+            resolutions.incrementAndGet();
+            return Map.of(shard1.shardId(), List.of(node2));
+        }).start();
         if (allowPartialResults) {
             var response = safeGet(future);
             assertThat(response.failedShards, equalTo(1));
@@ -1141,6 +1170,145 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         }
         assertThat("the shard is not resolved again", resolutions.get(), equalTo(0));
         assertThat(sent, contains(nodeRequest(node1, shard1)));
+    }
+
+    /**
+     * A sender that spends its resolution attempts is counted once, however many of its shards fail for it afterwards.
+     */
+    public void testExhaustedAttemptsAreCountedOncePerSender() {
+        var registry = new RecordingMeterRegistry();
+        var response = safeGet(
+            sendRequestsRecording(
+                registry,
+                1,
+                newTask(),
+                List.of(targetShard(shard1, node1), targetShard(shard2, node2)),
+                shardIds -> Map.of(shard1.shardId(), List.of(node3), shard2.shardId(), List.of(node4)),
+                allShardsNotFound()
+            )
+        );
+        assertThat(response.failedShards, equalTo(2));
+        assertThat(attemptsExhausted(registry), equalTo(1L));
+    }
+
+    /**
+     * A sender with no resolution attempts is counted at its first stranded shard, without resolving it again, and only once.
+     */
+    public void testZeroAttemptsAreCountedOnFirstStrandedShard() {
+        var registry = new RecordingMeterRegistry();
+        var response = safeGet(
+            sendRequestsRecording(registry, 0, newTask(), List.of(targetShard(shard1, node1), targetShard(shard2, node2)), shardIds -> {
+                throw new AssertionError("no attempts to resolve again");
+            }, allShardsNotFound())
+        );
+        assertThat(response.failedShards, equalTo(2));
+        assertThat(attemptsExhausted(registry), equalTo(1L));
+    }
+
+    private Sender allShardsNotFound() {
+        return (node, shardIds, aliasFilters, listener) -> runWithDelay(
+            () -> listener.onResponse(
+                new DataNodeComputeResponse(
+                    DriverCompletionInfo.EMPTY,
+                    shardIds.stream().collect(toMap(DataNodeRequest.Shard::shardId, s -> new ShardNotFoundException(s.shardId())))
+                )
+            )
+        );
+    }
+
+    /**
+     * A shard that is resolved again and found within the attempts leaves the counter alone.
+     */
+    public void testResolutionWithinTheAttemptsIsNotCounted() {
+        var registry = new RecordingMeterRegistry();
+        var response = safeGet(
+            sendRequestsRecording(
+                registry,
+                1,
+                newTask(),
+                List.of(targetShard(shard1, node1)),
+                shardIds -> Map.of(shard1.shardId(), List.of(node2)),
+                (node, shardIds, aliasFilters, listener) -> runWithDelay(
+                    () -> listener.onResponse(
+                        node.equals(node1) ? shardNotFound(shard1) : new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of())
+                    )
+                )
+            )
+        );
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(attemptsExhausted(registry), equalTo(0L));
+    }
+
+    /**
+     * A cancelled query that finds its attempts spent is not counted: it did not fail for them.
+     */
+    public void testCancelledQueryWithSpentAttemptsIsNotCounted() {
+        var registry = new RecordingMeterRegistry();
+        CancellableTask task = newTask();
+        Exception lostConnection = randomLostConnection(node1);
+        var future = sendRequestsRecording(registry, 0, task, List.of(targetShard(shard1, node1)), shardIds -> {
+            throw new AssertionError("a cancelled query is not resolved again");
+        }, (node, shardIds, aliasFilters, listener) -> runWithDelay(() -> {
+            TaskCancelHelper.cancel(task, "test");
+            listener.onFailure(lostConnection, false);
+        }));
+        assertThat(safeGet(future).failedShards, equalTo(1));
+        assertThat(attemptsExhausted(registry), equalTo(0L));
+    }
+
+    private PlainActionFuture<ComputeResponse> sendRequestsRecording(
+        RecordingMeterRegistry registry,
+        int unavailableShardResolutionAttempts,
+        CancellableTask task,
+        List<DataNodeRequestSender.TargetShard> shards,
+        Resolver resolver,
+        Sender sender
+    ) {
+        return setup(shards, sender).allowPartialResults(true)
+            .attempts(unavailableShardResolutionAttempts)
+            .task(task)
+            .resolver(resolver)
+            .metrics(new ShardResolutionMetrics(registry))
+            .start();
+    }
+
+    private static long attemptsExhausted(RecordingMeterRegistry registry) {
+        return registry.getRecorder()
+            .getMeasurements(InstrumentType.LONG_COUNTER, ShardResolutionMetrics.ATTEMPTS_EXHAUSTED)
+            .stream()
+            .mapToLong(Measurement::getLong)
+            .sum();
+    }
+
+    /**
+     * Without partial results, the first failure of a cancelled query is reported at once, and the failure of a second node request
+     * arrives afterwards. The shard of the first request has no copy left, but it is not failed again as if it never had one: that
+     * failure would win over the cancellation, and the query would fail with "no shard copies found".
+     */
+    public void testCancelledQueryFailsWithTheCancellationAfterItsFirstFailureIsReported() {
+        var secondRequest = new AtomicReference<NodeListener>();
+        var firstFailureReported = new AtomicBoolean();
+        PlainActionFuture<ComputeResponse> future = new PlainActionFuture<>();
+        var sender = setup(List.of(targetShard(shard1, node1), targetShard(shard2, node2)), (node, shardIds, aliasFilters, listener) -> {
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onFailure(new TaskCancelledException("cancelled before node-1 ran"), true));
+            } else {
+                secondRequest.set(listener);
+            }
+        }).resolver(shardIds -> { throw new AssertionError("No shard resolution is expected here"); }).build();
+        sender.startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {
+            // called for each reported failure: the first one lets the second request fail, in a later pass
+            if (firstFailureReported.compareAndSet(false, true) == false) {
+                return;
+            }
+            NodeListener second = secondRequest.get();
+            assertNotNull("both requests are sent in the first pass", second);
+            runWithDelay(() -> second.onFailure(new TaskCancelledException("cancelled before node-2 ran"), true));
+        }, usage -> {}, future);
+        Exception e = expectThrows(Exception.class, future::actionGet);
+        assertNotNull(e.toString(), ExceptionsHelper.unwrap(e, TaskCancelledException.class));
+        assertNull(e.toString(), ExceptionsHelper.unwrap(e, NoShardAvailableActionException.class));
     }
 
     /**
@@ -1230,6 +1398,412 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
             assertThat("the shard is not resolved again", resolutions.get(), equalTo(0));
             assertThat(sent, contains(nodeRequest(node1, shard1)));
         }
+    }
+
+    /**
+     * What a resolution lists for a shard, in the order a retry tries the copies: the active ones, then the target of each
+     * relocation. A shard, an index or a project that the state does not have is a case and not an exception.
+     */
+    public void testResolve() {
+        Copy moving = relocating(node1, "allocation-1", node2);
+        DiscoveryNode departed = DiscoveryNodeUtils.builder("departed").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
+        ClusterState state = routingState(
+            ProjectId.DEFAULT,
+            Map.of(
+                shard1.shardId(),
+                List.of(moving),
+                shard2.shardId(),
+                List.of(
+                    started(node3, "allocation-2"),
+                    initializing(node4, "allocation-3"),
+                    started(departed, "allocation-4"),
+                    relocating(node2, "allocation-5", node5).indexOnly()
+                )
+            )
+        );
+        Set<ShardId> shardIds = Set.of(shard1.shardId(), shard2.shardId(), shard3.shardId());
+
+        Map<ShardId, List<ShardCopy>> resolved = DataNodeRequestSender.resolve(state, ProjectId.DEFAULT, shardIds);
+        assertThat(
+            resolved.get(shard1.shardId()),
+            contains(
+                new ShardCopy(node1, "allocation-1", CopyState.ACTIVE),
+                new ShardCopy(node2, moving.targetAllocationId(), CopyState.RELOCATION_TARGET)
+            )
+        );
+        assertThat(
+            "left out: an initializing copy that is no relocation target, a copy on a node the state does not list, and a copy that "
+                + "is not searchable, with its relocation target",
+            resolved.get(shard2.shardId()),
+            contains(new ShardCopy(node3, "allocation-2", CopyState.ACTIVE))
+        );
+        assertThat("the index has no such shard", resolved, not(hasKey(shard3.shardId())));
+
+        assertThat(
+            "the project has no such index",
+            DataNodeRequestSender.resolve(routingState(ProjectId.DEFAULT, Map.of()), ProjectId.DEFAULT, shardIds),
+            anEmptyMap()
+        );
+        assertThat(
+            "the state has no such project",
+            DataNodeRequestSender.resolve(state, ProjectId.fromId("deleted"), shardIds),
+            anEmptyMap()
+        );
+    }
+
+    /**
+     * The copy a request goes to is read from the applied state: an active copy, or the target of a relocation, which is not active
+     * yet. A node on which the state shows no such copy gives nothing to record, and neither does a copy that is not searchable,
+     * which {@link DataNodeRequestSender#resolve} does not list either.
+     */
+    public void testSentCopy() {
+        Copy moving = relocating(node1, "allocation-1", node2);
+        ClusterState state = routingState(
+            ProjectId.DEFAULT,
+            Map.of(
+                shard1.shardId(),
+                List.of(moving),
+                shard2.shardId(),
+                List.of(
+                    started(node3, "allocation-2"),
+                    initializing(node4, "allocation-3"),
+                    relocating(node2, "allocation-5", node5).indexOnly()
+                )
+            )
+        );
+        DataNodeRequestSender sender = senderOfProject(ProjectId.DEFAULT);
+
+        assertThat(sender.sentCopy(state, shard1.shardId(), node1), equalTo(new SentCopy("allocation-1", true)));
+        assertThat(sender.sentCopy(state, shard1.shardId(), node2), equalTo(new SentCopy(moving.targetAllocationId(), false)));
+        assertThat(sender.sentCopy(state, shard2.shardId(), node3), equalTo(new SentCopy("allocation-2", true)));
+        assertNull("an initializing copy that is no relocation target", sender.sentCopy(state, shard2.shardId(), node4));
+        assertNull("an active copy that is not searchable", sender.sentCopy(state, shard2.shardId(), node2));
+        assertNull("the relocation target of a copy that is not searchable", sender.sentCopy(state, shard2.shardId(), node5));
+        assertNull("no copy on the node", sender.sentCopy(state, shard2.shardId(), node1));
+        assertNull("no such shard", sender.sentCopy(state, shard3.shardId(), node1));
+        assertNull("no such index", sender.sentCopy(routingState(ProjectId.DEFAULT, Map.of()), shard1.shardId(), node1));
+        assertNull("no such project", senderOfProject(ProjectId.fromId("deleted")).sentCopy(state, shard1.shardId(), node1));
+    }
+
+    /** A sender built where the request header names the project, as it is for a request for that project. */
+    private DataNodeRequestSender senderOfProject(ProjectId projectId) {
+        Sender unused = (node, shardIds, aliasFilters, listener) -> { throw new AssertionError("no request is expected here"); };
+        return withProjectHeader(
+            projectId,
+            () -> setup(List.of(), unused).projectResolver(TestProjectResolvers.usingRequestHeader(threadPool.getThreadContext())).build()
+        );
+    }
+
+    public void testUntriedCopies() {
+        ShardCopy active1 = new ShardCopy(node1, "allocation-1", CopyState.ACTIVE);
+        ShardCopy active2 = new ShardCopy(node2, "allocation-2", CopyState.ACTIVE);
+        ShardCopy target = new ShardCopy(node3, "allocation-3", CopyState.RELOCATION_TARGET);
+        List<ShardCopy> copies = List.of(active1, active2, target);
+
+        assertThat("nothing was tried", DataNodeRequestSender.untriedCopies(copies, Map.of()), contains(node1, node2, node3));
+        assertThat(
+            "a copy that was tried while active is not asked again",
+            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-1", true)),
+            contains(node2, node3)
+        );
+        assertThat(
+            "a relocation target that was tried is not asked again",
+            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-3", false)),
+            contains(node1, node2)
+        );
+        assertThat(
+            "the same copy, started since it was tried as a relocation target, is untried",
+            DataNodeRequestSender.untriedCopies(
+                List.of(active1, new ShardCopy(node3, "allocation-3", CopyState.ACTIVE)),
+                Map.of("allocation-3", false)
+            ),
+            contains(node1, node3)
+        );
+        assertThat(
+            "a copy that was tried while active is tried, however it is listed now",
+            DataNodeRequestSender.untriedCopies(
+                List.of(new ShardCopy(node3, "allocation-3", CopyState.ACTIVE)),
+                Map.of("allocation-3", true)
+            ),
+            empty()
+        );
+        assertThat(
+            "a new allocation on a node that was tried is untried",
+            DataNodeRequestSender.untriedCopies(
+                List.of(new ShardCopy(node1, "allocation-4", CopyState.ACTIVE)),
+                Map.of("allocation-1", true)
+            ),
+            contains(node1)
+        );
+        assertThat(
+            "a copy tried while it was a relocation target is untried once active, the others stay tried",
+            DataNodeRequestSender.untriedCopies(copies, Map.of("allocation-1", true, "allocation-2", false, "allocation-3", true)),
+            contains(node2)
+        );
+        assertThat(DataNodeRequestSender.untriedCopies(List.of(), Map.of()), empty());
+    }
+
+    /**
+     * The shard is relocating when its source answers "not available": the retry follows it to the relocation target, which the
+     * active copies alone would not do.
+     */
+    public void testReResolutionTriesRelocationTarget() {
+        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
+        publish(Map.of(shard1.shardId(), List.of(relocating(node1, "allocation-1", node2))));
+        ComputeResponse response = safeGet(setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shards));
+            runWithDelay(() -> listener.onResponse(node.equals(node1) ? shardNotFound(shard1) : ok()));
+        }).allowPartialResults(randomBoolean()).start());
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(sent, contains(nodeRequest(node1, shard1), nodeRequest(node2, shard1)));
+    }
+
+    /**
+     * The shard is relocating, and its target answers "not available" while the routing still shows it initializing. By the time
+     * that failure is handled the state that shows the target started is applied. What counts is how the routing showed the copy
+     * when the request was sent, which is recorded then: read at the failure, the target would look tried while active, and the
+     * retry would go back to the source, which is still listed and has nothing, and not to the target, which has the shard now.
+     */
+    public void testStartedStateAppliedBeforeFailureIsHandled() {
+        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
+        AtomicInteger requestsToTarget = new AtomicInteger();
+        Copy moving = relocating(node1, "allocation-1", node2);
+        publish(Map.of(shard1.shardId(), List.of(moving)));
+        ComputeResponse response = safeGet(setup(List.of(targetShard(shard1, node1, node2)), (node, shards, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shards));
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onResponse(shardNotFound(shard1)));
+            } else if (requestsToTarget.incrementAndGet() == 1) {
+                runWithDelay(() -> {
+                    publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-1"), started(node2, moving.targetAllocationId()))));
+                    listener.onResponse(shardNotFound(shard1));
+                });
+            } else {
+                runWithDelay(() -> listener.onResponse(ok()));
+            }
+        }).start());
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(sent, contains(nodeRequest(node1, shard1), nodeRequest(node2, shard1), nodeRequest(node2, shard1)));
+    }
+
+    /**
+     * The shard comes back on the node that could not be reached, under a new allocation, so the copy is untried. The node is
+     * still not asked again for this shard, and the shard fails in the same pass: an unreachable node is left out for the shard also
+     * where the routing lists a copy there that was not tried.
+     */
+    public void testUntriedCopyOnUnreachableNodeIsNotUsed() {
+        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
+        Exception lostConnection = randomLostConnection(node1);
+        boolean allowPartialResults = randomBoolean();
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-1"))));
+        var future = setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shards));
+            runWithDelay(() -> {
+                publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-2"))));
+                listener.onFailure(lostConnection, false);
+            });
+        }).allowPartialResults(allowPartialResults).start();
+        if (allowPartialResults) {
+            var response = safeGet(future);
+            assertThat(response.failedShards, equalTo(1));
+            assertThat(response.failures.get(0).getCause(), instanceOf(lostConnection.getCause().getClass()));
+        } else {
+            Exception e = expectThrows(Exception.class, future::actionGet);
+            assertThat(e, instanceOf(lostConnection.getCause().getClass()));
+        }
+        assertThat("the node is asked once", sent, contains(nodeRequest(node1, shard1)));
+    }
+
+    /**
+     * The routing lists an active copy on a node that the state does not list, e.g. one that has just left. The copy is not a
+     * candidate: the node is never asked and the retry goes to the copies on listed nodes, or, when every one of those was tried,
+     * to the active copies on listed nodes, as a stall always did.
+     */
+    public void testCopyOnNodeMissingFromTheStateIsNotUsed() {
+        DiscoveryNode departed = DiscoveryNodeUtils.builder("departed").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
+        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
+        publish(
+            Map.of(
+                shard1.shardId(),
+                List.of(started(node1, "allocation-1"), started(departed, "allocation-2"), started(node2, "allocation-3"))
+            )
+        );
+        ComputeResponse response = safeGet(setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shards));
+            runWithDelay(() -> listener.onResponse(node.equals(node1) ? shardNotFound(shard1) : ok()));
+        }).allowPartialResults(randomBoolean()).start());
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(sent, contains(nodeRequest(node1, shard1), nodeRequest(node2, shard1)));
+
+        sent.clear();
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-1"), started(departed, "allocation-2"))));
+        var future = setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+            sent.add(nodeRequest(node, shards));
+            runWithDelay(() -> listener.onResponse(shardNotFound(shard1)));
+        }).attempts(2).start();
+        expectThrows(NoShardAvailableActionException.class, containsString("no such shard"), () -> future.actionGet(10, TimeUnit.SECONDS));
+        assertThat(
+            "the copy on the listed node is asked again until the attempts are spent, and the departed node never",
+            sent,
+            contains(nodeRequest(node1, shard1), nodeRequest(node1, shard1), nodeRequest(node1, shard1))
+        );
+    }
+
+    /**
+     * Resolution does not depend on the thread context after the sender started: the project comes from the header of the request
+     * and the responses are handled on threads that do not carry it. Not the default project, which such a thread would fall back
+     * to, and which the state here does not have.
+     */
+    public void testResolveInNonDefaultProject() {
+        ProjectId projectId = randomUniqueProjectId();
+        Queue<NodeRequest> sent = ConcurrentCollections.newQueue();
+        publish(projectId, Map.of(shard1.shardId(), List.of(started(node1, "allocation-1"))));
+        PlainActionFuture<ComputeResponse> future = withProjectHeader(
+            projectId,
+            () -> setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> {
+                sent.add(nodeRequest(node, shards));
+                // the response is handled where the header is absent; a stashed context would keep it, as it is one that is copied
+                try (ThreadContext.StoredContext ignored = threadPool.getThreadContext().newEmptyContext()) {
+                    runWithDelay(() -> {
+                        if (node.equals(node1)) {
+                            publish(projectId, Map.of(shard1.shardId(), List.of(started(node2, "allocation-2"))));
+                            listener.onResponse(shardNotFound(shard1));
+                        } else {
+                            listener.onResponse(ok());
+                        }
+                    });
+                }
+            }).projectResolver(TestProjectResolvers.usingRequestHeader(threadPool.getThreadContext())).start()
+        );
+        ComputeResponse response = safeGet(future);
+        assertThat(response.successfulShards, equalTo(1));
+        assertThat(response.failedShards, equalTo(0));
+        assertThat(sent, contains(nodeRequest(node1, shard1), nodeRequest(node2, shard1)));
+    }
+
+    /**
+     * The index is deleted while the request is out. The routing has no copy of the shard and none will come: the shard fails in
+     * the pass that handles the failure, with that failure, and the sender does not hang.
+     */
+    public void testDeletedIndexFailsTheShard() {
+        publish(Map.of(shard1.shardId(), List.of(started(node1, "allocation-1"))));
+        var future = setup(List.of(targetShard(shard1, node1)), (node, shards, aliasFilters, listener) -> runWithDelay(() -> {
+            publish(Map.of());
+            listener.onResponse(shardNotFound(shard1));
+        })).start();
+
+        expectThrows(NoShardAvailableActionException.class, containsString("no such shard"), () -> future.actionGet(10, TimeUnit.SECONDS));
+    }
+
+    /** Runs the action on this thread with the request header that names the project, as a request for that project arrives. */
+    private <T> T withProjectHeader(ProjectId projectId, Supplier<T> action) {
+        ThreadContext threadContext = threadPool.getThreadContext();
+        try (ThreadContext.StoredContext ignored = threadContext.newStoredContext()) {
+            threadContext.putHeader(Task.X_ELASTIC_PROJECT_ID_HTTP_HEADER, projectId.id());
+            return action.get();
+        }
+    }
+
+    private static DataNodeComputeResponse ok() {
+        return new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of());
+    }
+
+    /**
+     * One copy of a shard as a published routing table lists it. The allocation id is explicit, since it is what the sender tells
+     * copies apart by.
+     */
+    private record Copy(
+        DiscoveryNode node,
+        AllocationId allocationId,
+        ShardRoutingState state,
+        @Nullable DiscoveryNode relocatingTo,
+        ShardRouting.Role role
+    ) {
+
+        /** The id the copy on the relocation target has, and keeps once it has started there. */
+        String targetAllocationId() {
+            assert relocatingTo != null;
+            return allocationId.getRelocationId();
+        }
+
+        /** The same copy as one that indexes only, which no search goes to. */
+        Copy indexOnly() {
+            return new Copy(node, allocationId, state, relocatingTo, ShardRouting.Role.INDEX_ONLY);
+        }
+
+        ShardRouting routing(ShardId shardId, boolean primary) {
+            var builder = TestShardRouting.shardRoutingBuilder(shardId, node.getId(), primary, state)
+                .withAllocationId(allocationId)
+                .withRole(role);
+            if (relocatingTo != null) {
+                builder.withRelocatingNodeId(relocatingTo.getId());
+            }
+            return builder.build();
+        }
+    }
+
+    private static Copy started(DiscoveryNode node, String allocationId) {
+        return new Copy(node, AllocationId.newInitializing(allocationId), ShardRoutingState.STARTED, null, ShardRouting.Role.DEFAULT);
+    }
+
+    private static Copy initializing(DiscoveryNode node, String allocationId) {
+        return new Copy(node, AllocationId.newInitializing(allocationId), ShardRoutingState.INITIALIZING, null, ShardRouting.Role.DEFAULT);
+    }
+
+    private static Copy relocating(DiscoveryNode node, String allocationId, DiscoveryNode target) {
+        AllocationId relocation = AllocationId.newRelocation(AllocationId.newInitializing(allocationId));
+        return new Copy(node, relocation, ShardRoutingState.RELOCATING, target, ShardRouting.Role.DEFAULT);
+    }
+
+    /**
+     * A cluster state, newer than every one built before, that routes the given shards of one index in the project. The first copy
+     * of a shard is its primary.
+     * <p>
+     * An index routing table needs every shard from 0 to its highest one, and the shards of these tests start at 1: the shards that
+     * are not given are filled in, started on {@code node5}.
+     *
+     * @param projectId the project the routing belongs to
+     * @param routing   the copies per shard; empty for a project without the index
+     */
+    private ClusterState routingState(ProjectId projectId, Map<ShardId, List<Copy>> routing) {
+        Metadata.Builder metadata = Metadata.builder();
+        GlobalRoutingTable.Builder globalRouting = GlobalRoutingTable.builder();
+        RoutingTable.Builder projectRouting = RoutingTable.builder();
+        if (routing.isEmpty() == false) {
+            Index index = routing.keySet().iterator().next().getIndex();
+            int highestShard = routing.keySet().stream().mapToInt(ShardId::id).max().orElseThrow();
+            IndexRoutingTable.Builder indexTable = IndexRoutingTable.builder(index);
+            for (int id = 0; id <= highestShard; id++) {
+                ShardId shardId = new ShardId(index, id);
+                List<Copy> copies = routing.getOrDefault(shardId, List.of(started(node5, "filler-" + id)));
+                var shardTable = new IndexShardRoutingTable.Builder(shardId);
+                for (int i = 0; i < copies.size(); i++) {
+                    shardTable.addShard(copies.get(i).routing(shardId, i == 0));
+                }
+                indexTable.addIndexShard(shardTable);
+            }
+            projectRouting.add(indexTable.build());
+        }
+        metadata.put(ProjectMetadata.builder(projectId));
+        globalRouting.put(projectId, projectRouting.build());
+        return ClusterState.builder(ClusterName.DEFAULT)
+            .version(stateVersion.incrementAndGet())
+            .nodes(DiscoveryNodes.builder().add(node1).add(node2).add(node3).add(node4).add(node5))
+            .metadata(metadata)
+            .routingTable(globalRouting.build())
+            .build();
+    }
+
+    /** Applies a new state with this routing for the default project, and returns once every listener has seen it. */
+    private void publish(Map<ShardId, List<Copy>> routing) {
+        publish(ProjectId.DEFAULT, routing);
+    }
+
+    private void publish(ProjectId projectId, Map<ShardId, List<Copy>> routing) {
+        ClusterServiceUtils.setState(clusterService, routingState(projectId, routing));
     }
 
     private static SendRequestTransportException localNodeClosed(DiscoveryNode target) {
@@ -1353,28 +1927,17 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         Consumer<DriverCompletionInfo> onFailureUsage
     ) {
         PlainActionFuture<ComputeResponse> future = new PlainActionFuture<>();
-        newSender(
-            SliceSelection.UNSPECIFIED,
-            allowPartialResults,
-            concurrentRequests,
-            shards,
-            unavailableShardResolutionAttempts,
-            newTask(),
-            resolver,
-            sender
-        ).startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {}, onFailureUsage, future);
+        setup(shards, sender).allowPartialResults(allowPartialResults)
+            .concurrentRequests(concurrentRequests)
+            .attempts(unavailableShardResolutionAttempts)
+            .resolver(resolver)
+            .build()
+            .startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {}, onFailureUsage, future);
         return future;
     }
 
-    private DataNodeRequestSender newSender(
-        SliceSelection slices,
-        boolean allowPartialResults,
-        int concurrentRequests,
-        List<DataNodeRequestSender.TargetShard> shards,
-        Resolver resolver,
-        Sender sender
-    ) {
-        return newSender(slices, allowPartialResults, concurrentRequests, shards, DEFAULT_RESOLUTION_ATTEMPTS, newTask(), resolver, sender);
+    private SenderSetup setup(List<DataNodeRequestSender.TargetShard> shards, Sender sender) {
+        return new SenderSetup(shards, sender);
     }
 
     private static CancellableTask newTask() {
@@ -1388,60 +1951,147 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         );
     }
 
-    private DataNodeRequestSender newSender(
-        SliceSelection slices,
-        boolean allowPartialResults,
-        int concurrentRequests,
-        List<DataNodeRequestSender.TargetShard> shards,
-        int unavailableShardResolutionAttempts,
-        CancellableTask task,
-        Resolver resolver,
-        Sender sender
-    ) {
-        TransportService transportService = MockTransportService.createNewService(
-            Settings.EMPTY,
-            VersionInformation.CURRENT,
-            TransportVersion.current(),
-            threadPool
-        );
-        return new DataNodeRequestSender(
-            null,
-            null,
-            transportService,
-            executor,
-            task,
-            new OriginalIndices(new String[0], SearchRequest.DEFAULT_INDICES_OPTIONS),
-            null,
-            slices,
-            "",
-            allowPartialResults,
-            concurrentRequests,
-            unavailableShardResolutionAttempts
-        ) {
-            @Override
-            void searchShards(Set<String> concreteIndices, ActionListener<TargetShards> listener) {
-                runWithDelay(
-                    () -> listener.onResponse(
-                        new TargetShards(shards.stream().collect(toMap(TargetShard::shardId, Function.identity())), shards.size(), 0)
-                    )
-                );
-            }
+    /**
+     * What one sender under test is built from. Everything but the shards and the node behaviour has a default: partial results
+     * off, no limit on concurrent requests, ten resolution attempts, the default project and no metrics.
+     * <p>
+     * The sender runs in one of two modes:
+     * <ul>
+     * <li>Legacy mode, with a {@link #resolver}: the re-resolution comes from the lambda, as node lists, and the allocation id of
+     * a copy is its node id, which is also the copy a request is recorded as sent to.</li>
+     * <li>Routing mode, without one: the sender resolves from the states the test publishes, see {@link #routingState}. The first
+     * resolution stays with the shards given here and must list the nodes the published state does.</li>
+     * </ul>
+     */
+    private final class SenderSetup {
+        private final List<DataNodeRequestSender.TargetShard> shards;
+        private final Sender sender;
+        private CancellableTask task = newTask();
+        private SliceSelection slices = SliceSelection.UNSPECIFIED;
+        private boolean allowPartialResults = false;
+        private int concurrentRequests = -1;
+        private int attempts = DEFAULT_RESOLUTION_ATTEMPTS;
+        private Resolver resolver = null;
+        private ProjectResolver projectResolver = TestProjectResolvers.DEFAULT_PROJECT_ONLY;
+        private ShardResolutionMetrics metrics = ShardResolutionMetrics.NOOP;
 
-            @Override
-            Map<ShardId, List<DiscoveryNode>> resolveShards(Set<ShardId> shardIds) {
-                return resolver.resolve(shardIds);
-            }
+        private SenderSetup(List<DataNodeRequestSender.TargetShard> shards, Sender sender) {
+            this.shards = shards;
+            this.sender = sender;
+        }
 
-            @Override
-            protected void sendRequest(
-                DiscoveryNode node,
-                List<DataNodeRequest.Shard> shards,
-                Map<Index, AliasFilter> aliasFilters,
-                NodeListener listener
+        SenderSetup task(CancellableTask task) {
+            this.task = task;
+            return this;
+        }
+
+        SenderSetup slices(SliceSelection slices) {
+            this.slices = slices;
+            return this;
+        }
+
+        SenderSetup allowPartialResults(boolean allowPartialResults) {
+            this.allowPartialResults = allowPartialResults;
+            return this;
+        }
+
+        SenderSetup concurrentRequests(int concurrentRequests) {
+            this.concurrentRequests = concurrentRequests;
+            return this;
+        }
+
+        /** The pragma {@code unavailable_shard_resolution_attempts}. */
+        SenderSetup attempts(int attempts) {
+            this.attempts = attempts;
+            return this;
+        }
+
+        /** Switches to legacy mode. */
+        SenderSetup resolver(Resolver resolver) {
+            this.resolver = resolver;
+            return this;
+        }
+
+        /** The project is read from it once, on the thread that builds the sender. */
+        SenderSetup projectResolver(ProjectResolver projectResolver) {
+            this.projectResolver = projectResolver;
+            return this;
+        }
+
+        SenderSetup metrics(ShardResolutionMetrics metrics) {
+            this.metrics = metrics;
+            return this;
+        }
+
+        PlainActionFuture<ComputeResponse> start() {
+            PlainActionFuture<ComputeResponse> future = new PlainActionFuture<>();
+            build().startComputeOnDataNodes(Set.of(randomAlphaOfLength(10)), () -> {}, usage -> {}, future);
+            return future;
+        }
+
+        DataNodeRequestSender build() {
+            TransportService transportService = MockTransportService.createNewService(
+                Settings.EMPTY,
+                VersionInformation.CURRENT,
+                TransportVersion.current(),
+                threadPool
+            );
+            return new DataNodeRequestSender(
+                clusterService,
+                projectResolver,
+                transportService,
+                executor,
+                task,
+                new OriginalIndices(new String[0], SearchRequest.DEFAULT_INDICES_OPTIONS),
+                null,
+                slices,
+                "",
+                allowPartialResults,
+                concurrentRequests,
+                attempts,
+                metrics
             ) {
-                sender.sendRequestToOneNode(node, shards, aliasFilters, listener);
-            }
-        };
+                @Override
+                void searchShards(Set<String> concreteIndices, ActionListener<TargetShards> listener) {
+                    runWithDelay(
+                        () -> listener.onResponse(
+                            new TargetShards(shards.stream().collect(toMap(TargetShard::shardId, Function.identity())), shards.size(), 0)
+                        )
+                    );
+                }
+
+                @Override
+                Map<ShardId, List<ShardCopy>> resolveShards(Set<ShardId> shardIds) {
+                    if (resolver == null) {
+                        return super.resolveShards(shardIds);
+                    }
+                    Map<ShardId, List<ShardCopy>> copies = new HashMap<>();
+                    resolver.resolve(shardIds)
+                        .forEach(
+                            (shardId, nodes) -> copies.put(
+                                shardId,
+                                nodes.stream().map(node -> new ShardCopy(node, node.getId(), CopyState.ACTIVE)).toList()
+                            )
+                        );
+                    return copies;
+                }
+
+                @Override
+                SentCopy sentCopy(ClusterState applied, ShardId shardId, DiscoveryNode node) {
+                    return resolver == null ? super.sentCopy(applied, shardId, node) : new SentCopy(node.getId(), true);
+                }
+
+                @Override
+                protected void sendRequest(
+                    DiscoveryNode node,
+                    List<DataNodeRequest.Shard> shards,
+                    Map<Index, AliasFilter> aliasFilters,
+                    NodeListener listener
+                ) {
+                    sender.sendRequestToOneNode(node, shards, aliasFilters, listener);
+                }
+            };
+        }
     }
 
     /**
@@ -1453,21 +2103,23 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         Resolver noResolution = shardIds -> { throw new AssertionError("no shard resolution is expected here"); };
 
         for (boolean anySliceEnabled : List.of(true, false)) {
-            var request = newSender(SliceSelection.UNSPECIFIED, false, 1, List.of(), noResolution, unused).searchShardsRequest(
-                anySliceEnabled
-            );
+            var request = setup(List.of(), unused).resolver(noResolution).build().searchShardsRequest(anySliceEnabled);
             assertNull(request.routing());
             assertFalse(request.isRoutingFromSlice());
         }
 
-        var request = newSender(SliceSelection.of(List.of("s1", "s2")), false, 1, List.of(), noResolution, unused).searchShardsRequest(
-            true
-        );
+        var request = setup(List.of(), unused).slices(SliceSelection.of(List.of("s1", "s2")))
+            .resolver(noResolution)
+            .build()
+            .searchShardsRequest(true);
         assertThat(request.routing(), equalTo("s1,s2"));
         assertTrue(request.isRoutingFromSlice());
         assertThat(request.searchSlice(), equalTo("s1,s2"));
 
-        request = newSender(SliceSelection.of(List.of("s1", "s2")), false, 1, List.of(), noResolution, unused).searchShardsRequest(false);
+        request = setup(List.of(), unused).slices(SliceSelection.of(List.of("s1", "s2")))
+            .resolver(noResolution)
+            .build()
+            .searchShardsRequest(false);
         assertNull(request.routing());
         assertFalse(request.isRoutingFromSlice());
     }

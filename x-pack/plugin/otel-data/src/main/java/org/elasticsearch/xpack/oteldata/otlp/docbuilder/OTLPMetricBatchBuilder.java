@@ -18,7 +18,6 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.hash.BufferedMurmur3Hasher;
 import org.elasticsearch.common.recycler.Recycler;
-import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfColumnBuilder;
@@ -41,20 +40,22 @@ import static org.elasticsearch.escf.EscfFillingBatchBuilder.ROOT;
 
 /**
  * Columnar counterpart to {@link MetricDocumentBuilder}: writes OTel metric data-point groups directly into
- * an ESCF batch without going through an intermediate XContent representation.
+ * an ESCF batch without going through an intermediate XContent representation. Each instance builds the batch
+ * of a single target index; {@link OTLPMetricBatchWriter} distributes the rows of a request across the
+ * builders of their target indices.
  *
  * <p>Scalar metrics are written as a single leaf column under {@code metrics}. Structured metric values
  * (histograms, exponential histograms, summaries) are written through cached sub-schemas such as
  * {@link HistogramEscfSchema}, see {@link DataPoint#writeColumnarValue}.
  *
- * <p>{@link #buildMetricRows} writes one row per data-point group of a resource group. Resource and scope fields
- * are shared by every row of their group, so they are written once per resource and scope group via fills
- * (see {@link EscfFillingBatchBuilder#prepareFill}) instead of being re-encoded for every row.
+ * <p>{@link #writeRow} writes and commits one row per data-point group. Resource and scope fields are shared by
+ * every row of their group, so they are written once per resource and scope group via fills (see
+ * {@link #prepareFill}, {@link #fillResource} and {@link #fillScope}) instead of being re-encoded for every row.
  *
- * <p>{@link #buildMetricRows} writes each group <b>optimistically</b> and returns {@code false} the moment it
- * encounters something that can't be expressed as ESCF columns — unsupported attributes — rather than
- * scanning the groups upfront. A {@code false} return leaves the builder with half-written rows, so callers must discard the
- * builder and fall back to the {@link MetricDocumentBuilder} XContent path.
+ * <p>Rows are written <b>optimistically</b>: the row and fill writers throw {@link RowIneligibleException} the
+ * moment they encounter something that can't be expressed as ESCF columns — unsupported attributes — rather than
+ * the groups being scanned upfront. This leaves the builder with half-written rows, so it must be discarded and the
+ * caller must fall back to the {@link MetricDocumentBuilder} XContent path.
  *
  * <p>The field layout emitted by this class is identical to that of {@link MetricDocumentBuilder}: same field
  * names, same nesting depth, same ordering. The {@code OTLPMetricsEscfComparisonRestIT} integration test
@@ -114,56 +115,11 @@ public final class OTLPMetricBatchBuilder implements Releasable {
     }
 
     /**
-     * Receives every row written by {@link #buildMetricRows}, in row order, right after the row is committed.
+     * Marks the start of the rows a resource or scope group writes to this builder, to pass as {@code fillFrom} to
+     * {@link #fillResource} or {@link #fillScope} once they are committed, see {@link EscfFillingBatchBuilder#prepareFill}.
      */
-    @FunctionalInterface
-    public interface MetricRowConsumer {
-        /**
-         * @param dataPointGroup        the group the row was written from
-         * @param dynamicTemplates      per-field dynamic-template names of the row (same semantics as in
-         *                              {@link MetricDocumentBuilder#buildMetricDocument})
-         * @param dynamicTemplateParams per-field dynamic-template parameters of the row
-         */
-        void accept(
-            DataPointGroupingContext.DataPointGroup dataPointGroup,
-            Map<String, String> dynamicTemplates,
-            Map<String, Map<String, String>> dynamicTemplateParams
-        );
-    }
-
-    /**
-     * Writes every data-point group of {@code resourceGroup} as one row each and commits them. The resource and scope
-     * fields, shared by all rows of the resource group and of each scope group respectively, are written once per
-     * group via fills (see {@link EscfFillingBatchBuilder#prepareFill}) rather than once per row.
-     *
-     * <p>{@code rowConsumer} sees each row as soon as it is committed, so on a {@code false} return it has already
-     * seen rows of a batch that must now be discarded.
-     *
-     * @return {@code true} if all rows were written and committed; {@code false} if the resource group contains data
-     * unsupported in batch mode, in which case this builder must be discarded and the caller should fall back to the
-     * XContent path
-     */
-    public boolean buildMetricRows(DataPointGroupingContext.ResourceGroup resourceGroup, MetricRowConsumer rowConsumer) {
-        try {
-            int resourceFillFrom = builder.prepareFill();
-            for (DataPointGroupingContext.ScopeGroup scopeGroup : resourceGroup.scopes()) {
-                int scopeFillFrom = builder.prepareFill();
-                for (var dataPointGroups : scopeGroup.dataPointGroups().values()) {
-                    for (var dataPointGroup : dataPointGroups.values()) {
-                        int expectedSize = dataPointGroup.dataPoints().size();
-                        Map<String, String> dynamicTemplates = Maps.newHashMapWithExpectedSize(expectedSize);
-                        Map<String, Map<String, String>> dynamicTemplateParams = Maps.newHashMapWithExpectedSize(expectedSize);
-                        writeRow(dataPointGroup, dynamicTemplates, dynamicTemplateParams);
-                        rowConsumer.accept(dataPointGroup, dynamicTemplates, dynamicTemplateParams);
-                    }
-                }
-                fillScope(scopeGroup.scope(), scopeGroup.scopeSchemaUrl(), scopeFillFrom);
-            }
-            fillResource(resourceGroup.resource(), resourceGroup.resourceSchemaUrl(), resourceFillFrom);
-            return true;
-        } catch (RowIneligibleException e) {
-            return false;
-        }
+    int prepareFill() {
+        return builder.prepareFill();
     }
 
     /**
@@ -216,13 +172,22 @@ public final class OTLPMetricBatchBuilder implements Releasable {
 
     /**
      * Commits a row written only through the metric value writers above, for tests that check how a single metric value
-     * is encoded. {@link #buildMetricRows} commits the rows it writes itself.
+     * is encoded. {@link #writeRow} commits the rows it writes itself.
      */
     public int commitRow() {
         return builder.commitRow();
     }
 
-    private void writeRow(
+    /**
+     * Writes {@code dataPointGroup} as one row, without its resource and scope fields, and commits it.
+     *
+     * @param dynamicTemplates      receives the per-field dynamic-template names of the row (same semantics as in
+     *                              {@link MetricDocumentBuilder#buildMetricDocument})
+     * @param dynamicTemplateParams receives the per-field dynamic-template parameters of the row
+     * @return the index of the committed row
+     * @throws RowIneligibleException if the row contains data unsupported in batch mode
+     */
+    int writeRow(
         DataPointGroupingContext.DataPointGroup dataPointGroup,
         Map<String, String> dynamicTemplates,
         Map<String, Map<String, String>> dynamicTemplateParams
@@ -275,15 +240,19 @@ public final class OTLPMetricBatchBuilder implements Releasable {
             builder.longField(docCountCol(), docCount);
         }
 
-        builder.commitRow();
+        return builder.commitRow();
     }
 
     // -------------------------------------------------------------------------
     // Resource / Scope / DataStream / Attributes
     // -------------------------------------------------------------------------
 
-    /** Writes the resource fields for every row committed since {@code fillFrom}. */
-    private void fillResource(Resource resource, ByteString schemaUrl, int fillFrom) {
+    /**
+     * Writes the resource fields for every row committed since {@code fillFrom}.
+     *
+     * @throws RowIneligibleException if a resource attribute is unsupported in batch mode
+     */
+    void fillResource(Resource resource, ByteString schemaUrl, int fillFrom) {
         if (hasLength(schemaUrl)) {
             fillString(resourceSchemaUrlCol(), schemaUrl, fillFrom);
         }
@@ -293,8 +262,12 @@ public final class OTLPMetricBatchBuilder implements Releasable {
         fillAttributes(resourceAttributesParentCol, resource.getAttributesList(), fillFrom);
     }
 
-    /** Writes the scope fields for every row committed since {@code fillFrom}. */
-    private void fillScope(InstrumentationScope scope, ByteString schemaUrl, int fillFrom) {
+    /**
+     * Writes the scope fields for every row committed since {@code fillFrom}.
+     *
+     * @throws RowIneligibleException if a scope attribute is unsupported in batch mode
+     */
+    void fillScope(InstrumentationScope scope, ByteString schemaUrl, int fillFrom) {
         if (hasLength(schemaUrl)) {
             fillString(scopeSchemaUrlCol(), schemaUrl, fillFrom);
         }
@@ -512,10 +485,11 @@ public final class OTLPMetricBatchBuilder implements Releasable {
     }
 
     /**
-     * Control-flow signal thrown when {@link #writeRow} encounters data that cannot be expressed as scalar
-     * ESCF columns. Stack trace capture is suppressed since it's used purely for control flow on a hot path.
+     * Control-flow signal thrown when {@link #writeRow}, {@link #fillResource} or {@link #fillScope} encounters data that
+     * cannot be expressed as scalar ESCF columns. Stack trace capture is suppressed since it's used purely for control flow
+     * on a hot path.
      */
-    private static final class RowIneligibleException extends RuntimeException {
+    static final class RowIneligibleException extends RuntimeException {
         static final RowIneligibleException INSTANCE = new RowIneligibleException();
 
         private RowIneligibleException() {

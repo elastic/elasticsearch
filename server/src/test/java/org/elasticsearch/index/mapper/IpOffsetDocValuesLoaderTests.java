@@ -30,12 +30,6 @@ public class IpOffsetDocValuesLoaderTests extends OffsetDocValuesLoaderTestCase 
     }
 
     @Override
-    protected boolean keepsNullElementsInColumnarIndices() {
-        // The columnar payload keeps no null slots.
-        return false;
-    }
-
-    @Override
     protected String getFieldTypeName() {
         return "ip";
     }

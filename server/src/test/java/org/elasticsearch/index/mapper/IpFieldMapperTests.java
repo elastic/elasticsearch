@@ -893,34 +893,32 @@ public class IpFieldMapperTests extends MapperTestCase {
     }
 
     public void testColumnarArrayOrderRoundTrip() throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        for (IndexVersion version : List.of(
-            IndexVersion.current(),
-            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_IP_FIELD)
-        )) {
-            DocumentMapper mapper = createMapperService(
-                version,
-                settings,
-                mapping(b -> b.startObject("field").field("type", "ip").endObject())
-            ).documentMapper();
+        // A newer index drops the null.
+        assertColumnarArrayOrderRoundTrip(IndexVersion.current(), false);
+    }
 
-            // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); the duplicate must survive.
-            // So does the null, in an index created before COLUMNAR_IP_FIELD: the columnar payload keeps no nulls.
-            String result = syntheticSource(mapper, b -> {
-                b.startArray("field");
-                b.value("192.168.1.10");
-                b.value("10.0.0.1");
-                b.nullValue();
-                b.value("172.16.5.4");
-                b.value("192.168.1.10");
-                b.endArray();
-            });
-            String nullElement = version.onOrAfter(IndexVersions.COLUMNAR_IP_FIELD) ? "" : "null,";
-            assertThat(
-                result,
-                containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\"," + nullElement + "\"172.16.5.4\",\"192.168.1.10\"]")
-            );
-        }
+    public void testLegacyColumnarArrayOrderRoundTrip() throws IOException {
+        // An index created before the version keeps the null in its place.
+        assertColumnarArrayOrderRoundTrip(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), true);
+    }
+
+    private void assertColumnarArrayOrderRoundTrip(IndexVersion version, boolean keepsNull) throws IOException {
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
+        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> b.startObject("field").field("type", "ip").endObject()))
+            .documentMapper();
+
+        // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); the duplicate must survive.
+        String result = syntheticSource(mapper, b -> {
+            b.startArray("field");
+            b.value("192.168.1.10");
+            b.value("10.0.0.1");
+            b.nullValue();
+            b.value("172.16.5.4");
+            b.value("192.168.1.10");
+            b.endArray();
+        });
+        String nullElement = keepsNull ? "null," : "";
+        assertThat(result, containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\"," + nullElement + "\"172.16.5.4\",\"192.168.1.10\"]"));
     }
 
     @Override

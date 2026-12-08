@@ -396,28 +396,30 @@ public class CsvFormatReaderTests extends ESTestCase {
 
     /**
      * What lifts the width bound is a settled schema, never where that schema came from. The cap bounds the schema a
-     * read resolves; a read carrying a pin resolves none, and reads the file only to locate the pinned schema's
-     * columns, so {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS} bounds it instead. The streaming coordinator
-     * resolves a first chunk after the planner has settled a schema, so holding that resolve to the cap refused a
-     * file the single-threaded path read - the same file read or not by which read path it took. An empty pin
-     * settles nothing and is bounded by the cap again, which is the {@code COUNT(*)} shape.
+     * read resolves; with a pin the reader only locates the pinned schema's columns, so
+     * {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS} bounds it instead. An empty pin settles nothing and is bounded
+     * by the cap again. All three places {@code schema()} resolves a width: a typed header, an untyped header, and a
+     * headerless sample.
      */
     public void testAPinnedSchemaReadsPastTheColumnCap() throws Exception {
-        String csv = "1,2,3,4\n5,6,7,8\n";
-        CsvFormatReader capped = (CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(3)
-            .withConfigTrackingConsumedKeys(Map.of("header_row", false))
-            .value();
-        expectThrows(ExternalClientException.class, () -> capped.schema(createStorageObject(csv)));
-
+        record Shape(String name, String csv, Map<String, Object> config) {}
         List<Attribute> pinned = List.of(
-            new ReferenceAttribute(Source.EMPTY, null, "column1", DataType.INTEGER),
-            new ReferenceAttribute(Source.EMPTY, null, "column2", DataType.INTEGER)
+            new ReferenceAttribute(Source.EMPTY, null, "a", DataType.INTEGER),
+            new ReferenceAttribute(Source.EMPTY, null, "b", DataType.INTEGER)
         );
-        CsvFormatReader pinnedReader = capped.withSchema(pinned);
-        assertEquals(4, pinnedReader.schema(createStorageObject(csv)).size());
-
-        CsvFormatReader emptyPin = capped.withSchema(List.of());
-        expectThrows(ExternalClientException.class, () -> emptyPin.schema(createStorageObject(csv)));
+        for (Shape shape : List.of(
+            new Shape("typed header", "a:integer,b:integer,c:integer,d:integer\n1,2,3,4\n", Map.of()),
+            new Shape("untyped header", "a,b,c,d\n1,2,3,4\n", Map.of()),
+            new Shape("headerless", "1,2,3,4\n5,6,7,8\n", Map.of("header_row", false))
+        )) {
+            CsvFormatReader capped = (CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(3)
+                .withConfigTrackingConsumedKeys(shape.config())
+                .value();
+            expectThrows(ExternalClientException.class, shape.name(), () -> capped.schema(createStorageObject(shape.csv())));
+            assertEquals(shape.name(), 4, capped.withSchema(pinned).schema(createStorageObject(shape.csv())).size());
+            CsvFormatReader emptyPin = capped.withSchema(List.of());
+            expectThrows(ExternalClientException.class, shape.name(), () -> emptyPin.schema(createStorageObject(shape.csv())));
+        }
     }
 
     /**

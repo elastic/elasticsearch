@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.plugin;
 
-import org.elasticsearch.ElasticsearchStatusException;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionListenerResponseHandler;
@@ -34,20 +33,17 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
 import org.elasticsearch.transport.NodeDisconnectedException;
 import org.elasticsearch.transport.NodeNotConnectedException;
-import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.RemoteTransportException;
 import org.elasticsearch.transport.SendRequestTransportException;
 import org.elasticsearch.transport.TransportException;
 import org.elasticsearch.transport.TransportRequest;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
-import org.elasticsearch.transport.TransportSettings;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.ExternalSourceAuthorizer;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plugin.DataNodeRequestSender.NodeFailure;
@@ -62,7 +58,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
-import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
@@ -398,32 +393,6 @@ public class DataNodeComputeHandlerTests extends ESTestCase {
         }
         assertNotNull("the listener of the node was not failed", reported.get());
         return reported.get();
-    }
-
-    /**
-     * A plan reading external data is run for a node of this cluster, whether it arrived over the transport port or, from
-     * the coordinator itself, over the local channel. It is refused when it arrived on the remote-cluster server port,
-     * whatever identity it carries: a linked serverless project calls in there as a user, not as a cross-cluster subject.
-     */
-    public void testExternalRefusal() {
-        boolean hasShards = randomBoolean();
-        boolean hasSplits = hasShards == false || randomBoolean();
-        for (String local : List.of(TransportSettings.DEFAULT_PROFILE, TransportService.DIRECT_RESPONSE_PROFILE)) {
-            assertNull(local, DataNodeComputeHandler.externalRefusal(hasShards, hasSplits, local, false));
-            assertRefusedAsNotLocal(DataNodeComputeHandler.externalRefusal(hasShards, hasSplits, local, true));
-        }
-        String remotePort = RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE;
-        assertRefusedAsNotLocal(DataNodeComputeHandler.externalRefusal(hasShards, hasSplits, remotePort, false));
-        assertRefusedAsNotLocal(DataNodeComputeHandler.externalRefusal(hasShards, hasSplits, remotePort, true));
-
-        Exception noWork = DataNodeComputeHandler.externalRefusal(false, false, TransportSettings.DEFAULT_PROFILE, false);
-        assertThat(noWork, instanceOf(ElasticsearchStatusException.class));
-        assertThat(noWork.getMessage(), containsString("neither shards nor external splits"));
-    }
-
-    private static void assertRefusedAsNotLocal(Exception refusal) {
-        assertThat(refusal, instanceOf(ElasticsearchStatusException.class));
-        assertThat(refusal.getMessage(), equalTo(ExternalSourceAuthorizer.notLocal().getMessage()));
     }
 
     public void testIsIndependentFetchFailure() {

@@ -69,7 +69,6 @@ import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.ConnectTransportException;
-import org.elasticsearch.transport.RemoteClusterPortSettings;
 import org.elasticsearch.transport.Transport;
 import org.elasticsearch.transport.TransportChannel;
 import org.elasticsearch.transport.TransportRequestHandler;
@@ -78,10 +77,9 @@ import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
-import org.elasticsearch.xpack.esql.datasources.ExternalSourceAuthorizer;
-import org.elasticsearch.xpack.esql.datasources.ExternalSourceDatasets;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
+import org.elasticsearch.xpack.esql.datasources.ReceivedExternalPlans;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalUnavailableException;
@@ -112,7 +110,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.Predicate;
 
 /**
  * Handles computes within a single cluster by dispatching {@link DataNodeRequest} to data nodes
@@ -137,9 +134,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * every external request on this node gets the same answer.
      */
     private final boolean federationAvailable;
-    /** Refuses an external read under a cross-cluster-access authentication; see {@link #externalRefusal}. */
-    private final ExternalSourceAuthorizer externalSourceAuthorizer;
-    /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; see {@link #waitUntilReady}. */
+    /** {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, tracked live; see {@link #awaitFirstClusterState}. */
     private final AtomicReference<TimeValue> workerReadyTimeout = new AtomicReference<>();
     private final ShardResolutionMetrics shardResolutionMetrics;
 
@@ -162,7 +157,6 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         this.threadPool = transportService.getThreadPool();
         this.shardResolutionMetrics = new ShardResolutionMetrics(transportService.getTelemetryProvider().getMeterRegistry());
         this.federationAvailable = Federation.isAvailable(clusterService.getSettings());
-        this.externalSourceAuthorizer = new ExternalSourceAuthorizer(threadPool.getThreadContext());
         // Seeded from the node settings when federation is unregistered (the key is unknown to ClusterSettings then) and
         // watched otherwise, like the other dynamic external-source settings in EsqlPlugin.
         clusterService.getClusterSettings()
@@ -1759,44 +1753,16 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * Why a plan with an external node is refused, or {@code null} to run it. A plan with neither shards nor splits has no
-     * legitimate sender. A request that arrived on the remote-cluster server port, or under a cross-cluster API key
-     * authentication, is refused whatever identity it carries: a coordinator sends this action only to nodes of its own
-     * cluster, so no legitimate request for an external read arrives on that port. The port check holds for any caller
-     * there, including a linked serverless project, whose identity is a user rather than a cross-cluster subject.
-     */
-    static Exception externalRefusal(boolean hasShards, boolean hasSplits, String profileName, boolean crossClusterAccess) {
-        if (hasShards == false && hasSplits == false) {
-            return ExternalSourceAuthorizer.unexpectedShape("a data node request with neither shards nor external splits");
-        }
-        if (RemoteClusterPortSettings.REMOTE_CLUSTER_PROFILE.equals(profileName) || crossClusterAccess) {
-            return ExternalSourceAuthorizer.notLocal();
-        }
-        return null;
-    }
-
-    /**
-     * A plan with an external read is executed as the coordinator planned it: the dataset was
-     * authorized and resolved where the query was planned, and this node looks nothing up. The sender is trusted: a node
-     * of this cluster, or a remote cluster connected with certificates, can already act as any user here (see
-     * {@link ExternalSourceAuthorizer}). What is still refused is in {@link #externalRefusal}: a request from the
-     * remote-cluster server port or under a cross-cluster API key, and a request in a shape no coordinator sends.
-     * A plan without an external node, the common case, pays nothing.
+     * A plan that reads external data is first checked by {@link ReceivedExternalPlans}: one from outside this cluster,
+     * or in a shape no coordinator sends, is refused before anything else. A plan without an external node, the common
+     * case, pays nothing for it.
      * <p>
-     * An external-only request (splits, no shards) first waits for this node's first applied cluster state
-     * ({@link #notReady}): unlike a shard, routed only once its node reported it started, external splits are routed by
-     * role, and decrypting a stored secret needs the project key that state carries.
+     * An external-only request (splits, no shards) then waits for this node's first applied cluster state
+     * ({@link #awaitFirstClusterState}): unlike a shard, routed only once its node reported it started, external splits are
+     * routed by role, and decrypting a stored secret needs the project key that state carries.
      */
     @Override
     public void messageReceived(DataNodeRequest request, TransportChannel channel, Task task) {
-        receive(request, channel, task, null);
-    }
-
-    /**
-     * {@link #messageReceived} with the request's wait budget: {@code null} until the request waits for this node's first
-     * applied cluster state, then the {@link ReadyDeadline} that wait draws on.
-     */
-    private void receive(DataNodeRequest request, TransportChannel channel, Task task, @Nullable ReadyDeadline deadline) {
         ActionListener<DataNodeComputeResponse> channelListener = new ChannelActionListener<>(channel);
         // Old coordinators receive warnings as transport response headers rather than the ESQL_DRIVER_WARNINGS
         // wire field. Emit them here — before the channel serialises its ThreadContext — so they are included.
@@ -1808,43 +1774,46 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             });
         final CancellableTask cancellableTask = (CancellableTask) task;
         final TransportVersion channelVersion = channel.getVersion();
+        if (ReceivedExternalPlans.readsExternalData(request.plan())) {
+            final Exception refusal;
+            if (request.externalSplits().isEmpty() && request.shards().isEmpty()) {
+                refusal = ReceivedExternalPlans.unexpectedShape("a data node request with neither shards nor external splits");
+            } else if (ReceivedExternalPlans.fromOutsideCluster(channel.getProfileName(), threadPool.getThreadContext())) {
+                refusal = ReceivedExternalPlans.notLocal();
+            } else {
+                refusal = null;
+            }
+            if (refusal != null) {
+                failWithoutStarting(request, listener, refusal);
+                return;
+            }
+        }
+        final Runnable start = () -> start(request, channelVersion, cancellableTask, listener);
         if (request.isExternalOnly()) {
             // The block is this node's own, cleared by the first state it applies; it says nothing about shards, so it
             // is the right signal for a node that holds none.
             final ClusterState state = clusterService.state();
             if (state.clusterRecovered() == false) {
-                notReady(
-                    request,
-                    cancellableTask,
-                    listener,
-                    state,
-                    ClusterState::clusterRecovered,
-                    "no cluster state applied yet",
-                    deadline,
-                    d -> receive(request, channel, task, d)
-                );
+                awaitFirstClusterState(request, cancellableTask, listener, state, start);
                 return;
             }
         }
-        if (ExternalSourceDatasets.hasExternalNode(request.plan()) == false) {
-            startCompute(request, channelVersion, cancellableTask, listener);
-            return;
-        }
-        final Exception refusal = externalRefusal(
-            request.shards().isEmpty() == false,
-            request.externalSplits().isEmpty() == false,
-            channel.getProfileName(),
-            externalSourceAuthorizer.isCrossClusterAccess()
-        );
-        if (refusal != null) {
-            failWithoutStarting(request, listener, refusal);
-            return;
-        }
-        // A throw out of startCompute lands in failWithoutStarting; the channel must not be answered a second time if
-        // the compute had already been started and answered it.
+        start.run();
+    }
+
+    /**
+     * A throw out of {@link #startCompute} lands in {@link #failWithoutStarting}, which also fails the sink the coordinator
+     * opened; the channel must not be answered a second time if the compute had already been started and answered it.
+     */
+    private void start(
+        DataNodeRequest request,
+        TransportVersion channelVersion,
+        CancellableTask task,
+        ActionListener<DataNodeComputeResponse> listener
+    ) {
         final ActionListener<DataNodeComputeResponse> once = ActionListener.notifyOnce(listener);
         try {
-            startCompute(request, channelVersion, cancellableTask, once);
+            startCompute(request, channelVersion, task, once);
         } catch (Exception e) {
             failWithoutStarting(request, once, e);
         }
@@ -2003,88 +1972,51 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * This node cannot serve the request's external splits yet: it has not applied its first cluster state, so the
-     * settings and the project encryption key the read relies on are not here. It waits for the state, bounded
-     * ({@link #waitUntilReady}), the way a primary parks a write on the cluster state.
+     * Parks an external-only request until this node has applied its first cluster state, which carries the settings and
+     * the project encryption key the read relies on, the way a primary parks a write on the cluster state; then runs
+     * {@code onReady} on the search pool. The observer delivers the state on the cluster applier thread (or on the
+     * caller's, when the sampled state already qualifies), and neither may run the request. Bounded by
+     * {@link ExternalSourceSettings#WORKER_READY_TIMEOUT}, after which the request fails with the retryable
+     * {@link ExternalException.Condition#WORKER_NOT_READY}; the caller's own retry is then the right thing. A cancellation
+     * or the node closing during the wait fails it the same way the request would have failed before starting. Exactly
+     * one of the four outcomes runs ({@link Predicates#once}); not {@code notifyOnce}, because the ready outcome continues
+     * the request rather than completing the listener.
      *
      * @param observed the state the decision was made on; the wait observes from it, so a state applied in between is
      *                 not missed
-     * @param ready    satisfied by a state this node can serve the request from
-     * @param deadline the request's wait budget so far, {@code null} if it has not waited yet
-     * @param retry    re-runs the step that found this node not ready, on the search pool, once {@code ready} holds,
-     *                 handing it the budget to carry on
      */
-    private void notReady(
+    private void awaitFirstClusterState(
         DataNodeRequest request,
         CancellableTask task,
         ActionListener<DataNodeComputeResponse> listener,
         ClusterState observed,
-        Predicate<ClusterState> ready,
-        String why,
-        @Nullable ReadyDeadline deadline,
-        Consumer<ReadyDeadline> retry
+        Runnable onReady
     ) {
         if (task.isCancelled()) {
             failWithoutStarting(request, listener, new TaskCancelledException(task.getReasonCancelled()));
             return;
         }
-        waitUntilReady(request, task, listener, observed, ready, why, deadline != null ? deadline : new ReadyDeadline(), retry);
-    }
-
-    /**
-     * The bound on a request's wait for this node's first applied cluster state, taken from
-     * {@link ExternalSourceSettings#WORKER_READY_TIMEOUT} when the request starts waiting.
-     */
-    private final class ReadyDeadline {
-        private final TimeValue total = workerReadyTimeout.get();
-        private final long deadlineMillis = threadPool.relativeTimeInMillis() + total.millis();
-
-        TimeValue remaining() {
-            return TimeValue.timeValueMillis(Math.max(0L, deadlineMillis - threadPool.relativeTimeInMillis()));
-        }
-    }
-
-    /**
-     * Parks the request until this node has applied a state that satisfies {@code ready}, then re-runs {@code retry} on the
-     * search pool: the observer delivers a new state on the cluster applier thread (or on the caller's, when the sampled
-     * state already qualifies), and neither may run the request. Bounded by {@link ExternalSourceSettings#WORKER_READY_TIMEOUT},
-     * after which the request fails with the retryable {@link ExternalException.Condition#WORKER_NOT_READY}; the caller's
-     * own retry is then the right thing. A cancellation or the node closing during the wait fails it the same way the
-     * request would have failed before starting. Exactly one of the four outcomes runs ({@link Predicates#once}); not
-     * {@code notifyOnce}, because the ready outcome continues the request rather than completing the listener.
-     */
-    private void waitUntilReady(
-        DataNodeRequest request,
-        CancellableTask task,
-        ActionListener<DataNodeComputeResponse> listener,
-        ClusterState observed,
-        Predicate<ClusterState> ready,
-        String why,
-        ReadyDeadline deadline,
-        Consumer<ReadyDeadline> retry
-    ) {
-        final TimeValue timeout = deadline.remaining();
+        final TimeValue timeout = workerReadyTimeout.get();
         final ActionListener<DataNodeComputeResponse> retryListener = listener.delegateResponse(
             (l, e) -> failWithoutStarting(request, l, e)
         );
         if (timeout.millis() <= 0) {
-            // A spent budget (or a setting of 0) is not consulted by the observer, which times out before sampling the
-            // state. The state may have arrived since the decision was made: a refusal computed on an older sample must
-            // not fail a request the current state can serve.
-            if (ready.test(clusterService.state())) {
-                searchExecutor.execute(ActionRunnable.wrap(retryListener, l -> retry.accept(deadline)));
+            // A setting of 0 is not consulted by the observer, which times out before sampling the state. The state may
+            // have arrived since the decision was made: a refusal computed on an older sample must not fail a request the
+            // current state can serve.
+            if (clusterService.state().clusterRecovered()) {
+                searchExecutor.execute(ActionRunnable.wrap(retryListener, l -> onReady.run()));
             } else {
-                failWithoutStarting(request, listener, workerNotReady("waited [" + deadline.total + "]"));
+                failWithoutStarting(request, listener, workerNotReady("waited [" + timeout + "]"));
             }
             return;
         }
         LOGGER.debug(
-            "waiting up to [{}] for the cluster state before running [{}] external splits on [{}], session [{}]: {}",
+            "waiting up to [{}] for the first cluster state before running [{}] external splits on [{}], session [{}]",
             timeout,
             request.externalSplits().size(),
             transportService.getLocalNode().getName(),
-            request.sessionId(),
-            why
+            request.sessionId()
         );
         final ClusterStateObserver observer = new ClusterStateObserver(
             observed,
@@ -2096,7 +2028,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         final BooleanSupplier first = Predicates.once();
         final Runnable onTimeout = () -> {
             if (first.getAsBoolean()) {
-                failWithoutStarting(request, listener, workerNotReady("waited [" + deadline.total + "]"));
+                failWithoutStarting(request, listener, workerNotReady("waited [" + timeout + "]"));
             }
         };
         try {
@@ -2117,7 +2049,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                     if (first.getAsBoolean()) {
                         timeoutGuard.cancel();
                         // wrap, not run: the continuation answers the listener itself, run would answer it again with null.
-                        searchExecutor.execute(ActionRunnable.wrap(retryListener, l -> retry.accept(deadline)));
+                        searchExecutor.execute(ActionRunnable.wrap(retryListener, l -> onReady.run()));
                     }
                 }
 
@@ -2133,7 +2065,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 public void onTimeout(TimeValue elapsed) {
                     onTimeout.run();
                 }
-            }, state -> task.isCancelled() || ready.test(state));
+            }, state -> task.isCancelled() || state.clusterRecovered());
         } catch (Exception e) {
             // A node shutting down rejects the scheduling; a throw here would otherwise escape the listener without
             // answering the channel.
@@ -2202,23 +2134,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         // Cancellation during local planning has to drop the sink the coordinator already opened. Registered
         // before localPlan so a cancel in that window does not wait for the inactive-sink reaper.
         task.addListener(() -> exchangeService.finishSinkHandler(sessionId, new TaskCancelledException(task.getReasonCancelled())));
-        planAndRunExternal(request, task, listener, planTimeProfile, externalSink);
-    }
-
-    /**
-     * The part of {@link #handleExternalSourceRequest} after the sink is resolved and the cancellation listener registered:
-     * local planning, which checks every split against the read it belongs to, and the compute.
-     */
-    private void planAndRunExternal(
-        DataNodeRequest request,
-        CancellableTask task,
-        ActionListener<DataNodeComputeResponse> listener,
-        PlanTimeProfile planTimeProfile,
-        ExchangeSinkHandler externalSink
-    ) {
         ExchangeSinkExec sinkExec = (ExchangeSinkExec) request.plan();
         Configuration configuration = request.configuration();
-        final String sessionId = request.sessionId();
         EsqlFlags flags = computeService.createFlags();
         PlannerSettings plannerSettings = computeService.plannerSettings().get();
         if (task.isCancelled()) {
@@ -2229,8 +2146,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         // Run localPlan() to expand FragmentExec(ExternalRelation) -> ExternalSourceExec
         // This runs LocalLogicalPlanOptimizer, LocalMapper, and LocalPhysicalPlanOptimizer
         // (including filter pushdown via FormatReader.filterPushdownSupport())
-        // Splits are injected before physical optimization so rules like PushStatsToExternalSource see them, and
-        // each is checked against the read it belongs to (SplitContainment.requireCovers).
+        // Splits are injected before physical optimization so rules like PushStatsToExternalSource see them.
         // Kept outside the ComputeListener below: a throw before any acquire, followed by close(), would
         // complete the request successfully and leave the sink registered when sourcesFinished was never sent.
         final PhysicalPlan planWithSplits;
@@ -2244,8 +2160,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
                 SearchStats.EMPTY,
                 computeService.formatReaderRegistry(),
                 request.externalSplits(),
-                planTimeProfile,
-                true
+                planTimeProfile
             );
         } catch (Exception e) {
             LOGGER.warn(

@@ -46,7 +46,6 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
-import org.elasticsearch.xpack.esql.datasources.SplitContainment;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -505,37 +504,6 @@ public class PlannerUtils {
         List<? extends ExternalSplit> externalSplits,
         PlanTimeProfile planTimeProfile
     ) {
-        return localPlan(
-            plannerSettings,
-            flags,
-            configuration,
-            foldCtx,
-            plan,
-            searchStats,
-            formatReaderRegistry,
-            externalSplits,
-            planTimeProfile,
-            false
-        );
-    }
-
-    /**
-     * The production entry: besides the split injection above, the splits of every {@link ExternalSourceExec} are
-     * checked against the read it carries ({@link SplitContainment#requireCovers}) when {@code checkSplitContainment} is set,
-     * whether the plan arrived over the wire or is the coordinator's own local scan.
-     */
-    public static PhysicalPlan localPlan(
-        PlannerSettings plannerSettings,
-        EsqlFlags flags,
-        Configuration configuration,
-        FoldContext foldCtx,
-        PhysicalPlan plan,
-        SearchStats searchStats,
-        FormatReaderRegistry formatReaderRegistry,
-        List<? extends ExternalSplit> externalSplits,
-        PlanTimeProfile planTimeProfile,
-        boolean checkSplitContainment
-    ) {
         final var logicalOptimizer = new LocalLogicalPlanOptimizer(
             new LocalLogicalOptimizerContext(configuration, foldCtx, searchStats, flags)
         );
@@ -550,7 +518,7 @@ public class PlannerUtils {
             )
         );
 
-        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, null, checkSplitContainment);
+        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, null);
     }
 
     /**
@@ -624,28 +592,6 @@ public class PlannerUtils {
         PlanTimeProfile planTimeProfile,
         @Nullable Consumer<LogicalPlan> onLogicalPlanOptimized
     ) {
-        return localPlan(plan, logicalOptimizer, physicalOptimizer, externalSplits, planTimeProfile, onLogicalPlanOptimized, false);
-    }
-
-    public static PhysicalPlan localPlan(
-        PhysicalPlan plan,
-        LocalLogicalPlanOptimizer logicalOptimizer,
-        LocalPhysicalPlanOptimizer physicalOptimizer,
-        List<? extends ExternalSplit> externalSplits,
-        PlanTimeProfile planTimeProfile,
-        @Nullable Consumer<LogicalPlan> onLogicalPlanOptimized,
-        boolean checkSplitContainment
-    ) {
-        if (checkSplitContainment) {
-            // An ExternalSourceExec that arrived already materialized (the coordinator ships that shape when it
-            // distributes discovered splits) sits outside any FragmentExec, so the walk below never sees it and it
-            // skips local physical optimization altogether. A FragmentExec is a leaf of the physical tree, so this
-            // pass leaves its logical fragment alone.
-            plan.forEachUp(
-                ExternalSourceExec.class,
-                exec -> SplitContainment.requireCovers(exec.sourcePath(), exec.config(), exec.splits())
-            );
-        }
         var isCoordPlan = new Holder<>(Boolean.TRUE);
         Set<PhysicalPlan> lookupJoinExecRightChildren = plan.collect(LookupJoinExec.class::isInstance)
             .stream()
@@ -687,16 +633,6 @@ public class PlannerUtils {
                 // listing copied onto every worker, and INITIAL COUNT(*) would fold the full set
                 // on each data node (#161409).
                 physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, exec -> exec.withSplits(typedSplits));
-            }
-            if (checkSplitContainment) {
-                // After the splits, which are checked against the read's resource. The stamp above puts the node's
-                // whole split list on every exec; the check holds because a fragment carries one dataset (a second
-                // exchange is refused in breakPlanBetweenCoordinatorAndDataNode), so a fragment with two datasets would
-                // need the splits assigned per exec first.
-                physicalFragment.forEachUp(
-                    ExternalSourceExec.class,
-                    exec -> SplitContainment.requireCovers(exec.sourcePath(), exec.config(), exec.splits())
-                );
             }
 
             // Physical optimization

@@ -39,8 +39,9 @@ import static org.hamcrest.Matchers.hasItem;
 /**
  * A worker that has applied some cluster state but not yet the one the coordinator planned from (a dataset registered or
  * changed in between) runs its splits at once: the read it executes is the one the coordinator bound and carried in the
- * plan, so nothing it needs is in the state it lacks. The coordinator holds a node back only while it joins
- * ({@code ExternalWorkerReadiness}, {@link ExternalWorkerFirstStateIT}).
+ * plan, and it looks no dataset up in its own state. The coordinator holds a node back only while it joins
+ * ({@code ExternalWorkerReadiness}, {@link ExternalWorkerFirstStateIT}). These tests pin that: a wait on the dataset's
+ * state, were one to come back, would hold the query for as long as the node's applier is parked.
  *
  * <p>A dedicated master is the only voter, so parking a data-only node's applier cannot steal quorum: the dataset PUT
  * still commits, the coordinator applies it at once, and the parked node simply cannot ack. Publication waits for that

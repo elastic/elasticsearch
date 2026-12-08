@@ -92,12 +92,13 @@ import static org.hamcrest.Matchers.is;
 /**
  * A {@link DataNodeRequest} is authorized by the security filter on the {@code indices()} its sender chose. The dataset
  * the {@link ExternalSourceExec} inside its plan reads was authorized where the query was planned; the data node executes
- * the read as carried, since in-cluster trust is transport trust. What the node still refuses is a cross-cluster-access
- * authentication. These tests send crafted requests straight to the data node action under the authentication a
- * coordinator would forward.
+ * the read as carried, since a peer on the ordinary transport port is trusted to act as any user. What the node refuses
+ * is a request from outside the cluster, here a cross-cluster-access authentication; the remote-cluster port is pinned
+ * in {@link ExternalSourceRequestShapeIT}. These tests send crafted requests straight to the data node action under the
+ * authentication a coordinator would forward.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.SUITE, numDataNodes = 1, numClientNodes = 0)
-public class DataNodeRequestDatasetAuthorizationIT extends SecurityIntegTestCase {
+public class DataNodeExternalReadTrustIT extends SecurityIntegTestCase {
 
     private static final TimeValue TIMEOUT = TimeValue.timeValueSeconds(30);
     private static final SecureString PASSWORD = new SecureString(SecuritySettingsSourceField.TEST_PASSWORD.toCharArray());

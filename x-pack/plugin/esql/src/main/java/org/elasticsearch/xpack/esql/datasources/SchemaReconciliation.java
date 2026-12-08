@@ -477,18 +477,25 @@ public final class SchemaReconciliation {
                     + "]: column ["
                     + fileAttr.name()
                     + "] is "
-                    + describeElement(fileElement)
+                    + describeElement(fileElement, refElement)
                     + ", in ["
                     + label.apply(refPath)
                     + "] it is "
-                    + describeElement(refElement)
+                    + describeElement(refElement, fileElement)
                     + STRICT_MISMATCH_FIX
             );
         }
     }
 
-    private static String describeElement(@Nullable EsField element) {
-        return element == null ? "not a list of structs" : "a list of structs of [" + ElementFields.describe(element) + "]";
+    /** {@code element} as a strict mismatch names it: the fields where it differs from {@code other}, or all of them. */
+    private static String describeElement(@Nullable EsField element, @Nullable EsField other) {
+        if (element == null) {
+            return "not a list of structs";
+        }
+        if (other == null) {
+            return "a list of structs of [" + ElementFields.describe(element) + "]";
+        }
+        return "a list of structs whose element differs in [" + ElementFields.describeDifference(element, other) + "]";
     }
 
     /**

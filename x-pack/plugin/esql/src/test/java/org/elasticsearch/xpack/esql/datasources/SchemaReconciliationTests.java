@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.WidenedColumn;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1610,8 +1611,8 @@ public class SchemaReconciliationTests extends ESTestCase {
 
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SchemaReconciliation.reconcileStrict(f1, metadata));
         assertEquals(
-            "[f2.parquet]: column [items] is a list of structs of [qty:long, sku:keyword], in [f1.parquet] it is a list of structs "
-                + "of [qty:integer, sku:keyword]; set [schema_resolution] to [union_by_name] to merge schemas",
+            "[f2.parquet]: column [items] is a list of structs whose element differs in [qty:long], in [f1.parquet] it is a list of "
+                + "structs whose element differs in [qty:integer]; set [schema_resolution] to [union_by_name] to merge schemas",
             e.getMessage()
         );
     }
@@ -1708,20 +1709,62 @@ public class SchemaReconciliationTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("the union of the files' columns has more than [4] columns"));
     }
 
-    /** A list of structs and a value of one name inside an element are a conflict, as indices that disagree on a field are. */
-    public void testUnionByNameListOfStructsAndValueInsideAnElementConflict() {
+    /**
+     * A list of structs and a value of one name inside an element follow the column rule for the same pair: the list loses its
+     * element and the type widens, whichever order the files come in.
+     */
+    public void testUnionByNameListOfStructsAndValueInsideAnElementFollowTheColumnRule() {
         Attribute list = items(ElementFields.collection("x", element(ElementFields.value("y", DataType.KEYWORD))));
-        Attribute value = items(ElementFields.value("x", DataType.LONG));
+        Attribute integer = items(ElementFields.value("x", DataType.INTEGER));
+        Attribute longs = items(ElementFields.value("x", DataType.LONG));
+        DataType columnRule = null;
+        for (List<Attribute> order : List.of(List.of(list, integer, longs), List.of(integer, longs, list), List.of(longs, list, integer))) {
+            Map<StoragePath, SourceMetadata> metadata = new LinkedHashMap<>();
+            for (int i = 0; i < order.size(); i++) {
+                metadata.put(path("s3://b/f" + i + ".parquet"), meta(List.of(order.get(i))));
+            }
+            EsField x = elementOf(SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING).unifiedSchema().get(0))
+                .getProperties()
+                .get("x");
+            assertFalse(order.toString(), ElementFields.isCollection(x));
+            assertEquals(order.toString(), Map.of(), x.getProperties());
+            columnRule = columnRule == null ? x.getDataType() : columnRule;
+            assertEquals(order.toString(), columnRule, x.getDataType());
+        }
+        // The same three as top-level columns.
+        Map<StoragePath, SourceMetadata> columns = new LinkedHashMap<>();
+        columns.put(path("s3://b/f1.parquet"), meta(List.of(attr("x", DataType.UNSUPPORTED))));
+        columns.put(path("s3://b/f2.parquet"), meta(List.of(attr("x", DataType.INTEGER))));
+        columns.put(path("s3://b/f3.parquet"), meta(List.of(attr("x", DataType.LONG))));
+        assertEquals(columnRule, SchemaReconciliation.reconcileUnionByName(columns, warning -> {}).unifiedSchema().get(0).dataType());
+    }
+
+    /** Elements that share more fields than a message lists still name the field where they differ. */
+    public void testStrictMismatchNamesTheDifferingFieldPastTheBound() {
+        EsField[] shared = new EsField[30];
+        for (int i = 0; i < shared.length; i++) {
+            shared[i] = ElementFields.value("a" + (char) ('a' + i / 26) + (char) ('a' + i % 26), DataType.LONG);
+        }
+        EsField[] withInteger = Arrays.copyOf(shared, 31);
+        withInteger[30] = ElementFields.value("z", DataType.INTEGER);
+        EsField[] withLong = Arrays.copyOf(shared, 31);
+        withLong[30] = ElementFields.value("z", DataType.LONG);
+        StoragePath f1 = path("s3://b/f1.parquet");
         Map<StoragePath, SourceMetadata> metadata = orderedMap(
-            path("s3://b/f1.parquet"),
-            meta(List.of(list)),
+            f1,
+            meta(List.of(items(withInteger))),
             path("s3://b/f2.parquet"),
-            meta(List.of(value))
+            meta(List.of(items(withLong)))
         );
 
-        SchemaReconciliation.Result result = SchemaReconciliation.reconcileUnionByName(metadata, WarningSinks.FAILING);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> SchemaReconciliation.reconcileStrict(f1, metadata));
 
-        assertEquals("x:long|nested", ElementFields.describe(elementOf(result.unifiedSchema().get(0))));
+        assertThat(
+            e.getMessage(),
+            containsString(
+                "whose element differs in [z:long], in [f1.parquet] it is a list of structs whose element differs in [z:integer]"
+            )
+        );
     }
 
     private static Attribute items(EsField... fields) {

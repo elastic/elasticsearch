@@ -11,8 +11,8 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.ElementFields;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.datasources.spi.TypeWidening;
 
 import java.util.HashMap;
 import java.util.List;
@@ -97,22 +97,41 @@ public class ElementFieldsTests extends ESTestCase {
         }
     }
 
-    /** A list of structs and anything else of one name conflict, and the conflict holds whatever is merged into it after. */
-    public void testUnionOfCollectionAndValueIsAStickyConflict() {
+    /**
+     * A list of structs and anything else of one name follow the column rule: the list loses its element and is an unsupported value,
+     * which keeps a struct's fields as any value does. The result is the same whatever the order.
+     */
+    public void testUnionOfCollectionAndOtherShapesDropsTheElement() {
         EsField a = element(ElementFields.collection("x", element(value("y", DataType.KEYWORD))));
-        EsField b = element(value("x", DataType.LONG));
-        EsField c = element(value("x", DataType.LONG));
+        EsField b = element(struct("x", value("w", DataType.DOUBLE)));
+        EsField c = element(ElementFields.collection("x", element(value("z", DataType.LONG))));
 
-        for (List<EsField> order : List.of(List.of(a, b, c), List.of(b, c, a), List.of(b, a, c))) {
+        for (List<EsField> order : List.of(List.of(a, b, c), List.of(b, c, a), List.of(a, c, b), List.of(c, b, a))) {
             EsField union = ElementFields.union(
                 ElementFields.union(order.get(0), order.get(1), ElementFieldsTests::widen),
                 order.get(2),
                 ElementFieldsTests::widen
             );
             EsField x = union.getProperties().get("x");
-            assertThat(order.toString(), x, instanceOf(InvalidMappedField.class));
-            assertEquals(order.toString(), "x:long|nested", ElementFields.describe(union));
+            assertFalse(order.toString(), ElementFields.isCollection(x));
+            assertEquals(order.toString(), DataType.UNSUPPORTED, x.getDataType());
+            assertEquals(order.toString(), "x:unsupported, x.w:double", ElementFields.describe(union));
         }
+    }
+
+    public void testDescribeDifferenceNamesOnlyWhatDiffers() {
+        EsField a = element(value("sku", DataType.KEYWORD), value("qty", DataType.INTEGER));
+        EsField b = element(value("sku", DataType.KEYWORD), value("qty", DataType.LONG), value("color", DataType.KEYWORD));
+
+        assertEquals("qty:integer", ElementFields.describeDifference(a, b));
+        assertEquals("color:keyword, qty:long", ElementFields.describeDifference(b, a));
+        assertEquals(
+            "no other fields",
+            ElementFields.describeDifference(
+                a,
+                element(value("sku", DataType.KEYWORD), value("qty", DataType.INTEGER), value("n", DataType.LONG))
+            )
+        );
     }
 
     public void testDescribeIsBounded() {
@@ -133,13 +152,9 @@ public class ElementFieldsTests extends ESTestCase {
         assertEquals(4, ElementFields.estimatedBytes(element, length -> 1));
     }
 
+    /** The rule {@code union_by_name} widens two columns' types by. */
     private static DataType widen(DataType a, DataType b) {
-        if (a == b) {
-            return a;
-        }
-        return a == DataType.INTEGER && b == DataType.LONG || a == DataType.LONG && b == DataType.INTEGER
-            ? DataType.LONG
-            : DataType.KEYWORD;
+        return TypeWidening.join(a, b);
     }
 
     private static EsField value(String name, DataType type) {

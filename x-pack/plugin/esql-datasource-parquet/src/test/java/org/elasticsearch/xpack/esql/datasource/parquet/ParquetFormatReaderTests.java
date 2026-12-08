@@ -876,6 +876,38 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertThat(e.getMessage(), endsWith(ParquetFormatReader.schemaWidthMessage(4)));
     }
 
+    /**
+     * Split discovery types a file by its columns alone: a file whose element fields alone push it past the cap still has its
+     * statistics typed, as it did before elements were described.
+     */
+    public void testSplitColumnTypesDoNotCountElementFields() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary sku (UTF8);
+                    optional int32 qty;
+                    optional double price;
+                  }
+                }
+              }
+            }
+            """);
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group row = factory.newGroup();
+            row.add("id", 1L);
+            return List.of(row);
+        });
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withSchemaMaxFields(4);
+        List<RangeAwareFormatReader.SplitRange> ranges = reader.discoverSplitRanges(createStorageObject(parquetData));
+        assertFalse(ranges.isEmpty());
+        for (RangeAwareFormatReader.SplitRange range : ranges) {
+            assertEquals(Map.of("id", DataType.LONG, "items", DataType.UNSUPPORTED), range.fileColumnTypes());
+        }
+    }
+
     /** A field name with a dot in it is one field of the element, as a column of that name is one column. */
     public void testElementFieldNamedWithADotIsOneField() throws Exception {
         MessageType schema = Types.buildMessage()

@@ -2441,15 +2441,16 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
 
     /**
      * This file's column types, flattened exactly as {@link #metadata} infers them from the same footer, so split
-     * discovery can interpret the footer statistics of a file whose types resolution never captured. {@code null}
-     * when the footer is wider than the schema cap: inference would reject that file too, and without types its
-     * statistics are simply left untrusted.
+     * discovery can interpret the footer statistics of a file whose types resolution never captured. Only the columns are
+     * counted against the schema cap, not the fields of a list of structs' element, which statistics never describe.
+     * {@code null} when the footer has more columns than the cap: inference would reject that file too, and without types
+     * its statistics are simply left untrusted.
      */
     @Nullable
     private Map<String, DataType> fileColumnTypes(MessageType parquetSchema) {
         List<Attribute> attributes;
         try {
-            attributes = convertParquetSchemaToAttributes(parquetSchema);
+            attributes = convertParquetSchemaToAttributes(parquetSchema, false);
         } catch (ExternalClientException e) {
             logger.debug("Parquet footer not flattened for split column types: [{}]", e.getMessage());
             return null;
@@ -4241,12 +4242,29 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
      * drop legitimate null rows for {@code OPTIONAL} columns.
      */
     private List<Attribute> convertParquetSchemaToAttributes(MessageType schema) {
+        return convertParquetSchemaToAttributes(schema, true);
+    }
+
+    /**
+     * As {@link #convertParquetSchemaToAttributes(MessageType)}, describing what the element of each list of structs holds only when
+     * {@code describeElements}: a caller that wants the columns' types alone neither pays for the element trees nor has a file
+     * refused for their width.
+     */
+    private List<Attribute> convertParquetSchemaToAttributes(MessageType schema, boolean describeElements) {
         // The attributes are charged as they are built and released on return, so a declared read, which the width cap
         // does not bound, still trips the breaker part-way through a footer with millions of leaves.
         try (SchemaBudget budget = new SchemaBudget(blockFactory.breaker())) {
             List<Attribute> attributes = new ArrayList<>();
             for (Type field : schema.getFields()) {
-                collectAttributes(field, field.getName(), 1, field.isRepetition(Type.Repetition.REQUIRED), attributes, budget);
+                collectAttributes(
+                    field,
+                    field.getName(),
+                    1,
+                    field.isRepetition(Type.Repetition.REQUIRED),
+                    describeElements,
+                    attributes,
+                    budget
+                );
             }
             return attributes;
         }
@@ -4306,6 +4324,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         String dottedPath,
         int depth,
         boolean pathAllRequired,
+        boolean describeElements,
         List<Attribute> out,
         SchemaBudget budget
     ) {
@@ -4339,13 +4358,13 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
             || logical instanceof LogicalTypeAnnotation.VariantLogicalTypeAnnotation) {
             budget.emit();
             DataType type = convertGroupTypeToEsql(group);
-            EsField element = type == DataType.UNSUPPORTED ? elementFields(group, dottedPath, depth, budget) : null;
+            EsField element = describeElements && type == DataType.UNSUPPORTED ? elementFields(group, dottedPath, depth, budget) : null;
             out.add(new ReferenceAttribute(Source.EMPTY, null, dottedPath, type, leafNullability, null, false, null, element));
             return;
         }
         for (Type child : group.getFields()) {
             boolean childAllRequired = pathAllRequired && child.isRepetition(Type.Repetition.REQUIRED);
-            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, out, budget);
+            collectAttributes(child, dottedPath + "." + child.getName(), depth + 1, childAllRequired, describeElements, out, budget);
         }
     }
 

@@ -16,6 +16,7 @@ import org.elasticsearch.common.component.LifecycleListener;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
+import org.elasticsearch.shutdown.PluginShutdownService;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.ml.MlTasks;
@@ -58,9 +59,10 @@ public class MlLifeCycleService {
 
     /**
      * Last resort for a stuck task: a job that has waited this long to open stops counting toward
-     * {@link MachineLearning#MAX_VACATING_JOBS}.
+     * {@link MachineLearning#MAX_VACATING_JOBS}. Must be clearly shorter than {@link #MAX_GRACEFUL_SHUTDOWN_TIME},
+     * so that stuck jobs free their slots and the drain continues before the nodes are reported safe to shut down.
      */
-    static final Duration VACATE_IN_FLIGHT_TIMEOUT = MAX_GRACEFUL_SHUTDOWN_TIME;
+    static final Duration VACATE_IN_FLIGHT_TIMEOUT = Duration.of(5, ChronoUnit.MINUTES);
 
     static final TimeValue VACATE_RECHECK_INTERVAL = TimeValue.timeValueSeconds(30);
 
@@ -324,7 +326,9 @@ public class MlLifeCycleService {
         synchronized (this) {
             pendingRecheck = null;
         }
-        signalGracefulShutdown(Set.copyOf(shutdownStartTimes.keySet()));
+        // Read the markers from the same state, so a recheck cannot restart a drain whose marker was removed.
+        ClusterState state = clusterService.state();
+        signalGracefulShutdown(state, PluginShutdownService.shutdownNodes(state), Clock.systemUTC());
     }
 
     private synchronized void stopVacating() {

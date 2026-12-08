@@ -120,6 +120,9 @@ These settings are for advanced use cases; the default values are generally suff
 `xpack.ml.max_ml_node_size`
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) The maximum node size for {{ml}} nodes in a deployment that supports automatic cluster scaling. If you set it to the maximum possible size of future {{ml}} nodes, when a {{ml}} job is assigned to a lazy node it can check (and fail quickly) when scaling cannot support the size of the job. When the {{operator-feature}} is enabled, this setting can be updated only by operator users. Defaults to `0b`, which means it will be assumed that automatic cluster scaling can add arbitrarily large nodes to the cluster.
 
+`xpack.ml.max_vacating_jobs`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) The maximum number of {{anomaly-jobs}} in the cluster that nodes marked for shutdown hand over to other nodes at the same time. A job counts from when its node starts to vacate it until it opens on another node, fails, or is closed. A job that has not opened after 5 minutes stops counting. Set this value when you shut down or upgrade {{ml}} nodes that run many jobs, so that each job waits only a short time before it opens again. The limit is soft. Jobs that other nodes marked for shutdown are still closing can exceed it for a short time. Defaults to `0`, which means no limit. Each node marked for shutdown then hands over all of its jobs at once.
+
 $$$xpack.ml.trained_models.graph_validation_enabled$$$
 
 `xpack.ml.trained_models.graph_validation_enabled` {applies_to}`stack: ga 9.4`

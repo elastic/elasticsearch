@@ -56,6 +56,7 @@ import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -66,6 +67,7 @@ import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_IN_FLIGHT_TIM
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.VACATE_RECHECK_INTERVAL;
 import static org.elasticsearch.xpack.ml.MlLifeCycleService.isNodeSafeToShutdown;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.nullValue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -539,10 +541,40 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         PersistentTasksCustomMetadata.Builder next = PersistentTasksCustomMetadata.builder();
         addJob(next, "job-1", "node-3", JobState.OPENED);
         addJob(next, "job-2", "node-2", JobState.OPENED);
-        when(clusterService.state()).thenReturn(stateWithLocalNode2(next));
+        when(clusterService.state()).thenReturn(withShutdownMarkers(stateWithLocalNode2(next), "node-2"));
         recheck.getValue().run();
 
         verify(autodetectProcessManager, times(2)).vacateOpenJobsOnThisNode(eq(1), any());
+    }
+
+    public void testRecheckGivenMarkerRemovedFromItsStateShouldNotVacate() {
+        MlLifeCycleService service = createService(1);
+        when(autodetectProcessManager.vacateOpenJobsOnThisNode(anyInt(), any())).thenReturn(List.of("job-1"));
+        when(autodetectProcessManager.numberOfJobsNotYetVacating()).thenReturn(1);
+        PersistentTasksCustomMetadata.Builder tasks = PersistentTasksCustomMetadata.builder();
+        addJob(tasks, "job-1", "node-2", JobState.OPENED);
+        addJob(tasks, "job-2", "node-2", JobState.OPENED);
+        service.signalGracefulShutdown(stateWithLocalNode2(tasks), List.of("node-2"), fixedClock(Instant.now()));
+        ArgumentCaptor<Runnable> recheck = ArgumentCaptor.forClass(Runnable.class);
+        verify(threadPool).schedule(recheck.capture(), eq(VACATE_RECHECK_INTERVAL), any());
+
+        // job-1 has opened elsewhere, which frees the slot, but the marker for node-2 is gone.
+        PersistentTasksCustomMetadata.Builder next = PersistentTasksCustomMetadata.builder();
+        addJob(next, "job-1", "node-3", JobState.OPENED);
+        addJob(next, "job-2", "node-2", JobState.OPENED);
+        when(clusterService.state()).thenReturn(stateWithLocalNode2(next));
+        recheck.getValue().run();
+
+        verify(autodetectProcessManager, times(1)).vacateOpenJobsOnThisNode(anyInt(), any());
+        assertThat(service.getShutdownStartTime("node-2"), nullValue());
+    }
+
+    public void testInFlightTimeoutShouldFreeSlotsBeforeShutdownIsReportedSafe() {
+        // Stuck jobs must free their slots, and the next recheck must vacate more, before the no-progress timeout fires.
+        assertThat(
+            VACATE_IN_FLIGHT_TIMEOUT.plusMillis(VACATE_RECHECK_INTERVAL.millis()).compareTo(MAX_GRACEFUL_SHUTDOWN_TIME),
+            lessThan(0)
+        );
     }
 
     public void testIsNodeSafeToShutdownGivenSlowProgressShouldTimeOutFromLastProgress() {
@@ -774,6 +806,16 @@ public class MlLifeCycleServiceTests extends ESTestCase {
         nodes.masterNodeId("node-1").localNodeId(localNodeId);
         Metadata metadata = Metadata.builder().putCustom(PersistentTasksCustomMetadata.TYPE, tasks.build()).build();
         return ClusterState.builder(ClusterState.EMPTY_STATE).nodes(nodes).metadata(metadata).build();
+    }
+
+    private static ClusterState withShutdownMarkers(ClusterState state, String... nodeIds) {
+        Map<String, SingleNodeShutdownMetadata> markers = new HashMap<>();
+        for (String nodeId : nodeIds) {
+            markers.put(nodeId, restartMarker(nodeId, System.currentTimeMillis()));
+        }
+        return ClusterState.builder(state)
+            .metadata(Metadata.builder(state.metadata()).putCustom(NodesShutdownMetadata.TYPE, new NodesShutdownMetadata(markers)))
+            .build();
     }
 
     private static Clock fixedClock(Instant instant) {

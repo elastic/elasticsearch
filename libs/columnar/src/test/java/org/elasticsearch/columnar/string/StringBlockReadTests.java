@@ -617,6 +617,56 @@ public class StringBlockReadTests extends ColumnarStringTestCase {
         });
     }
 
+    /**
+     * One escaped value is enough for a column not to be called sorted, though every page away from it is in order.
+     * Those pages are still read by run, and the page holding the escape is read the general way.
+     */
+    public void testPagesOfAColumnWithAnEscapeThatIsInOrder() throws IOException {
+        final int terms = between(3, 20);
+        final BytesRef[] docValues = new BytesRef[between(3000, 8000)];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(String.format(Locale.ROOT, "host-%05d", d * terms / docValues.length));
+        }
+        // Held by one document only, so the dictionary leaves it out, and in order between its neighbours.
+        final int escaped = docValues.length / 2;
+        docValues[escaped] = new BytesRef(docValues[escaped].utf8ToString() + "-once");
+        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            assertThat("something escaped", reader.escapeCount(), greaterThan(0L));
+            assertFalse("a column with an escape is not called sorted", reader.valuesSorted());
+            final int[] docs = new int[docValues.length];
+            for (int d = 0; d < docs.length; d++) {
+                docs[d] = d;
+            }
+            for (int page : new int[] { 16, 128, 1000, between(1, 3000) }) {
+                for (int from = 0; from < docs.length; from += page) {
+                    assertPage(reader, docValues, docs, from, Math.min(page, docs.length - from), Shape.ANY);
+                }
+            }
+        });
+    }
+
+    /**
+     * A column not called sorted whose pages are not in order stops being tried, and is read the general way from
+     * then on. The pages still have to come back right when it does.
+     */
+    public void testUnorderedColumnStopsBeingTried() throws IOException {
+        final String[] terms = { "alpha", "bravo", "charlie" };
+        final BytesRef[] docValues = new BytesRef[between(4000, 8000)];
+        for (int d = 0; d < docValues.length; d++) {
+            docValues[d] = new BytesRef(terms[(d / 3) % terms.length]);
+        }
+        withColumn(docValues, randomValidBlockSize(), randomChunkCodec(), randomTargetChunkBytes(), ROOMY, (metadata, reader) -> {
+            assertFalse("the terms rotate", reader.valuesSorted());
+            final int[] docs = new int[docValues.length];
+            for (int d = 0; d < docs.length; d++) {
+                docs[d] = d;
+            }
+            for (int from = 0; from < docs.length; from += 64) {
+                assertPage(reader, docValues, docs, from, Math.min(64, docs.length - from), Shape.ANY);
+            }
+        });
+    }
+
     /** Random sorted columns, each page checked against the values the documents hold. */
     public void testRandomSortedColumns() throws IOException {
         final int terms = between(1, 2000);

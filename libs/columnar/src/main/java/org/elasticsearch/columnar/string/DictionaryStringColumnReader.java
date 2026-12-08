@@ -82,6 +82,12 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
     /** The ordinal of each run of one term in a sorted page, in the order the runs arrive. */
     private int[] runOrdinals = new int[0];
 
+    /** How many pages in a row were not in term order, which is what stops a column not called sorted being tried. */
+    private int unorderedPages;
+
+    /** Pages in a row that may fail the order check before a column not called sorted is read the general way. */
+    private static final int MAX_UNORDERED_PAGES = 16;
+
     DictionaryStringColumnReader(StringColumnMetadata.Dictionary column, ColumnInputs inputs, IndexInput skipIndex) throws IOException {
         // The ordinals are what this column addresses in blocks; the dictionary keeps one term to a block.
         super(column, inputs, column.ordinals().blockSize());
@@ -848,22 +854,29 @@ public final class DictionaryStringColumnReader extends StringColumnReader {
             }
         }
 
-        // A column whose values arrive in term order hands a page over as runs of one term, which already are the
-        // page's terms in term order, so none of them needs finding by hashing. Escapes are named by their bytes
-        // and not by a term, so a page that holds one takes the general path.
-        if (valuesSorted() && escapedInPage == 0 && values > 0) {
+        // A page whose values arrive in term order is handed over as runs of one term, which already are the page's
+        // terms in term order, so none of them needs finding by hashing. Escapes are named by their bytes and not by
+        // a term, so a page that holds one takes the general path.
+        //
+        // A column is called sorted only if none of its values escaped, and one escape in a segment of millions is
+        // enough to lose that. The pages away from it are still in order, so the order of each page is what decides,
+        // and the column's flag only says where to look for it: a column that is not called sorted is tried until
+        // pages keep failing, so a column that really is unordered stops paying for the check.
+        if (escapedInPage == 0 && values > 0 && (valuesSorted() || unorderedPages < MAX_UNORDERED_PAGES)) {
             final int runs = countSortedRuns(values);
             if (runs > 0) {
+                unorderedPages = 0;
                 return appendRuns(values, runs, counts, docCount, sink);
             }
+            unorderedPages++;
         }
         return appendFromPageTerms(values, escapedInPage, counts, docCount, sink);
     }
 
     /**
      * How many runs of one term {@code pageOrdinals[0..values)} holds, or -1 when they do not arrive in
-     * non-decreasing order. The column's sorted flag says they should, but a page that disagrees is handed to the
-     * general path rather than trusted, so a wrong flag costs time and never correctness. Nothing is written.
+     * non-decreasing order. Only the page's own ordinals are believed, never the column's sorted flag, so a flag
+     * that is wrong in either direction costs time and never correctness. Nothing is written.
      */
     int countSortedRuns(int values) {
         int runs = 1;

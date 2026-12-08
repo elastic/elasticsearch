@@ -90,6 +90,7 @@ import static org.elasticsearch.cluster.metadata.IndexMetadata.INDEX_UUID_NA_VAL
 import static org.elasticsearch.cluster.metadata.MetadataCreateIndexService.INDEX_LIMIT_EXCEEDED_EXCEPTION_VERSION;
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureExpectedToken;
 import static org.elasticsearch.common.xcontent.XContentParserUtils.ensureFieldName;
+import static org.elasticsearch.index.SliceIndexing.SEARCH_SLICE_MISSING_EXCEPTION_VERSION;
 import static org.elasticsearch.index.SliceIndexing.SLICE_MISSING_EXCEPTION_VERSION;
 import static org.elasticsearch.index.engine.DocValuesUpdateBaseNotPresentException.DOC_VALUES_UPDATE_BASE_NOT_PRESENT_EXCEPTION_VERSION;
 import static org.elasticsearch.index.engine.OCCNotSupportedException.OCC_NOT_SUPPORTED_EXCEPTION_VERSION;
@@ -2227,10 +2228,16 @@ public class ElasticsearchException extends RuntimeException implements ToXConte
             198,
             SHARD_RESTORING_EXCEPTION_VERSION
         ),
+        SEARCH_SLICE_MISSING_EXCEPTION(
+            org.elasticsearch.action.search.SearchSliceMissingException.class,
+            org.elasticsearch.action.search.SearchSliceMissingException::new,
+            199,
+            SEARCH_SLICE_MISSING_EXCEPTION_VERSION
+        ),
         DOC_VALUES_UPDATE_BASE_NOT_PRESENT_EXCEPTION(
             org.elasticsearch.index.engine.DocValuesUpdateBaseNotPresentException.class,
             org.elasticsearch.index.engine.DocValuesUpdateBaseNotPresentException::new,
-            199,
+            200,
             DOC_VALUES_UPDATE_BASE_NOT_PRESENT_EXCEPTION_VERSION
         );
 

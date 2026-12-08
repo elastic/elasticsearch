@@ -65,6 +65,9 @@ public interface VectorScorerFactory {
     /** Create a new {@link AshBlockScorer} for ASH codes in the {@link AshFastScan} layout, scored against lookup tables. */
     AshBlockScorer newAshFastScanScorer(IndexInput input, int nDims, int bitsPerDim) throws IOException;
 
+    /** Create a new {@link AshBlockScorer} for 4-bit ASH codes in the {@link AshInt4Row} layout, scored against an int8 query. */
+    AshBlockScorer newAshInt4RowScorer(IndexInput input, int nDims) throws IOException;
+
     ES93BinaryQuantizedVectorScorer newES93BinaryQuantizedVectorScorer(IndexInput input, int dimensions, int vectorLengthInBytes)
         throws IOException;
 

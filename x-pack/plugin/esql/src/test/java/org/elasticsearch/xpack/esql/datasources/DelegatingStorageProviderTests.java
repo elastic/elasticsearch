@@ -263,8 +263,8 @@ public class DelegatingStorageProviderTests extends ESTestCase {
         );
         // Any LocalFileAccess passes a non-file path through, so a disabled one shows the forward is unconditional.
         decorators.put(
-            LocalFileAccessStorageProvider.class.getSimpleName(),
-            d -> new LocalFileAccessStorageProvider(d, LocalFileAccess.create(Settings.EMPTY))
+            AllowlistEnforcingStorageProvider.class.getSimpleName(),
+            d -> new AllowlistEnforcingStorageProvider(d, LocalFileAccess.create(Settings.EMPTY))
         );
         // The pooled lease is the one that cannot be constructed directly: it is private to the cache.
         decorators.put("PooledStorageProvider", DelegatingStorageProviderTests::pooled);

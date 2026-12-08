@@ -340,49 +340,6 @@ public class LocalFileAccessTests extends ESTestCase {
     }
 
     /**
-     * The string comparison that serves normal paths and the parse-and-normalize that serves the rest must agree on
-     * every path. Each case is decided by {@code ensureReadable} and by {@link PathUtils#get(Path[], String)}, the
-     * comparison {@code path.repo} uses.
-     */
-    public void testEnsureReadableAgreesWithPathNormalization() {
-        Path allowed = createTempDir();
-        LocalFileAccess access = allowing(allowed);
-        String root = allowed.toString().replace('\\', '/');
-        List<String> cases = List.of(
-            root,
-            root + "/",
-            root + "/a.csv",
-            root + "/d/",
-            root + "/.hidden",
-            root + "/..hidden",
-            root + "/a.",
-            root + "/./a.csv",
-            root + "//a.csv",
-            root + "/a/..",
-            root + "/a/../..",
-            root + "/..",
-            root + "/../" + allowed.getFileName() + "/a.csv",
-            root + "-sibling/a.csv",
-            root + "x",
-            root.substring(0, root.length() - 1),
-            "/",
-            "/etc/passwd"
-        );
-        for (String local : cases) {
-            StoragePath path = StoragePath.of("file://" + (local.startsWith("/") ? "" : "/") + local);
-            boolean expected = PathUtils.get(new Path[] { allowed }, path.localPath()) != null;
-            boolean actual;
-            try {
-                access.ensureReadable(path);
-                actual = true;
-            } catch (IllegalArgumentException e) {
-                actual = false;
-            }
-            assertThat(local, actual, equalTo(expected));
-        }
-    }
-
-    /**
      * Whatever {@code ensureReadable} accepts, the path it returns lands under the root when opened the way the
      * {@code file} provider opens it: parsed as a local path and resolved against the process directory. A path with
      * no leading separator after the scheme, such as {@code file:///C:/outside.csv} on Linux, is relative; checking it
@@ -416,14 +373,5 @@ public class LocalFileAccessTests extends ESTestCase {
         LocalFileAccess access = LocalFileAccess.create(Settings.builder().putList("esql.external.local_allowed_paths", "/").build());
         StoragePath path = StoragePath.of("file:///etc/passwd");
         assertThat(access.ensureReadable(path), sameInstance(path));
-    }
-
-    public void testIsNormalAbsolute() {
-        for (String normal : List.of("/", "/a", "/a/b.csv", "/a/b/", "/.hidden", "/..x", "/a./b")) {
-            assertTrue(normal, LocalFileAccess.isNormalAbsolute(normal));
-        }
-        for (String other : List.of("", "a/b", "/./a", "/a/.", "/a/..", "/../a", "//a", "/a//b", "/a\\b")) {
-            assertFalse(other, LocalFileAccess.isNormalAbsolute(other));
-        }
     }
 }

@@ -28,11 +28,11 @@ import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 
 /**
- * {@link LocalFileAccessStorageProvider} checks every path before the provider beneath it sees it, and hands that
+ * {@link AllowlistEnforcingStorageProvider} checks every path before the provider beneath it sees it, and hands that
  * provider the path it checked. Each test drives every path-taking method of {@link StorageProvider} through the
  * wrapper against a provider that only records what reached it.
  */
-public class LocalFileAccessStorageProviderTests extends ESTestCase {
+public class AllowlistEnforcingStorageProviderTests extends ESTestCase {
 
     /** One path-taking call, named so a failure says which method let a path through. */
     private record PathCall(String name, Call call) {}
@@ -64,7 +64,7 @@ public class LocalFileAccessStorageProviderTests extends ESTestCase {
         allowed = createTempDir();
         raw = new Recording();
         Settings settings = Settings.builder().putList("esql.external.local_allowed_paths", allowed.toString()).build();
-        wrapped = new LocalFileAccessStorageProvider(raw, LocalFileAccess.create(settings));
+        wrapped = new AllowlistEnforcingStorageProvider(raw, LocalFileAccess.create(settings));
     }
 
     public void testAllowedPathReachesTheProviderUnchanged() throws IOException {
@@ -109,7 +109,7 @@ public class LocalFileAccessStorageProviderTests extends ESTestCase {
     }
 
     public void testDisabledAccessRefusesEveryPath() {
-        StorageProvider disabled = new LocalFileAccessStorageProvider(raw, LocalFileAccess.create(Settings.EMPTY));
+        StorageProvider disabled = new AllowlistEnforcingStorageProvider(raw, LocalFileAccess.create(Settings.EMPTY));
         StoragePath inside = StoragePath.ofLocalPath(allowed.resolve("f.csv"));
         for (PathCall call : EVERY_PATH_CALL) {
             IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> call.call().call(disabled, inside));
@@ -129,8 +129,8 @@ public class LocalFileAccessStorageProviderTests extends ESTestCase {
                 continue;
             }
             pathTaking++;
-            Method declared = LocalFileAccessStorageProvider.class.getMethod(method.getName(), method.getParameterTypes());
-            assertThat(method.toString(), declared.getDeclaringClass(), equalTo(LocalFileAccessStorageProvider.class));
+            Method declared = AllowlistEnforcingStorageProvider.class.getMethod(method.getName(), method.getParameterTypes());
+            assertThat(method.toString(), declared.getDeclaringClass(), equalTo(AllowlistEnforcingStorageProvider.class));
         }
         assertThat("every path-taking method is driven by the tests above", EVERY_PATH_CALL.size(), equalTo(pathTaking));
     }

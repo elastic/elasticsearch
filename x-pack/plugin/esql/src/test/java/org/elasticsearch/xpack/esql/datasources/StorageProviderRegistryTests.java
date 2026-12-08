@@ -788,7 +788,7 @@ public class StorageProviderRegistryTests extends ESTestCase {
     }
 
     private static Predicate<StorageProvider> isAllowlistCheck() {
-        return p -> p instanceof LocalFileAccessStorageProvider;
+        return p -> p instanceof AllowlistEnforcingStorageProvider;
     }
 
     /** The provider and every decorator beneath it, outermost first. */

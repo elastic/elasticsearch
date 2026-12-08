@@ -61,22 +61,12 @@ public class LocalFileAccess {
         }
     };
 
-    /** The fast path in {@link #ensureReadable} compares strings, which is only sound where the separator is {@code /}. */
-    private static final boolean SLASH_SEPARATED = PathUtils.getDefaultFileSystem().getSeparator().equals("/");
-
     private final boolean enabled;
     private final Path[] allowedRoots;
-    /** Each allowed root as a string ending in {@code /}, for the fast path in {@link #ensureReadable}. */
-    private final String[] rootPrefixes;
 
     private LocalFileAccess(boolean enabled, Path[] allowedRoots) {
         this.enabled = enabled;
         this.allowedRoots = allowedRoots;
-        this.rootPrefixes = new String[allowedRoots.length];
-        for (int i = 0; i < allowedRoots.length; i++) {
-            String root = allowedRoots[i].toString();
-            rootPrefixes[i] = root.endsWith("/") ? root : root + "/";
-        }
     }
 
     /**
@@ -153,11 +143,10 @@ public class LocalFileAccess {
      * are resolved without consulting the filesystem, so a symbolic link inside a root is followed when the file is
      * opened. Non-{@code file} schemes are returned unchanged.
      *
-     * <p>This runs on every object a read opens. An absolute path with no {@code .}, {@code ..} or empty segment is
-     * already normal, so it is compared as a string and returned as is; only other paths are parsed and normalized.
      *
      * @throws IllegalArgumentException if local-disk access is disabled or the path is outside every allowed root
      */
+    @SuppressForbidden(reason = "resolves a file:// path to the Path the local storage provider opens")
     public StoragePath ensureReadable(StoragePath path) {
         if ("file".equalsIgnoreCase(path.scheme()) == false) {
             return path;
@@ -165,54 +154,15 @@ public class LocalFileAccess {
         if (enabled == false) {
             throw new IllegalArgumentException(LOCAL_DISK_DISABLED_MESSAGE);
         }
-        String localPath = path.localPath();
-        if (SLASH_SEPARATED && isNormalAbsolute(localPath)) {
-            for (String root : rootPrefixes) {
-                if (localPath.startsWith(root) || (localPath.length() == root.length() - 1 && root.startsWith(localPath))) {
-                    return path;
-                }
-            }
-            throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
-        }
+        // Resolve the way LocalStorageProvider opens it: against the process directory, then normalized.
+        Path opened = PathUtils.get(path.localPath());
+        Path resolved = opened.toAbsolutePath().normalize();
         for (Path root : allowedRoots) {
-            Path resolved = root.resolve(localPath).normalize();
             if (resolved.startsWith(root)) {
-                return StoragePath.ofLocalPath(resolved);
+                return resolved.equals(opened) ? path : StoragePath.ofLocalPath(resolved);
             }
         }
         throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
-    }
-
-    /** True for an absolute {@code /}-separated path with no {@code .}, {@code ..} or empty segment before its end. */
-    static boolean isNormalAbsolute(String path) {
-        int length = path.length();
-        if (length == 0 || path.charAt(0) != '/') {
-            return false;
-        }
-        int segmentStart = 1;
-        for (int i = 1; i <= length; i++) {
-            if (i < length) {
-                char c = path.charAt(i);
-                if (c == '\\') {
-                    return false;
-                }
-                if (c != '/') {
-                    continue;
-                }
-            }
-            int segmentLength = i - segmentStart;
-            if (segmentLength == 0 && i < length) {
-                return false;
-            }
-            if (segmentLength == 1 && path.charAt(segmentStart) == '.') {
-                return false;
-            }
-            if (segmentLength == 2 && path.charAt(segmentStart) == '.' && path.charAt(segmentStart + 1) == '.') {
-                return false;
-            }
-            segmentStart = i + 1;
-        }
-        return true;
     }
 
     /**

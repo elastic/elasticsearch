@@ -20,14 +20,14 @@ import java.time.Instant;
  * Sends every path a {@code file} provider is asked to open, list or stat through
  * {@link LocalFileAccess#ensureReadable}, and hands the provider the path that was checked. A path-taking method of
  * {@link StorageProvider} that is not overridden here would reach the disk unchecked;
- * {@code LocalFileAccessStorageProviderTests} fails if one is added without an override.
+ * {@code AllowlistEnforcingStorageProviderTests} fails if one is added without an override.
  */
-final class LocalFileAccessStorageProvider extends DelegatingStorageProvider {
+final class AllowlistEnforcingStorageProvider extends DelegatingStorageProvider {
 
     private final StorageProvider delegate;
     private final LocalFileAccess localFileAccess;
 
-    LocalFileAccessStorageProvider(StorageProvider delegate, LocalFileAccess localFileAccess) {
+    AllowlistEnforcingStorageProvider(StorageProvider delegate, LocalFileAccess localFileAccess) {
         this.delegate = delegate;
         this.localFileAccess = localFileAccess;
     }

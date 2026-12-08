@@ -45,7 +45,7 @@ import java.util.function.BooleanSupplier;
  *
  * <p>Every provider is wrapped with retry logic for transient storage failures (503, 429, connection resets, timeouts).
  * Wrap order: {@code caller → Retryable(with adaptive backoff) → ConcurrencyLimited → raw provider} for remote schemes,
- * and {@code caller → Retryable → LocalFileAccessStorageProvider → raw provider} for {@code file}.
+ * and {@code caller → Retryable → AllowlistEnforcingStorageProvider → raw provider} for {@code file}.
  * Providers built from a non-empty storage config are additionally pooled: {@code createProvider} returns a
  * lease wrapper whose {@code close()} returns the client to {@link StorageProviderCache}.
  *
@@ -366,7 +366,7 @@ public class StorageProviderRegistry implements Closeable {
         StorageProvider inner;
         if ("file".equals(scheme)) {
             // Every path a file:// provider opens, lists or stats is checked against local_allowed_paths.
-            inner = new LocalFileAccessStorageProvider(provider, localFileAccess);
+            inner = new AllowlistEnforcingStorageProvider(provider, localFileAccess);
         } else {
             inner = new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
         }

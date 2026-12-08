@@ -5309,6 +5309,15 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
         waitForPrimaryTermAndGeneration(getOperationPrimaryTerm(), segmentGeneration, listener);
     }
 
+    /// Notifies listeners waiting on [#waitForEngineOrClosedShard(ActionListener)] once an unpromotable shard's engine
+    /// has been opened during recovery, without opening [#searchReadyGate] to live search traffic.
+    public void notifyEngineOpenedForUnpromotableRecovery() {
+        assert shardRouting.isPromotableToPrimary() == false : "expected unpromotable shard but got " + shardRouting;
+        assert getEngineOrNull() != null || state == IndexShardState.CLOSED
+            : "expected engine to be open or shard closed for " + shardId + ", state=" + state;
+        checkAndCallWaitForEngineOrClosedShardListeners();
+    }
+
     private void checkAndCallWaitForEngineOrClosedShardListeners() {
         if (getEngineOrNull() != null || state == IndexShardState.CLOSED) {
             waitForEngineOrClosedShardListeners.onResponse(null);

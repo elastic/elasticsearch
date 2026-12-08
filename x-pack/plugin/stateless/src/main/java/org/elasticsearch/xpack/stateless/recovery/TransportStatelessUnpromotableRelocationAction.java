@@ -62,6 +62,7 @@ import org.elasticsearch.tasks.Task;
 import org.elasticsearch.transport.TransportRequestOptions;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.stateless.StatelessComponents;
+import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
@@ -118,6 +119,7 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
     private final PITRelocationService pitRelocationService;
     private final ObjectStoreService objectStoreService;
     private final PitRelocationMetrics pitRelocationMetrics;
+    private final SharedBlobCacheWarmingService warmingService;
 
     private static final Logger logger = LogManager.getLogger(TransportStatelessUnpromotableRelocationAction.class);
 
@@ -132,7 +134,8 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
         SearchService searchService,
         PITRelocationService pitRelocationService,
         StatelessComponents statelessComponents,
-        PitRelocationMetrics pitRelocationMetrics
+        PitRelocationMetrics pitRelocationMetrics,
+        SharedBlobCacheWarmingService warmingService
     ) {
         super(TYPE.name(), actionFilters, transportService.getTaskManager(), EsExecutors.DIRECT_EXECUTOR_SERVICE);
         this.transportService = transportService;
@@ -143,6 +146,7 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
         this.peerRecoveryTargetService = peerRecoveryTargetService;
         this.objectStoreService = statelessComponents.getObjectStoreService();
         this.pitRelocationMetrics = pitRelocationMetrics;
+        this.warmingService = warmingService;
         var threadPool = transportService.getThreadPool();
         this.recoveryExecutor = threadPool.generic();
         this.threadContext = threadPool.getThreadContext();
@@ -194,9 +198,19 @@ public class TransportStatelessUnpromotableRelocationAction extends TransportAct
                 // Skip unnecessary intermediate stages
                 recoveryState.setStage(RecoveryState.Stage.VERIFY_INDEX);
                 recoveryState.setStage(RecoveryState.Stage.TRANSLOG);
+                // By design, if opening the engine or another step here fails before awaitSearchRecoveryOfflineWarming, we do not
+                // explicitly abort offline warming: recovery failure closes the shard which is detected by the warmer.
                 indexShard.openEngineAndSkipTranslogRecovery();
                 recoveryState.getIndex().setFileDetailsComplete();
                 recoveryState.setStage(RecoveryState.Stage.FINALIZE);
+                if (warmingService.isOpenEngineDuringWarmingEnabled()) {
+                    // Notify the listeners early. The call is idempotent, so no need to coordinate with other downstream callers.
+                    indexShard.notifyEngineOpenedForUnpromotableRecovery();
+                }
+                return null;
+            }).<Void>andThen(l -> warmingService.awaitSearchRecoveryOfflineWarming(indexShard, l)).andThenApply(unused -> {
+                // Must stay after awaiting offline warming (same reason as after preRecovery above).
+                indexShard.ensureRecoveryNotCancelled();
                 return null;
             })
                 .<RelocationHandoffResponse>andThen(l -> maybeSendStartHandoffRequest(indexShard, task, request, l))

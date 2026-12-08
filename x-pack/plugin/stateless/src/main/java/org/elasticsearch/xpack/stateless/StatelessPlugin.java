@@ -793,6 +793,8 @@ public class StatelessPlugin extends Plugin
             clusterService.getClusterSettings(),
             searchRecoveryTimeoutCalculationService
         );
+        // createSharedBlobCacheWarmingService may return a subclass, so we bind the component explicitly
+        components.add(new PluginComponentBinding<>(SharedBlobCacheWarmingService.class, cacheWarmingService));
         setAndGet(this.sharedBlobCacheWarmingService, cacheWarmingService);
 
         var clusterStateCleanupService = new StatelessClusterStateCleanupService(threadPool, objectStoreService, clusterService);

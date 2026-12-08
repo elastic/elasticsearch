@@ -3921,11 +3921,6 @@ public class EsqlSession {
         // surfaces it in the failure log.
         planSnapshot = planSnapshot.withOptimized(optimizedPlan);
         PhysicalPlan physicalPlan = optimizedPhysicalPlan(optimizedPlan, phase, physicalPlanOptimizer, planTimeProfile);
-        if (physicalPlanOptimizer.context().configuration().unlimitedResults()) {
-            // No implicit Limit was added, so a plan without a pipeline breaker maps to a bare FragmentExec. Give it the exchange
-            // that a Limit would have made, so that it still splits into a coordinator plan and a data node plan.
-            physicalPlan = Mapper.ensureExchangeForSubPlan(physicalPlan);
-        }
         physicalPlan = PlannerUtils.integrateEsFilterIntoFragment(
             physicalPlan,
             request.filter(),
@@ -4144,9 +4139,15 @@ public class EsqlSession {
         PlanTimeProfile planTimeProfile
     ) {
         long start = planTimeProfile == null ? 0L : System.nanoTime();
-        var plan = physicalPlanOptimizer.optimize(
-            physicalPlan(new Versioned<>(optimizedPlan, physicalPlanOptimizer.context().minimumVersion()), phase)
-        );
+        PhysicalPlan mapped = physicalPlan(new Versioned<>(optimizedPlan, physicalPlanOptimizer.context().minimumVersion()), phase);
+        if (physicalPlanOptimizer.context().configuration().unlimitedResults()) {
+            // No implicit Limit was added, so a plan without a pipeline breaker maps to a bare FragmentExec. Give it the exchange
+            // that a Limit would have made, so that it still splits into a coordinator plan and a data node plan. This must happen
+            // before optimization: ProjectAwayColumns only puts the fragment's output into a fragment under an exchange, and without
+            // it the data node loads only the fields its plan references, which can leave out columns of the output.
+            mapped = Mapper.ensureExchangeForSubPlan(mapped);
+        }
+        var plan = physicalPlanOptimizer.optimize(mapped);
         if (planTimeProfile != null) {
             planTimeProfile.addPhysicalOptimizationPlanTime(System.nanoTime() - start);
         }

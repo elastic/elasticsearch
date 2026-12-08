@@ -4248,20 +4248,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 // INTO returns one stats row, so the default 1000 cap must not truncate the rows it writes.
                 return logicalPlan;
             }
-            if (context.configuration().unlimitedResults()) {
-                // A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and
-                // max_bytes, so neither the default limit nor the max-size cap applies to it.
-                OrderBy sort = Into.unboundedSort(logicalPlan);
-                if (sort != null) {
-                    throw new VerificationException(List.of(Failure.fail(sort, UNBOUNDED_SORT_WITHOUT_LIMIT, sort.sourceText())));
-                }
-                return logicalPlan;
-            }
             Describe describe = boundingDescribe(logicalPlan);
             if (describe != null) {
                 // DESCRIBE returns one row per column, so a lower limit would only drop columns.
                 var source = logicalPlan.source();
                 return new Limit(source, new Literal(source, describe.child().output().size(), DataType.INTEGER), logicalPlan);
+            }
+            if (context.configuration().unlimitedResults()) {
+                // A stream with store=none sends the pages to the client as they are produced and is bounded by its own max_rows and
+                // max_bytes, so neither the default limit nor the max-size cap applies to it. With no implicit limit PushLimitToKnn has
+                // nothing to push, so a knn with no k option and no LIMIT after it fails in Knn.postOptimizationVerification.
+                OrderBy sort = Into.unboundedSort(logicalPlan);
+                if (sort != null) {
+                    throw new VerificationException(List.of(Failure.fail(sort, UNBOUNDED_SORT_WITHOUT_LIMIT, sort.sourceText())));
+                }
+                return logicalPlan;
             }
             // A LIMIT or a time-series aggregation in the subquery of an IN or a JOIN shapes only that subquery's result, not what
             // the query returns.
@@ -4310,17 +4311,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return injectTimestampSort(limit);
             }
             if (context.configuration().unlimitedResults()) {
-                // AddImplicitLimit added no Limit to this unlimited query and the user wrote none last, so there is nothing to
-                // inject the sort under.
-                return plan;
+                // AddImplicitLimit added no cap Limit to this unlimited query, so inject under the user's innermost LIMIT(s)
+                // wherever they sit; with no LIMIT there is nothing to inject under and the plan is returned unchanged.
+                return injectTimestampSort(plan);
             }
             throw new IllegalStateException(
                 "Rule " + AddImplicitTimestampSort.class.getName() + " should run after " + AddImplicitLimit.class.getName()
             );
         }
 
-        private LogicalPlan injectTimestampSort(Limit limit) {
-            LogicalPlan child = limit.child();
+        private LogicalPlan injectTimestampSort(LogicalPlan limit) {
+            LogicalPlan child = limit instanceof Limit l ? l.child() : limit;
 
             boolean hasExplicitSortOrAggregate = child.collectFirstChildren(lp -> lp instanceof OrderBy || lp instanceof Aggregate)
                 .isEmpty() == false;

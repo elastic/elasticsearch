@@ -1475,7 +1475,8 @@ public class AnalyzerTests extends AnalyzerTestCase {
         for (var queryAndSort : List.of(
             Map.entry("from test | sort salary", "sort salary"),
             Map.entry("from test | sort salary | keep salary", "sort salary"),
-            Map.entry("from test | sort salary | limit 5 | sort emp_no", "sort emp_no")
+            Map.entry("from test | sort salary | limit 5 | sort emp_no", "sort emp_no"),
+            Map.entry("from test | describe | mv_expand unit | sort name", "sort name")
         )) {
             String query = queryAndSort.getKey();
             withUnlimitedResults(basic(), query).error(
@@ -1494,10 +1495,33 @@ public class AnalyzerTests extends AnalyzerTestCase {
         as(withUnlimitedResults(basic(), query).query(query), Aggregate.class);
     }
 
+    public void testUnlimitedResultsBoundsASortAfterDescribe() {
+        int columns = basic().query("from test | limit 0").output().size();
+        for (String query : List.of(
+            "from test | describe | sort name",
+            "from test | describe | where type == \"keyword\" | eval n = name | sort name"
+        )) {
+            var limit = as(withUnlimitedResults(basic(), query).query(query), Limit.class);
+            assertThat(query, as(limit.limit(), Literal.class).value(), equalTo(columns));
+            as(limit.child(), OrderBy.class);
+        }
+    }
+
     public void testUnlimitedResultsTimeSeriesWithoutLimitHasNoImplicitTimestampSort() {
         String query = "TS test | KEEP @timestamp, host";
         var keep = as(withUnlimitedResults(tsdb(), query).query(query), Project.class);
         as(keep.child(), EsRelation.class);
+    }
+
+    public void testUnlimitedResultsTimeSeriesKeepsImplicitTimestampSortUnderALimitThatIsNotLast() {
+        String query = "TS test | LIMIT 5 | KEEP @timestamp, host";
+        var keep = as(withUnlimitedResults(tsdb(), query).query(query), Project.class);
+        var limit = as(keep.child(), Limit.class);
+        assertThat(as(limit.limit(), Literal.class).value(), equalTo(5));
+        var orderBy = as(limit.child(), OrderBy.class);
+        assertThat(orderBy.order(), hasSize(1));
+        assertThat(orderBy.order().get(0).direction(), equalTo(Order.OrderDirection.DESC));
+        assertThat(as(orderBy.order().get(0).child(), FieldAttribute.class).name(), equalTo("@timestamp"));
     }
 
     public void testUnlimitedResultsTimeSeriesKeepsImplicitTimestampSortUnderTheUsersLimit() {

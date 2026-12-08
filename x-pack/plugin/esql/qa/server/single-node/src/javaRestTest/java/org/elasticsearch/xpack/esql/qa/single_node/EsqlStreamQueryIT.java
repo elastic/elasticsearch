@@ -563,11 +563,85 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertThat((List<String>) streamed.footer().get("warnings"), not(hasItem(EsqlStreamTestUtils.DEFAULT_LIMIT_WARNING)));
     }
 
+    /**
+     * With no LIMIT and no KEEP nothing in the data node plan references {@code v}, so the data node must still load it for the
+     * output of the query.
+     */
+    @SuppressWarnings("unchecked")
+    public void testStoreNoneReturnsFieldsWithoutKeep() throws Exception {
+        indexManyDocs(5000);
+
+        Streamed streamed = stream("{\"query\": \"FROM stream-many | WHERE v >= 2500\"}");
+
+        List<Map<String, Object>> columns = (List<Map<String, Object>>) streamed.header().get("columns");
+        assertThat(columns.stream().map(c -> c.get("name")).toList(), hasItem("v"));
+        assertThat(streamed.rows(), hasSize(2500));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+    }
+
     public void testStoreNoneRejectsAnUnboundedSort() {
         assertStreamRejected(
             "{\"query\": \"FROM stream-test | SORT value\"}",
             "SORT [SORT value] without a LIMIT is not supported by [_query/stream] with [store] set to [none]"
         );
+    }
+
+    /**
+     * With {@code store} {@code none} no implicit LIMIT is added, so a {@code knn} with neither a {@code k} option nor a LIMIT after
+     * it has nothing to take its k from. Before {@code store} {@code none} dropped the implicit limit, such a query got k=1000 from it.
+     */
+    public void testStoreNoneRejectsKnnWithoutKOrLimit() throws IOException {
+        initVectorIndex();
+
+        assertStreamRejected(
+            "{\"query\": \"FROM stream-knn METADATA _score | WHERE knn(v, [0, 1, 2])\"}",
+            "[KNN] function must specify a k option or be used with a LIMIT clause"
+        );
+    }
+
+    /**
+     * Either a {@code k} option or a LIMIT after the {@code knn} gives it a k. {@code knn} is approximate, so the test checks
+     * only how many rows come back, not which.
+     */
+    public void testStoreNoneAcceptsKnnWithKOrLimit() throws IOException {
+        initVectorIndex();
+
+        for (String query : List.of(
+            "FROM stream-knn METADATA _score | WHERE knn(v, [0, 1, 2], {\\\"k\\\": 2})",
+            "FROM stream-knn METADATA _score | WHERE knn(v, [0, 1, 2]) | LIMIT 2"
+        )) {
+            Streamed streamed = stream("{\"query\": \"" + query + "\"}");
+            assertThat(query, streamed.rows(), hasSize(2));
+            assertThat(query, streamed.footer().get("complete"), equalTo(true));
+        }
+    }
+
+    /** Creates {@code stream-knn}, with an explicit mapping so it does not rely on dynamic mapping, and puts four vectors in it. */
+    private void initVectorIndex() throws IOException {
+        Request createIndex = new Request("PUT", "/stream-knn");
+        createIndex.setJsonEntity("""
+            {
+              "mappings": {
+                "properties": {
+                  "v": { "type": "dense_vector", "dims": 3, "similarity": "l2_norm" }
+                }
+              }
+            }
+            """);
+        assertOK(client().performRequest(createIndex));
+
+        Request bulk = new Request("POST", "/_bulk?index=stream-knn&refresh=true");
+        bulk.setJsonEntity("""
+            {"index": {}}
+            {"v": [0, 1, 2]}
+            {"index": {}}
+            {"v": [1, 2, 3]}
+            {"index": {}}
+            {"v": [5, 5, 5]}
+            {"index": {}}
+            {"v": [9, 9, 9]}
+            """);
+        assertOK(client().performRequest(bulk));
     }
 
     /** Puts {@code count} documents with a single integer field {@code v} into the index {@code stream-many}. */

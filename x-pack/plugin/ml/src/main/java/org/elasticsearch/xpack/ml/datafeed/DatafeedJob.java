@@ -78,7 +78,6 @@ class DatafeedJob {
     private final AnomalyDetectionAuditor auditor;
     private final AnnotationPersister annotationPersister;
     private final String datafeedId;
-    @Nullable
     private final String jobId;
     @Nullable
     private final String cloudCredentialId;

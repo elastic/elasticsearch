@@ -23,11 +23,11 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
 
     private static final String CAUSE_TEXT = "No such project: [remote1]";
 
-    private static Exception enrich(DatafeedProjectRoutingDiagnostics.Action action, String routing) {
-        return enrich(action, routing, new NoMatchingProjectException(CAUSE_TEXT));
+    private static Exception enrich(DatafeedProjectRoutingDiagnostics.Action action) {
+        return enrich(action, new NoMatchingProjectException(CAUSE_TEXT));
     }
 
-    private static Exception enrich(DatafeedProjectRoutingDiagnostics.Action action, String routing, NoMatchingProjectException cause) {
+    private static Exception enrich(DatafeedProjectRoutingDiagnostics.Action action, NoMatchingProjectException cause) {
         return DatafeedProjectRoutingDiagnostics.enrichIfNoMatchingProject("my-datafeed", cause, action);
     }
 
@@ -41,39 +41,46 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
 
     public void testEnrichWhenPreRunActionShouldUseActionVerb() {
         assertThat(
-            enrich(DatafeedProjectRoutingDiagnostics.Action.START, "_alias:x").getMessage(),
+            enrich(DatafeedProjectRoutingDiagnostics.Action.START).getMessage(),
             containsString("Cannot start datafeed [my-datafeed].")
         );
         assertThat(
-            enrich(DatafeedProjectRoutingDiagnostics.Action.PREVIEW, "_alias:x").getMessage(),
+            enrich(DatafeedProjectRoutingDiagnostics.Action.PREVIEW).getMessage(),
             containsString("Cannot preview datafeed [my-datafeed].")
         );
         assertThat(
-            enrich(DatafeedProjectRoutingDiagnostics.Action.CREATE, "_alias:x").getMessage(),
+            enrich(DatafeedProjectRoutingDiagnostics.Action.CREATE).getMessage(),
             containsString("Cannot create datafeed [my-datafeed].")
         );
         assertThat(
-            enrich(DatafeedProjectRoutingDiagnostics.Action.UPDATE, "_alias:x").getMessage(),
+            enrich(DatafeedProjectRoutingDiagnostics.Action.UPDATE).getMessage(),
             containsString("Cannot update datafeed [my-datafeed].")
         );
-        assertThat(enrich(DatafeedProjectRoutingDiagnostics.Action.START, "_alias:x").getMessage(), not(containsString("update")));
+        assertThat(enrich(DatafeedProjectRoutingDiagnostics.Action.START).getMessage(), not(containsString("update")));
     }
 
     public void testEnrichWhenCauseNamesAProjectShouldKeepTheCauseAndAdviseLinkingOrCorrectingTheName() {
-        for (String routing : new String[] { null, "_alias:nope" }) {
-            Exception enriched = enrich(DatafeedProjectRoutingDiagnostics.Action.START, routing);
-            assertThat(enriched, instanceOf(NoMatchingProjectException.class));
-            assertThat(
-                enriched.getMessage(),
-                equalTo(
-                    "Cannot start datafeed [my-datafeed]. No project matches the search scope ("
-                        + CAUSE_TEXT
-                        + "). Link the missing project in Elastic Cloud project settings. "
-                        + "Or correct the project name in the query or the indices."
-                )
-            );
-            assertThat(enriched.getCause().getMessage(), equalTo(CAUSE_TEXT));
-        }
+        Exception enriched = enrich(DatafeedProjectRoutingDiagnostics.Action.START);
+        assertThat(enriched, instanceOf(NoMatchingProjectException.class));
+        assertThat(
+            enriched.getMessage(),
+            equalTo(
+                "Cannot start datafeed [my-datafeed]. No project matches the search scope ("
+                    + CAUSE_TEXT
+                    + "). Link the missing project in Elastic Cloud project settings. "
+                    + "Or correct the project name in the query or the indices."
+            )
+        );
+        assertThat(enriched.getCause().getMessage(), equalTo(CAUSE_TEXT));
+    }
+
+    /** A linked project that the routing excludes: linking it again cannot help, so the message points at the routing. */
+    public void testEnrichWhenRoutingExcludesALinkedProjectShouldAdviseChangingTheRouting() {
+        NoMatchingProjectException coreFailure = new NoMatchingProjectException("remote1", "_alias:other");
+        String message = enrich(DatafeedProjectRoutingDiagnostics.Action.START, coreFailure).getMessage();
+        assertThat(message, containsString("(No such project: [remote1] with project routing [_alias:other])"));
+        assertThat(message, containsString("Change the project routing so that it includes the project."));
+        assertThat(message, not(containsString("Link the missing project")));
     }
 
     /** A missing qualifier in a non-empty scope: the message must not claim that the routing matched nothing. */
@@ -87,7 +94,7 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
                 "_alias:*"
             )
         );
-        String message = enrich(DatafeedProjectRoutingDiagnostics.Action.PREVIEW, "_alias:*", coreFailure).getMessage();
+        String message = enrich(DatafeedProjectRoutingDiagnostics.Action.PREVIEW, coreFailure).getMessage();
         assertThat(message, containsString("(" + coreFailure.getMessage() + ")"));
         assertThat(message, containsString("remote1"));
         assertThat(message, containsString("correct the project name in the query or the indices"));
@@ -101,7 +108,7 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
             NoMatchingProjectException.class,
             () -> CrossProjectIndexExpressionsRewriter.validateIndexExpressionWithoutRewrite("logs", null, Set.of(), "_alias:nope")
         );
-        String message = enrich(DatafeedProjectRoutingDiagnostics.Action.START, null, coreFailure).getMessage();
+        String message = enrich(DatafeedProjectRoutingDiagnostics.Action.START, coreFailure).getMessage();
         assertThat(message, containsString("no matching project after applying project routing [_alias:nope]"));
         assertThat(message, containsString("Correct the project routing that the search uses."));
         assertThat(message, not(containsString("named in the query")));
@@ -109,25 +116,17 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
         assertThat(message, not(containsString("FROM prefix")));
     }
 
-    public void testEnrichShouldNotCopyTheStoredRoutingIntoTheMessage() {
-        String message = enrich(DatafeedProjectRoutingDiagnostics.Action.START, "_alias:stored").getMessage();
-        assertThat(message, not(containsString("_alias:stored")));
-        assertThat(message, not(containsString("unspecified")));
-    }
-
     public void testEnrichWhenPreviewAndStartShouldDifferOnlyByVerb() {
-        for (String routing : new String[] { null, "_alias:nope" }) {
-            String start = enrich(DatafeedProjectRoutingDiagnostics.Action.START, routing).getMessage();
-            String preview = enrich(DatafeedProjectRoutingDiagnostics.Action.PREVIEW, routing).getMessage();
-            assertThat(preview, equalTo(start.replace("Cannot start", "Cannot preview")));
-        }
+        String start = enrich(DatafeedProjectRoutingDiagnostics.Action.START).getMessage();
+        String preview = enrich(DatafeedProjectRoutingDiagnostics.Action.PREVIEW).getMessage();
+        assertThat(preview, equalTo(start.replace("Cannot start", "Cannot preview")));
     }
 
     public void testEnrichWhenRunShouldDescribeRunTimeFailure() {
         assertThat(
-            enrich(DatafeedProjectRoutingDiagnostics.Action.RUN, "_alias:nope").getMessage(),
+            enrich(DatafeedProjectRoutingDiagnostics.Action.RUN).getMessage(),
             equalTo(
-                "Datafeed [my-datafeed] cannot search any project at run time. No project matches the search scope ("
+                "Datafeed [my-datafeed] search failed at run time. No project matches the search scope ("
                     + CAUSE_TEXT
                     + "). Link the missing project in Elastic Cloud project settings. "
                     + "Or correct the project name in the query or the indices."
@@ -137,9 +136,7 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
 
     public void testEnrichShouldNotContainSemicolons() {
         for (DatafeedProjectRoutingDiagnostics.Action action : DatafeedProjectRoutingDiagnostics.Action.values()) {
-            for (String routing : new String[] { null, "_alias:nope" }) {
-                assertThat(enrich(action, routing).getMessage(), not(containsString(";")));
-            }
+            assertThat(enrich(action).getMessage(), not(containsString(";")));
         }
     }
 }

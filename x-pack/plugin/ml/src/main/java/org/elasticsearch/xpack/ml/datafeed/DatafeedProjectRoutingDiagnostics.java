@@ -33,6 +33,7 @@ public final class DatafeedProjectRoutingDiagnostics {
     }
 
     private static final String NAMED_PROJECT_REASON_PREFIX = "No such project:";
+    private static final String WITH_ROUTING_MARKER = " with project routing [";
 
     private DatafeedProjectRoutingDiagnostics() {}
 
@@ -55,10 +56,17 @@ public final class DatafeedProjectRoutingDiagnostics {
             ? Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_RUN_FAILED, datafeedId)
             : Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_ACTION_FAILED, action.verb, datafeedId);
         String reason = Messages.getMessage(Messages.DATAFEED_PROJECT_ROUTING_NO_PROJECT_MATCHES, cause.getMessage());
-        // The core resolver words a missing qualifier as "No such project: [alias]". Any other reason is an empty search scope.
-        String remediation = cause.getMessage() != null && cause.getMessage().startsWith(NAMED_PROJECT_REASON_PREFIX)
-            ? Messages.DATAFEED_PROJECT_ROUTING_LINK_MISSING_PROJECT
-            : Messages.DATAFEED_PROJECT_ROUTING_CORRECT_ROUTING;
+        // The core resolver words a missing qualifier as "No such project: [alias]". When the search applied a routing it appends
+        // " with project routing [r]", and then the project may be linked but excluded by that routing. Any other reason is an empty scope.
+        String coreReason = cause.getMessage();
+        String remediation;
+        if (coreReason == null || coreReason.startsWith(NAMED_PROJECT_REASON_PREFIX) == false) {
+            remediation = Messages.DATAFEED_PROJECT_ROUTING_CORRECT_ROUTING;
+        } else if (coreReason.contains(WITH_ROUTING_MARKER)) {
+            remediation = Messages.DATAFEED_PROJECT_ROUTING_EXCLUDES_PROJECT;
+        } else {
+            remediation = Messages.DATAFEED_PROJECT_ROUTING_LINK_MISSING_PROJECT;
+        }
         return opening + " " + reason + " " + remediation;
     }
 }

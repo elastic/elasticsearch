@@ -733,3 +733,8 @@ tests:
   - :x-pack:plugin:ml:test
   method: testDeletedResolvedDfaModelShouldZeroOnPeriodicRevalidation
   issue: https://github.com/elastic/elasticsearch/issues/169309
+- class: org.elasticsearch.xpack.esql.action.IntoIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
+  issue: https://github.com/elastic/elasticsearch/issues/169324

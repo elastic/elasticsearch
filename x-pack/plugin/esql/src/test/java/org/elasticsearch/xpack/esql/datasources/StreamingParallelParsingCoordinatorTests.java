@@ -5046,6 +5046,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             CloseableIterator<Page> it = parallelReadBoundWithBreaker(
                 new WideHeaderLineFormatReader(64, columns),
                 bytes,
+                List.of(pinAttribute("line")),
                 breaker,
                 executor
             );
@@ -5080,6 +5081,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             CloseableIterator<Page> it = parallelReadBoundWithBreaker(
                 new WideHeaderLineFormatReader(64, columns),
                 bytes,
+                List.of(pinAttribute("line")),
                 breaker,
                 executor
             );
@@ -5096,6 +5098,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     private static CloseableIterator<Page> parallelReadBoundWithBreaker(
         SegmentableFormatReader reader,
         byte[] bytes,
+        @Nullable List<Attribute> readSchema,
         CircuitBreaker breaker,
         Executor executor
     ) throws IOException {
@@ -5108,7 +5111,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             2,
             executor,
             ErrorPolicy.STRICT,
-            List.of(new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)),
+            readSchema,
             0L,
             SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
             null,
@@ -5401,34 +5404,24 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         byte[] bytes = "a\nb\n".getBytes(StandardCharsets.UTF_8);
         for (List<Attribute> readSchema : Arrays.<List<Attribute>>asList(settled, List.of(), null)) {
             String arm = "readSchema=" + readSchema;
-            AtomicReference<List<Attribute>> resolvedWith = new AtomicReference<>();
-            AtomicInteger resolveCalls = new AtomicInteger();
-            PinRecordingLineFormatReader reader = new PinRecordingLineFormatReader(projection, resolvedWith, resolveCalls);
+            LineFormatReader reader = (LineFormatReader) new LineFormatReader(64).withSchema(projection);
             CircuitBreaker breaker = newLimitedBreaker(ByteSizeValue.ofMb(16));
             ExecutorService executor = Executors.newFixedThreadPool(2);
-            try (
-                CloseableIterator<Page> it = parallelReadWithReadSchema(
-                    reader,
-                    new ByteArrayInputStream(bytes),
-                    readSchema,
-                    breaker,
-                    executor
-                )
-            ) {
+            try (CloseableIterator<Page> it = parallelReadBoundWithBreaker(reader, bytes, readSchema, breaker, executor)) {
                 while (it.hasNext()) {
                     it.next().releaseBlocks();
                 }
             } finally {
                 executor.shutdownNow();
             }
-            assertEquals(arm + ": the first chunk is resolved once per file", 1, resolveCalls.get());
+            assertEquals(arm + ": the first chunk is resolved once per file", 1, reader.metadataCalls.get());
             if (readSchema == settled) {
-                assertEquals(arm + ": a settled schema is what the resolve is bounded by", settled, resolvedWith.get());
+                assertEquals(arm + ": a settled schema is what the resolve is bounded by", settled, reader.metadataSchema.get());
             } else {
                 // Both readers' widthBound() treat null and an empty list alike, so what this has to pin is that
                 // the resolve did not receive the projection - not which of the two forms the absence took, which
                 // would go red on a refactor that changes no width.
-                List<Attribute> resolved = resolvedWith.get();
+                List<Attribute> resolved = reader.metadataSchema.get();
                 assertFalse(
                     arm + ": with nothing settled the resolve runs on the cap, not on the projection, but got " + resolved,
                     resolved != null && resolved.isEmpty() == false
@@ -5436,37 +5429,6 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             }
             assertEquals(arm + ": nothing stays charged", 0L, breaker.getUsed());
         }
-    }
-
-    private static CloseableIterator<Page> parallelReadWithReadSchema(
-        SegmentableFormatReader reader,
-        InputStream stream,
-        @Nullable List<Attribute> readSchema,
-        CircuitBreaker breaker,
-        Executor executor
-    ) throws IOException {
-        return StreamingParallelParsingCoordinator.parallelRead(
-            reader,
-            stream,
-            null,
-            List.of("line"),
-            50,
-            2,
-            executor,
-            ErrorPolicy.STRICT,
-            readSchema,
-            0L,
-            SegmentableFormatReader.DEFAULT_MAX_RECORD_BYTES,
-            null,
-            -1L,
-            StripeColumnScope.PROJECTED,
-            FormatReadContext.DEFAULT_MAX_EXTREMUM_BYTES,
-            StreamingParallelParsingCoordinator.WarningSinks.NONE,
-            StreamingSegmentatorAdmission.unbounded(),
-            breaker,
-            ExternalReadCounters.NOOP,
-            null
-        );
     }
 
     private static CloseableIterator<Page> parallelReadWithBreaker(
@@ -6206,6 +6168,8 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         private final long minSegment;
         private final List<Attribute> resolvedSchema;
         final AtomicInteger metadataCalls;
+        /** The schema this reader carried at its last {@link #metadata} call, shared with every {@code withSchema} copy. */
+        final AtomicReference<List<Attribute>> metadataSchema;
         final AtomicInteger boundReadCalls;
         final AtomicInteger unboundReadCalls;
         final List<FormatReadContext> seenContexts;
@@ -6219,6 +6183,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                 minSegment,
                 null,
                 new AtomicInteger(),
+                new AtomicReference<>(),
                 new AtomicInteger(),
                 new AtomicInteger(),
                 Collections.synchronizedList(new ArrayList<>())
@@ -6229,6 +6194,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             long minSegment,
             List<Attribute> resolvedSchema,
             AtomicInteger metadataCalls,
+            AtomicReference<List<Attribute>> metadataSchema,
             AtomicInteger boundReadCalls,
             AtomicInteger unboundReadCalls,
             List<FormatReadContext> seenContexts
@@ -6236,6 +6202,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
             this.minSegment = minSegment;
             this.resolvedSchema = resolvedSchema;
             this.metadataCalls = metadataCalls;
+            this.metadataSchema = metadataSchema;
             this.boundReadCalls = boundReadCalls;
             this.unboundReadCalls = unboundReadCalls;
             this.seenContexts = seenContexts;
@@ -6254,6 +6221,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
         @Override
         public SourceMetadata metadata(StorageObject object) {
             metadataCalls.incrementAndGet();
+            metadataSchema.set(resolvedSchema);
             List<Attribute> schema = List.of(
                 new ReferenceAttribute(Source.EMPTY, null, "line", DataType.KEYWORD, Nullability.TRUE, null, false)
             );
@@ -6266,6 +6234,7 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
                 minSegment,
                 schema,
                 metadataCalls,
+                metadataSchema,
                 boundReadCalls,
                 unboundReadCalls,
                 seenContexts
@@ -6461,86 +6430,6 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     /** One attribute of a pinned schema, shaped like the ones a planner-settled schema carries. */
     private static Attribute pinAttribute(String name) {
         return new ReferenceAttribute(Source.EMPTY, null, name, DataType.KEYWORD, Nullability.TRUE, null, false);
-    }
-
-    /**
-     * Records the schema the reader was carrying when {@code metadata} was called, so a test can pin which schema
-     * the coordinator resolves a first chunk through rather than only what a reader does with the one it has.
-     * Reads no header line, so the recorded call is the schema resolve and nothing else.
-     */
-    private static final class PinRecordingLineFormatReader implements SegmentableFormatReader, NoConfigFormatReader {
-        private final LineFormatReader delegate;
-        @Nullable
-        private final List<Attribute> carried;
-        private final AtomicReference<List<Attribute>> resolvedWith;
-        private final AtomicInteger resolveCalls;
-
-        PinRecordingLineFormatReader(
-            @Nullable List<Attribute> carried,
-            AtomicReference<List<Attribute>> resolvedWith,
-            AtomicInteger resolveCalls
-        ) {
-            this(new LineFormatReader(64), carried, resolvedWith, resolveCalls);
-        }
-
-        private PinRecordingLineFormatReader(
-            LineFormatReader delegate,
-            @Nullable List<Attribute> carried,
-            AtomicReference<List<Attribute>> resolvedWith,
-            AtomicInteger resolveCalls
-        ) {
-            this.delegate = delegate;
-            this.carried = carried;
-            this.resolvedWith = resolvedWith;
-            this.resolveCalls = resolveCalls;
-        }
-
-        @Override
-        public SourceMetadata metadata(StorageObject object) {
-            resolveCalls.incrementAndGet();
-            resolvedWith.set(carried);
-            return new SimpleSourceMetadata(List.of(pinAttribute("line")), formatName(), object.path().toString());
-        }
-
-        @Override
-        public FormatReader withSchema(List<Attribute> schema) {
-            return new PinRecordingLineFormatReader((LineFormatReader) delegate.withSchema(schema), schema, resolvedWith, resolveCalls);
-        }
-
-        @Override
-        public CloseableIterator<Page> read(StorageObject object, FormatReadContext context) throws IOException {
-            return delegate.read(object, context);
-        }
-
-        @Override
-        public RowPositionStrategy rowPositionStrategy() {
-            return delegate.rowPositionStrategy();
-        }
-
-        @Override
-        public RecordSplitter recordSplitter(int maxRecordBytes) {
-            return delegate.recordSplitter(maxRecordBytes);
-        }
-
-        @Override
-        public long minimumSegmentSize() {
-            return delegate.minimumSegmentSize();
-        }
-
-        @Override
-        public String formatName() {
-            return delegate.formatName();
-        }
-
-        @Override
-        public List<String> fileExtensions() {
-            return delegate.fileExtensions();
-        }
-
-        @Override
-        public void close() {
-            delegate.close();
-        }
     }
 
     /**

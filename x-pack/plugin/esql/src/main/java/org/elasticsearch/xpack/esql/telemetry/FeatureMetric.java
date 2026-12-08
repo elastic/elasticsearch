@@ -160,11 +160,10 @@ public enum FeatureMetric {
     // A call is replaced by the relation its function returned during analysis, and the walk that reads these
     // predicates is the Verifier's, which runs after that -- so there is never an UnresolvedSourceFunctionRelation
     // here for a predicate to match, and a call would otherwise be counted as whatever came back: FROM for a
-    // returned index, whatever the returned relation's own predicate matches for any other kind, and nothing at all for rows the function
-    // built, since a
-    // LocalRelation is excluded below. Counted in EsqlSession.gatherSourceFunctionMetrics instead, off the plan
-    // view expansion produced, which is where the calls still are. VIEW above does the same thing for the same
-    // reason.
+    // returned index, whatever the returned relation's own predicate matches for any other kind, and nothing at
+    // all for rows the function built, since a LocalRelation is excluded below. Counted in
+    // EsqlSession.gatherSourceFunctionMetrics instead, off the plan view expansion produced, which is where the
+    // calls still are. VIEW above does the same thing for the same reason.
     SOURCE_FUNCTION(plan -> false);
 
     /**

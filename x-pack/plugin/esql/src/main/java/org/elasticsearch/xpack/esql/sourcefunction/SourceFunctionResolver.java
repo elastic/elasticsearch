@@ -44,10 +44,9 @@ import java.util.concurrent.Executor;
  * function, not here. Nothing here reads a function's arguments, holds a collaborator, or itself checks a
  * privilege.
  * <p>
- * What it never does is change what a function handed back. A returned leaf is installed as it came. Two checks
- * look at its kind, each only because the thing it checks exists on one kind alone: a page is checked where a
- * relation carries one, and a view name where a relation names a pattern. The checks are the facility's, the
- * relation is the function's.
+ * What it never does is change what a function handed back. A returned leaf is installed as it came. Beyond
+ * refusing a leaf that is itself another call, two checks look at its kind, each only because the thing it checks
+ * exists on one kind alone: a page where a relation carries one, and a view name where a relation names a pattern.
  * <p>
  * Resolution of the <i>name</i> happens before any of it, so a misspelled function is answered by its own
  * diagnostic at its own position rather than by whatever the next stage would have made of it.
@@ -74,7 +73,7 @@ public class SourceFunctionResolver {
 
     /**
      * @param executor the pool planning continues on. A function may complete its listener from anywhere - a
-     *                 transport response lands on a transport worker, a field-caps handler on
+     *                 transport response arrives on a transport worker, a field-caps handler on
      *                 {@code search_coordination} - and the caller resumes planning on {@code search} and asserts
      *                 it. Making that the facility's business rather than each function's is the difference
      *                 between a contract and a thing every function has to remember.
@@ -212,38 +211,18 @@ public class SourceFunctionResolver {
             }
             checkNoViewIsNamed(functions.get(i), relations[i], projectMetadata);
         }
-        // A function is asked once per place a call appears, so each of those places has to come back with its own
-        // relation. Nothing in the interface stops one answering twice from a cached instance -- the obvious thing
-        // to write for a function whose rows follow from its arguments -- and a relation the engine does not
-        // complete cannot stand in two places: its page is released by whichever consumer reads it first, and its
-        // attributes are shared too, so one plan would carry the same ids under two parents.
-        //
-        // Refused rather than repaired, and refused rather than worked around here. Copying the page would be the
-        // easy half; the ids would have to be freshened as well, and what a function's attributes mean is the
-        // function's own business.
-        //
-        // This covers a relation the engine completes too, which looks exempt and is not. Each occurrence of an
-        // unresolved leaf does become its own relation downstream, so sharing one reads as harmless -- but what
-        // runs downstream is keyed by the leaf's IDENTITY, not by its contents, and the scope that is keyed with
-        // it varies per place. A stage that collects one scoped relation per occurrence and then skips any
-        // relation it has already seen by identity resolves an object standing at two places once, under
-        // whichever scope reached it first, and the other place silently inherits that answer. One rule for both kinds is also simply
-        // easier to state, and a rule with
-        // a carve-out is the one a function author reads as permission.
+        // Each place a call appears needs its own relation, for the reasons on SourceFunction#toRelation. Refused
+        // rather than repaired: freshening ids is the function's business. No kind is exempt, since what runs
+        // downstream is keyed by the leaf's identity.
         Map<LeafPlan, UnresolvedSourceFunctionRelation> installed = new IdentityHashMap<>(leaves.size());
         for (int i = 0; i < leaves.size(); i++) {
             if (installed.put(relations[i], leaves.get(i)) != null) {
                 throw sharedBetweenPlaces(functions.get(i).name(), "relation");
             }
         }
-        // Object identity is not the whole of the obligation, and on its own it enforces neither thing the
-        // paragraph above promises. Two DISTINCT relations can still carry the one page and the one set of
-        // attribute ids: a function holding a static column list and a cached Page, handing back a new
-        // LocalRelation around them per call, passes the check above and breaks both. So a relation built with
-        // rows is checked for its page, and every relation for its ids, since every kind carries attributes and only
-        // one carries a page. peek() is the right reader for that -- its contract
-        // forbids copying, where get() may -- and an empty supplier mints a fresh page per call, so an empty
-        // relation at two places is not mistaken for a shared one.
+        // Distinct relations can still share a page or ids, a fresh LocalRelation around a cached page being the
+        // obvious way. peek() reads without copying, and an empty supplier mints a page per call, so two empty
+        // relations are not mistaken for one.
         Map<Page, UnresolvedSourceFunctionRelation> pages = new IdentityHashMap<>(leaves.size());
         Map<NameId, UnresolvedSourceFunctionRelation> ids = new HashMap<>();
         for (int i = 0; i < leaves.size(); i++) {
@@ -260,7 +239,7 @@ public class SourceFunctionResolver {
             }
         }
         // One queue per leaf OBJECT, because that object stands at every place a FORK reached it and the walk
-        // below is handed it once per place. Which of its relations lands at which place does not matter -- they
+        // below is handed it once per place. Which of its relations goes to which place does not matter -- they
         // are answers to the one call -- so a queue is enough, and nothing depends on the two walks visiting in
         // the same order.
         Map<UnresolvedSourceFunctionRelation, Deque<LeafPlan>> bound = new IdentityHashMap<>(leaves.size());

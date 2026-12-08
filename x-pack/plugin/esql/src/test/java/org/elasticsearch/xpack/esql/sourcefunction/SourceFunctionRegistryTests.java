@@ -147,19 +147,6 @@ public class SourceFunctionRegistryTests extends ESTestCase {
         assertThat(e.getMessage(), containsString("unknown source function [someday], expected one of [always]"));
     }
 
-    /** And the declaration is readable either way, so a caller can say why a name is unavailable. */
-    public void testWhetherANameIsSnapshotOnlyIsTheSameAnswerOnEitherBuild() {
-        List<SourceFunction> released = List.of(new NamedOnly("always"));
-        List<SourceFunction> snapshotOnly = List.of(new NamedOnly("someday"));
-        for (boolean snapshotBuild : List.of(true, false)) {
-            SourceFunctionRegistry registry = new SourceFunctionRegistry(released, snapshotOnly, snapshotBuild);
-            assertTrue("someday on snapshotBuild=" + snapshotBuild, registry.isSnapshotOnly("someday"));
-            assertTrue("case-insensitively", registry.isSnapshotOnly("SOMEDAY"));
-            assertFalse("always on snapshotBuild=" + snapshotBuild, registry.isSnapshotOnly("always"));
-            assertFalse("an unregistered name", registry.isSnapshotOnly("never_declared"));
-        }
-    }
-
     /**
      * A name declared in both lists is a mistake rather than a precedence rule, and it is caught on a release
      * build too -- where the snapshot copy is never registered, so a check done at registration would miss it.

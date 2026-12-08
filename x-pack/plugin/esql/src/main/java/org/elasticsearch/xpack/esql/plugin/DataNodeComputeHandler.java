@@ -77,7 +77,6 @@ import org.elasticsearch.transport.TransportResponseHandler;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
-import org.elasticsearch.xpack.esql.datasources.BoundRead;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceAuthorizer;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceDatasets;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
@@ -1759,7 +1758,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     }
 
     /**
-     * A plan with an external read is executed as the coordinator bound it ({@link BoundRead}): the dataset was
+     * A plan with an external read is executed as the coordinator planned it: the dataset was
      * authorized and resolved where the query was planned, and this node looks nothing up. Two refusals stay: a plan
      * with an external node but neither shards nor splits has no legitimate sender, and any external node under a
      * cross-cluster-access authentication is refused, since datasets are local to the cluster that registered them.
@@ -2214,7 +2213,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         // This runs LocalLogicalPlanOptimizer, LocalMapper, and LocalPhysicalPlanOptimizer
         // (including filter pushdown via FormatReader.filterPushdownSupport())
         // Splits are injected before physical optimization so rules like PushStatsToExternalSource see them, and
-        // each is checked against the read it belongs to (BoundRead.requireCovers).
+        // each is checked against the read it belongs to (SplitContainment.requireCovers).
         // Kept outside the ComputeListener below: a throw before any acquire, followed by close(), would
         // complete the request successfully and leave the sink registered when sourcesFinished was never sent.
         final PhysicalPlan planWithSplits;

@@ -43,54 +43,33 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_SEARCH_STATS;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.nullValue;
 
 /**
  * A node executes the read a plan carries without consulting its own cluster state; the one check it makes is that every
- * split lies within the read's resource. These tests cover how the coordinator builds the read and that check, alone and
- * through {@link PlannerUtils#localPlan} for both plan shapes a data node receives.
+ * split lies within the read's resource. These tests cover that check, alone and through {@link PlannerUtils#localPlan}
+ * for both plan shapes a data node receives.
  */
-public class BoundReadTests extends ESTestCase {
+public class SplitContainmentTests extends ESTestCase {
 
     private static final Source SRC = Source.EMPTY;
     private static final String DATASET = "logs";
     private static final String PARENT = "s3_parent";
     private static final String RESOURCE = "s3://bucket/data/*.parquet";
 
-    public void testOfBindsTheDatasetsResourceAndConfig() {
-        DataSource parent = dataSource(Map.of("auth", "anonymous", "region", "eu-west-1"));
-        Dataset dataset = dataset(RESOURCE);
-
-        BoundRead named = BoundRead.of(parent, dataset, DATASET);
-        assertThat(named.resource(), equalTo(RESOURCE));
-        assertThat(named.config(), equalTo(DatasetRewriter.datasetConfig(parent, dataset)));
-        assertThat(named.datasetName(), equalTo(DATASET));
-
-        BoundRead inline = BoundRead.of(parent, dataset, null);
-        assertThat(inline.config(), equalTo(named.config()));
-        assertThat(inline.datasetName(), nullValue());
-    }
-
-    /** An exec exposes the read it carries, unchanged. */
-    public void testExecCarriesItsRead() {
-        BoundRead read = BoundRead.of(dataSource(Map.of("auth", "anonymous")), dataset(RESOURCE), DATASET);
-        assertThat(exec(read).boundRead(), equalTo(read));
-    }
-
     /** Splits travel beside the read; with its credentials in hand they may only name the read's own files. */
     public void testSplitOutsideResourceRefused() {
-        BoundRead read = read(RESOURCE);
+        Read read = read(RESOURCE);
 
         // Under the resource pattern: accepted, including through a coalesced group.
         List<ExternalSplit> inside = splits("s3://bucket/data/a.parquet", "s3://bucket/data/b.parquet");
-        read.requireCovers(inside);
-        read.requireCovers(List.of(new CoalescedSplit("parquet", inside)));
+        requireCovers(read, inside);
+        requireCovers(read, List.of(new CoalescedSplit("parquet", inside)));
 
         // Outside the prefix: another key in the bucket, another bucket, another store.
         for (String outside : List.of("s3://bucket/secret/x.parquet", "s3://other/data/a.parquet", "gs://bucket/data/a.parquet")) {
             ElasticsearchStatusException e = expectThrows(
                 ElasticsearchStatusException.class,
-                () -> read.requireCovers(splits("s3://bucket/data/a.parquet", outside))
+                () -> requireCovers(read, splits("s3://bucket/data/a.parquet", outside))
             );
             assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
             assertThat(e.getMessage(), equalTo("external resource [" + RESOURCE + "] does not cover split [" + outside + "]"));
@@ -99,7 +78,7 @@ public class BoundReadTests extends ESTestCase {
         List<ExternalSplit> hidden = List.of(
             new CoalescedSplit("parquet", splits("s3://bucket/data/a.parquet", "s3://bucket/secret/x.parquet"))
         );
-        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> read.requireCovers(hidden));
+        ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> requireCovers(read, hidden));
         assertThat(e.getMessage(), containsString("does not cover split [s3://bucket/secret/x.parquet]"));
     }
 
@@ -110,13 +89,13 @@ public class BoundReadTests extends ESTestCase {
     public void testCommaSeparatedResourceCoversEachSegment() {
         @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
         String listed = "s3://bucket/a/**/*.parquet, s3://bucket/b/x.{parquet,orc}";
-        BoundRead read = read(listed);
+        Read read = read(listed);
 
-        read.requireCovers(splits("s3://bucket/a/2024/f.parquet", "s3://bucket/b/x.parquet"));
+        requireCovers(read, splits("s3://bucket/a/2024/f.parquet", "s3://bucket/b/x.parquet"));
 
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            () -> read.requireCovers(splits("s3://bucket/a/f.parquet", "s3://bucket/c/f.parquet"))
+            () -> requireCovers(read, splits("s3://bucket/a/f.parquet", "s3://bucket/c/f.parquet"))
         );
         assertThat(e.getMessage(), containsString("does not cover split [s3://bucket/c/f.parquet]"));
 
@@ -142,21 +121,21 @@ public class BoundReadTests extends ESTestCase {
 
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            () -> read(RESOURCE).requireCovers(List.of(opaque))
+            () -> requireCovers(read(RESOURCE), List.of(opaque))
         );
         assertThat(e.getMessage(), containsString("external resource [" + RESOURCE + "] does not cover split ["));
     }
 
     /** A source planned straight from a path, not from a dataset, carries no dataset context and reads its own splits. */
     public void testReadWithoutDatasetContextIsNotChecked() {
-        new BoundRead(RESOURCE, Map.of("format", "parquet"), null).requireCovers(splits("s3://other/x.parquet"));
+        SplitContainment.requireCovers(RESOURCE, Map.of("format", "parquet"), splits("s3://other/x.parquet"));
     }
 
     /** A resource the path parser rejects cannot cover anything. */
     public void testUnparsableResourceRefused() {
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            () -> read("no-scheme-here").requireCovers(splits("s3://bucket/data/a.parquet"))
+            () -> requireCovers(read("no-scheme-here"), splits("s3://bucket/data/a.parquet"))
         );
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
         assertThat(e.getMessage(), equalTo("external resource [no-scheme-here] cannot be parsed"));
@@ -206,7 +185,8 @@ public class BoundReadTests extends ESTestCase {
         ExchangeSinkExec sink = new ExchangeSinkExec(SRC, exec.output(), false, exec);
 
         ExternalSourceExec planned = findExec(localPlan(sink, List.of(), true));
-        assertThat(planned.boundRead(), equalTo(exec.boundRead()));
+        assertThat(planned.sourcePath(), equalTo(exec.sourcePath()));
+        assertThat(planned.config(), equalTo(exec.config()));
 
         ExternalSourceExec outside = exec.withSplits(splits("s3://bucket/secret/x.parquet"));
         ExchangeSinkExec outsideSink = new ExchangeSinkExec(SRC, outside.output(), false, outside);
@@ -217,20 +197,21 @@ public class BoundReadTests extends ESTestCase {
 
     /** The other shape: the logical relation inside a fragment, expanded by the local mapper on this node. */
     public void testLocalPlanChecksFragmentRelation() {
-        BoundRead read = read(RESOURCE);
+        Read read = read(RESOURCE);
         ExternalRelation relation = relation(read);
         ExchangeSinkExec sink = new ExchangeSinkExec(SRC, relation.output(), false, new FragmentExec(relation));
 
         List<ExternalSplit> inside = splits("s3://bucket/data/b.parquet");
         ExternalSourceExec planned = findExec(localPlan(sink, inside, true));
-        assertThat(planned.boundRead(), equalTo(read));
+        assertThat(planned.sourcePath(), equalTo(read.resource()));
+        assertThat(planned.config(), equalTo(read.config()));
         assertThat(planned.splits(), equalTo(inside));
 
         expectThrows(ElasticsearchStatusException.class, () -> localPlan(sink, splits("s3://bucket/secret/x.parquet"), true));
     }
 
     private static boolean isWithin(String path, StoragePath resource) {
-        return BoundRead.isWithin(StoragePath.of(path), resource);
+        return SplitContainment.isWithin(StoragePath.of(path), resource);
     }
 
     private static PhysicalPlan localPlan(PhysicalPlan plan, List<ExternalSplit> nodeSplits, boolean checkSplitContainment) {
@@ -258,21 +239,27 @@ public class BoundReadTests extends ESTestCase {
         return List.of(new FieldAttribute(SRC, "a", new EsField("a", DataType.INTEGER, Map.of(), true, EsField.TimeSeriesFieldType.NONE)));
     }
 
-    /** A dataset read of {@code resource}, as the coordinator binds it. */
-    private static BoundRead read(String resource) {
-        return BoundRead.of(dataSource(Map.of("auth", "anonymous")), dataset(resource), DATASET);
+    /** The resource and config of a dataset read of {@code resource}, as the coordinator plans it. */
+    private record Read(String resource, Map<String, Object> config) {}
+
+    private static Read read(String resource) {
+        return new Read(resource, DatasetRewriter.datasetConfig(dataSource(Map.of("auth", "anonymous")), dataset(resource)));
     }
 
-    private static ExternalSourceExec exec(BoundRead read) {
+    private static void requireCovers(Read read, List<? extends ExternalSplit> splits) {
+        SplitContainment.requireCovers(read.resource(), read.config(), splits);
+    }
+
+    private static ExternalSourceExec exec(Read read) {
         return new ExternalSourceExec(SRC, read.resource(), "parquet", output(), read.config(), Map.of(), null, 10).withDatasetName(
-            read.datasetName()
+            DATASET
         );
     }
 
-    private static ExternalRelation relation(BoundRead read) {
+    private static ExternalRelation relation(Read read) {
         List<Attribute> output = output();
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", read.resource(), null, null, Map.of(), read.config());
-        return new ExternalRelation(SRC, read.resource(), metadata, output, FileList.UNRESOLVED, Map.of(), read.datasetName());
+        return new ExternalRelation(SRC, read.resource(), metadata, output, FileList.UNRESOLVED, Map.of(), DATASET);
     }
 
     private static List<ExternalSplit> splits(String... paths) {

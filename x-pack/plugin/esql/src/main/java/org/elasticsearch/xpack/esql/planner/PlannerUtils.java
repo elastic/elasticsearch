@@ -45,8 +45,8 @@ import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.Queries;
-import org.elasticsearch.xpack.esql.datasources.BoundRead;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.SplitContainment;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -521,7 +521,7 @@ public class PlannerUtils {
 
     /**
      * The production entry: besides the split injection above, the splits of every {@link ExternalSourceExec} are
-     * checked against the read it carries ({@link BoundRead#requireCovers}) when {@code checkSplitContainment} is set,
+     * checked against the read it carries ({@link SplitContainment#requireCovers}) when {@code checkSplitContainment} is set,
      * whether the plan arrived over the wire or is the coordinator's own local scan.
      */
     public static PhysicalPlan localPlan(
@@ -641,7 +641,10 @@ public class PlannerUtils {
             // distributes discovered splits) sits outside any FragmentExec, so the walk below never sees it and it
             // skips local physical optimization altogether. A FragmentExec is a leaf of the physical tree, so this
             // pass leaves its logical fragment alone.
-            plan.forEachUp(ExternalSourceExec.class, exec -> exec.boundRead().requireCovers(exec.splits()));
+            plan.forEachUp(
+                ExternalSourceExec.class,
+                exec -> SplitContainment.requireCovers(exec.sourcePath(), exec.config(), exec.splits())
+            );
         }
         var isCoordPlan = new Holder<>(Boolean.TRUE);
         Set<PhysicalPlan> lookupJoinExecRightChildren = plan.collect(LookupJoinExec.class::isInstance)
@@ -690,7 +693,10 @@ public class PlannerUtils {
                 // whole split list on every exec; the check holds because a fragment carries one dataset (a second
                 // exchange is refused in breakPlanBetweenCoordinatorAndDataNode), so a fragment with two datasets would
                 // need the splits assigned per exec first.
-                physicalFragment.forEachUp(ExternalSourceExec.class, exec -> exec.boundRead().requireCovers(exec.splits()));
+                physicalFragment.forEachUp(
+                    ExternalSourceExec.class,
+                    exec -> SplitContainment.requireCovers(exec.sourcePath(), exec.config(), exec.splits())
+                );
             }
 
             // Physical optimization

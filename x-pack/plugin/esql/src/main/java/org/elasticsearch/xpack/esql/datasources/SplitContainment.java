@@ -8,11 +8,9 @@
 package org.elasticsearch.xpack.esql.datasources;
 
 import org.elasticsearch.ElasticsearchStatusException;
-import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.xpack.esql.datasources.glob.GlobExpander;
-import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 
@@ -24,44 +22,26 @@ import java.util.Objects;
 import java.util.function.Predicate;
 
 /**
- * Everything a node needs to read an external dataset: the resource, the config it is read under, and the dataset's
- * name when it is a registered one. The coordinator builds it once ({@link #of}) and the plan carries it; the node
- * that executes the plan reads exactly this, without looking anything up in its own cluster state. A registered
- * dataset and one defined in the query differ only in whether there is a name.
- * <p>
- * The one check the node applies to it is {@link #requireCovers}: splits travel beside the read, so each must lie
- * within the resource the read names.
- *
- * @param resource    what is read, and the scope the splits are checked against
- * @param config      the dataset's settings, its data source's settings under
- *                    {@link ExternalSourceResolver#DATASOURCE_CONFIG_KEY}, the dataset context and the
- *                    {@link DefinitionVersion}, as {@link DatasetRewriter#datasetConfig} builds them; the planned
- *                    exec carries this config further merged by the resolver
- * @param datasetName the registered dataset's name, or {@code null} for a dataset defined in the query
+ * The one check a data node applies to an external read it is sent: every split it is handed must lie within the
+ * resource the read names. A node executes the read the coordinator planned (resource, format and config as carried in
+ * the plan) without looking the dataset up in its own cluster state, and the splits travel beside that read, so this is
+ * what keeps a plan from pairing a dataset's credentials with files outside its resource.
  */
-public record BoundRead(String resource, Map<String, Object> config, @Nullable String datasetName) {
+public final class SplitContainment {
 
-    public BoundRead {
-        Objects.requireNonNull(resource, "resource");
-        Objects.requireNonNull(config, "config");
-    }
-
-    /** The read of {@code dataset} under {@code dataSource}. */
-    public static BoundRead of(DataSource dataSource, Dataset dataset, @Nullable String datasetName) {
-        return new BoundRead(dataset.resource(), DatasetRewriter.datasetConfig(dataSource, dataset), datasetName);
-    }
+    private SplitContainment() {}
 
     private record ResourcePath(StoragePath path, @Nullable Predicate<String> globMatcher) {}
 
     /**
-     * Refuses, with a {@code 400}, any split that does not lie within {@link #resource}. Only a dataset read is checked,
+     * Refuses, with a {@code 400}, any split that does not lie within {@code resource}. Only a dataset read is checked,
      * recognised by its {@link ExternalSourceResolver#DATASET_CONTEXT_KEY}; a source planned straight from a path
      * reads whatever its splits name, as does a read planned by a coordinator older than the dataset context (9.5),
      * which never writes the key. {@code ExternalSplit} itself exposes no path, so only the file-backed shapes
      * pass: a {@link FileSplit}, or a {@link CoalescedSplit} whose children all pass. See {@link #isWithin} for what
      * "within" admits.
      */
-    public void requireCovers(List<? extends ExternalSplit> splits) {
+    public static void requireCovers(String resource, Map<String, Object> config, List<? extends ExternalSplit> splits) {
         if (splits.isEmpty() || config.containsKey(ExternalSourceResolver.DATASET_CONTEXT_KEY) == false) {
             return;
         }
@@ -72,7 +52,7 @@ public record BoundRead(String resource, Map<String, Object> config, @Nullable S
             throw new ElasticsearchStatusException("external resource [{}] cannot be parsed", RestStatus.BAD_REQUEST, e, resource);
         }
         for (ExternalSplit split : splits) {
-            checkSplit(split, resources);
+            checkSplit(resource, split, resources);
         }
     }
 
@@ -98,10 +78,10 @@ public record BoundRead(String resource, Map<String, Object> config, @Nullable S
         return new ResourcePath(path, globMatcher);
     }
 
-    private void checkSplit(ExternalSplit split, List<ResourcePath> resources) {
+    private static void checkSplit(String resource, ExternalSplit split, List<ResourcePath> resources) {
         if (split instanceof CoalescedSplit coalesced) {
             for (ExternalSplit child : coalesced.children()) {
-                checkSplit(child, resources);
+                checkSplit(resource, child, resources);
             }
             return;
         }

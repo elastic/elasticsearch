@@ -82,7 +82,7 @@ import java.util.function.Function;
  * </ul>
  *
  * <p>Availability is one gate; which credentials a shipped plan reads with is another, and is not decided here: a
- * node executes the read its coordinator bound ({@link BoundRead}).
+ * node executes the read its coordinator planned, with the config carried in the plan.
  *
  * <p>Because any node can be the coordinating node for a query and any node can receive a data
  * source / dataset create request, both levers must agree across <em>all</em> nodes for a consistent

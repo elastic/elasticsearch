@@ -16,7 +16,7 @@ import org.elasticsearch.xpack.core.security.authc.Authentication;
 
 /**
  * The refusals a node applies to a received plan that reads external data. The plan's read is executed as the
- * coordinator bound it ({@link BoundRead}); what a node refuses is who sent it and in what shape:
+ * coordinator planned it; what a node refuses is who sent it and in what shape:
  * <ul>
  *   <li>any external node under a cross-cluster-access authentication ({@link #isCrossClusterAccess}): datasets are
  *       local to the cluster that registered them, a remote cluster's plan is built from indices only, and a direct

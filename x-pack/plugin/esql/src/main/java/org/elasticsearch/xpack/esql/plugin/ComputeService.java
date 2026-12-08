@@ -103,6 +103,7 @@ import org.elasticsearch.xpack.esql.datasources.Phase2Reservation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
+import org.elasticsearch.xpack.esql.datasources.SplitContainment;
 import org.elasticsearch.xpack.esql.datasources.SplitDiscoveryPhase;
 import org.elasticsearch.xpack.esql.datasources.SplitStats;
 import org.elasticsearch.xpack.esql.datasources.glob.PlanningMemory;
@@ -2388,7 +2389,10 @@ public class ComputeService {
                 // No reduce plan carries an external source today (reductionPlan replaces the breaker's children with
                 // an exchange source), and the external request handler checks containment in its own localPlan before
                 // it gets here; the check is free on a plan without external sources, so apply it rather than rely on that.
-                plan.forEachUp(ExternalSourceExec.class, exec -> exec.boundRead().requireCovers(exec.splits()));
+                plan.forEachUp(
+                    ExternalSourceExec.class,
+                    exec -> SplitContainment.requireCovers(exec.sourcePath(), exec.config(), exec.splits())
+                );
                 localPlan = plan;
                 logicalPlanString = null;
                 logicalPlanJson = null;

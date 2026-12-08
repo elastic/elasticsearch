@@ -671,16 +671,15 @@ public final class DatasetRewriter {
                 "dataset [" + name + "] references unknown data source [" + dataset.dataSource().getName() + "]"
             );
         }
-        BoundRead read = BoundRead.of(parent, dataset, name);
-        Literal path = Literal.keyword(source, read.resource());
-        return new UnresolvedExternalRelation(source, path, read.config(), metadataFields, read.datasetName(), dataset.mapping());
+        Literal path = Literal.keyword(source, dataset.resource());
+        return new UnresolvedExternalRelation(source, path, datasetConfig(parent, dataset), metadataFields, name, dataset.mapping());
     }
 
     /**
      * The query-time config a dataset is read under: its own settings, its data source's settings under
      * {@link ExternalSourceResolver#DATASOURCE_CONFIG_KEY}, the dataset context, and the
-     * {@link DefinitionVersion} of the two definitions. Built once, on the coordinator, into the
-     * {@link BoundRead} the plan carries; the executing node reads it as carried.
+     * {@link DefinitionVersion} of the two definitions. Built once, on the coordinator, and carried in the plan;
+     * the executing node reads it as carried.
      */
     public static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset) {
         Map<String, Object> merged = mergeSettings(parent, dataset);

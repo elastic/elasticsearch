@@ -21,7 +21,6 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.datasources.BoundRead;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
@@ -115,7 +114,7 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     private final List<ExternalSplit> splits;
     // Registered dataset identifier when this exec came from FROM <dataset>, null for a bare glob.
     // A label for _name, errors and telemetry; the executing node reads sourcePath and config as
-    // carried (see boundRead()). A 9.5 data node also composes _index from this slot.
+    // carried. A 9.5 data node also composes _index from this slot.
     @Nullable
     private final String datasetName;
     // Declared read-instructions (renames, per-column date formats), or DeclaredReadSpec.NONE. An execution input:
@@ -635,11 +634,6 @@ public class ExternalSourceExec extends LeafExec implements EstimatesRowSize, Da
     @Override
     public List<Attribute> output() {
         return attributes;
-    }
-
-    /** The read this source executes, as the coordinator bound it; see {@link BoundRead}. */
-    public BoundRead boundRead() {
-        return new BoundRead(sourcePath, config, datasetName);
     }
 
     public Map<String, Object> config() {

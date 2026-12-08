@@ -1,0 +1,6 @@
+area: Columnar
+issues:
+ - 163150
+pr: 169292
+summary: Copy caller-owned bytes in binary DV queries
+type: enhancement

@@ -65,13 +65,12 @@ public abstract class TestCluster {
     );
 
     /**
-     * How long to wait for {@link #wipe} to complete. Like {@link #WIPE_INDICES_TIMEOUT}, but {@link #wipe} runs up to three cluster state
-     * updates in sequence (deleting data streams, then indices or composable index templates, then repositories or component templates),
-     * each of which may wait for up to {@link AcknowledgedRequest#DEFAULT_ACK_TIMEOUT} for every node to apply it.
+     * Best-effort upper bound on how long to wait for {@link #wipe} to complete. Individual requests in {@link #wipe} already have their
+     * own timeouts, and the total number of serialized cluster state updates and metadata requests depends on what the test created, so
+     * this is intentionally a generous loose bound rather than a sum of individual request timeouts. It allows slow requests to fail with
+     * their own timeout or unacked response while still preventing a stuck listener from hanging until the suite timeout.
      */
-    private static final TimeValue WIPE_TIMEOUT = TimeValue.timeValueMillis(
-        3 * AcknowledgedRequest.DEFAULT_ACK_TIMEOUT.millis() + ESTestCase.SAFE_AWAIT_TIMEOUT.millis()
-    );
+    private static final TimeValue WIPE_TIMEOUT = TimeValue.timeValueMinutes(2);
 
     protected final Logger logger = LogManager.getLogger(getClass());
     private final long seed;

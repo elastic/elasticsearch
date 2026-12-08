@@ -305,7 +305,8 @@ public class ComputeService {
         Client client,
         ExternalWorkerReadiness externalWorkerReadiness,
         EscfBulkService escfBulkService,
-        SearchTransportService searchTransportService
+        SearchTransportService searchTransportService,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         this.externalWorkerReadiness = externalWorkerReadiness;
         this.escfBulkService = escfBulkService;
@@ -340,7 +341,8 @@ public class ComputeService {
             searchService,
             transportService,
             exchangeService,
-            searchExecutor
+            searchExecutor,
+            replicaSelectionStats
         );
         this.clusterComputeHandler = new ClusterComputeHandler(
             this,

@@ -63,7 +63,8 @@ import static org.hamcrest.Matchers.notNullValue;
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0, numClientNodes = 0, autoManageMasterNodes = false)
 public class DataNodeFirstStateWaitIT extends AbstractExternalDataSourceIT {
 
-    private static final String DISPATCH_LOGGER = DataNodeComputeHandler.class.getName();
+    /** A constant, as {@code @TestLogging} needs; it is {@code DataNodeComputeHandler}'s logger. */
+    private static final String DISPATCH_LOGGER = "org.elasticsearch.xpack.esql.plugin.DataNodeComputeHandler";
 
     /** As in {@code ExternalWorkerFirstStateIT}: the join publication to the parked node is not left at 30 s. */
     @Override

@@ -133,6 +133,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     private final ExchangeService exchangeService;
     private final Executor searchExecutor;
     private final ThreadPool threadPool;
+    private final ReplicaSelectionStats replicaSelectionStats;
     /**
      * Resolved once: {@link Federation#FEDERATION_ENABLED} is node scoped and takes effect only after a restart, so
      * every external request on this node gets the same answer.
@@ -149,7 +150,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         SearchService searchService,
         TransportService transportService,
         ExchangeService exchangeService,
-        Executor searchExecutor
+        Executor searchExecutor,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         this.computeService = computeService;
         this.clusterService = clusterService;
@@ -159,6 +161,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         this.exchangeService = exchangeService;
         this.searchExecutor = searchExecutor;
         this.threadPool = transportService.getThreadPool();
+        this.replicaSelectionStats = replicaSelectionStats;
         this.shardResolutionMetrics = new ShardResolutionMetrics(transportService.getTelemetryProvider().getMeterRegistry());
         this.federationAvailable = Federation.isAvailable(clusterService.getSettings());
         // Seeded from the node settings when federation is unregistered (the key is unknown to ClusterSettings then) and
@@ -204,7 +207,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             configuration.allowPartialResults(),
             maxConcurrentNodesPerCluster == null ? -1 : maxConcurrentNodesPerCluster,
             configuration.pragmas().unavailableShardResolutionAttempts(),
-            shardResolutionMetrics
+            shardResolutionMetrics,
+            replicaSelectionStats
         ) {
             @Override
             protected void sendRequest(
@@ -1767,7 +1771,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      */
     @Override
     public void messageReceived(DataNodeRequest request, TransportChannel channel, Task task) {
-        ActionListener<DataNodeComputeResponse> channelListener = new ChannelActionListener<>(channel);
+        ActionListener<DataNodeComputeResponse> channelListener = new ChannelActionListener<DataNodeComputeResponse>(channel).map(
+            replicaSelectionStats::withLocalLoad
+        );
         // Old coordinators receive warnings as transport response headers rather than the ESQL_DRIVER_WARNINGS
         // wire field. Emit them here — before the channel serialises its ThreadContext — so they are included.
         final ActionListener<DataNodeComputeResponse> listener = channel.getVersion().supports(DriverCompletionInfo.ESQL_DRIVER_WARNINGS)

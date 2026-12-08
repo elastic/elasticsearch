@@ -456,10 +456,9 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
             failures.add(fail(p, "range vector results are not supported at this time [{}]", p.sourceText()));
         }
 
-        // With the time series metadata functions a vector match (on, ignoring, group_left, group_right) matches on its operands'
-        // time series metadata, which lifts the concrete label set and different metrics limits below on operands that keep their
-        // labels in it. A query that reads a metric no index maps or holds a constant vector is not translated that way yet, and
-        // keeps those limits.
+        // With the time series metadata functions binary operators match on their operands' time series metadata, which lifts
+        // the limits below on operands that keep their labels in it. A query that reads a metric no index maps or holds a
+        // constant vector is not translated that way yet, and keeps those limits.
         boolean matchesOnTimeSeriesMetadata = enableTsMetaFunctions && readsUnmappedMetric(p) == false && holdsConstantVector(p) == false;
 
         // Validate entire plan
@@ -617,7 +616,8 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                             && (containsVectorMatch(binaryOperator.left()) || containsVectorMatch(binaryOperator.right()));
                         if (binaryOperator.match() != VectorMatch.NONE && scalarOperand) {
                             failures.add(fail(lp, "vector matching only allowed between instant vectors [{}]", lp.sourceText()));
-                        } else if ((binaryOperator.match() != VectorMatch.NONE ? matchesOnTimeSeriesMetadata == false : joinComposed)
+                        } else if (matchesOnTimeSeriesMetadata == false
+                            && (binaryOperator.match() != VectorMatch.NONE || joinComposed)
                             && (hasConcreteLabels(binaryOperator.left()) == false || hasConcreteLabels(binaryOperator.right()) == false)) {
                                 // TODO: Materialize match keys from runtime-defined labels.
                                 // https://github.com/elastic/elasticsearch/issues/157669
@@ -635,11 +635,11 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                                                 lp.sourceText()
                                             )
                                         );
-                                    } else if ((binaryOperator.match() == VectorMatch.NONE || matchesOnTimeSeriesMetadata == false)
+                                    } else if (matchesOnTimeSeriesMetadata == false
                                         && scalarOperand == false
                                         && pairsMetricsInSeparateSeries(binaryOperator)) {
-                                            // Implicit ignoring(__name__) over opaque operands needs the same runtime-defined match keys.
-                                            // https://github.com/elastic/elasticsearch/issues/157669
+                                            // Implicit ignoring(__name__) over opaque operands needs runtime-defined match keys, which
+                                            // only the time series metadata functions provide, so this stays unsupported on older versions.
                                             failures.add(
                                                 fail(
                                                     lp,
@@ -674,6 +674,7 @@ public class PromqlCommand extends UnaryPlan implements TelemetryAware, Timestam
                     }
                     boolean labelMatched = binaryOperator.match().filter() != VectorMatch.Filter.NONE;
                     if (labelMatched == false
+                        && matchesOnTimeSeriesMetadata == false
                         && (usesWithoutGrouping(binaryOperator.left()) || usesWithoutGrouping(binaryOperator.right()))) {
                         // TODO: Support WITHOUT-grouped operands in binary expressions.
                         // https://github.com/elastic/elasticsearch/issues/145308

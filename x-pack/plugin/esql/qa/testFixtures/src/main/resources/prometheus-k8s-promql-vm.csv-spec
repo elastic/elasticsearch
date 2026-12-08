@@ -1546,6 +1546,37 @@ PROMQL index=prometheus-k8s step=10m result=(network.eth0.tx + ignoring (pod) su
 result:double | step:datetime
 ;
 
+// Default matching pairs equal label sets only: a series with labels never matches the labelless one.
+labeled_times_labelless_default_match_is_empty
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_group_modifier
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(max without (cluster) (last_over_time(network.eth0.tx[5m])) * sum without (cluster, pod, region) (last_over_time(network.eth0.tx[5m])))
+| KEEP result;
+
+result:double
+;
+
+// Two aggregates grouping by the same time series metadata each define their own: they pair on their labels like any match.
+without_plus_the_same_without
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_group_modifier
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=(sum without (pod) (last_over_time(network.eth0.tx[5m])) + sum without (pod) (last_over_time(network.cost[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| KEEP result, _timeseries
+| SORT _timeseries;
+
+result:double | _timeseries:keyword
+1089.375      | "{""labels"":{""cluster"":""prod"",""region"":[""eu"",""us""]}}"
+1938.25       | "{""labels"":{""cluster"":""qa""}}"
+1296.25       | "{""labels"":{""cluster"":""staging"",""region"":""us""}}"
+;
+
 // A topk without over a match ranks within the labels of the result but the listed ones, and the kept series keep them all.
 topk_without_over_group_left
 required_capability: promql_command_v0
@@ -1690,6 +1721,32 @@ result:double | cluster:keyword | pod:keyword | region:keyword
 10.075549     | staging         | one         | us
 9.779639      | staging         | three       | us
 13.282753     | staging         | two         | us
+;
+
+// The same under default matching, the inner match pairing an aggregate naming its labels with one keeping time series metadata.
+// The rows are Prometheus' own: every aggregate is a max, which the two values of region in prod do not change.
+one_to_one_on_match_plus_aggregate
+required_capability: promql_command_v0
+required_capability: fix_ts_block_loader_passthrough_aliasing
+required_capability: promql_vector_matching_v0
+required_capability: promql_binary_group_modifier
+required_capability: promql_timeseries_metadata_functions
+PROMQL index=prometheus-k8s step=10m start="2024-05-10T00:00:00Z" end="2024-05-10T00:20:00Z" result=((max by (cluster, pod) (last_over_time(network.eth0.tx[5m])) / on (cluster, pod) max without (region) (last_over_time(network.eth0.rx[5m]))) + max by (cluster, pod) (last_over_time(network.cost[5m])))
+| WHERE step == "2024-05-10T00:10:00.000Z"
+| EVAL result = ROUND(result, 6)
+| KEEP result, cluster, pod
+| SORT cluster, pod;
+
+result:double | cluster:keyword | pod:keyword
+2.929545      | prod            | one
+11.47832      | prod            | three
+10.749214     | prod            | two
+6.493582      | qa              | one
+7.44518       | qa              | three
+13.339516     | qa              | two
+10.075549     | staging         | one
+9.779639      | staging         | three
+13.282753     | staging         | two
 ;
 
 // A filter comparison with group_left between aggregates keeps the many side's series that pass, with their values. The

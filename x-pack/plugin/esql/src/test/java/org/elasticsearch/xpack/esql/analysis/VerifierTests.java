@@ -5648,6 +5648,27 @@ public class VerifierTests extends AnalyzerTestCase {
         );
     }
 
+    public void testDedupIgnoresColumnOfUnsupportedAndTypedNullSubqueries() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().query(
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = null::long | KEEP x, name) | DEDUP"
+        );
+        unsupportedInEverySubqueryAnalyzer().query(
+            "FROM (FROM other_ranges | EVAL x = null::long | KEEP x, name), (FROM ranges | KEEP x, name) | DEDUP"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithValueSubqueryLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ranges | KEEP x, name), (FROM other_ranges | EVAL x = 1::long | KEEP x, name)",
+            "x"
+        );
+    }
+
     public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubquery() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
@@ -5684,6 +5705,73 @@ public class VerifierTests extends AnalyzerTestCase {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
         assertDedupRejectsLikeLimitBy(unsupportedInEverySubqueryAnalyzer(), "FROM (FROM ranges | KEEP x), (FROM ints_longs | KEEP x)", "x");
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsNestedRoleConflictMergedWithUnsupportedColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10), (FROM ranges | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithProjectedNestedRoleConflictLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10 | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsProjectedNestedRoleConflictMergedWithUnsupportedColumnLikeLimitBy() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsLikeLimitBy(
+            unsupportedInEverySubqueryAnalyzer(),
+            "FROM (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10 | KEEP x), (FROM ranges | KEEP x)",
+            "x"
+        );
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictWithUnmappedFieldsLoad() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assertDedupRejectsNestedRoleConflictWithUnmappedFields("load");
+    }
+
+    public void testDedupRejectsUnsupportedColumnMergedWithNestedRoleConflictWithUnmappedFieldsLoadAll() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assumeTrue("requires LOAD_ALL", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
+        assertDedupRejectsNestedRoleConflictWithUnmappedFields("load_all");
+    }
+
+    private void assertDedupRejectsNestedRoleConflictWithUnmappedFields(String unmappedFields) {
+        String error = "Column [x] has conflicting data types in subqueries: [unsupported, null]";
+        for (String projection : List.of("", " | KEEP x")) {
+            String query = "SET unmapped_fields=\""
+                + unmappedFields
+                + "\"; "
+                + "FROM (FROM ranges | KEEP x), (FROM (ROW x = null), (FROM role_conflict | KEEP x) | LIMIT 10"
+                + projection
+                + ")";
+            unsupportedInEverySubqueryAnalyzer().statementError(query + " | LIMIT 1 BY x", containsString(error));
+            unsupportedInEverySubqueryAnalyzer().statementError(query + " | DEDUP", containsString(error));
+        }
     }
 
     public void testDedupRejectsSubqueryConflictForkedAfterLookupOfUnsupportedTypeLikeLimitBy() {

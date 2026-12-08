@@ -168,6 +168,7 @@ public class CacheBlobReaderTests extends ESTestCase {
             var commits = generateIndexCommits(randomIntBetween(1, 3), randomBoolean());
             virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 shardId,
+                indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.get(0).getGeneration(),

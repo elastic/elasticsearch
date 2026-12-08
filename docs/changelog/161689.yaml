@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 161689
-summary: Fold COUNT(*) from assigned splits
-type: bug

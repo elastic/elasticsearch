@@ -431,8 +431,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             searchRequest
         );
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
+        // Close before the caller listener. A multi-search starts its next item from that listener.
         queryInterceptor.wrapAndRun(
-            ActionListener.releaseAfter(listener, coordination),
+            ActionListener.releaseBefore(coordination, listener),
             searchCaptureContextBuilder,
             l -> ActionListener.run(
                 l,
@@ -523,7 +524,11 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 originalListener.delegateFailureAndWrap((delegate, resp) -> {
                     // We set the keep alive to -1 to indicate that we don't need the pit id in the response.
                     // This is needed since we delete the pit prior to sending the response so the id doesn't exist anymore.
-                    source.pointInTimeBuilder(new PointInTimeBuilder(resp.getPointInTimeId()).setKeepAlive(TimeValue.MINUS_ONE));
+                    // The point in time carries the slice of the request to the searches a compound retriever runs on it.
+                    source.pointInTimeBuilder(
+                        new PointInTimeBuilder(resp.getPointInTimeId()).setKeepAlive(TimeValue.MINUS_ONE)
+                            .setSearchSlice(original.isRoutingFromSlice() ? original.searchSlice() : null)
+                    );
                     var pitListener = new ActionListener<SearchResponse>() {
                         @Override
                         public void onResponse(SearchResponse response) {
@@ -552,12 +557,21 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         final boolean allowPartialSearchResults = original.allowPartialSearchResults() != null
             ? original.allowPartialSearchResults()
             : searchService.defaultAllowPartialSearchResults();
+        // A compound retriever reads the slice for its inner searches from the point in time. Unless the point in time already
+        // has the slice of this request, it gets a copy that does, so that the builder of the caller is left alone.
+        final PointInTimeBuilder pointInTime = original.pointInTimeBuilder();
+        final String searchSlice = original.searchSlice();
+        final PointInTimeBuilder rewritePointInTime = pointInTime == null
+            || searchSlice == null
+            || searchSlice.equals(pointInTime.getSearchSlice())
+                ? pointInTime
+                : new PointInTimeBuilder(pointInTime.getEncodedId()).setKeepAlive(pointInTime.getKeepAlive()).setSearchSlice(searchSlice);
         final QueryRewriteContext rewriteContext = searchService.getRewriteContext(
             timeProvider::absoluteStartMillis,
             clusterState.getMinTransportVersion(),
             original.getLocalClusterAlias(),
             resolvedIndices,
-            original.pointInTimeBuilder(),
+            rewritePointInTime,
             shouldMinimizeRoundtrips(original),
             isExplain,
             isProfile,
@@ -1207,6 +1221,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                     timeProvider.absoluteStartMillis(),
                     false
                 );
+                // Avoid CB leak in local request
+                ccsLocalSearchRequest.setBufferSubSearchResponseForMultiSearch(false);
                 localSearchConsumer.accept(ccsLocalSearchRequest, ccsListener);
             }
         }

@@ -23,7 +23,7 @@ import java.io.IOException;
 public sealed interface IntVector extends Vector permits ConstantIntVector, IntArrayVector, IntBigArrayVector, IntRangeVector,
     ConstantNullVector, org.elasticsearch.compute.data.arrow.IntArrowBufVector, org.elasticsearch.compute.data.arrow.UInt8ArrowBufVector,
     org.elasticsearch.compute.data.arrow.Int8ArrowBufVector, org.elasticsearch.compute.data.arrow.UInt16ArrowBufVector,
-    org.elasticsearch.compute.data.arrow.Int16ArrowBufVector {
+    org.elasticsearch.compute.data.arrow.Int16ArrowBufVector, IntByteArrayVector, IntShortArrayVector {
     int getInt(int position);
 
     /**

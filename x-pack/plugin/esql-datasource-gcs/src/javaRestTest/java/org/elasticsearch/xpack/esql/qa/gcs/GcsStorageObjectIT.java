@@ -55,7 +55,7 @@ public class GcsStorageObjectIT extends ESTestCase {
 
         // Upload test content
         BlobInfo blobInfo = BlobInfo.newBuilder(BUCKET, TEST_KEY).build();
-        storage.create(blobInfo, TEST_CONTENT.getBytes(StandardCharsets.UTF_8));
+        storage.create(blobInfo, TEST_CONTENT.getBytes(StandardCharsets.UTF_8), Storage.BlobTargetOption.disableGzipContent());
 
         // Build a GcsStorageProvider that uses the same storage client
         provider = new GcsStorageProvider(storage);

@@ -1,6 +1,13 @@
 import { describe, expect, test } from "vitest";
 
-import { BLOCKING_LABELS, FLAKINESS_PROVEN_EXIT_CODE, matchedBlockingLabels } from "./domain.ts";
+import {
+  BLOCKING_LABELS,
+  findNonBlockingTest,
+  FLAKINESS_PROVEN_EXIT_CODE,
+  matchedBlockingLabels,
+  NON_BLOCKING_TESTS,
+  type NonBlockingTest,
+} from "./domain.ts";
 
 describe("matchedBlockingLabels", () => {
   const OPTED_IN = BLOCKING_LABELS[0];
@@ -28,6 +35,46 @@ describe("matchedBlockingLabels", () => {
   test("matches exactly, so a near miss does not opt a team in by accident", () => {
     expect(matchedBlockingLabels(`${OPTED_IN}-something`)).toEqual([]);
     expect(matchedBlockingLabels(OPTED_IN.toLowerCase())).toEqual([]);
+  });
+});
+
+describe("findNonBlockingTest", () => {
+  const CLASS = "org.example.FooTests";
+  const method = (m: string): NonBlockingTest => ({ className: CLASS, method: m, reason: `${m} leaves state behind.` });
+
+  test("a parameterised variant of another method that shares the prefix does not match", () => {
+    expect(findNonBlockingTest(CLASS, "testFooBar {p0=x}", [method("testFoo")])).toBeUndefined();
+  });
+
+  test("parameters are only recognised after a space, as the JUnit name puts them", () => {
+    expect(findNonBlockingTest(CLASS, "testFoo{p0=x}", [method("testFoo")])).toBeUndefined();
+  });
+
+  test("a parameterised variant that also carries a seed matches its method", () => {
+    const entry = method("testFoo");
+    expect(findNonBlockingTest(CLASS, "testFoo {p0=x seed=[AAAA:1]}", [entry])).toBe(entry);
+  });
+
+  test("the method is matched case-sensitively", () => {
+    expect(findNonBlockingTest(CLASS, "testfoo", [method("testFoo")])).toBeUndefined();
+  });
+
+  test("returns the entry that matches, not the first entry of the class", () => {
+    const list = [method("testFoo"), method("testBar")];
+    expect(findNonBlockingTest(CLASS, "testBar", list)).toBe(list[1]);
+  });
+});
+
+describe("NON_BLOCKING_TESTS", () => {
+  test("has no duplicate entries, so each listed test has exactly one reason", () => {
+    const keys = NON_BLOCKING_TESTS.map((e) => `${e.className}#${e.method ?? ""}`);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  test("no entry is shadowed by an earlier one, so each shows its own reason", () => {
+    for (const entry of NON_BLOCKING_TESTS) {
+      expect(findNonBlockingTest(entry.className, entry.method ?? "testAnything")).toBe(entry);
+    }
   });
 });
 

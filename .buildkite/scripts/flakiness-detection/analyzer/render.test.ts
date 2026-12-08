@@ -12,13 +12,13 @@ describe("renderMarkdown / severity", () => {
       failureKinds: ["assertion"],
       exampleFailures: [{ name: "y", message: "boom" }],
     });
-    const totals = { iterations: 1, realFailures: 1, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 };
+    const totals = { iterations: 1, realFailures: 1, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 };
 
     const md = renderMarkdown({ batches: [], tempDirExhaustedClasses: [], perTest: [failing("X")], totals });
     expect(md).toContain(CONTACT_NOTE);
     expect(md.indexOf(CONTACT_NOTE)).toBeLessThan(md.indexOf("- Iterations attempted"));
 
-    const clean = { iterations: 1, realFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 1 };
+    const clean = { iterations: 1, realFailures: 0, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 1 };
     expect(renderMarkdown({ batches: [], tempDirExhaustedClasses: [], perTest: [], totals: clean })).not.toContain(CONTACT_NOTE);
 
     // Class names are not shortened, so 100 rows of 10k-character names push the body past the limit.
@@ -40,7 +40,7 @@ describe("renderMarkdown / severity", () => {
         failureKinds: ["assertion"],
         exampleFailures: [{ name: "y {seed=[A:B]}", message: "boom" }],
       }],
-      totals: { iterations: 1, realFailures: 1, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+      totals: { iterations: 1, realFailures: 1, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
     });
     expect(md).toContain("Failures by test");
     expect(md).toContain("boom");
@@ -60,7 +60,7 @@ describe("renderMarkdown / severity", () => {
         failureKinds: ["error", "error", "error", "assertion", "assertion", "other"],
         exampleFailures: [{ name: "y", message: "boom" }],
       }],
-      totals: { iterations: 6, realFailures: 6, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+      totals: { iterations: 6, realFailures: 6, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
     });
     expect(md).toContain("| error x3, assertion x2, other |");
   });
@@ -80,7 +80,7 @@ describe("renderMarkdown / severity", () => {
       batches: [],
       tempDirExhaustedClasses: [],
       perTest,
-      totals: { iterations: 500, realFailures: 500, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+      totals: { iterations: 500, realFailures: 500, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
     });
 
     // Comfortably under Buildkite's ~1 MiB annotation limit.
@@ -96,9 +96,9 @@ describe("renderMarkdown / severity", () => {
   });
 
   test("severity reflects the worst signal", () => {
-    expect(severity({ batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 1, realFailures: 1, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 } })).toBe("error");
-    expect(severity({ batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 1, realFailures: 0, suiteTimeoutMarkers: 1, tempDirExhaustedMarkers: 0, successfulCases: 0 } })).toBe("warning");
-    expect(severity({ batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 1, realFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 1 } })).toBe("success");
+    expect(severity({ batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 1, realFailures: 1, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 } })).toBe("error");
+    expect(severity({ batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 1, realFailures: 0, exemptedFailures: 0, suiteTimeoutMarkers: 1, tempDirExhaustedMarkers: 0, successfulCases: 0 } })).toBe("warning");
+    expect(severity({ batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 1, realFailures: 0, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 1 } })).toBe("success");
   });
 
   test("temp-dir exhaustion is reported as an informational warning naming the classes, never as flakiness", () => {
@@ -106,7 +106,7 @@ describe("renderMarkdown / severity", () => {
       batches: [],
       tempDirExhaustedClasses: ["org.example.BarTests"],
       perTest: [],
-      totals: { iterations: 3, realFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 2, successfulCases: 1 },
+      totals: { iterations: 3, realFailures: 0, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 2, successfulCases: 1 },
     };
     expect(severity(report)).toBe("warning");
     const md = renderMarkdown(report);
@@ -125,7 +125,7 @@ describe("renderMarkdown / severity", () => {
   });
 
   test("a compile-gate failure is a warning (orange), not a false-green", () => {
-    const clean = { batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 0, realFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 } };
+    const clean = { batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 0, realFailures: 0, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 } };
     // Without the gate signal the empty report would read as success.
     expect(severity(clean)).toBe("success");
     expect(severity(clean, true)).toBe("warning");
@@ -136,7 +136,7 @@ describe("renderMarkdown / severity", () => {
       batches: [],
       tempDirExhaustedClasses: [],
       perTest: [],
-      totals: { iterations: 0, realFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+      totals: { iterations: 0, realFailures: 0, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
     };
     const problems = ["flakiness-skipped.json did not reach this step"];
     expect(severity(report, false, problems)).toBe("warning");
@@ -149,7 +149,7 @@ describe("renderMarkdown / severity", () => {
       batches: [],
       tempDirExhaustedClasses: [],
       perTest: [],
-      totals: { iterations: 0, realFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+      totals: { iterations: 0, realFailures: 0, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 },
     };
     const problems = ["FLAKINESS_SKIPPED_COUNT is undefined"];
     expect(severity(report, true, problems)).toBe("warning");
@@ -159,11 +159,102 @@ describe("renderMarkdown / severity", () => {
   });
 
   test("renders the compile-gate notice and does not read as a clean pass when buildFailed", () => {
-    const clean = { batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 0, realFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 } };
+    const clean = { batches: [], tempDirExhaustedClasses: [], perTest: [], totals: { iterations: 0, realFailures: 0, exemptedFailures: 0, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0, successfulCases: 0 } };
     const md = renderMarkdown(clean, true);
     expect(md).toContain("failed to compile");
     expect(md).toContain("re-runs were skipped");
     // The banner is absent unless the gate actually failed.
     expect(renderMarkdown(clean)).not.toContain("failed to compile");
+  });
+});
+
+describe("renderMarkdown / severity with non-blocking failures", () => {
+  const row = (method: string, failures: number, exemptReason?: string): TestSummary => ({
+    className: "X",
+    method,
+    passes: 1,
+    failures,
+    failureKinds: Array(failures).fill("assertion"),
+    exampleFailures: failures > 0 ? [{ name: `${method} {seed=[A:B]}`, message: `${method} boom` }] : [],
+    ...(exemptReason === undefined ? {} : { exemptReason }),
+  });
+  const report = (perTest: TestSummary[], realFailures: number, exemptedFailures: number, suiteTimeoutMarkers = 0) => ({
+    batches: [],
+    tempDirExhaustedClasses: [],
+    perTest,
+    totals: { iterations: 0, realFailures, exemptedFailures, suiteTimeoutMarkers, tempDirExhaustedMarkers: 0, successfulCases: 0 },
+  });
+
+  test("a report without exempted failures renders exactly as before", () => {
+    expect(renderMarkdown({ ...report([row("y", 1)], 1, 0), totals: { ...report([], 1, 0).totals, iterations: 2, successfulCases: 1 } })).toBe(
+      [
+        "## Flakiness summary",
+        "",
+        CONTACT_NOTE,
+        "",
+        "- Iterations attempted: 2",
+        "- Successful cases: 1",
+        "- Real failures: 1",
+        "- Suite-timeout markers (informational): 0",
+        "",
+        "### Failures by test",
+        "| Class | Method | Pass | Fail | Kinds |",
+        "| --- | --- | ---: | ---: | --- |",
+        "| X | y | 1 | 1 | assertion |",
+        "",
+        "### Example failure messages",
+        "- `X.y {seed=[A:B]}`: y boom",
+      ].join("\n")
+    );
+  });
+
+  test("the exempted count sits right under the real failures line", () => {
+    const lines = renderMarkdown(report([row("exempt", 2, "Leaves an index behind.")], 0, 2)).split("\n");
+    expect(lines[lines.indexOf("- Real failures: 0") + 1]).toBe(
+      "- Exempted failures: 2 (tests on the non-blocking list; they do not fail the build)"
+    );
+  });
+
+  test("an exempted-only report shows the reasons and the example messages of the listed tests", () => {
+    const md = renderMarkdown(report([row("exempt", 2, "Leaves an index behind.")], 0, 2));
+    expect(md).toContain(
+      [
+        "_No real failures recorded._",
+        "",
+        "### Non-blocking failures",
+        "| Class | Method | Pass | Fail | Reason |",
+        "| --- | --- | ---: | ---: | --- |",
+        "| X | exempt | 1 | 2 | Leaves an index behind. |",
+        "",
+        "### Example failure messages",
+        "- `X.exempt {seed=[A:B]}`: exempt boom",
+      ].join("\n")
+    );
+  });
+
+  test("the non-blocking table says how many listed tests it left out", () => {
+    const perTest = Array.from({ length: 120 }, (_, i) => row(`exempt${i}`, 1, "Leaves an index behind."));
+    const md = renderMarkdown(report(perTest, 0, 120));
+    expect(md.split("\n").filter((l) => l.startsWith("| X | exempt"))).toHaveLength(100);
+    expect(md).toContain("_Showing 100 of 120 failing tests on the non-blocking list; see job logs._");
+  });
+
+  test("a row on the list is never shown as a real failure, whatever its failure count", () => {
+    const md = renderMarkdown(report([row("real", 1), row("exempt", 9, "Leaves an index behind.")], 1, 9));
+    const realTable = md.slice(md.indexOf("### Failures by test"), md.indexOf("### Non-blocking failures"));
+    expect(realTable).toContain("| X | real |");
+    expect(realTable).not.toContain("exempt");
+  });
+
+  test("severity: exempted failures alone are a warning, never an error or a success", () => {
+    const exempt = [row("exempt", 1, "Leaves an index behind.")];
+    expect(severity(report(exempt, 0, 1))).toBe("warning");
+    expect(severity(report(exempt, 0, 1, 1))).toBe("warning");
+    expect(severity(report([...exempt, row("real", 1)], 1, 1))).toBe("error");
+  });
+
+  test("a reason with a pipe or a line break stays in its own cell of a single row", () => {
+    const md = renderMarkdown(report([row("exempt", 1, "Leaks state | see the issue\nand the\r\nfollow-up.")], 0, 1));
+    expect(md).toContain("| X | exempt | 1 | 1 | Leaks state \\| see the issue and the follow-up. |\n");
   });
 });

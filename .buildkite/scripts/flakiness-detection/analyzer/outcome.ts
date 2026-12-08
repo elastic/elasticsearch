@@ -2,15 +2,27 @@
 // analyze step (which classifies every batch job from its rc + JUnit XML) and
 // its unit tests.
 
-export type FlakinessOutcome = "clean_pass" | "flaky_detected" | "timeout" | "hang" | "infra_fail" | "not_applicable" | "build_failed";
+export type FlakinessOutcome =
+  | "clean_pass"
+  | "flaky_detected"
+  | "exempted"
+  | "timeout"
+  | "hang"
+  | "infra_fail"
+  | "not_applicable"
+  | "build_failed";
 
 export interface OutcomeInput {
   // Wrapped command's return code (124 = our SIGTERM timeout, 137 = SIGKILL).
   rc: number;
   // Wall-clock seconds the wrapped command ran (captured by the wrapper).
   durationSec: number;
-  // Real (non-suite-timeout, non-temp-dir-exhausted) failing test cases recorded in this job's XML.
+  // Real (non-suite-timeout, non-temp-dir-exhausted) failing test cases recorded in this job's XML,
+  // excluding those of tests on the non-blocking list.
   realFailures: number;
+  // Failing test cases of tests on the non-blocking list (NON_BLOCKING_TESTS in domain.ts) that would
+  // otherwise be real failures.
+  exemptedFailures: number;
   // Total <testcase> elements recorded in this job's XML.
   totalCases: number;
   // rc 137 at/after this many seconds is treated as our own `timeout`
@@ -40,6 +52,7 @@ export interface DerivedOutcome {
   // Set independently of `outcome`, which can be:
   // - `timeout`: no test failed, so this is a false positive.
   // - `flaky_detected`: a test failed before the timeout, so flakiness is already proven.
+  // - `exempted`: only tests on the non-blocking list failed before the timeout.
   // - `infra_fail`/`oom`: a test JVM ran out of heap and got stuck until the timeout.
   timedOut: boolean;
   // "oom_killed": the kernel OOM-killer sent SIGKILL (rc 137 on a short run).
@@ -53,12 +66,15 @@ export interface DerivedOutcome {
  * Classify a batch job's outcome from its return code, duration and JUnit
  * counts, in priority order (see README "Outcome taxonomy"). A proven flaky
  * failure outranks everything, including a concurrent timeout, because that is
- * what matters for the false-positive metric.
+ * what matters for the false-positive metric. A failure of a test on the
+ * non-blocking list comes next, so a job whose only failures are exempted reads
+ * as `exempted` rather than as a timeout or an infra failure.
  */
 export function deriveOutcome({
   rc,
   durationSec,
   realFailures,
+  exemptedFailures,
   totalCases,
   timeoutThresholdSec,
   oomDetected,
@@ -69,6 +85,9 @@ export function deriveOutcome({
 
   if (realFailures > 0) {
     return { outcome: "flaky_detected", timedOut };
+  }
+  if (exemptedFailures > 0) {
+    return { outcome: "exempted", timedOut };
   }
   if (timedOut && oomDetected) {
     // A test JVM that runs out of heap often gets stuck instead of exiting, so the job only ends at the

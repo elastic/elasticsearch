@@ -421,6 +421,41 @@ ${cases}
     expect(report.perTest[0].failures).toBe(0);
     expect(report.tempDirExhaustedClasses).toEqual(["org.example.BarTests"]);
   });
+
+  describe("with a non-blocking list", () => {
+    const LISTED = [{ className: "org.example.ListedTests", method: "testListed", reason: "Leaves an index behind." }];
+    const body = `<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="org.example.ListedTests" tests="3" failures="2">
+  <testcase classname="org.example.ListedTests" name="testListed {seed=[AAAA:1]}">
+    <failure type="java.lang.AssertionError" message="listed boom"/>
+  </testcase>
+  <testcase classname="org.example.ListedTests" name="testOther {seed=[AAAA:2]}">
+    <failure type="java.lang.AssertionError" message="other boom"/>
+  </testcase>
+  <testcase classname="org.example.ListedTests" name="testOther {seed=[AAAA:3]}"/>
+</testsuite>`;
+    const reports = () => mkTmpReports([{ path: "server/build/test-results/test/TEST-org.example.ListedTests.xml", body }]);
+
+    test("counts only real failures in a batch's failed count", async () => {
+      const report = await analyzeReports([await reports()], undefined, LISTED);
+      expect(report.batches[0].totalCases).toBe(3);
+      expect(report.batches[0].failed).toBe(1);
+    });
+
+    test("an empty list exempts nothing", async () => {
+      const report = await analyzeReports([await reports()], undefined, []);
+      expect(report.totals.realFailures).toBe(2);
+      expect(report.totals.exemptedFailures).toBe(0);
+      expect(report.perTest.every((t) => t.exemptReason === undefined)).toBe(true);
+    });
+
+    test("the list applies across every root and report file", async () => {
+      const report = await analyzeReports([await reports(), await reports()], undefined, LISTED);
+      expect(report.totals.exemptedFailures).toBe(2);
+      expect(report.totals.realFailures).toBe(2);
+      expect(report.perTest.find((t) => t.method === "testListed")?.failures).toBe(2);
+    });
+  });
 });
 
 describe("StripSystemStreams", () => {

@@ -1,6 +1,6 @@
-import type { ExecutionRow, ItemRow, JobItemSum, TaskRow } from "./durations.ts";
+import type { TaskRow } from "./durations.ts";
 
-// Queries the CI stats cluster (gradle-tasks and gradle-tests indices, fed from the Develocity build scans of every
+// Queries the CI stats cluster (gradle-tasks index, fed from the Develocity build scans of every
 // CI job) for the durations the CI part planner balances.
 
 export interface SearchClient {
@@ -33,20 +33,19 @@ export interface JobSelection {
 
 /**
  * Jobs of pull requests against main in the pull request pipeline: the code the assignment applies to. Retried jobs
- * are left out unless asked for: smart retry skips the tests that passed in the attempt before, so a retry's
- * durations cover only part of a task.
+ * are left out: smart retry skips the tests that passed in the attempt before, so a retry's durations cover only part
+ * of a task.
  */
-export const jobFilter = (jobs: JobSelection, excludeRetries = true): object[] => [
+export const jobFilter = (jobs: JobSelection): object[] => [
   { range: { "@timestamp": { gte: `now-${jobs.days}d` } } },
   { term: { "build.values.Pipeline.keyword": "elasticsearch-pull-request" } },
   { regexp: { "build.values.Job Name.keyword": jobs.jobName } },
   { term: { "build.values.PR Target Branch.keyword": "main" } },
   ...(jobs.builds ? [{ terms: { "build.values.Job Number.keyword": jobs.builds } }] : []),
-  ...(excludeRetries ? [{ bool: { must_not: [{ term: { "build.tags.keyword": "RETRY" } }] } }] : []),
+  { bool: { must_not: [{ term: { "build.tags.keyword": "RETRY" } }] } },
 ];
 
 const EXECUTED = ["SUCCESS", "FAILED"];
-const NOT_EXECUTED = ["FROM_CACHE", "UP_TO_DATE", "SKIPPED"];
 
 interface CompositeBucket {
   key: Record<string, string>;
@@ -123,71 +122,5 @@ export const taskRows = async (client: SearchClient, jobs: JobSelection): Promis
   return buckets.flatMap((b) => {
     const v = p50(b);
     return v === null ? [] : [{ path: b.key.p, type: b.key.t, p50Ms: v }];
-  });
-};
-
-/** Every job's execution, cache hit or skip of the given test tasks, retries included and marked. */
-export const executionRows = async (client: SearchClient, jobs: JobSelection, tasks: string[]): Promise<ExecutionRow[]> => {
-  if (tasks.length === 0) {
-    return [];
-  }
-  const buckets = await compositeSearch(
-    client,
-    "gradle-tasks",
-    [...jobFilter(jobs, false), { terms: { "path.keyword": tasks } }],
-    { p: "path.keyword", b: "build.values.Build ID.keyword", n: "build.values.Job Name.keyword", j: "build.values.Job ID.keyword" },
-    {
-      executed: { filter: { terms: { "outcome.keyword": EXECUTED } }, aggs: { ms: { max: { field: "duration" } } } },
-      notExecuted: { filter: { terms: { "outcome.keyword": NOT_EXECUTED } } },
-      retry: { filter: { term: { "build.tags.keyword": "RETRY" } } },
-    }
-  );
-  return buckets.map((b) => ({
-    path: b.key.p,
-    build: b.key.b,
-    jobName: b.key.n,
-    jobId: b.key.j,
-    executedMs: (numberAt(b, "executed", "doc_count") ?? 0) > 0 ? numberAt(b, "executed", "ms", "value") : null,
-    notExecuted: numberAt(b, "notExecuted", "doc_count") ?? 0,
-    retry: (numberAt(b, "retry", "doc_count") ?? 0) > 0,
-  }));
-};
-
-/**
- * Median duration of each test class of the given tasks (`suite: true`) or of each test (`suite: false`, for YAML
- * suites, whose tests are what files group).
- */
-export const itemRows = async (client: SearchClient, jobs: JobSelection, tasks: string[], suite: boolean): Promise<ItemRow[]> => {
-  if (tasks.length === 0) {
-    return [];
-  }
-  const buckets = await compositeSearch(
-    client,
-    "gradle-tests",
-    [...jobFilter(jobs), { term: { suite } }, { terms: { "task.keyword": tasks } }],
-    { t: "task.keyword", n: suite ? "className.keyword" : "name.keyword" },
-    P50_AGG
-  );
-  return buckets.flatMap((b) => {
-    const v = p50(b);
-    return v === null ? [] : [{ task: b.key.t, name: b.key.n, p50Ms: v }];
-  });
-};
-
-/** The summed duration of the given tasks' classes (`suite: true`) or tests (`suite: false`) in each job. */
-export const jobItemSums = async (client: SearchClient, jobs: JobSelection, tasks: string[], suite: boolean): Promise<JobItemSum[]> => {
-  if (tasks.length === 0) {
-    return [];
-  }
-  const buckets = await compositeSearch(
-    client,
-    "gradle-tests",
-    [...jobFilter(jobs), { term: { suite } }, { terms: { "task.keyword": tasks } }],
-    { t: "task.keyword", j: "build.values.Job ID.keyword" },
-    { ms: { sum: { field: "duration" } } }
-  );
-  return buckets.flatMap((b) => {
-    const ms = numberAt(b, "ms", "value");
-    return ms === null ? [] : [{ task: b.key.t, jobId: b.key.j, ms }];
   });
 };

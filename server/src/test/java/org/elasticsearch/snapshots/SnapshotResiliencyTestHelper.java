@@ -612,7 +612,11 @@ public class SnapshotResiliencyTestHelper {
                 this.settings = environment.settings();
                 this.pluginsService = createPluginsService(settings, environment);
                 this.threadPool = deterministicTaskQueue.getThreadPool(deferProcessPendingDeletes(this::onNode));
-                this.masterService = new FakeThreadPoolMasterService(node.getName(), threadPool, this::scheduleNow);
+                this.masterService = new FakeThreadPoolMasterService(
+                    node.getName(),
+                    threadPool,
+                    r -> deterministicTaskQueue.scheduleNow(onNode(r))
+                );
                 this.client = new NodeClient(settings, threadPool, projectResolver);
                 this.usageService = new UsageService();
             }
@@ -708,7 +712,7 @@ public class SnapshotResiliencyTestHelper {
                         if (shouldExecuteTransportRunnableInline(runnable)) {
                             onNode(runnable).run();
                         } else {
-                            scheduleNow(runnable);
+                            deterministicTaskQueue.scheduleNow(onNode(runnable));
                         }
                     }
 
@@ -1332,8 +1336,8 @@ public class SnapshotResiliencyTestHelper {
                 final ClusterState oldState = this.clusterService.state();
                 stop();
                 nodes.remove(node.getName());
-                // Cluster scheduleSoon throughout: this instance is already removed,
-                // so node-level scheduleSoon (onNode) would drop the task.
+                // Cluster scheduleSoon: this instance is already removed from nodes,
+                // so anything gated on onNode would drop the task.
                 final Runnable startRunnable = new Runnable() {
                     @Override
                     public void run() {
@@ -1348,7 +1352,7 @@ public class SnapshotResiliencyTestHelper {
                             );
                             restartedNode.init();
                             nodes.put(node.getName(), restartedNode);
-                            restartedNode.start(oldState);
+                            restartedNode.onNode(() -> restartedNode.start(oldState)).run();
                         } catch (IOException e) {
                             throw new AssertionError(e);
                         }
@@ -1470,16 +1474,6 @@ public class SnapshotResiliencyTestHelper {
                 peerRecoverySourceService.start();
             }
 
-            private void scheduleNow(Runnable runnable) {
-                deterministicTaskQueue.scheduleNow(onNode(runnable));
-            }
-
-            protected void scheduleSoon(Runnable runnable) {
-                deterministicTaskQueue.scheduleAt(
-                    deterministicTaskQueue.getCurrentTimeMillis() + randomLongBetween(0, 100L),
-                    onNode(runnable)
-                );
-            }
         }
     }
 }

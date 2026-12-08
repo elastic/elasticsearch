@@ -300,10 +300,10 @@ public class SnapshotResiliencyTests extends ESTestCase {
         final boolean partial = randomBoolean();
         continueOrDie(createRepoAndIndex(repoName, index, shards), createIndexResponse -> {
             for (int i = 0; i < randomIntBetween(0, dataNodes); ++i) {
-                testClusterNodes.scheduleNow(this::disconnectRandomDataNode);
+                scheduleNow(this::disconnectRandomDataNode);
             }
             if (randomBoolean()) {
-                testClusterNodes.scheduleNow(() -> testClusterNodes.clearNetworkDisruptions());
+                scheduleNow(() -> testClusterNodes.clearNetworkDisruptions());
             }
             testClusterNodes.randomMasterNodeSafe()
                 .client()
@@ -318,19 +318,19 @@ public class SnapshotResiliencyTests extends ESTestCase {
 
         createSnapshotResponseStepListener.addListener(ActionListener.wrap(createSnapshotResponse -> {
             for (int i = 0; i < randomIntBetween(0, dataNodes); ++i) {
-                testClusterNodes.scheduleNow(this::disconnectOrRestartDataNode);
+                scheduleNow(this::disconnectOrRestartDataNode);
             }
             // Only disconnect master if we have more than a single master and can simulate a failover
             final boolean disconnectedMaster = randomBoolean() && masterNodes > 1;
             if (disconnectedMaster) {
-                testClusterNodes.scheduleNow(this::disruptMasterNode);
+                scheduleNow(this::disruptMasterNode);
             } else if (masterNodes == 1 && testClusterNodes.canUsurpCurrentMaster() && randomBoolean()) {
-                testClusterNodes.scheduleNow(() -> testClusterNodes.usurpCurrentMaster(testClusterNodes.randomMasterNodeSafe()));
+                scheduleNow(() -> testClusterNodes.usurpCurrentMaster(testClusterNodes.randomMasterNodeSafe()));
             }
             if (disconnectedMaster || randomBoolean()) {
-                testClusterNodes.scheduleSoon(() -> testClusterNodes.clearNetworkDisruptions());
+                scheduleSoon(() -> testClusterNodes.clearNetworkDisruptions());
             } else if (randomBoolean()) {
-                testClusterNodes.scheduleNow(() -> testClusterNodes.clearNetworkDisruptions());
+                scheduleNow(() -> testClusterNodes.clearNetworkDisruptions());
             }
         }, e -> {
             if (partial == false) {
@@ -500,7 +500,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
 
         final AtomicBoolean snapshotDeleteResponded = new AtomicBoolean(false);
         continueOrDie(createSnapshotResponseStepListener, createSnapshotResponse -> {
-            testClusterNodes.scheduleNow(this::disruptMasterNode);
+            scheduleNow(this::disruptMasterNode);
             testClusterNodes.randomDataNodeSafe()
                 .client()
                 .admin()
@@ -848,13 +848,13 @@ public class SnapshotResiliencyTests extends ESTestCase {
         final SubscribableListener<RestoreSnapshotResponse> restoreSnapshotResponseListener = new SubscribableListener<>();
 
         continueOrDie(createOtherSnapshotResponseStepListener, createSnapshotResponse -> {
-            testClusterNodes.scheduleNow(
+            scheduleNow(
                 () -> client().admin()
                     .cluster()
                     .prepareDeleteSnapshot(TEST_REQUEST_TIMEOUT, repoName, snapshotName)
                     .execute(deleteSnapshotStepListener)
             );
-            testClusterNodes.scheduleNow(
+            scheduleNow(
                 () -> client().admin()
                     .cluster()
                     .restoreSnapshot(
@@ -1129,8 +1129,8 @@ public class SnapshotResiliencyTests extends ESTestCase {
                 .orElseThrow(() -> new AssertionError("no primary shard found"));
             final TestClusterNodes.TestClusterNode currentPrimaryNode = testClusterNodes.nodeById(shardToRelocate.currentNodeId());
             final TestClusterNodes.TestClusterNode otherNode = testClusterNodes.randomDataNodeSafe(currentPrimaryNode.node().getName());
-            testClusterNodes.scheduleNow(() -> testClusterNodes.stopNode(currentPrimaryNode));
-            testClusterNodes.scheduleNow(new Runnable() {
+            scheduleNow(() -> testClusterNodes.stopNode(currentPrimaryNode));
+            scheduleNow(new Runnable() {
                 @Override
                 public void run() {
                     final SubscribableListener<ClusterStateResponse> updatedClusterStateResponseStepListener = new SubscribableListener<>();
@@ -1143,7 +1143,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                             .primaryShard();
                         if (shardRouting.unassigned() && shardRouting.unassignedInfo().reason() == UnassignedInfo.Reason.NODE_LEFT) {
                             if (masterNodeCount > 1) {
-                                testClusterNodes.scheduleNow(() -> testClusterNodes.stopNode(masterNode));
+                                scheduleNow(() -> testClusterNodes.stopNode(masterNode));
                             }
                             testClusterNodes.randomDataNodeSafe()
                                 .client()
@@ -1161,7 +1161,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                                             ActionListener.noop()
                                         );
                                 }));
-                            testClusterNodes.scheduleNow(
+                            scheduleNow(
                                 () -> testClusterNodes.randomMasterNodeSafe()
                                     .client()
                                     .execute(
@@ -1182,7 +1182,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                                 // The shard recovers from blob store in stateless without needing the original primary node
                                 assertTrue(DiscoveryNode.isStateless(masterNode.settings));
                                 if (masterNodeCount > 1) {
-                                    testClusterNodes.scheduleNow(() -> testClusterNodes.stopNode(masterNode));
+                                    scheduleNow(() -> testClusterNodes.stopNode(masterNode));
                                 }
                                 testClusterNodes.randomDataNodeSafe()
                                     .client()
@@ -1201,7 +1201,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                                             );
                                     }));
                             } else {
-                                testClusterNodes.scheduleSoon(this);
+                                scheduleSoon(this);
                             }
                     });
                 }
@@ -1350,7 +1350,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
         final AtomicBoolean doneIndexing = new AtomicBoolean(false);
         continueOrDie(createRepoAndIndex(repoName, index, shards), createIndexResponse -> {
             for (String snapshotName : snapshotNames) {
-                testClusterNodes.scheduleNow(
+                scheduleNow(
                     () -> client().admin()
                         .cluster()
                         .prepareCreateSnapshot(TEST_REQUEST_TIMEOUT, repoName, snapshotName)
@@ -1403,7 +1403,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                 TransportUpdateSnapshotStatusAction.NAME + "-throttle",
                 1,
                 // Deferred: interceptor is built before setupTestCluster initializes testClusterNodes
-                runnable -> testClusterNodes.scheduleNow(runnable)
+                runnable -> scheduleNow(runnable)
             );
 
             @Override
@@ -1486,7 +1486,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
             if (randomBoolean()) {
                 final var snapshotName = "snapshot-" + i;
                 testListener = testListener.andThen(
-                    stepListener -> testClusterNodes.scheduleNow(
+                    stepListener -> scheduleNow(
                         ActionRunnable.wrap(
                             stepListener,
                             l -> client.admin()
@@ -1500,7 +1500,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                 );
             } else {
                 final var cloneName = "clone-" + i;
-                testListener = testListener.andThen(stepListener -> testClusterNodes.scheduleNow(ActionRunnable.wrap(stepListener, l -> {
+                testListener = testListener.andThen(stepListener -> scheduleNow(ActionRunnable.wrap(stepListener, l -> {
                     // The clone API only responds when the clone is complete, but we only want to wait until the clone starts so we watch
                     // the cluster state instead.
                     ClusterServiceUtils.addTemporaryStateListener(
@@ -1523,7 +1523,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
             }
         }
 
-        testListener = testListener.andThen(l -> testClusterNodes.scheduleNow(() -> {
+        testListener = testListener.andThen(l -> scheduleNow(() -> {
             // Once all snapshots & clones have started, drop the data node and wait for all snapshot activity to complete
             testClusterNodes.disconnectNode(testClusterNodes.randomDataNodeSafe());
             ClusterServiceUtils.addTemporaryStateListener(masterClusterService, cs -> SnapshotsInProgress.get(cs).isEmpty()).addListener(l);
@@ -1794,7 +1794,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
                         .execute(listeners.acquire(createRepoResponse -> {}));
 
                     for (final var index : indices) {
-                        testClusterNodes.scheduleNow(
+                        scheduleNow(
                             // wrapped in another scheduleNow() to randomize creation order
                             ActionRunnable.<CreateIndexResponse>wrap(
                                 listeners.acquire(createIndexResponse -> {}),
@@ -2038,7 +2038,7 @@ public class SnapshotResiliencyTests extends ESTestCase {
 
     protected RepositoryData getRepositoryData(Repository repository) {
         final PlainActionFuture<RepositoryData> res = new PlainActionFuture<>();
-        repository.getRepositoryData(testClusterNodes::scheduleNow, res);
+        repository.getRepositoryData(this::scheduleNow, res);
         deterministicTaskQueue.runAllRunnableTasks();
         assertTrue(res.isDone());
         return res.actionGet();
@@ -2266,6 +2266,14 @@ public class SnapshotResiliencyTests extends ESTestCase {
             }
         };
         startCluster();
+    }
+
+    private void scheduleSoon(Runnable runnable) {
+        testClusterNodes.scheduleSoon(runnable);
+    }
+
+    protected void scheduleNow(Runnable runnable) {
+        testClusterNodes.scheduleNow(runnable);
     }
 
     protected Settings defaultIndexSettings(int shards) {

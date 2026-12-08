@@ -4,37 +4,40 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-dls-e2e-guide.html
 ---
 
-# Leverage document-level security from connectors in Search Applications [es-dls-e2e-guide]
+# Leverage document-level security from content crawlers in Search Applications [es-dls-e2e-guide]
+
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
 
 :::{important}
-This page pertains to a specific implementation of DLS for Elastic content connectors.
+This page pertains to a specific implementation of DLS for Elastic content crawlers.
 Refer to [controlling-access-at-document-field-level](docs-content://deploy-manage/users-roles/cluster-or-deployment-auth/controlling-access-at-document-field-level.md) to learn about the {{es}} DLS feature.
 :::
 
-This guide explains how to ensure document-level security (DLS) for documents ingested by [Elastic connectors](/reference/search-connectors/index.md), when building a search application.
+This guide explains how to ensure document-level security (DLS) for documents ingested by [Elastic content crawlers](/reference/search-connectors/index.md), when building a search application.
 
 In this example we will:
 
-* Set up the SharePoint Online connector to ingest data from SharePoint Online
-* Set up a **Search Application** using the Elasticsearch index created by the SharePoint Online connector
+* Set up the SharePoint Online content crawler to ingest data from SharePoint Online
+* Set up a **Search Application** using the Elasticsearch index created by the SharePoint Online content crawler
 * Create Elasticsearch **API keys** with DLS and workflow restrictions to query your Search Application
-* Build a search experience where authenticated users can search over the data ingested by connectors
+* Build a search experience where authenticated users can search over the data ingested by content crawlers
 
 
-## Set up connector to sync data with access control [es-dls-e2e-guide-connector-setup]
+## Set up content crawler to sync data with access control [es-dls-e2e-guide-connector-setup]
 
-You can run SharePoint Online connector in Elastic Cloud (native) or on a self-managed deployment (self-managed connector). Refer to [SharePoint Online connector](/reference/search-connectors/es-connectors-sharepoint-online.md) to learn how to set up the SharePoint Online connector and enable DLS.
+You can run SharePoint Online content crawler in Elastic Cloud (native) or on a self-managed deployment (self-managed content crawler). Refer to [SharePoint Online content crawler](/reference/search-connectors/es-connectors-sharepoint-online.md) to learn how to set up the SharePoint Online content crawler and enable DLS.
 
-To run the self-managed connector, you’ll need to run the **connectors service** in addition to your Elastic deployment. Refer to [*Self-managed connectors*](/reference/search-connectors/self-managed-connectors.md) for details on how to set up a self-managed connector and run the connectors service.
+To run the self-managed content crawler, you’ll need to run the **content crawler service** in addition to your Elastic deployment. Refer to [*Self-managed content crawlers*](/reference/search-connectors/self-managed-connectors.md) for details on how to set up a self-managed content crawler and run the content crawler service.
 
 ::::{tip}
-This guide assumes you already have an Elastic deployment, that satisfies the [prerequisites](/reference/search-connectors/self-managed-connectors.md#es-build-connector-prerequisites) for running the connectors service. If you don’t have an Elastic deployment, sign up for a [free Elastic Cloud trial](https://cloud.elastic.co/registration).
+This guide assumes you already have an Elastic deployment, that satisfies the [prerequisites](/reference/search-connectors/self-managed-connectors.md#es-build-connector-prerequisites) for running the content crawler service. If you don’t have an Elastic deployment, sign up for a [free Elastic Cloud trial](https://cloud.elastic.co/registration).
 
 ::::
 
 
 ::::{note}
-We use the SharePoint Online connector in this concrete example. Refer to [Document level security (DLS)](/reference/search-connectors/document-level-security.md) for a list of connectors that support DLS.
+We use the SharePoint Online content crawler in this concrete example. Refer to [Document level security (DLS)](/reference/search-connectors/document-level-security.md) for a list of content crawlers that support DLS.
 
 ::::
 
@@ -42,7 +45,7 @@ We use the SharePoint Online connector in this concrete example. Refer to [Docum
 
 ## Elasticsearch indices overview [es-dls-e2e-guide-sharepoint-data-overview]
 
-When the SharePoint Online connector is set up and you’ve started syncing content, the connector will create two separate Elasticsearch indices:
+When the SharePoint Online content crawler is set up and you’ve started syncing content, the content crawler will create two separate Elasticsearch indices:
 
 * A **content** index that holds the searchable data in SharePoint Online. We’ll use this index to create our search application.
 * An **access control** index that includes access control data for each user that has access to SharePoint Online. It will be named `.search-acl-filter-<your index name>`, where `<your index name>` is the index name you chose. For example, an index named `search-sharepoint` would have the ACL filter index `.search-acl-filter-search-sharepoint`. We’ll use this index to create Elasticsearch API keys that control access to the content index.
@@ -57,7 +60,7 @@ Follow these steps to create a Search Application in the Kibana UI:
 1. Navigate to **Search > Search Applications** from the main menu, or use the [global search field](docs-content://explore-analyze/query-filter/filtering.md#_finding_your_apps_and_objects).
 2. Select **Create**.
 3. **Name** the Search Application.
-4. Select the **index** used by the SharePoint Online connector.
+4. Select the **index** used by the SharePoint Online content crawler.
 5. Select **Create**.
 
 Alternatively, you can use the [Put Search Application](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-search-application-put) API.
@@ -65,7 +68,7 @@ Alternatively, you can use the [Put Search Application](https://www.elastic.co/d
 
 ## Create Elasticsearch API keys [es-dls-e2e-guide-elasticsearch-api-keys-setup]
 
-Next we need to create Elasticsearch API keys to restrict queries to the search application. These restrictions will ensure that users can only query documents they have access to. To create this API key, we will leverage information in the access control index created by the connector.
+Next we need to create Elasticsearch API keys to restrict queries to the search application. These restrictions will ensure that users can only query documents they have access to. To create this API key, we will leverage information in the access control index created by the content crawler.
 
 The access control index will contain documents similar to this example:
 
@@ -210,7 +213,7 @@ The `api_key` field contains the API key that can be used to query the Search Ap
 
 ### Querying multiple indices [es-dls-e2e-guide-elasticsearch-querying-multiple-indices]
 
-This section describes how to generate an API key to query a search application that contains multiple indices with documents ingested by connectors with DLS.
+This section describes how to generate an API key to query a search application that contains multiple indices with documents ingested by content crawlers with DLS.
 
 A user might have multiple identities that define which documents they are allowed to read. In this case we want to create a single Elasticsearch API key that can be used to query only the documents this user has access to.
 
@@ -410,7 +413,7 @@ We recommend always setting an `expiration` time when creating an Elasticsearch 
 
 ## Workflow guidance [es-dls-e2e-guide-workflow-guidance]
 
-We recommend relying on the connector access control sync to automate and keep documents in sync with changes to the original content source’s user permissions.
+We recommend relying on the content crawler access control sync to automate and keep documents in sync with changes to the original content source’s user permissions.
 
 In this workflow you will need to handle the generation of the Elasticsearch API key in the backend of your application, in response to browser sign ins.
 
@@ -426,7 +429,7 @@ Learn how to use the Search Application client to query your Search Application.
 
 ## Learn more [es-dls-e2e-guide-learn-more]
 
-* [Elastic connectors](/reference/search-connectors/index.md)
+* [Elastic content crawlers](/reference/search-connectors/index.md)
 * [Document level security (DLS)](/reference/search-connectors/document-level-security.md)
 * [Search Applications](docs-content://solutions/search/search-applications.md)
 * [{{es}} DLS](docs-content://deploy-manage/users-roles/cluster-or-deployment-auth/controlling-access-at-document-field-level.md) to learn about the {{es}}

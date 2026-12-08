@@ -1,5 +1,0 @@
-area: ES|QL
-issues: []
-pr: 160301
-summary: Keep dataset registration secrets out of the audit log
-type: enhancement

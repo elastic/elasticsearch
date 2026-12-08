@@ -79,6 +79,7 @@ import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -603,6 +604,180 @@ public class DefaultRestChannelTests extends ESTestCase {
             }
             assertTrue(isClosed.get());
         }
+    }
+
+    public void testSendsChunkedBodyThatFitsInFirstChunkAsFullResponse() {
+        final TestHttpResponse response = executeRequest(
+            Settings.EMPTY,
+            null,
+            "request-host",
+            RestResponse.chunked(RestStatus.OK, new OnePartBody("hello"), null)
+        );
+        assertThat(response.content(), equalBytes(new BytesArray("hello")));
+        assertThat(response.headers().get(DefaultRestChannel.CONTENT_LENGTH), contains("5"));
+        assertThat(response.headers().get("Transfer-Encoding"), nullValue());
+    }
+
+    public void testReleasesFirstChunkOfFullResponseWhenResponseIsSent() {
+        final OnePartBody body = new OnePartBody("hello");
+        final ActionListener<Void> listener = sendAndCaptureListener(
+            new TestHttpRequest(HttpRequest.HttpVersion.HTTP_1_1, RestRequest.Method.GET, "/"),
+            RestResponse.chunked(RestStatus.OK, body, null)
+        );
+        // the transport still has to write the bytes
+        assertThat(body.releases(0), equalTo(0));
+        listener.onResponse(null);
+        assertThat(body.releases(0), equalTo(1));
+    }
+
+    public void testChunkedBodyLargerThanFirstChunkKeepsItsChunksInOrder() throws IOException {
+        final OnePartBody body = new OnePartBody("a", "b");
+        final AtomicReference<ChunkedRestResponseBodyPart> transportBody = new AtomicReference<>();
+        final ActionListener<Void> listener = sendAndCaptureListener(chunkedResponseRequest(transportBody), chunkedResponse(body));
+
+        ArgumentCaptor<TestHttpResponse> responseCaptor = ArgumentCaptor.forClass(TestHttpResponse.class);
+        verify(httpChannel).sendResponse(responseCaptor.capture(), any());
+        assertThat(responseCaptor.getValue().headers().get("Transfer-Encoding"), contains("chunked"));
+        assertThat(responseCaptor.getValue().headers().get(DefaultRestChannel.CONTENT_LENGTH), nullValue());
+
+        // the transport takes each chunk, writes it and releases it
+        final ChunkedRestResponseBodyPart part = transportBody.get();
+        assertFalse(part.isPartComplete());
+        assertThat(takeChunk(part), equalTo("a"));
+        assertFalse(part.isPartComplete());
+        assertThat(takeChunk(part), equalTo("b"));
+        assertTrue(part.isPartComplete());
+        assertTrue(part.isLastPart());
+
+        listener.onResponse(null);
+        assertThat(body.releases(0), equalTo(1));
+    }
+
+    private static String takeChunk(ChunkedRestResponseBodyPart part) throws IOException {
+        try (var chunk = part.encodeChunk(1, BytesRefRecycler.NON_RECYCLING_INSTANCE)) {
+            return chunk.utf8ToString();
+        }
+    }
+
+    public void testReleasesFirstChunkIfTransportNeverTakesIt() {
+        final OnePartBody body = new OnePartBody("a", "b");
+        final ActionListener<Void> listener = sendAndCaptureListener(
+            chunkedResponseRequest(new AtomicReference<>()),
+            chunkedResponse(body)
+        );
+        assertThat(body.releases(0), equalTo(0));
+        listener.onFailure(new ClosedChannelException());
+        assertThat(body.releases(0), equalTo(1));
+    }
+
+    public void testClosesConnectionIfFirstChunkFailsToEncode() {
+        final AtomicBoolean responseClosed = new AtomicBoolean();
+        final ChunkedRestResponseBodyPart body = new OnePartBody("unused") {
+            @Override
+            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) throws IOException {
+                throw new IOException("simulated");
+            }
+        };
+        final RestRequest request = RestRequest.request(
+            parserConfig(),
+            new TestHttpRequest(HttpRequest.HttpVersion.HTTP_1_1, RestRequest.Method.GET, "/"),
+            httpChannel
+        );
+        newChannel(request).sendResponse(RestResponse.chunked(RestStatus.OK, body, () -> responseClosed.set(true)));
+
+        verify(httpChannel).close();
+        verify(httpChannel, never()).sendResponse(any(), any());
+        assertTrue(responseClosed.get());
+    }
+
+    /**
+     * A body with one part, which hands out the given chunks in order and counts how often each of them is released.
+     */
+    private static class OnePartBody implements ChunkedRestResponseBodyPart {
+
+        private final String[] chunks;
+        private final int[] releases;
+        private int nextChunk;
+
+        OnePartBody(String... chunks) {
+            this.chunks = chunks;
+            this.releases = new int[chunks.length];
+        }
+
+        int releases(int chunk) {
+            return releases[chunk];
+        }
+
+        @Override
+        public boolean isPartComplete() {
+            return nextChunk == chunks.length;
+        }
+
+        @Override
+        public boolean isLastPart() {
+            return true;
+        }
+
+        @Override
+        public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
+            throw new AssertionError("a body with one part has no continuation");
+        }
+
+        @Override
+        public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) throws IOException {
+            final int chunk = nextChunk++;
+            return new ReleasableBytesReference(new BytesArray(chunks[chunk]), () -> releases[chunk]++);
+        }
+
+        @Override
+        public String getResponseContentTypeString() {
+            return RestResponse.TEXT_CONTENT_TYPE;
+        }
+    }
+
+    private static RestResponse chunkedResponse(ChunkedRestResponseBodyPart body) {
+        return RestResponse.chunked(RestStatus.OK, body, null);
+    }
+
+    /**
+     * @return a request whose chunked response stores its body in {@code transportBody}, as the transport does to encode it later
+     */
+    private static HttpRequest chunkedResponseRequest(AtomicReference<ChunkedRestResponseBodyPart> transportBody) {
+        return new TestHttpRequest(HttpRequest.HttpVersion.HTTP_1_1, RestRequest.Method.GET, "/") {
+            @Override
+            public HttpResponse createResponse(RestStatus status, ChunkedRestResponseBodyPart firstBodyPart) {
+                transportBody.set(firstBodyPart);
+                return new TestHttpResponse(status, BytesArray.EMPTY);
+            }
+        };
+    }
+
+    private DefaultRestChannel newChannel(RestRequest request) {
+        return new DefaultRestChannel(
+            httpChannel,
+            request.getHttpRequest(),
+            request,
+            bigArrays,
+            HttpHandlingSettings.fromSettings(Settings.EMPTY),
+            threadPool.getThreadContext(),
+            CorsHandler.fromSettings(Settings.EMPTY),
+            httpTracer,
+            instrumentation
+        );
+    }
+
+    /**
+     * Sends {@code restResponse} as the response to {@code httpRequest}.
+     *
+     * @return the listener that the HTTP channel completes when the response is written or its connection is closed
+     */
+    private ActionListener<Void> sendAndCaptureListener(HttpRequest httpRequest, RestResponse restResponse) {
+        newChannel(RestRequest.request(parserConfig(), httpRequest, httpChannel)).sendResponse(restResponse);
+        @SuppressWarnings("unchecked")
+        Class<ActionListener<Void>> listenerClass = (Class<ActionListener<Void>>) (Class<?>) ActionListener.class;
+        ArgumentCaptor<ActionListener<Void>> listenerCaptor = ArgumentCaptor.forClass(listenerClass);
+        verify(httpChannel).sendResponse(any(), listenerCaptor.capture());
+        return listenerCaptor.getValue();
     }
 
     @TestLogging(reason = "Get HttpTracer to output trace logs", value = "org.elasticsearch.http.HttpTracer:TRACE")

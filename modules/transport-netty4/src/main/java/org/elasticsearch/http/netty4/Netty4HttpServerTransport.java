@@ -480,9 +480,6 @@ public class Netty4HttpServerTransport extends AbstractHttpServerTransport {
                                 if (ChunkedZipResponse.ZIP_CONTENT_TYPE.equals(httpResponse.headers().get("content-type"))) {
                                     return null;
                                 }
-                                if (httpResponse instanceof Netty4ChunkedHttpResponse chunked && chunked.isCompressionDisabled()) {
-                                    return null;
-                                }
                                 return super.beginEncode(httpResponse, acceptEncoding);
                             }
                         }

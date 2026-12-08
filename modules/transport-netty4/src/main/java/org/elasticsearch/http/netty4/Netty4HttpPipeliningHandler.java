@@ -55,7 +55,6 @@ import java.util.Queue;
 /**
  * Implements HTTP pipelining ordering, ensuring that responses are completely served in the same order as their corresponding requests.
  * This handler also throttles write operations and will not pass any writes to the next handler so long as the channel is not writable.
- * The one exception is the first chunk of a chunked response, which goes out right after its headers.
  */
 public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
 
@@ -255,25 +254,19 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
 
     private void doWriteChunkedResponse(ChannelHandlerContext ctx, Netty4ChunkedHttpResponse readyResponse, ChannelPromise promise) {
         final PromiseCombiner combiner = new PromiseCombiner(ctx.executor());
+        final ChannelPromise first = ctx.newPromise();
+        combiner.add((Future<Void>) first);
         final var firstBodyPart = readyResponse.firstBodyPart();
         assert currentChunkedWrite == null;
         currentChunkedWrite = new ChunkedWrite(combiner, promise, firstBodyPart);
-        if (ctx.channel().isWritable() == false || queuedWrites.isEmpty() == false) {
-            // The headers wait for the channel, and no chunk is encoded while they wait. The compressor then gets the headers before
-            // the size of the body is known, so it compresses this response whatever its size.
-            combiner.add(enqueueWrite(ctx, readyResponse));
-            return;
-        }
-        // The headers go out with the first chunk, then we try writing out subsequent chunks until the channel becomes unwritable.
-        // NB "writable" means there's space in the downstream ChannelOutboundBuffer, we aren't trying to saturate the physical channel.
-        if (writeChunk(ctx, currentChunkedWrite, readyResponse)) {
-            finishChunkedWrite();
-            return;
-        }
-        while (ctx.channel().isWritable()) {
-            if (writeChunk(ctx, currentChunkedWrite)) {
-                finishChunkedWrite();
-                return;
+        if (enqueueWrite(ctx, readyResponse, first)) {
+            // We were able to write out the first chunk directly, try writing out subsequent chunks until the channel becomes unwritable.
+            // NB "writable" means there's space in the downstream ChannelOutboundBuffer, we aren't trying to saturate the physical channel.
+            while (ctx.channel().isWritable()) {
+                if (writeChunk(ctx, currentChunkedWrite)) {
+                    finishChunkedWrite();
+                    return;
+                }
             }
         }
     }
@@ -438,18 +431,6 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
     }
 
     private boolean writeChunk(ChannelHandlerContext ctx, ChunkedWrite chunkedWrite) {
-        return writeChunk(ctx, chunkedWrite, null);
-    }
-
-    /**
-     * Encodes the next chunk of the body part and writes it.
-     *
-     * @param unsentResponse the response, if this is its first chunk and its headers are not written yet. The headers go out right
-     *                       before the chunk and not earlier, because the compressor decides whether to compress when it gets them:
-     *                       a body that is complete in this chunk and smaller than the compression threshold is sent uncompressed.
-     * @return whether the body part is complete, which is also the result if the chunk could not be encoded or written
-     */
-    private boolean writeChunk(ChannelHandlerContext ctx, ChunkedWrite chunkedWrite, @Nullable Netty4ChunkedHttpResponse unsentResponse) {
         final var bodyPart = chunkedWrite.responseBodyPart();
         final var combiner = chunkedWrite.combiner();
         assert bodyPart.isPartComplete() == false : "should not continue to try and serialize once done";
@@ -468,18 +449,7 @@ public class Netty4HttpPipeliningHandler extends ChannelDuplexHandler {
             final ByteBuf content = Netty4Utils.toByteBuf(bytes);
             isPartComplete = bodyPart.isPartComplete();
             final boolean isBodyComplete = isPartComplete && bodyPart.isLastPart();
-            final HttpContent httpContent = isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content);
-            if (unsentResponse != null) {
-                if (isBodyComplete && bytes.length() < serverTransport.handlingSettings.compressionMinSize()) {
-                    unsentResponse.disableCompression();
-                }
-                final ChannelPromise headersPromise = ctx.newPromise();
-                ctx.write(unsentResponse, headersPromise);
-                combiner.add((Future<Void>) headersPromise);
-            }
-            // The first chunk goes out right after its headers, also if they used up the write buffer. In the queue it could fall behind
-            // a chunk of the next body part, because a continuation writes its chunks as soon as the channel is writable.
-            ctx.write(httpContent, promise);
+            ctx.write(isBodyComplete ? new DefaultLastHttpContent(content) : new DefaultHttpContent(content), promise);
         } catch (Exception e) {
             promise.tryFailure(e);
             return handleChunkingFailure(ctx, chunkedWrite, e);

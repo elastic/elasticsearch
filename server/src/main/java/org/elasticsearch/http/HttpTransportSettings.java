@@ -73,8 +73,9 @@ public final class HttpTransportSettings {
     // best compromise between reduction in network traffic and added latency. For more details please check #7309.
     public static final Setting<Integer> SETTING_HTTP_COMPRESSION_LEVEL = intSetting("http.compression_level", 3, Property.NodeScope);
     /**
-     * A response body that is known to be smaller than this size is sent uncompressed. The size is known for a body with a content
-     * length, and for a chunked body that is complete in its first chunk. A value of 0 compresses a response of any size.
+     * A response body that is smaller than this size is sent uncompressed, if the response has a content length. A response in chunks
+     * is compressed whatever its size, and {@link DefaultRestChannel} only sends a body in chunks if it has more than one part or does
+     * not fit in the first chunk. A value of 0 compresses a response of any size.
      * <p>
      * A body below the default usually fits in one TCP segment with its headers, so compression saves few bytes and no packet, and it
      * can make a body below about 200 bytes larger.

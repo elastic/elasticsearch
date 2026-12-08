@@ -31,7 +31,6 @@ import io.netty.handler.codec.http.QueryStringDecoder;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.action.ActionListener;
-import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.common.Randomness;
 import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
@@ -466,78 +465,6 @@ public class Netty4HttpPipeliningHandlerTests extends ESTestCase {
         assertThat(messagesSeen.get(0), instanceOf(Netty4FullHttpResponse.class));
         assertChunkedMessageAtIndex(messagesSeen, 1, chunks2, chunk);
         assertTrue(promise2.isDone());
-    }
-
-    /**
-     * The headers of a chunked response can use up the write buffer. The first chunk must still go out before the next part of the
-     * body. Netty can mark the channel writable again and tell the handlers in a later task, so the task that writes the next part
-     * can find a writable channel before the handler hears of the change.
-     */
-    public void testFirstChunkPrecedesNextPartIfHeadersMakeChannelUnwritable() {
-        final List<Object> messagesSeen = new ArrayList<>();
-        // records each write, and stands in for headers that take the last bytes below the high watermark of the write buffer
-        final ChannelDuplexHandler headersFillWriteBuffer = new ChannelDuplexHandler() {
-            @Override
-            public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
-                messagesSeen.add(msg);
-                super.write(ctx, msg, promise);
-                if (msg instanceof Netty4ChunkedHttpResponse) {
-                    ctx.channel().unsafe().outboundBuffer().setUserDefinedWritability(1, false);
-                }
-            }
-        };
-        final EmbeddedChannel embeddedChannel = new EmbeddedChannel(headersFillWriteBuffer, getTestHttpHandler());
-        embeddedChannel.writeInbound(createHttpRequest("/chunked"));
-        final Netty4HttpRequest request = embeddedChannel.readInbound();
-
-        final BytesReference firstChunk = new BytesArray("first");
-        final BytesReference secondChunk = new BytesArray("second");
-        final SubscribableListener<ChunkedRestResponseBodyPart> nextPart = new SubscribableListener<>();
-        final ChunkedRestResponseBodyPart firstPart = new ChunkedRestResponseBodyPart() {
-
-            private boolean encoded;
-
-            @Override
-            public boolean isPartComplete() {
-                return encoded;
-            }
-
-            @Override
-            public boolean isLastPart() {
-                return false;
-            }
-
-            @Override
-            public void getNextPart(ActionListener<ChunkedRestResponseBodyPart> listener) {
-                nextPart.addListener(listener);
-            }
-
-            @Override
-            public ReleasableBytesReference encodeChunk(int sizeHint, Recycler<BytesRef> recycler) {
-                encoded = true;
-                return ReleasableBytesReference.wrap(firstChunk);
-            }
-
-            @Override
-            public String getResponseContentTypeString() {
-                return "application/octet-stream";
-            }
-        };
-        embeddedChannel.write(request.createResponse(RestStatus.OK, firstPart), embeddedChannel.newPromise());
-        // the handler hears that the channel is not writable
-        embeddedChannel.runPendingTasks();
-
-        // The write of the next part is a task of the event loop. The channel then becomes writable: Netty sets the flag at once and
-        // tells the handlers in a task of its own, which runs after the write of the next part.
-        nextPart.onResponse(getRepeatedChunkResponseBody(1, secondChunk));
-        embeddedChannel.unsafe().outboundBuffer().setUserDefinedWritability(1, true);
-        embeddedChannel.runPendingTasks();
-        embeddedChannel.flush();
-
-        assertThat("unexpected [" + messagesSeen + "]", messagesSeen, hasSize(3));
-        assertThat(messagesSeen.get(0), instanceOf(Netty4ChunkedHttpResponse.class));
-        assertContentAtIndexEquals(messagesSeen, 1, firstChunk);
-        assertContentAtIndexEquals(messagesSeen, 2, secondChunk);
     }
 
     public void testPipeliningRequestsAreReleasedAfterFailureOnChunked() {

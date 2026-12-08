@@ -676,7 +676,7 @@ public class MachineLearning extends Plugin
     );
 
     /**
-     * Most anomaly detection jobs a node marked for shutdown hands over at the same time.
+     * Soft cluster-wide limit on anomaly detection jobs that nodes marked for shutdown hand over at the same time.
      * A job counts until it is opened on another node. 0 means no limit.
      */
     public static final Setting<Integer> MAX_VACATING_JOBS = Setting.intSetting(

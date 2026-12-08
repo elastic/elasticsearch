@@ -32,6 +32,7 @@ import org.elasticsearch.xpack.shutdown.PutShutdownNodeAction;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -136,22 +137,33 @@ public class MlNodeShutdownIT extends BaseMlIntegTestCase {
     }
 
     public void testMaxVacatingJobsShouldLimitJobsWaitingToOpenElsewhere() throws Exception {
+        assertMaxVacatingJobsHoldsWhenShuttingDown(1);
+    }
+
+    public void testMaxVacatingJobsGivenTwoShuttingDownNodesShouldLimitJobsAcrossCluster() throws Exception {
+        assertMaxVacatingJobsHoldsWhenShuttingDown(2);
+    }
+
+    private void assertMaxVacatingJobsHoldsWhenShuttingDown(int numNodesToShutdown) throws Exception {
 
         internalCluster().ensureAtLeastNumDataNodes(3);
         ensureStableCluster();
         updateClusterSettings(Settings.builder().put(MachineLearning.MAX_VACATING_JOBS.getKey(), 1));
         createSourceData();
 
-        // 9 jobs on 3 nodes gives 3 jobs on the node to shut down, so more than 1 would move at once without the limit.
+        // 9 jobs on 3 nodes gives 3 jobs per node, so without the limit more than 1 job would move at once.
         for (int i = 1; i <= 9; i++) {
             setupJobAndDatafeed("vacate-limit-job-" + i, ByteSizeValue.ofMb(2));
         }
-        String nodeNameToShutdown = Arrays.stream(internalCluster().getNodeNames())
+        List<String> nodeNamesToShutdown = Arrays.stream(internalCluster().getNodeNames())
             .filter(nodeName -> internalCluster().getMasterName().equals(nodeName) == false)
-            .findFirst()
-            .get();
-        String nodeIdToShutdown = internalCluster().clusterService(nodeNameToShutdown).localNode().getId();
-        assertBusy(() -> assertThat(countJobsOnNode(nodeNameToShutdown), is(3L)));
+            .limit(numNodesToShutdown)
+            .toList();
+        assertBusy(() -> {
+            for (String nodeName : nodeNamesToShutdown) {
+                assertThat(countJobsOnNode(nodeName), is(3L));
+            }
+        });
 
         // Every published cluster state is applied on the master, so this sees each intermediate assignment.
         AtomicInteger maxJobsWaitingToOpen = new AtomicInteger();
@@ -164,22 +176,26 @@ public class MlNodeShutdownIT extends BaseMlIntegTestCase {
             maxJobsWaitingToOpen.accumulateAndGet(waiting, Math::max);
         });
 
-        client().execute(
-            PutShutdownNodeAction.INSTANCE,
-            new PutShutdownNodeAction.Request(
-                TEST_REQUEST_TIMEOUT,
-                TEST_REQUEST_TIMEOUT,
-                nodeIdToShutdown,
-                SingleNodeShutdownMetadata.Type.RESTART,
-                "just testing",
-                null,
-                null,
-                null
-            )
-        ).actionGet();
+        for (String nodeName : nodeNamesToShutdown) {
+            client().execute(
+                PutShutdownNodeAction.INSTANCE,
+                new PutShutdownNodeAction.Request(
+                    TEST_REQUEST_TIMEOUT,
+                    TEST_REQUEST_TIMEOUT,
+                    internalCluster().clusterService(nodeName).localNode().getId(),
+                    SingleNodeShutdownMetadata.Type.RESTART,
+                    "just testing",
+                    null,
+                    null,
+                    null
+                )
+            ).actionGet();
+        }
 
         assertBusy(() -> {
-            assertThat(countJobsOnNode(nodeNameToShutdown), is(0L));
+            for (String nodeName : nodeNamesToShutdown) {
+                assertThat(countJobsOnNode(nodeName), is(0L));
+            }
             GetJobsStatsAction.Response statsResponse = client().execute(
                 GetJobsStatsAction.INSTANCE,
                 new GetJobsStatsAction.Request(Metadata.ALL)

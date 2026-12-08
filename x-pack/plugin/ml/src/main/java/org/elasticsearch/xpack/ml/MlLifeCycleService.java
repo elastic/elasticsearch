@@ -9,13 +9,17 @@ package org.elasticsearch.xpack.ml;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.metadata.NodesShutdownMetadata;
+import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.component.LifecycleListener;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.threadpool.Scheduler;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.core.ml.MlTasks;
+import org.elasticsearch.xpack.core.ml.action.OpenJobAction;
 import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingInfo;
 import org.elasticsearch.xpack.core.ml.inference.assignment.RoutingState;
 import org.elasticsearch.xpack.core.ml.inference.assignment.TrainedModelAssignmentMetadata;
@@ -32,7 +36,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -44,17 +50,17 @@ import static org.elasticsearch.core.Strings.format;
 public class MlLifeCycleService {
 
     /**
-     * Maximum time we'll wait for the next job or snapshot upgrade to leave a node that is shutting
-     * down. A node with many jobs can take longer than this in total, as long as jobs keep leaving.
+     * Maximum time we'll wait for the next job or snapshot upgrade to leave any node that is shutting
+     * down. A drain can take longer than this in total, as long as jobs keep leaving the shutting down nodes.
      * The timeout avoids the need for user intervention if the graceful shutdown gets stuck.
      */
     public static final Duration MAX_GRACEFUL_SHUTDOWN_TIME = Duration.of(10, ChronoUnit.MINUTES);
 
     /**
-     * A vacated job stops counting toward {@link MachineLearning#MAX_VACATING_JOBS} after this time,
-     * even if it has not opened on another node yet.
+     * Last resort for a stuck task: a job that has waited this long to open stops counting toward
+     * {@link MachineLearning#MAX_VACATING_JOBS}.
      */
-    static final Duration VACATE_IN_FLIGHT_TIMEOUT = Duration.of(2, ChronoUnit.MINUTES);
+    static final Duration VACATE_IN_FLIGHT_TIMEOUT = MAX_GRACEFUL_SHUTDOWN_TIME;
 
     static final TimeValue VACATE_RECHECK_INTERVAL = TimeValue.timeValueSeconds(30);
 
@@ -67,9 +73,13 @@ public class MlLifeCycleService {
     private final AutodetectProcessManager autodetectProcessManager;
     private final DataFrameAnalyticsManager analyticsManager;
     private final MlMemoryTracker memoryTracker;
-    private final Map<String, ShutdownProgress> shutdownProgress = new ConcurrentHashMap<>();
-    // Jobs this node vacated and the time it vacated them. Guarded by this.
-    private final Map<String, Instant> vacatingJobs = new HashMap<>();
+    private final Map<String, Instant> shutdownStartTimes = new ConcurrentHashMap<>();
+    private volatile DrainProgress drainProgress;
+    // Jobs this node vacated that are still assigned to it. Guarded by this.
+    private final Set<String> vacatedHere = new HashSet<>();
+    // When this node first saw each job that counts toward the limit. Guarded by this.
+    private final Map<String, Instant> inFlightSince = new HashMap<>();
+    private final Set<String> inFlightTimedOut = new HashSet<>(); // guarded by this
     private Scheduler.ScheduledCancellable pendingRecheck; // guarded by this
     private volatile int maxVacatingJobs;
 
@@ -187,13 +197,13 @@ public class MlLifeCycleService {
         String localNodeId = state.nodes().getLocalNodeId();
         updateShutdownProgress(state, shutdownNodeIds, localNodeId, clock);
         if (shutdownNodeIds.contains(localNodeId)) {
-            vacate(state, clock);
+            vacate(state, shutdownNodeIds, clock);
         } else {
             stopVacating();
         }
     }
 
-    private synchronized void vacate(ClusterState state, Clock clock) {
+    private synchronized void vacate(ClusterState state, Collection<String> shutdownNodeIds, Clock clock) {
         String reason = "previously assigned node [" + state.nodes().getLocalNode().getName() + "] is shutting down";
         int limit = maxVacatingJobs;
         if (limit == 0) {
@@ -202,22 +212,22 @@ public class MlLifeCycleService {
             return;
         }
         Instant now = clock.instant();
-        PersistentTasksCustomMetadata tasks = state.metadata().getProject().custom(PersistentTasksCustomMetadata.TYPE);
         String localNodeId = state.nodes().getLocalNodeId();
-        vacatingJobs.entrySet().removeIf(entry -> isStillVacating(entry.getKey(), entry.getValue(), tasks, localNodeId, now) == false);
-        int slots = limit - vacatingJobs.size();
-        if (slots > 0) {
+        PersistentTasksCustomMetadata tasks = state.metadata().getProject().custom(PersistentTasksCustomMetadata.TYPE);
+        int share = vacateShare(limit - countJobsInFlight(tasks, shutdownNodeIds, localNodeId, now), state, shutdownNodeIds);
+        if (share > 0) {
             // The datafeed must stop before its job's process closes, so it does not send data to a closed process.
             List<String> vacated = autodetectProcessManager.vacateOpenJobsOnThisNode(
-                slots,
+                share,
                 jobId -> datafeedRunner.vacateDatafeedOfJob(jobId, reason)
             );
-            vacated.forEach(jobId -> vacatingJobs.put(jobId, now));
+            vacatedHere.addAll(vacated);
+            vacated.forEach(jobId -> inFlightSince.putIfAbsent(jobId, now));
         }
         if (autodetectProcessManager.numberOfJobsNotYetVacating() == 0) {
             datafeedRunner.vacateAllDatafeedsOnThisNode(reason);
         } else if (pendingRecheck == null) {
-            // Slots also free up by timeout, which no cluster state change announces.
+            // In-flight jobs also stop counting by timeout, which no cluster state change announces.
             pendingRecheck = threadPool.schedule(
                 this::recheck,
                 VACATE_RECHECK_INTERVAL,
@@ -226,84 +236,149 @@ public class MlLifeCycleService {
         }
     }
 
+    /**
+     * Counts jobs that are relocating anywhere in the cluster, plus jobs this node vacated that are still closing here.
+     * Jobs that other shutting down nodes are still closing are not in the cluster state, which makes the limit soft.
+     */
+    private int countJobsInFlight(
+        PersistentTasksCustomMetadata tasks,
+        Collection<String> shutdownNodeIds,
+        String localNodeId,
+        Instant now
+    ) {
+        vacatedHere.removeIf(jobId -> isClosingOnNode(MlTasks.getJobTask(jobId, tasks), localNodeId) == false);
+        Set<String> inFlight = new HashSet<>(vacatedHere);
+        for (PersistentTasksCustomMetadata.PersistentTask<?> task : MlTasks.openJobTasks(tasks)) {
+            if (isRelocating(task, shutdownNodeIds)) {
+                inFlight.add(((OpenJobAction.JobParams) task.getParams()).getJobId());
+            }
+        }
+        inFlightSince.keySet().retainAll(inFlight);
+        inFlightTimedOut.retainAll(inFlight);
+        int count = 0;
+        for (String jobId : inFlight) {
+            Instant since = inFlightSince.computeIfAbsent(jobId, key -> now);
+            if (since.plus(VACATE_IN_FLIGHT_TIMEOUT).isAfter(now)) {
+                count++;
+            } else if (inFlightTimedOut.add(jobId)) {
+                logger.warn(
+                    "[{}] job has not opened on a new node after [{}], so it no longer counts toward [{}]",
+                    jobId,
+                    VACATE_IN_FLIGHT_TIMEOUT,
+                    MachineLearning.MAX_VACATING_JOBS.getKey()
+                );
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Splits the free slots between the shutting down nodes that still have jobs, so that nodes looking at the same
+     * cluster state vacate disjoint shares. Lower ranks take the remainder.
+     */
+    private static int vacateShare(int freeSlots, ClusterState state, Collection<String> shutdownNodeIds) {
+        if (freeSlots <= 0) {
+            return 0;
+        }
+        PersistentTasksCustomMetadata tasks = state.metadata().getProject().custom(PersistentTasksCustomMetadata.TYPE);
+        NodesShutdownMetadata shutdowns = state.metadata().nodeShutdowns();
+        // Nodes marked first rank first. A node marked later must not take the slot of a job that an earlier node is
+        // still closing, because that job is not visible in the cluster state yet.
+        Comparator<String> markedFirst = Comparator.comparingLong(nodeId -> {
+            SingleNodeShutdownMetadata shutdown = shutdowns.get(nodeId);
+            return shutdown == null ? Long.MAX_VALUE : shutdown.getStartedAtMillis();
+        });
+        List<String> nodesWithJobs = shutdownNodeIds.stream()
+            .filter(nodeId -> MlTasks.nonFailedJobTasksOnNode(tasks, nodeId).isEmpty() == false)
+            .sorted(markedFirst.thenComparing(Comparator.naturalOrder()))
+            .toList();
+        int rank = nodesWithJobs.indexOf(state.nodes().getLocalNodeId());
+        if (rank < 0) {
+            return 0;
+        }
+        int nodes = nodesWithJobs.size();
+        return freeSlots / nodes + (rank < freeSlots % nodes ? 1 : 0);
+    }
+
+    /**
+     * A job is relocating when it was open before and now waits for, or is opening on, a node that is not shutting down.
+     */
+    private static boolean isRelocating(PersistentTasksCustomMetadata.PersistentTask<?> task, Collection<String> shutdownNodeIds) {
+        if (task.getState() == null || MlTasks.AWAITING_UPGRADE.equals(task.getAssignment())) {
+            return false;
+        }
+        String executorNode = task.getExecutorNode();
+        return (executorNode == null || shutdownNodeIds.contains(executorNode) == false)
+            && MlTasks.getJobStateModifiedForReassignments(task) == JobState.OPENING;
+    }
+
+    private static boolean isClosingOnNode(@Nullable PersistentTasksCustomMetadata.PersistentTask<?> task, String nodeId) {
+        if (task == null || nodeId.equals(task.getExecutorNode()) == false) {
+            return false;
+        }
+        JobState jobState = MlTasks.getJobStateModifiedForReassignments(task);
+        return jobState != JobState.FAILED && jobState != JobState.CLOSING && jobState != JobState.CLOSED;
+    }
+
     private void recheck() {
         synchronized (this) {
             pendingRecheck = null;
         }
-        signalGracefulShutdown(Set.copyOf(shutdownProgress.keySet()));
+        signalGracefulShutdown(Set.copyOf(shutdownStartTimes.keySet()));
     }
 
     private synchronized void stopVacating() {
-        vacatingJobs.clear();
+        vacatedHere.clear();
+        inFlightSince.clear();
+        inFlightTimedOut.clear();
         if (pendingRecheck != null) {
             pendingRecheck.cancel();
             pendingRecheck = null;
         }
     }
 
-    /**
-     * A vacated job is still vacating until it opens on another node, fails or closes, or until {@link #VACATE_IN_FLIGHT_TIMEOUT}.
-     */
-    private static boolean isStillVacating(
-        String jobId,
-        Instant vacatedAt,
-        PersistentTasksCustomMetadata tasks,
-        String localNodeId,
-        Instant now
-    ) {
-        PersistentTasksCustomMetadata.PersistentTask<?> task = MlTasks.getJobTask(jobId, tasks);
-        if (task == null || MlTasks.AWAITING_UPGRADE.equals(task.getAssignment())) {
-            return false;
-        }
-        JobState jobState = MlTasks.getJobStateModifiedForReassignments(task);
-        if (jobState == JobState.FAILED || jobState == JobState.CLOSING || jobState == JobState.CLOSED) {
-            return false;
-        }
-        String executorNode = task.getExecutorNode();
-        if (executorNode != null && executorNode.equals(localNodeId) == false && jobState != JobState.OPENING) {
-            return false;
-        }
-        if (vacatedAt.plus(VACATE_IN_FLIGHT_TIMEOUT).isAfter(now) == false) {
-            logger.info(
-                "[{}] job has not opened on another node [{}] after it was vacated, so it no longer counts toward [{}]",
-                jobId,
-                VACATE_IN_FLIGHT_TIMEOUT,
-                MachineLearning.MAX_VACATING_JOBS.getKey()
-            );
-            return false;
-        }
-        return true;
-    }
-
     Instant getShutdownStartTime(String nodeId) {
-        ShutdownProgress progress = shutdownProgress.get(nodeId);
-        return progress == null ? null : progress.startTime();
+        return shutdownStartTimes.get(nodeId);
     }
 
+    /**
+     * The later of when the node started to shut down and when a task last left any shutting down node.
+     * Nodes share the limit on vacating jobs, so a node can wait for its turn while the others make progress.
+     */
     Instant getLastProgressTime(String nodeId) {
-        ShutdownProgress progress = shutdownProgress.get(nodeId);
-        return progress == null ? null : progress.lastProgressTime();
+        Instant startTime = shutdownStartTimes.get(nodeId);
+        DrainProgress progress = drainProgress;
+        if (startTime == null || progress == null || progress.lastProgressTime().isBefore(startTime)) {
+            return startTime;
+        }
+        return progress.lastProgressTime();
     }
 
-    private void updateShutdownProgress(ClusterState state, Collection<String> shutdownNodeIds, String localNodeId, Clock clock) {
+    private synchronized void updateShutdownProgress(
+        ClusterState state,
+        Collection<String> shutdownNodeIds,
+        String localNodeId,
+        Clock clock
+    ) {
         Instant now = Instant.now(clock);
+        int remaining = 0;
         for (String shutdownNodeId : shutdownNodeIds) {
-            int remaining = numberOfTasksToRelocate(shutdownNodeId, state);
-            shutdownProgress.compute(shutdownNodeId, (key, previous) -> {
-                if (previous == null) {
-                    if (key.equals(localNodeId)) {
-                        logger.info("Starting node shutdown sequence for ML");
-                    }
-                    return new ShutdownProgress(now, now, remaining);
+            remaining += numberOfTasksToRelocate(shutdownNodeId, state);
+            shutdownStartTimes.computeIfAbsent(shutdownNodeId, key -> {
+                if (key.equals(localNodeId)) {
+                    logger.info("Starting node shutdown sequence for ML");
                 }
-                if (remaining < previous.remainingTasks()) {
-                    return new ShutdownProgress(previous.startTime(), now, remaining);
-                }
-                return previous;
+                return now;
             });
         }
-        shutdownProgress.keySet().retainAll(shutdownNodeIds);
+        shutdownStartTimes.keySet().retainAll(shutdownNodeIds);
+        DrainProgress previous = drainProgress;
+        if (previous == null || remaining < previous.remainingTasks()) {
+            drainProgress = new DrainProgress(now, remaining);
+        } else if (remaining > previous.remainingTasks()) {
+            drainProgress = new DrainProgress(previous.lastProgressTime(), remaining);
+        }
     }
 
-    private record ShutdownProgress(Instant startTime, Instant lastProgressTime, int remainingTasks) {}
+    private record DrainProgress(Instant lastProgressTime, int remainingTasks) {}
 }

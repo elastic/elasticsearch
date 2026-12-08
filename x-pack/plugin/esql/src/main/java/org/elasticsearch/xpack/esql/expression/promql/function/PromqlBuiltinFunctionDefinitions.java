@@ -12,6 +12,8 @@ import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.LastOverTime;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Scalar;
+import org.elasticsearch.xpack.esql.expression.function.scalar.conditional.Case;
+import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDatetime;
 import org.elasticsearch.xpack.esql.expression.function.scalar.convert.ToDouble;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.DateExtract;
 import org.elasticsearch.xpack.esql.expression.function.scalar.date.DateUnitCount;
@@ -469,9 +471,9 @@ public class PromqlBuiltinFunctionDefinitions {
     /**
      * {@code timestamp(v)} returns each sample's timestamp as seconds since the Unix epoch.
      * <p>
-     * Instant selectors keep the scrape timestamp of the selected sample (via {@code last_over_time} on the
-     * evaluation timestamp field, restricted to documents that have the metric). Aggregations and range-vector
-     * functions stamp results at the evaluation timestamp, matching Prometheus.
+     * An instant selector keeps the scrape timestamp of the sample it selects (via {@code last_over_time} on the
+     * timestamp field, restricted to documents that have the metric). Any other argument is a new vector: functions,
+     * operators and aggregations stamp their samples at the evaluation timestamp, matching Prometheus.
      */
     static final PromqlFunctionDefinition TIMESTAMP = PromqlFunctionDefinition.def()
         .unaryTimeExtraction(
@@ -538,37 +540,28 @@ public class PromqlBuiltinFunctionDefinitions {
 
     /**
      * Resolves the timestamp expression for {@code timestamp(v)}.
-     * Instant-selector {@link LastOverTime} (no window) preserves scrape timestamps; otherwise the evaluation
-     * step/timestamp is used, matching Prometheus sample stamping after aggregations and range functions.
+     * The windowless {@link LastOverTime} of an instant selector reads the scrape timestamp of the sample it selects: the
+     * source timestamp, which an {@code offset} does not shift. Any other vector is stamped at the evaluation step where it
+     * has a sample, matching Prometheus sample stamping after functions, operators and aggregations.
      */
     private static Expression sampleTimestamp(Source source, Expression target, PromqlFunctionRegistry.PromqlContext ctx) {
-        LastOverTime instantLast = findInstantSelectorLastOverTime(target);
-        if (instantLast != null) {
+        if (target instanceof LastOverTime instantLast && instantLast.hasWindow() == false) {
+            Expression scrapeTimestamp = ctx.originalTimestamp();
+            if (isDateNanos(scrapeTimestamp.dataType())) {
+                scrapeTimestamp = new ToDatetime(source, scrapeTimestamp, ctx.configuration());
+            }
             Expression metricPresent = new IsNotNull(source, instantLast.field());
             Expression filter = Literal.TRUE.equals(instantLast.filter())
                 ? metricPresent
                 : new And(source, instantLast.filter(), metricPresent);
-            return new LastOverTime(source, instantLast.timestamp(), instantLast.timestamp(), filter, instantLast.window());
+            return new LastOverTime(source, scrapeTimestamp, instantLast.timestamp(), filter, instantLast.window());
         }
         if (isDateTime(target.dataType()) || isDateNanos(target.dataType())) {
             return target;
         }
         Expression step = ctx.step();
-        return (step == null || isNull(step.dataType())) ? ctx.timestamp() : step;
-    }
-
-    /** Finds the windowless {@link LastOverTime} produced for an instant selector, possibly under value transforms. */
-    private static LastOverTime findInstantSelectorLastOverTime(Expression expression) {
-        if (expression instanceof LastOverTime lastOverTime && lastOverTime.hasWindow() == false) {
-            return lastOverTime;
-        }
-        for (Expression child : expression.children()) {
-            LastOverTime found = findInstantSelectorLastOverTime(child);
-            if (found != null) {
-                return found;
-            }
-        }
-        return null;
+        Expression evaluationTimestamp = (step == null || isNull(step.dataType())) ? ctx.timestamp() : step;
+        return new Case(source, new IsNotNull(source, target), List.of(evaluationTimestamp));
     }
 
     private PromqlBuiltinFunctionDefinitions() {}

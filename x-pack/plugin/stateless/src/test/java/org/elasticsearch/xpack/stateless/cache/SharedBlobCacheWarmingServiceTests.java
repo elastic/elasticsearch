@@ -84,6 +84,7 @@ import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommitTestUtils;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobCacheIndexInput;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
@@ -187,7 +188,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
 
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             vbcc.freeze();
@@ -333,7 +334,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
 
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             vbcc.freeze();
@@ -396,12 +397,12 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 randomIntBetween(0, regionSize)
             );
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             while (vbcc.getTotalSizeInBytes() <= maxPrewarmSizeBytes + regionSize) {
                 indexCommits = fakeNode.generateIndexCommits(between(20, 40));
                 for (StatelessCommitRef ref : indexCommits) {
-                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 }
             }
             vbcc.freeze();
@@ -462,12 +463,12 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 randomIntBetween(0, regionSize)
             );
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             while (vbcc.getTotalSizeInBytes() <= regionSize) {
                 indexCommits = fakeNode.generateIndexCommits(between(20, 40));
                 for (StatelessCommitRef ref : indexCommits) {
-                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 }
             }
             vbcc.freeze();
@@ -601,7 +602,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
                 );
                 for (StatelessCommitRef ref : indexCommits) {
-                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 }
                 vbcc.freeze();
                 // upload vbcc
@@ -1981,7 +1982,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
 
             for (StatelessCommitRef ref : indexCommits) {
-                assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
 
             vbcc.freeze();
@@ -2577,7 +2578,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
             for (StatelessCommitRef ref : indexCommits) {
                 // skip replicated internal content: small files would otherwise be served from the region-0 header, not fetched
-                assertTrue(vbcc.appendCommit(ref, false, null));
+                assertTrue(vbcc.appendCommit(ref, false, LuceneSegmentsMetadata.EMPTY));
             }
             vbcc.freeze();
             var indexBlobContainer = fakeNode.getShardContainer();
@@ -3176,7 +3177,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
             );
             // Mirror recovery: build the BCC first, then a single updateCommit with file ranges.
             for (StatelessCommitRef statelessCommitRef : indexCommits) {
-                assertTrue(vbcc.appendCommit(statelessCommitRef, randomBoolean(), null));
+                assertTrue(vbcc.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             }
             vbcc.freeze();
 
@@ -3390,7 +3391,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
         List<StatelessCommitRef> commits
     ) {
         for (StatelessCommitRef statelessCommitRef : commits) {
-            assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), null));
+            assertTrue(virtualBatchedCompoundCommit.appendCommit(statelessCommitRef, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
             var pendingCompoundCommits = VirtualBatchedCompoundCommitTestUtils.getPendingStatelessCompoundCommits(
                 virtualBatchedCompoundCommit
             );
@@ -4108,7 +4109,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 )
             ) {
                 for (StatelessCommitRef ref : indexCommits) {
-                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), null));
+                    assertTrue(vbcc.appendCommit(ref, randomBoolean(), LuceneSegmentsMetadata.EMPTY));
                 }
                 vbcc.freeze();
                 var indexBlobContainer = fakeNode.getShardContainer();

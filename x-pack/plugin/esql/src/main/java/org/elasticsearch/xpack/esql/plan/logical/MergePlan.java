@@ -452,6 +452,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
         Set<String> names = new HashSet<>();
         // these are attribute names we know should have an UNSUPPORTED data type in the merge output
         Set<String> unsupportedAttributesNames = outputUnsupportedAttributeNames(subplans);
+        Set<String> notAlwaysNullNames = namesNotAlwaysNullInSomeBranch(subplans);
 
         for (var subPlan : subplans) {
             for (var attr : subPlan.output()) {
@@ -469,9 +470,7 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
                     && InSubqueryResolver.isInSubquerySynthetic(attr) == false) {
                     names.add(attr.name());
                     // The first branch's column stands for all of them, so it is always null only if every branch's column is.
-                    if (attr instanceof UnsupportedAttribute ua
-                        && ua.isAlwaysNull()
-                        && isAlwaysNullInEveryBranch(subplans, ua.name()) == false) {
+                    if (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() && notAlwaysNullNames.contains(ua.name())) {
                         attr = ua.withAlwaysNull(false);
                     }
                     output.add(attr);
@@ -482,18 +481,19 @@ public abstract class MergePlan extends LogicalPlan implements PostAnalysisPlanV
     }
 
     /**
-     * Whether every branch that outputs a column named {@code name} outputs it as an
-     * {@link UnsupportedAttribute#isAlwaysNull() always null} unsupported column. A branch without the column supplies {@code null}.
+     * The names of the columns that some branch outputs as anything but an {@link UnsupportedAttribute#isAlwaysNull() always null}
+     * unsupported column. A branch without the column supplies {@code null}, so it does not add the name.
      */
-    private static boolean isAlwaysNullInEveryBranch(List<LogicalPlan> subplans, String name) {
+    private static Set<String> namesNotAlwaysNullInSomeBranch(List<LogicalPlan> subplans) {
+        Set<String> names = new HashSet<>();
         for (LogicalPlan subplan : subplans) {
             for (Attribute attr : subplan.output()) {
-                if (attr.name().equals(name) && (attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
-                    return false;
+                if ((attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull()) == false) {
+                    names.add(attr.name());
                 }
             }
         }
-        return true;
+        return names;
     }
 
     /**

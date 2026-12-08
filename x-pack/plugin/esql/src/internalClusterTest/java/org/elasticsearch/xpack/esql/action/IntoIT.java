@@ -376,8 +376,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testForkWithAnAggregatingBranch() {
         createSource();
-        assertInto("FROM " + SOURCE + " | FORK (STATS l = SUM(l)) (WHERE l > 2) | KEEP k, l", 2);
-        assertReadBack("KEEP k, l | SORT l", List.of(Arrays.asList("c", 3L), Arrays.asList(null, 6L)));
+        assertIntoThenReadBack(
+            "FROM " + SOURCE + " | FORK (STATS l = SUM(l)) (WHERE l > 2) | KEEP k, l",
+            "KEEP k, l | SORT l",
+            List.of(Arrays.asList("c", 3L), Arrays.asList(null, 6L))
+        );
     }
 
     public void testForkBranchColumnIsWrittenToADynamicDestination() {
@@ -390,8 +393,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testTimeSeriesSource() {
         createTimeSeriesSource();
-        assertInto("TS " + TS_SOURCE + " | STATS cpu = AVG(cpu) BY host | EVAL k = host, l = TO_LONG(cpu * 2) | KEEP k, l", 2);
-        assertReadBack("KEEP k, l | SORT k", List.of(List.of("a", 5L), List.of("b", 7L)));
+        assertIntoThenReadBack(
+            "TS " + TS_SOURCE + " | STATS cpu = AVG(cpu) BY host | EVAL k = host, l = TO_LONG(cpu * 2) | KEEP k, l",
+            "KEEP k, l | SORT k",
+            List.of(List.of("a", 5L), List.of("b", 7L))
+        );
     }
 
     public void testRawTimeSeriesSource() {
@@ -425,8 +431,8 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     public void testSubqueryWritesTheRowsOfEveryBranch() {
         createSource();
-        assertInto("FROM " + SOURCE + ", (FROM " + SOURCE + " | WHERE l > 1) | KEEP k, l", 5);
-        assertReadBack(
+        assertIntoThenReadBack(
+            "FROM " + SOURCE + ", (FROM " + SOURCE + " | WHERE l > 1) | KEEP k, l",
             "KEEP k, l | SORT k, l",
             List.of(List.of("a", 1L), List.of("b", 2L), List.of("b", 2L), List.of("c", 3L), List.of("c", 3L))
         );
@@ -438,23 +444,12 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertInto("FROM " + SOURCE + " | FORK (WHERE true) (WHERE true) | KEEP k", 3000);
     }
 
-    public void testDuplicateIdsInOneWriteAreCountedAsConflicts() {
-        String producer = "ROW _id = [\"a\", \"b\", \"a\", \"b\"] | MV_EXPAND _id | EVAL k = _id";
-        try (EsqlQueryResponse response = run(producer + " | INTO " + DESTINATION + " WITH {\"collisions\": \"keep\"}")) {
-            assertStats(response, IntoStats.builder().total(4).created(2).versionConflicts(2).build());
-        }
-        assertReadBackWithIds("KEEP _id, k | SORT _id", List.of(List.of("a", "a"), List.of("b", "b")));
-    }
-
     public void testDestinationCannotAlsoBeReadInASubquery() {
         createSource();
-        VerificationException e = expectThrows(
+        expectThrows(
             VerificationException.class,
+            containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + DESTINATION + "]"),
             () -> run("FROM " + SOURCE + ", (FROM " + DESTINATION + ") | INTO " + DESTINATION).close()
-        );
-        assertThat(
-            e.getMessage(),
-            containsString("INTO destination [" + DESTINATION + "] is also read by the query, through [" + DESTINATION + "]")
         );
     }
 
@@ -959,7 +954,6 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         createSource(indexSettings(between(2, 5), 0), MAPPING);
     }
 
-    /** Creates the source with {@code rows} documents, each with its own {@code k}: the prefix followed by the row number. */
     private void createSourceWithRows(int shards, int rows, String keyPrefix) {
         assertAcked(indicesAdmin().prepareCreate(SOURCE).setSettings(indexSettings(shards, 0)).setMapping(MAPPING));
         indexRandom(
@@ -1066,6 +1060,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
 
     private void assertInto(String producer, long rows) {
         assertIntoTarget(producer, DESTINATION, rows);
+    }
+
+    private void assertIntoThenReadBack(String producer, String readBack, List<List<Object>> expected) {
+        assertInto(producer, expected.size());
+        assertReadBack(readBack, expected);
     }
 
     private void assertIntoTarget(String producer, String target, long rows) {

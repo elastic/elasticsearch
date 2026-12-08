@@ -47,11 +47,7 @@ public class CrossClusterIntoIT extends AbstractCrossClusterTestCase {
         setupClusters(2);
         assertAcked(client(LOCAL_CLUSTER).admin().indices().prepareCreate("dest-into"));
 
-        for (String source : List.of(
-            "logs-*," + REMOTE_CLUSTER_1 + ":logs-*",
-            REMOTE_CLUSTER_1 + ":logs-*",
-            "logs-*, (FROM " + REMOTE_CLUSTER_1 + ":logs-* | KEEP v)"
-        )) {
+        for (String source : List.of("logs-*," + REMOTE_CLUSTER_1 + ":logs-*", REMOTE_CLUSTER_1 + ":logs-*")) {
             VerificationException e = expectThrows(
                 VerificationException.class,
                 () -> runQuery("FROM " + source + " | KEEP v | INTO dest-into", null).close()

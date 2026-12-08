@@ -33,9 +33,9 @@ public class EsqlLogProducer implements ActivityLogProducer<EsqlCaptureContext> 
      * {@code SET}s, and the default for the rest.
      */
     public static final String VIEW_SETTINGS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.view_settings";
-    public static final String DATASETS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "datasets";
-    public static final String DATA_SOURCES_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "data_sources";
-    public static final String VIEWS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "views";
+    public static final String DATASETS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.datasets";
+    public static final String DATA_SOURCES_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.data_sources";
+    public static final String VIEWS_FIELD = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.views";
     public static final String PROFILE_PREFIX = QueryLogging.ES_QUERY_FIELDS_PREFIX + "esql.profile.";
     /**
      * The bounds of the {@code @timestamp} range the query asks for, through its request filter and the filters in the query itself,

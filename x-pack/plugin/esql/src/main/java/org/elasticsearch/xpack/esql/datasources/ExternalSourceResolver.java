@@ -189,10 +189,7 @@ public class ExternalSourceResolver {
      * Returns a config with the {@link #DATASOURCE_CONFIG_KEY} sub-map removed. Used as the fallback
      * when serializing a plan to a data node whose transport version predates the encrypted-secret
      * carrier (see {@code ExternalSourceExec.writeTo}): such a node cannot deserialize the carrier, so
-     * the credentials are stripped and it reverts to pre-credential-forwarding behavior. For a dataset, a
-     * current node does not read the forwarded sub-map at all: it rebuilds the whole config from its own
-     * registry ({@link DatasetConfigResolver}) before planning, so what travels here only matters to older
-     * targets and to a source with no registry entry behind it, which only a snapshot build plans.
+     * the credentials are stripped and it reverts to pre-credential-forwarding behavior.
      */
     public static Map<String, Object> planConfig(Map<String, Object> config) {
         if (config == null || config.isEmpty() || config.containsKey(DATASOURCE_CONFIG_KEY) == false) {
@@ -1523,6 +1520,7 @@ public class ExternalSourceResolver {
                 ? GlobExpander.detectedFileListOf(List.of(storageEntry), path, PartitionConfig.fromConfig(fileConfig))
                 : GlobExpander.fileListOf(List.of(storageEntry), path);
             pendingListingWarnings.addAll(singletonList.listingWarnings());
+            emitPartitionTypesNotices(singletonList, fileConfig);
 
             // Capture the raw file schema: schemaMap describes the physical schema each reader actually
             // sees, not the user-facing projection. Partition columns are path-derived (injected by
@@ -2279,9 +2277,19 @@ public class ExternalSourceResolver {
         return schemaResolution == null || schemaResolution == FormatReader.SchemaResolution.FIRST_FILE_WINS;
     }
 
+    /** The {@code partition_types} notices of a listing; one that holds no file detected nothing to check names against. */
+    private void emitPartitionTypesNotices(FileList listing, Map<String, Object> config) {
+        PartitionMetadata meta = listing.partitionMetadata();
+        PartitionConfig.emitTypesNotices(
+            config,
+            listing.fileCount() == 0 ? null : meta == null ? Set.of() : meta.partitionColumns().keySet(),
+            pendingListingWarnings::add
+        );
+    }
+
     /**
-     * Unmatched-bind, wrong-unit, and identity-on-date notices. Recomputed on every resolve (cold and
-     * cached) so they do not depend on listing-cache identity. Uses the resolver
+     * Unmatched-bind, wrong-unit, and identity-on-date notices, and those of {@code partition_types}. Recomputed
+     * on every resolve (cold and cached) so they do not depend on listing-cache identity. Uses the resolver
      * sink, not {@code HeaderWarning}, because this runs on the metadata executor.
      */
     private void emitPartitionSpecNotices(
@@ -2290,6 +2298,7 @@ public class ExternalSourceResolver {
         Map<String, Object> config,
         @Nullable DatasetMapping declaredMapping
     ) {
+        emitPartitionTypesNotices(listing, config);
         String unusable = PartitionSpec.unusableNotice(config);
         if (unusable != null) {
             pendingListingWarnings.add(unusable);
@@ -5083,6 +5092,7 @@ public class ExternalSourceResolver {
         StorageEntry storageEntry = new StorageEntry(storagePath, meta.length(), Instant.ofEpochMilli(meta.mtimeMillis()), meta.version());
         FileList singletonList = GlobExpander.detectedFileListOf(List.of(storageEntry), path, PartitionConfig.fromConfig(config));
         pendingListingWarnings.addAll(singletonList.listingWarnings());
+        emitPartitionTypesNotices(singletonList, config);
         // Declared mapping is the whole schema, in LOGICAL names; a `path` rename is applied at the reader, so the
         // operator (and file schema) work purely in logical names.
         DeclaredSchemaResolver.checkDeclaredWidth(declaredMapping, schemaMaxFields(config));
@@ -5612,7 +5622,9 @@ public class ExternalSourceResolver {
                     "declared column ["
                         + logical
                         + "] collides with a partition column derived from the path; partition columns are "
-                        + "path-derived and must not be declared under [properties]"
+                        + "path-derived and must not be declared under [properties]; set the type with ["
+                        + PartitionConfig.CONFIG_PARTITION_TYPES
+                        + "]"
                 );
             }
         }

@@ -142,6 +142,18 @@
                       "dynamic": true,
                       "type": "object"
                     },
+                    "datasets": {
+                      "type": "keyword",
+                      "ignore_above": 2048
+                    },
+                    "data_sources": {
+                      "type": "keyword",
+                      "ignore_above": 2048
+                    },
+                    "views": {
+                      "type": "keyword",
+                      "ignore_above": 2048
+                    },
                     "view_settings": {
                       "type": "flattened",
                       "ignore_above": 256
@@ -175,18 +187,6 @@
                   "index": false
                 },
                 "indices": {
-                  "type": "keyword",
-                  "ignore_above": 2048
-                },
-                "datasets": {
-                  "type": "keyword",
-                  "ignore_above": 2048
-                },
-                "data_sources": {
-                  "type": "keyword",
-                  "ignore_above": 2048
-                },
-                "views": {
                   "type": "keyword",
                   "ignore_above": 2048
                 },

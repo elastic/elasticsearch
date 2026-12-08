@@ -8,12 +8,19 @@
 package org.elasticsearch.compute.operator;
 
 import org.apache.lucene.util.RamUsageEstimator;
+import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
+import org.elasticsearch.common.io.stream.StreamInput;
+import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.compute.data.Block;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.core.Releasables;
+import org.elasticsearch.xcontent.ToXContent;
+import org.elasticsearch.xcontent.XContentBuilder;
 
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -239,12 +246,99 @@ public class EvalOperator extends AbstractPageMappingOperator {
     @Override
     protected Status status(long processNanos, int pagesProcessed, long rowsReceived, long rowsEmitted) {
         // Snapshot the mutable accumulator so later pages don't change an already-reported status.
-        return new Status(processNanos, pagesProcessed, rowsReceived, rowsEmitted, evaluatorNanos == null ? null : evaluatorNanos.clone());
+        return new Status(
+            processNanos,
+            pagesProcessed,
+            rowsReceived,
+            rowsEmitted,
+            evaluatorNanos == null ? List.of() : List.of(new PerEvaluatorStatus(evaluatorNanos.clone()))
+        );
     }
 
     @Override
     public String toString() {
         return description;
+    }
+
+    /**
+     * The per-evaluator {@code process} nanoseconds of a batched {@code EVAL}, attached to the operator's
+     * {@link AbstractPageMappingOperator.Status} as an {@link Operator.Status.ExtraStatus} so the profile can show
+     * which evaluator of a wide {@code EVAL} is slow, without an {@code EvalOperator}-specific field on the status
+     * every page-mapping operator shares. Present only for a batch of more than one evaluator; a single-evaluator
+     * operator's timing is fully captured by the operator-wide {@code process_nanos}.
+     * <p>
+     *     Bounded by {@link #MAX_DESCRIBED_EVALUATORS}, matching the operator description: a {@code FILLNULL <value>
+     *     ON *} batch can hold thousands of evaluators, and timing every one would add thousands of longs to every
+     *     status update and PROFILE entry. The entries line up one-to-one with the evaluators named in the description.
+     */
+    public static class PerEvaluatorStatus extends Operator.Status.ExtraStatus {
+        public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
+            Operator.Status.ExtraStatus.class,
+            "eval_per_evaluator_nanos",
+            PerEvaluatorStatus::new
+        );
+
+        public static final ProfileSchema<PerEvaluatorStatus> PROFILE_SCHEMA = ProfileSchema.fragment(
+            PerEvaluatorStatus.class,
+            (builder, status, params) -> {
+                status.writeFields(builder);
+                return builder;
+            }
+        ).required("process_nanos_per_evaluator", ProfileSchema.array(ProfileSchema.integer())).build();
+
+        private final long[] processNanos;
+
+        public PerEvaluatorStatus(long[] processNanos) {
+            this.processNanos = processNanos;
+        }
+
+        PerEvaluatorStatus(StreamInput in) throws IOException {
+            this(in.readVLongArray());
+        }
+
+        @Override
+        public void writeTo(StreamOutput out) throws IOException {
+            out.writeVLongArray(processNanos);
+        }
+
+        @Override
+        public String getWriteableName() {
+            return ENTRY.name;
+        }
+
+        /** The per-evaluator {@code process} nanoseconds, one entry per timed evaluator. */
+        public long[] processNanos() {
+            return processNanos;
+        }
+
+        @Override
+        protected void toXContent(XContentBuilder builder, ToXContent.Params params) throws IOException {
+            PROFILE_SCHEMA.write(builder, this, params);
+        }
+
+        private void writeFields(XContentBuilder builder) throws IOException {
+            builder.startArray("process_nanos_per_evaluator");
+            for (long nanos : processNanos) {
+                builder.value(nanos);
+            }
+            builder.endArray();
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o == null || getClass() != o.getClass()) {
+                return false;
+            }
+            return Arrays.equals(processNanos, ((PerEvaluatorStatus) o).processNanos);
+        }
+
+        @Override
+        public int hashCode() {
+            return Arrays.hashCode(processNanos);
+        }
     }
 
     @Override

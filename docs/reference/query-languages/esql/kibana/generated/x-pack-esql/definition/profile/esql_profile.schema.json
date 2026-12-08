@@ -2104,6 +2104,21 @@
         "partitioning"
       ],
       "additionalProperties" : false
+    },
+    "OperatorExtraStatus_eval_per_evaluator_nanos" : {
+      "type" : "object",
+      "properties" : {
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
+        }
+      },
+      "required" : [
+        "process_nanos_per_evaluator"
+      ],
+      "additionalProperties" : false
     }
   }
 }

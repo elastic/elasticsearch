@@ -274,10 +274,10 @@ public class EvalOperatorTests extends OperatorTestCase {
         try (EvalOperator op = new EvalOperator(ctx, List.of(new Addition(ctx, 0, 1), new Addition(ctx, 0, 1)))) {
             op.addInput(input);
             op.getOutput().releaseBlocks();
-            AbstractPageMappingOperator.Status status = op.status();
-            assertThat(status.processNanosPerEvaluator(), notNullValue());
-            assertThat(status.processNanosPerEvaluator().length, equalTo(2));
-            for (long nanos : status.processNanosPerEvaluator()) {
+            long[] perEvaluator = perEvaluatorNanos(op.status());
+            assertThat(perEvaluator, notNullValue());
+            assertThat(perEvaluator.length, equalTo(2));
+            for (long nanos : perEvaluator) {
                 assertThat(nanos, greaterThanOrEqualTo(0L));
             }
         }
@@ -299,9 +299,9 @@ public class EvalOperatorTests extends OperatorTestCase {
         try (EvalOperator op = new EvalOperator(ctx, evaluators)) {
             op.addInput(input);
             op.getOutput().releaseBlocks();
-            AbstractPageMappingOperator.Status status = op.status();
-            assertThat(status.processNanosPerEvaluator(), notNullValue());
-            assertThat(status.processNanosPerEvaluator().length, equalTo(EvalOperator.MAX_DESCRIBED_EVALUATORS));
+            long[] perEvaluator = perEvaluatorNanos(op.status());
+            assertThat(perEvaluator, notNullValue());
+            assertThat(perEvaluator.length, equalTo(EvalOperator.MAX_DESCRIBED_EVALUATORS));
         }
         assertThat(ctx.breaker().getUsed(), equalTo(0L));
     }
@@ -312,10 +312,22 @@ public class EvalOperatorTests extends OperatorTestCase {
         try (EvalOperator op = new EvalOperator(ctx, new Addition(ctx, 0, 1))) {
             op.addInput(input);
             op.getOutput().releaseBlocks();
-            AbstractPageMappingOperator.Status status = op.status();
-            assertThat(status.processNanosPerEvaluator(), nullValue());
+            assertThat(perEvaluatorNanos(op.status()), nullValue());
         }
         assertThat(ctx.breaker().getUsed(), equalTo(0L));
+    }
+
+    /**
+     * The per-evaluator {@code process} nanoseconds that {@link EvalOperator} attaches to its status as a
+     * {@link EvalOperator.PerEvaluatorStatus}, or {@code null} when it attached none (a single-evaluator operator).
+     */
+    private static long[] perEvaluatorNanos(AbstractPageMappingOperator.Status status) {
+        for (Operator.Status.ExtraStatus extra : status.extraStatuses()) {
+            if (extra instanceof EvalOperator.PerEvaluatorStatus perEvaluator) {
+                return perEvaluator.processNanos();
+            }
+        }
+        return null;
     }
 
     /**

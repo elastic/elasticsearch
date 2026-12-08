@@ -49,9 +49,12 @@ public class ContextEngineSessionImplicitPrivilegesIT extends ESRestTestCase {
     private static final String BOB = "bob";
     private static final String CAROL = "carol";
     private static final String MANAGER = "manager";
+    private static final String MANAGE_ONLY = "manage-only";
+    private static final String SPLIT_ROLES = "split-roles";
     private static final String USER_PASSWORD = "context-engine-password";
     private static final String READER_ROLE = "context_engine_marketing_reader";
     private static final String MANAGER_ROLE = "context_engine_marketing_manager";
+    private static final String MANAGE_ONLY_ROLE = "context_engine_marketing_manage_only";
 
     private static final String KIBANA_APPLICATION = "kibana-.kibana";
     private static final String READ_PRIVILEGE = "feature_contextEngine.read";
@@ -94,15 +97,31 @@ public class ContextEngineSessionImplicitPrivilegesIT extends ESRestTestCase {
         putKibanaPrivileges();
         putRole(READER_ROLE, READ_PRIVILEGE);
         putRole(MANAGER_ROLE, READ_PRIVILEGE, MANAGE_MEMORY_PRIVILEGE);
+        putRole(MANAGE_ONLY_ROLE, MANAGE_MEMORY_PRIVILEGE);
         putUser(ALICE, READER_ROLE);
         putUser(BOB, READER_ROLE);
         putUser(CAROL, READER_ROLE);
         putUser(MANAGER, MANAGER_ROLE);
+        putUser(MANAGE_ONLY, MANAGE_ONLY_ROLE);
+        putUser(SPLIT_ROLES, READER_ROLE, MANAGE_ONLY_ROLE);
 
         // The uid the DLS template matches on must be the one Elasticsearch actually assigns the profile.
         final String aliceUid = activateProfile(ALICE);
         final String bobUid = activateProfile(BOB);
         activateProfile(MANAGER);
+        activateProfile(MANAGE_ONLY);
+        activateProfile(SPLIT_ROLES);
+
+        // The registry installs the templates asynchronously, and a write that beat them would create a regular index.
+        for (String template : List.of("context-engine-session-memory", "context-engine-session-events")) {
+            assertBusy(() -> {
+                try {
+                    assertOK(client().performRequest(new Request("GET", "/_index_template/" + template)));
+                } catch (ResponseException e) {
+                    fail(e.getMessage());
+                }
+            });
+        }
 
         for (String dataStream : List.of(SESSION_MEMORY, SESSION_EVENTS)) {
             // Documents carry no content: the template maps a semantic_text sub-field on it, and populating one would
@@ -155,6 +174,21 @@ public class ContextEngineSessionImplicitPrivilegesIT extends ESRestTestCase {
         }
     }
 
+    /** Kibana checks {@code read} before {@code manage_memory}, so holding only the latter grants no read at all. */
+    public void testManageMemoryWithoutReadIsDenied() throws Exception {
+        final Request search = new Request("GET", "/" + SESSION_MEMORY + "/_search");
+        search.setOptions(userOptions(MANAGE_ONLY));
+        final ResponseException e = expectThrows(ResponseException.class, () -> client().performRequest(search));
+        assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(403));
+    }
+
+    /** {@code read} and {@code manage_memory} held through different roles combine like one role holding both. */
+    public void testReadAndManageMemoryFromDifferentRolesCombine() throws Exception {
+        for (String dataStream : List.of(SESSION_MEMORY, SESSION_EVENTS)) {
+            assertVisibleIds(dataStream, userOptions(SPLIT_ROLES), MANAGER_VISIBLE_IDS);
+        }
+    }
+
     /** The grant is read-only: a user cannot write (and so cannot forge a user_id) through it. */
     public void testImplicitGrantDoesNotAllowWrites() throws Exception {
         final Request write = new Request("POST", "/" + SESSION_MEMORY + "/_doc");
@@ -197,14 +231,14 @@ public class ContextEngineSessionImplicitPrivilegesIT extends ESRestTestCase {
         assertOK(client().performRequest(request));
     }
 
-    private void putUser(String username, String role) throws Exception {
+    private void putUser(String username, String... roles) throws Exception {
         final Request request = new Request("PUT", "/_security/user/" + username);
         request.setJsonEntity(Strings.format("""
             {
               "password": "%s",
               "roles": ["%s"]
             }
-            """, USER_PASSWORD, role));
+            """, USER_PASSWORD, String.join("\",\"", roles)));
         assertOK(client().performRequest(request));
     }
 
@@ -225,6 +259,7 @@ public class ContextEngineSessionImplicitPrivilegesIT extends ESRestTestCase {
     /** The first write creates the data stream from its built-in template, as Kibana's first write does. */
     private void indexDoc(String dataStream, String id, String space, String userId) throws Exception {
         final Request request = new Request("POST", "/" + dataStream + "/_doc");
+        request.addParameter("require_data_stream", "true");
         request.setJsonEntity(Strings.format("""
             { "@timestamp": "2026-12-08T00:00:00Z", "id": "%s", "space": "%s", "session_id": "session-1", "user_id": "%s" }
             """, id, space, userId));

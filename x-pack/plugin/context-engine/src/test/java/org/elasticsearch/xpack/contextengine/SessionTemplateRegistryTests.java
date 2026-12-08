@@ -8,9 +8,18 @@
 package org.elasticsearch.xpack.contextengine;
 
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.features.FeatureService;
+import org.elasticsearch.test.ClusterServiceUtils;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.client.NoOpClient;
+import org.elasticsearch.threadpool.TestThreadPool;
+import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentType;
+import org.junit.After;
+import org.junit.Before;
 
 import java.util.List;
 import java.util.Map;
@@ -22,9 +31,30 @@ import static org.hamcrest.Matchers.notNullValue;
 
 public class SessionTemplateRegistryTests extends ESTestCase {
 
+    private ThreadPool threadPool;
+    private Map<String, ComposableIndexTemplate> templates;
+
+    @Before
+    public void createRegistry() {
+        threadPool = new TestThreadPool(getClass().getName());
+        templates = new SessionTemplateRegistry(
+            Settings.EMPTY,
+            ClusterServiceUtils.createClusterService(threadPool),
+            threadPool,
+            new NoOpClient(threadPool),
+            NamedXContentRegistry.EMPTY,
+            new FeatureService(List.of())
+        ).getComposableTemplateConfigs();
+    }
+
+    @After
+    public void stopPool() {
+        threadPool.shutdownNow();
+    }
+
     public void testTemplatesCreateHiddenDataStreams() {
         assertThat(
-            SessionTemplateRegistry.COMPOSABLE_INDEX_TEMPLATES.keySet(),
+            templates.keySet(),
             containsInAnyOrder(SessionTemplateRegistry.SESSION_EVENTS_TEMPLATE_NAME, SessionTemplateRegistry.SESSION_MEMORY_TEMPLATE_NAME)
         );
         assertDataStreamTemplate(
@@ -88,17 +118,18 @@ public class SessionTemplateRegistryTests extends ESTestCase {
         assertThat(properties, hasEntry("occurred_at", Map.of("type", "date")));
     }
 
-    private static void assertDataStreamTemplate(String templateName, String dataStreamName) {
-        ComposableIndexTemplate template = SessionTemplateRegistry.COMPOSABLE_INDEX_TEMPLATES.get(templateName);
+    private void assertDataStreamTemplate(String templateName, String dataStreamName) {
+        ComposableIndexTemplate template = templates.get(templateName);
         assertThat(template.indexPatterns(), equalTo(List.of(dataStreamName + "*")));
         assertThat(template.getDataStreamTemplate(), notNullValue());
         assertThat(template.getDataStreamTemplate().isHidden(), equalTo(true));
+        assertThat(template.getAllowAutoCreate(), equalTo(true));
         assertThat(template.template().settings().getAsBoolean("index.hidden", false), equalTo(true));
     }
 
-    private static Map<String, Object> mappedProperties(String templateName) {
+    private Map<String, Object> mappedProperties(String templateName) {
         Map<String, Object> mappings = XContentHelper.convertToMap(
-            SessionTemplateRegistry.COMPOSABLE_INDEX_TEMPLATES.get(templateName).template().mappings().uncompressed(),
+            templates.get(templateName).template().mappings().uncompressed(),
             true,
             XContentType.JSON
         ).v2();

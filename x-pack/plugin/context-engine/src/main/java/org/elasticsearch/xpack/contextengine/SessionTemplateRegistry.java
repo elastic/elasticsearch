@@ -45,7 +45,7 @@ public class SessionTemplateRegistry extends IndexTemplateRegistry {
 
     private static final Map<String, String> STACK_VERSION = Map.of("kibana.context.engine.version", Version.CURRENT.toString());
 
-    static final Map<String, ComposableIndexTemplate> COMPOSABLE_INDEX_TEMPLATES = parseComposableTemplates(
+    private final Map<String, ComposableIndexTemplate> composableIndexTemplates = parseComposableTemplates(
         new IndexTemplateConfig(
             SESSION_EVENTS_TEMPLATE_NAME,
             "/context-engine-session-events.json",
@@ -80,6 +80,6 @@ public class SessionTemplateRegistry extends IndexTemplateRegistry {
 
     @Override
     protected Map<String, ComposableIndexTemplate> getComposableTemplateConfigs() {
-        return COMPOSABLE_INDEX_TEMPLATES;
+        return composableIndexTemplates;
     }
 }

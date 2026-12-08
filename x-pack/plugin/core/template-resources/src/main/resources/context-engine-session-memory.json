@@ -60,6 +60,7 @@
     }
   },
   "composed_of": [],
+  "allow_auto_create": true,
   "priority": 500,
   "version": 2
 }

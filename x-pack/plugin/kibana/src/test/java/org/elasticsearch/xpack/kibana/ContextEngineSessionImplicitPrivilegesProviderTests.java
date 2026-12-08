@@ -99,6 +99,42 @@ public class ContextEngineSessionImplicitPrivilegesProviderTests extends ESTestC
         assertThat(grant.getQuery(), is(nullValue()));
     }
 
+    /** Kibana checks {@code read} before {@code manage_memory}, so holding only the latter grants nothing. */
+    public void testManageMemoryWithoutReadGrantsNothing() {
+        assertThat(grants(application(MANAGE_MEMORY_PRIVILEGE, "space:marketing")), empty());
+        assertThat(grants(application(MANAGE_MEMORY_PRIVILEGE, "*")), empty());
+    }
+
+    public void testManageMemoryInAnotherSpaceDoesNotDropTheUserClause() {
+        RoleDescriptor.IndicesPrivileges grant = singleGrant(
+            application(READ_PRIVILEGE, "space:marketing"),
+            application(MANAGE_MEMORY_PRIVILEGE, "space:finance")
+        );
+
+        assertThat(
+            templateSource(grant),
+            equalTo(shouldOf("{\"bool\":{\"filter\":[{\"terms\":{\"space\":[\"marketing\"]}}," + OWN_DOCUMENTS_CLAUSE + "]}}"))
+        );
+    }
+
+    public void testManageMemoryInAllSpacesIsLimitedToTheReadSpaces() {
+        RoleDescriptor.IndicesPrivileges grant = singleGrant(
+            application(READ_PRIVILEGE, "space:marketing"),
+            application(MANAGE_MEMORY_PRIVILEGE, "*")
+        );
+
+        assertThat(grant.getQuery().utf8ToString(), equalTo(shouldOf("{\"terms\":{\"space\":[\"marketing\"]}}")));
+    }
+
+    public void testReadInAllSpacesWithManageMemoryInOneSpace() {
+        RoleDescriptor.IndicesPrivileges grant = singleGrant(
+            application(READ_PRIVILEGE, "*"),
+            application(MANAGE_MEMORY_PRIVILEGE, "space:marketing")
+        );
+
+        assertThat(templateSource(grant), equalTo(shouldOf("{\"terms\":{\"space\":[\"marketing\"]}}", OWN_DOCUMENTS_CLAUSE)));
+    }
+
     public void testNoContextEnginePrivilegeGrantsNothing() {
         assertThat(grants(application("feature_discover.read", "*")), empty());
     }

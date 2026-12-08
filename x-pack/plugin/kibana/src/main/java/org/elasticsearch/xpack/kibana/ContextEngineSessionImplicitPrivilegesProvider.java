@@ -35,6 +35,7 @@ import java.util.regex.Pattern;
  * the owner's user profile uid. The DLS query limits a user to their own documents in the spaces where they hold
  * {@code api:contextEngine:read}. In the spaces where they also hold {@code api:contextEngine:manage_memory}, which
  * Kibana requires to act on another user's memory, the user clause is dropped and they read every document in the space.
+ * {@code manage_memory} without {@code read} in a space grants nothing there, as Kibana checks {@code read} first.
  * <p>
  * The provider runs during role building and does not know who the user is, so the user clause is a mustache template
  * over {@code _user.profile_uid}, which {@code SecurityQueryTemplateEvaluator} fills in per request from the uid that
@@ -71,7 +72,7 @@ public class ContextEngineSessionImplicitPrivilegesProvider implements ImplicitP
     ) {
         final Set<String> readResources = collectResources(applicationPrivileges, READ_ACTION);
         final Set<String> manageResources = collectResources(applicationPrivileges, MANAGE_MEMORY_ACTION);
-        if (manageResources.contains(ALL_RESOURCES)) {
+        if (readResources.contains(ALL_RESOURCES) && manageResources.contains(ALL_RESOURCES)) {
             return List.of(
                 RoleDescriptor.IndicesPrivileges.builder().indices(SESSION_DATA_STREAMS).privileges(INDEX_READ_PRIVILEGE).build()
             );
@@ -91,25 +92,29 @@ public class ContextEngineSessionImplicitPrivilegesProvider implements ImplicitP
     }
 
     /**
-     * Builds the DLS query: every document in the spaces of {@code manageResources}, plus the caller's own documents
-     * in the spaces of {@code readResources}. The result is a mustache template when it carries
-     * {@link #OWN_DOCUMENTS_CLAUSE} and a plain query otherwise.
+     * Builds the DLS query: every document in the spaces held in both {@code readResources} and
+     * {@code manageResources}, plus the caller's own documents in the other spaces of {@code readResources}. The
+     * result is a mustache template when it carries {@link #OWN_DOCUMENTS_CLAUSE} and a plain query otherwise.
      *
-     * @return the serialised query, or {@code null} if neither set names a space, in which case no implicit privilege
-     *         is granted at all.
+     * @return the serialised query, or {@code null} if {@code readResources} names no space, in which case no implicit
+     *         privilege is granted at all.
      */
     static String buildDlsQuery(Set<String> readResources, Set<String> manageResources) {
-        final Set<String> manageSpaces = spaceIds(manageResources);
+        final boolean readAllSpaces = readResources.contains(ALL_RESOURCES);
+        final Set<String> readSpaces = spaceIds(readResources);
+        final Set<String> manageSpaces = manageResources.contains(ALL_RESOURCES) ? new TreeSet<>(readSpaces) : spaceIds(manageResources);
+        if (readAllSpaces == false) {
+            manageSpaces.retainAll(readSpaces);
+        }
         final List<String> clauses = new ArrayList<>();
         if (manageSpaces.isEmpty() == false) {
             clauses.add(spaceClause(manageSpaces));
         }
         boolean ownDocumentsOnly = false;
-        if (readResources.contains(ALL_RESOURCES)) {
+        if (readAllSpaces) {
             clauses.add(OWN_DOCUMENTS_CLAUSE);
             ownDocumentsOnly = true;
         } else {
-            final Set<String> readSpaces = spaceIds(readResources);
             readSpaces.removeAll(manageSpaces);
             if (readSpaces.isEmpty() == false) {
                 clauses.add("{\"bool\":{\"filter\":[" + spaceClause(readSpaces) + "," + OWN_DOCUMENTS_CLAUSE + "]}}");

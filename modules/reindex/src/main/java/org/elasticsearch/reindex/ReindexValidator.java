@@ -22,8 +22,6 @@ import org.elasticsearch.action.support.IndicesOptions;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
-import org.elasticsearch.cluster.metadata.IndexTemplateMetadata;
-import org.elasticsearch.cluster.metadata.MetadataIndexTemplateService;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.cluster.project.ProjectResolver;
 import org.elasticsearch.cluster.service.ClusterService;
@@ -112,7 +110,8 @@ public class ReindexValidator {
     private void validateSliceRouting(ReindexRequest request, ProjectMetadata projectMetadata) {
         final IndexRequest destination = request.getDestination();
         final String destinationIndex = destination.index();
-        final boolean destinationSliceEnabled = isDestinationSliceEnabled(destination, destinationIndex, projectMetadata);
+        final ReindexDestination resolvedDestination = resolveDestination(destination, projectMetadata);
+        final boolean destinationSliceEnabled = resolvedDestination.sliceEnabled();
         final boolean destSliceProvided = destination.isRoutingFromSlice();
         // Whether the source names a slice. The mark of a source that reads every slice does not count: validation runs again for
         // each worker of a parallel reindex, on a request that already carries it.
@@ -121,9 +120,8 @@ public class ReindexValidator {
         final SourceSlices sourceSlices = validateNoRequiredRoutingMixedWithSlices(
             request,
             projectMetadata,
-            destination,
+            resolvedDestination,
             destinationIndex,
-            destinationSliceEnabled,
             destSliceProvided,
             sourceSliceMode
         );
@@ -200,9 +198,8 @@ public class ReindexValidator {
     private SourceSlices validateNoRequiredRoutingMixedWithSlices(
         ReindexRequest request,
         ProjectMetadata projectMetadata,
-        IndexRequest destination,
+        ReindexDestination destination,
         String destinationIndex,
-        boolean destinationSliceEnabled,
         boolean destSliceProvided,
         boolean sourceSliceMode
     ) {
@@ -232,7 +229,7 @@ public class ReindexValidator {
             }
         }
 
-        final boolean slicesInvolved = sourceSliceMode || destSliceProvided || destinationSliceEnabled || anySourceSliceEnabled;
+        final boolean slicesInvolved = sourceSliceMode || destSliceProvided || destination.sliceEnabled() || anySourceSliceEnabled;
         final SourceSlices sourceSlices = new SourceSlices(anySourceSliceEnabled, anySourceWithoutSlices);
         if (slicesInvolved == false) {
             return sourceSlices;
@@ -245,8 +242,8 @@ public class ReindexValidator {
             );
         }
 
-        if (destinationSliceEnabled == false) {
-            final IndexMetadata destinationMetadata = existingDestinationMetadata(destination, destinationIndex, projectMetadata);
+        if (destination.sliceEnabled() == false) {
+            final IndexMetadata destinationMetadata = destination.writeIndex();
             if (destinationMetadata != null && routingRequired(destinationMetadata)) {
                 throw new IllegalArgumentException(
                     "reindex into destination ["
@@ -278,32 +275,17 @@ public class ReindexValidator {
         return indexMetadata.isRoutingRequired();
     }
 
-    private IndexMetadata existingDestinationMetadata(IndexRequest destination, String destinationIndex, ProjectMetadata projectMetadata) {
-        if (autoCreateIndex.shouldAutoCreate(destinationIndex, projectMetadata)) {
-            return null;
+    /**
+     * Checks that the destination can be written to and resolves its settings for slice validation.
+     */
+    private ReindexDestination resolveDestination(IndexRequest destination, ProjectMetadata projectMetadata) {
+        if (autoCreateIndex.shouldAutoCreate(destination.index(), projectMetadata) == false) {
+            // Rejects an existing destination that has no single index to write to, such as an alias without a write index. A
+            // destination that does not exist and may not be auto-created is rejected by shouldAutoCreate itself. For a local source
+            // validateAgainstAliases has made the same checks, for a remote source these are the only ones.
+            indexResolver.concreteWriteIndex(projectMetadata, destination);
         }
-        final Index writeIndex = indexResolver.concreteWriteIndex(projectMetadata, destination);
-        return projectMetadata.index(writeIndex);
-    }
-
-    private boolean isDestinationSliceEnabled(IndexRequest destination, String destinationIndex, ProjectMetadata projectMetadata) {
-        if (autoCreateIndex.shouldAutoCreate(destinationIndex, projectMetadata) == false) {
-            final Index writeIndex = indexResolver.concreteWriteIndex(projectMetadata, destination);
-            final IndexMetadata indexMetadata = projectMetadata.index(writeIndex);
-            return indexMetadata != null && IndexSettings.SLICE_ENABLED.get(indexMetadata.getSettings());
-        }
-
-        final String templateName = MetadataIndexTemplateService.findV2Template(projectMetadata, destinationIndex, false);
-        if (templateName != null) {
-            final Settings resolvedSettings = MetadataIndexTemplateService.resolveSettings(projectMetadata, templateName);
-            return IndexSettings.SLICE_ENABLED.get(resolvedSettings);
-        }
-        final List<IndexTemplateMetadata> templates = MetadataIndexTemplateService.findV1Templates(projectMetadata, destinationIndex, null);
-        if (templates.isEmpty()) {
-            return false;
-        }
-        final Settings resolvedSettings = MetadataIndexTemplateService.resolveSettings(templates);
-        return IndexSettings.SLICE_ENABLED.get(resolvedSettings);
+        return ReindexDestination.resolve(projectMetadata, IndexNameExpressionResolver.resolveDateMathExpression(destination.index()));
     }
 
     static void checkAllowedRemote(CharacterRunAutomaton allowedRemotes, boolean remoteBlocklistSettingInUse, RemoteInfo remoteInfo) {

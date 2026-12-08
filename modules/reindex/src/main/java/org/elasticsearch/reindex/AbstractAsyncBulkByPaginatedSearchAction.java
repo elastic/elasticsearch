@@ -132,7 +132,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
     /**
      * Set to {@code true} at the start of {@link #finishHim(Exception, List, List, boolean)} so {@link #prepareBulkRequest} can still
      * release unconsumed hits when {@link #currentPaginatedSearchResponse} is temporarily {@code null} after prepare's CAS
-     * (before the ref is restored when {@code maxDocs} leaves a partial batch).
+     * (before the ref is restored when the rest of the page is left for a later bulk).
      */
     private final AtomicBoolean requestFinishing = new AtomicBoolean(false);
     /**
@@ -1032,7 +1032,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         requestFinishing.set(true);
         // Atomically claim the current response. If prepareBulkRequest already claimed it (null), this is a no-op.
         // If we win the CAS, we release any hits that were not yet consumed (i.e. from consumedOffset to end).
-        // This covers: prepareBulkRequest hasn't run yet (consumedOffset == 0) and the maxDocs partial-batch case.
+        // This covers prepareBulkRequest not having run yet (consumedOffset == 0) and the rest of a page left for a later bulk.
         PaginatedSearchConsumableHitsResponse toRelease = currentPaginatedSearchResponse.getAndSet(null);
         if (toRelease != null) {
             toRelease.releaseRemainingHits();
@@ -1435,10 +1435,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             return asyncResponse.response();
         }
 
-        List<? extends PaginatedHitSource.Hit> consumeRemainingHits() {
-            return consumeHits(remainingHits());
-        }
-
         /**
          * The next {@code max} unconsumed hits, or fewer if the page has fewer left, without consuming them.
          */
@@ -1481,8 +1477,9 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         }
 
         /**
-         * Releases the breaker charge for the page once all its hits have been consumed. Hits left for a later batch ({@code maxDocs})
-         * keep it charged; that batch, or {@link #releaseRemainingHits()}, releases it.
+         * Releases the breaker charge for the page once all its hits have been consumed. Hits left for a later bulk, because the page
+         * was split by the bulk size or cut short by {@code maxDocs}, keep it charged. That bulk, or {@link #releaseRemainingHits()},
+         * releases it.
          */
         void releaseChargeIfConsumed() {
             if (hasRemainingHits() == false) {

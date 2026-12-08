@@ -137,7 +137,6 @@ public final class ReindexSettings {
 
     /**
      * The most bytes a worker puts into one bulk request, which is the configured bulk size capped at the ceiling.
-     * This is the only place the setting is read.
      */
     public long bulkBudgetInBytes() {
         return bulkBudgetInBytes;

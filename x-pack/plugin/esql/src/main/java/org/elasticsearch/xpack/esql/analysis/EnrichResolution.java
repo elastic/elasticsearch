@@ -11,6 +11,7 @@ import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.enrich.ResolvedEnrichPolicy;
 
+import java.util.Collection;
 import java.util.Map;
 
 /**
@@ -31,6 +32,11 @@ public final class EnrichResolution {
 
     public ResolvedEnrichPolicy getResolvedPolicy(Source source) {
         return resolvedPolicies.get(source);
+    }
+
+    /** Every policy that was resolved, for a caller that asks what the query's sources hold. */
+    public Collection<ResolvedEnrichPolicy> resolvedPolicies() {
+        return resolvedPolicies.values();
     }
 
     public String getError(Source source) {

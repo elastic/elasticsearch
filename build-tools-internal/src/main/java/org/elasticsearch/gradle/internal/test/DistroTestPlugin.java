@@ -68,6 +68,7 @@ public class DistroTestPlugin implements Plugin<Project> {
     private static final String DISTRIBUTION_SYSPROP = "tests.distribution";
     private static final String BWC_DISTRIBUTION_SYSPROP = "tests.bwc-distribution";
     private static final String EXAMPLE_PLUGIN_SYSPROP = "tests.example-plugin";
+    private static final String PACKAGING_HOST_LOCK_SERVICE = "packagingHostLock";
 
     @Override
     public void apply(Project project) {
@@ -186,7 +187,7 @@ public class DistroTestPlugin implements Plugin<Project> {
     ) {
         Provider<PackagingHostLock> hostLock = project.getGradle()
             .getSharedServices()
-            .registerIfAbsent("packagingHostLock", PackagingHostLock.class, spec -> spec.getMaxParallelUsages().set(1));
+            .registerIfAbsent(PACKAGING_HOST_LOCK_SERVICE, PackagingHostLock.class, spec -> spec.getMaxParallelUsages().set(1));
         return project.getTasks().register(taskname, Test.class, t -> {
             // Configuration cache allows tasks in the same project to run concurrently, but these tests share host state.
             t.usesService(hostLock);
@@ -204,7 +205,7 @@ public class DistroTestPlugin implements Plugin<Project> {
     }
 
     /** Serializes destructive installation and upgrade tests that share package managers, users, paths, and ports. */
-    public abstract static class PackagingHostLock implements BuildService<BuildServiceParameters.None> {}
+    abstract static class PackagingHostLock implements BuildService<BuildServiceParameters.None> {}
 
     private List<ElasticsearchDistribution> configureDistributions(Project project) {
         NamedDomainObjectContainer<ElasticsearchDistribution> distributions = DistributionDownloadPlugin.getContainer(project);

@@ -143,4 +143,14 @@ public class QueryLoggingTemplateRegistry extends IndexTemplateRegistry {
     protected String getOrigin() {
         return ClientHelper.STACK_ORIGIN;
     }
+
+    /**
+     * Rolls the query log data stream over when its template changes, so that a field the new template maps differently, such as one
+     * that moved into its language's namespace, gets the new mapping at once rather than being mapped dynamically in the old write index
+     * until the stream next rolls over.
+     */
+    @Override
+    protected boolean applyRolloverAfterTemplateV2Update() {
+        return true;
+    }
 }

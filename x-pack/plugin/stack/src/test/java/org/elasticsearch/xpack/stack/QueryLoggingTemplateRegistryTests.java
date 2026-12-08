@@ -75,6 +75,7 @@ public class QueryLoggingTemplateRegistryTests extends ESTestCase {
             new FeatureService(List.of())
         );
         assertThat(registry.getComposableTemplateConfigs(), not(anEmptyMap()));
+        assertTrue("a template upgrade rolls the query log data stream over", registry.applyRolloverAfterTemplateV2Update());
         assertThat(registry.getComponentTemplateConfigs(), not(anEmptyMap()));
     }
 

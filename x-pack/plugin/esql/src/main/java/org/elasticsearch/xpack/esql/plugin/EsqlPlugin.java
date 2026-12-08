@@ -65,6 +65,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.node.PluginComponentBinding;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -691,28 +692,24 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 }
             });
         }
-        Set<String> secretNames = new HashSet<>();
-        allDataSourcePlugins.forEach(p -> secretNames.addAll(p.datasourceSecretSettingNames()));
-        this.dataSourceSecretSettingNames = Set.copyOf(secretNames);
-
-        QueryMetricsListener collector = QueryMetricsListener.composite(metricsCollectors);
+        // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
+        // registry acquiring one on every function's behalf.
         DatasetService datasetService = new DatasetService(
             services.clusterService(),
             crudValidators,
             dataSourceModule.externalSourceMetrics()
         );
-        // Here rather than beside the function registry above, because DATASET is built from the dataset service's
-        // definition validator, which needs the plugins' validators collected into crudValidators above. DATASET is
-        // added by the dataset code that owns it rather than through the hooks, which stay free of any one function's
-        // collaborators. Snapshot-only because a dataset described where it is read has no permission model yet;
-        // DatasetSourceFunction's javadoc says what is missing.
         List<SourceFunction> snapshotOnly = new ArrayList<>(snapshotSourceFunctions());
         snapshotOnly.add(new DatasetSourceFunction(datasetService.definitionValidator()));
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(sourceFunctions(), snapshotOnly),
             services.threadPool().executor(ThreadPool.Names.SEARCH)
         );
+        Set<String> secretNames = new HashSet<>();
+        allDataSourcePlugins.forEach(p -> secretNames.addAll(p.datasourceSecretSettingNames()));
+        this.dataSourceSecretSettingNames = Set.copyOf(secretNames);
 
+        QueryMetricsListener collector = QueryMetricsListener.composite(metricsCollectors);
         ViewService viewService = new ViewService(services.clusterService(), parser, (statement, viewName, listener) -> {
             var request = PreparedEsqlQueryRequest.analyzeOnly(statement, "view [" + viewName + "]");
             services.client().execute(EsqlQueryAction.INSTANCE, request, listener.map(response -> null));
@@ -758,6 +755,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 blockFactoryProvider.blockFactory()
             ),
             new ComputeExecutor(services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME), services.threadPool().getThreadContext()),
+            new ReplicaSelectionStats(
+                new ResponseCollectorService(services.clusterService()),
+                services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME)
+            ),
             blockFactoryProvider,
             dataSourceModule,
             dataSourceCredentials,

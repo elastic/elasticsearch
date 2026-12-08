@@ -23,7 +23,6 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
-import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
@@ -39,7 +38,7 @@ import static org.hamcrest.Matchers.is;
 
 /**
  * The lookup service plans the pre-join plan it receives with the lookup optimizers; an external source has no place
- * in it and nothing on that path authorizes or rebinds a dataset. A crafted lookup request carrying one must be
+ * in it. A crafted lookup request carrying one must be
  * refused before the planners see it.
  */
 public class LookupFromIndexExternalSourceIT extends AbstractEsqlIntegTestCase {
@@ -57,7 +56,7 @@ public class LookupFromIndexExternalSourceIT extends AbstractEsqlIntegTestCase {
             output,
             FileList.UNRESOLVED,
             Map.of(),
-            new DatasetReference.Named("secret_dataset")
+            "secret_dataset"
         );
         BlockFactory blockFactory = TestBlockFactory.getNonBreakingInstance();
         Page inputPage = new Page(blockFactory.newConstantIntBlockWith(1, 1));

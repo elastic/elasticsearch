@@ -11,7 +11,7 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xpack.esql.datasources.DatasetReference;
+import org.elasticsearch.xpack.esql.datasources.InlineDataset;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
@@ -34,24 +34,21 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
 
     /** The data source is the function's first argument, so a definition naming one as well is ambiguous. */
     public void testDefinitionNamingItsOwnDataSourceIsRefused() {
-        DatasetReference.Inline inline = new DatasetReference.Inline(
-            DATA_SOURCE,
-            Map.of("resource", RESOURCE, "data_source", "somewhere_else")
-        );
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "data_source", "somewhere_else"));
         IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("takes its data source from its first argument"));
     }
 
     /** A field a registration body has no slot for is refused by the registration parser, which this reuses. */
     public void testDefinitionWithAnUnknownFieldIsRefused() {
-        DatasetReference.Inline inline = new DatasetReference.Inline(DATA_SOURCE, Map.of("resource", RESOURCE, "formt", "csv"));
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE, "formt", "csv"));
         Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("[formt]"));
     }
 
     /** A definition with no resource cannot name anything to read; the registration body's own requirement. */
     public void testDefinitionWithNoResourceIsRefused() {
-        DatasetReference.Inline inline = new DatasetReference.Inline(DATA_SOURCE, Map.of("settings", Map.of("accepted", "value")));
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("settings", Map.of("accepted", "value")));
         Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("resource"));
     }
@@ -63,14 +60,14 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
      * that call and this is the only test that reddens.
      */
     public void testDefinitionWithAnEmptyResourceIsRefused() {
-        DatasetReference.Inline inline = new DatasetReference.Inline(DATA_SOURCE, Map.of("resource", ""));
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", ""));
         Exception e = expectThrows(Exception.class, () -> validator().validateInline(project(), inline));
         assertThat(e.getMessage(), containsString("dataset resource is missing or empty"));
     }
 
     /** The description limit is the request's too, and reaches an inline definition by the same one call. */
     public void testDefinitionWithTooLongADescriptionIsRefused() {
-        DatasetReference.Inline inline = new DatasetReference.Inline(
+        InlineDataset inline = new InlineDataset(
             DATA_SOURCE,
             Map.of("resource", RESOURCE, "description", randomAlphaOfLength(MAX_DESCRIPTION_LENGTH + 1))
         );
@@ -84,7 +81,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
      * binding a definition nothing checked.
      */
     public void testADataSourceWithNoValidatorIsRefused() {
-        DatasetReference.Inline inline = new DatasetReference.Inline(DATA_SOURCE, Map.of("resource", RESOURCE));
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE));
         DatasetDefinitionValidator noValidators = new DatasetDefinitionValidator(Map.of());
 
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> noValidators.validateInline(project(), inline));
@@ -97,7 +94,7 @@ public class DatasetDefinitionValidatorTests extends ESTestCase {
      * it reads as a dataset-level override of a credential.
      */
     public void testAValidatorThatInventsAShadowingSettingIsRefused() {
-        DatasetReference.Inline inline = new DatasetReference.Inline(DATA_SOURCE, Map.of("resource", RESOURCE));
+        InlineDataset inline = new InlineDataset(DATA_SOURCE, Map.of("resource", RESOURCE));
         DatasetDefinitionValidator inventing = new DatasetDefinitionValidator(Map.of("strict", new SecretInventingValidator()));
 
         ValidationException e = expectThrows(ValidationException.class, () -> inventing.validateInline(project(), inline));

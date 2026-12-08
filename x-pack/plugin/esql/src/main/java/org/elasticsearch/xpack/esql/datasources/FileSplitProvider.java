@@ -673,6 +673,9 @@ public class FileSplitProvider implements SplitProvider {
      * {@link NodeWarningThrottle} window, not on every query that reads the dataset.
      */
     private List<String> warnIfPartitionValuesDoNotFit(SplitDiscoveryContext handed, FileList listed, SplitDiscoveryContext rebound) {
+        if (listed.fileCount() == 0) {
+            return List.of();
+        }
         PartitionMetadata conformed = rebound.partitionInfo();
         if (conformed == null || conformed.isEmpty()) {
             return List.of();
@@ -1035,7 +1038,8 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
-     * class. A DEBUG line names the rule that declined.
+     * class. Hive, template, and globstar-with-literal-prefix layouts page; listing hints, a closed
+     * folder range, partition walks, and brace fan-out stay eager. A DEBUG line names the rule that declined.
      */
     boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
@@ -1064,21 +1068,7 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         String glob = storagePath.globPart();
-        if (GlobExpander.needsHivePartitionListing(glob)) {
-            LOGGER.debug("paged listing declined: hive-style glob");
-            return false;
-        }
-        PartitionMetadata partitionInfo = context.partitionInfo();
-        if (partitionInfo != null && partitionInfo.isEmpty() == false) {
-            LOGGER.debug("paged listing declined: partition metadata is present");
-            return false;
-        }
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
-        if (partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE
-            || partitionConfig.strategy() == PartitionConfig.Strategy.HIVE) {
-            LOGGER.debug("paged listing declined: partition strategy [{}]", partitionConfig.strategy());
-            return false;
-        }
         List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
             context.filterHints(),
             context.metadataColumnNames(),
@@ -1089,7 +1079,12 @@ public class FileSplitProvider implements SplitProvider {
             LOGGER.debug("paged listing declined: listing hints");
             return false;
         }
-        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, null, partitionConfig)) {
+        FolderRangePredicate folderRange = folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
+        if (folderRange != null) {
+            LOGGER.debug("paged listing declined: folder range");
+            return false;
+        }
+        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, hints, partitionConfig, folderRange)) {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
@@ -1142,6 +1137,26 @@ public class FileSplitProvider implements SplitProvider {
     }
 
     private SplitDiscoveryResult listAndPlanOnePage(SplitDiscoveryContext handedContext) throws Exception {
+        ListedPage listed = listListingPage(handedContext);
+        return planListedPage(handedContext, listed);
+    }
+
+    /**
+     * One LIST+filter page, no {@link #planSurvivor}. Prefetch uses this so a cancelled or
+     * already-satisfied LIMIT can drop the page without planning.
+     */
+    record ListedPage(FileList files, @Nullable String nextToken, long listed, long keptCount, List<String> warnings) {
+        ListedPage {
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+        }
+
+        ExternalSliceQueue.PrefetchedPage toPrefetch(ListingResume listedFrom) {
+            ListingResume resume = nextToken == null ? null : new ListingResume(nextToken, listed, keptCount);
+            return new ExternalSliceQueue.PrefetchedPage(files, resume, warnings, listedFrom);
+        }
+    }
+
+    ListedPage listListingPage(SplitDiscoveryContext handedContext) throws Exception {
         String pattern = handedContext.metadata().location();
         Map<String, Object> config = handedContext.config();
         StorageProvider provider = null;
@@ -1198,31 +1213,13 @@ public class FileSplitProvider implements SplitProvider {
                 listedSoFar,
                 keptSoFar
             );
-            FileList pageFiles = filtered.nextToken() == null
-                ? GlobExpander.fileListOf(filtered.kept(), pattern)
-                : GlobExpander.truncatedFileListOf(filtered.kept(), pattern);
-            SplitDiscoveryContext pageContext = handedContext.withScanFileSet(pageFiles).withPagedListing(true);
-            rejectConflictingFormatsPastTheSchemasListing(handedContext, pageFiles);
-            scanMemory(handedContext).reserve(
-                Phase2Reservation.bytesForDiscovered(
-                    handedContext.querySchema(),
-                    handedContext.metadataColumnNames(),
-                    pageFiles,
-                    pageFiles.fileCount()
-                )
+            FileList pageFiles = GlobExpander.pageFileListOf(
+                filtered.kept(),
+                pattern,
+                handedContext.partitionInfo(),
+                partitionConfig,
+                filtered.nextToken() != null
             );
-            // Page FileLists from fileListOf/truncatedFileListOf carry no partitionMetadata. Calling
-            // warnIfPartitionValuesDoNotFit would treat that absence as "listing agrees with none".
-            // Paging is already declined when schema partitionInfo is present, so this is unreachable
-            // unless a later change pages a hive layout. Keep the call for that day; skip null metadata.
-            if (pageFiles.partitionMetadata() != null && pageFiles.partitionMetadata().isEmpty() == false) {
-                discoveryWarnings.set(warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext));
-            }
-            Attempt attempt = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false);
-            SplitDiscoveryResult result = attempt.result();
-            if (filtered.nextToken() != null) {
-                result = result.withResume(new ListingResume(filtered.nextToken(), filtered.listed(), filtered.keptCount()));
-            }
             LOGGER.debug(
                 () -> Strings.format(
                     "paged listing of [%s]: %d kept this page, listed=%d kept=%d resume=%s",
@@ -1233,10 +1230,56 @@ public class FileSplitProvider implements SplitProvider {
                     filtered.nextToken() != null
                 )
             );
-            return result;
+            List<String> warnings = new ArrayList<>(filtered.warnings());
+            warnings.addAll(pageFiles.listingWarnings());
+            return new ListedPage(pageFiles, filtered.nextToken(), filtered.listed(), filtered.keptCount(), warnings);
         } finally {
             StorageProviderCache.closeLease(provider);
         }
+    }
+
+    /**
+     * Plans survivors for a page that {@link #listListingPage} already listed. Partition-value
+     * warnings are produced here because they need the scan file set.
+     */
+    SplitDiscoveryResult planListedPage(SplitDiscoveryContext handedContext, ListedPage listed) {
+        FileList pageFiles = listed.files();
+        SplitDiscoveryContext pageContext = handedContext.withScanFileSet(pageFiles).withPagedListing(true);
+        rejectConflictingFormatsPastTheSchemasListing(handedContext, pageFiles);
+        scanMemory(handedContext).reserve(
+            Phase2Reservation.bytesForDiscovered(
+                handedContext.querySchema(),
+                handedContext.metadataColumnNames(),
+                pageFiles,
+                pageFiles.fileCount()
+            )
+        );
+        List<String> partitionWarnings = warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext);
+        if (listed.warnings().isEmpty()) {
+            discoveryWarnings.set(partitionWarnings);
+        } else {
+            List<String> all = new ArrayList<>(listed.warnings());
+            all.addAll(partitionWarnings);
+            discoveryWarnings.set(all);
+        }
+        Attempt attempt = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false);
+        SplitDiscoveryResult result = attempt.result();
+        if (listed.nextToken() != null) {
+            result = result.withResume(new ListingResume(listed.nextToken(), listed.listed(), listed.keptCount()));
+        }
+        return result;
+    }
+
+    SplitDiscoveryResult planListedPage(SplitDiscoveryContext handedContext, ExternalSliceQueue.PrefetchedPage page) {
+        ListingResume resume = page.resume();
+        ListedPage listed = new ListedPage(
+            page.files(),
+            resume == null ? null : resume.token(),
+            resume == null ? 0L : resume.listedSoFar(),
+            resume == null ? 0L : resume.keptSoFar(),
+            page.warnings()
+        );
+        return planListedPage(handedContext, listed);
     }
 
     /**

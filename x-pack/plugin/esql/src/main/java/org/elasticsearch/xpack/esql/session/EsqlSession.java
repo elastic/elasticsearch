@@ -110,7 +110,6 @@ import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
-import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.DatasetResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
@@ -1521,10 +1520,10 @@ public class EsqlSession {
      */
     static void recordDatasetNames(LogicalPlan plan, ProjectMetadata projectMetadata, EsqlExecutionInfo executionInfo) {
         plan.forEachDown(UnresolvedExternalRelation.class, relation -> {
-            // Only a registered dataset has a name to record; an inline one written in the query has none, and a
-            // relation that was not resolved from a dataset carries no reference at all.
-            if (relation.datasetReference() instanceof DatasetReference.Named named) {
-                recordDatasetName(named.name(), projectMetadata, executionInfo);
+            String name = relation.datasetName();
+            // null for a relation that was not resolved from a dataset
+            if (name != null) {
+                recordDatasetName(name, projectMetadata, executionInfo);
             }
         });
     }
@@ -2321,10 +2320,6 @@ public class EsqlSession {
                             (datasetDelegate, rewritten) -> {
                                 datasetResolutionProfile.stop();
                                 recordDatasetNames(rewritten, projectMetadata, executionInfo);
-                                // Every dataset reference the plan carries has to be able to travel to the oldest node in
-                                // the cluster, and both things that can put one there have run by now: a source function
-                                // returning an inline reference, above, and the rewrite just finished.
-                                DatasetReference.ensureEveryReferenceCanTravel(rewritten, localClusterMinimumVersion);
                                 // Once per query: index resolution may be retried without the filter, but the destination does not
                                 // change. Nothing reads the destination before this, since the checks that do read cluster state,
                                 // which security does not filter, and a ROW source needs no index privilege that would stop the
@@ -3884,6 +3879,7 @@ public class EsqlSession {
             LOGGER.debug("Analyzing the plan ({}) failed with {}", description, ve.getDetailedMessage());
             if (usedFilter == false) {
                 // if the initial request didn't have a filter, then just pass the exception back to the user
+                verifier.recordFillNullRejection(ve);
                 listener.onFailure(ve);
             } else {
                 // Retrying the index resolution with less index filtering. The time range of the query goes first: the request

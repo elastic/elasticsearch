@@ -93,8 +93,8 @@ import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.core.util.CollectionUtils;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
-import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.ExternalMetadataColumns;
+import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSpec;
 import org.elasticsearch.xpack.esql.datasources.FileMetadataColumns;
 import org.elasticsearch.xpack.esql.eql.EqlPageConverter;
@@ -426,7 +426,9 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         BitSet partialMetrics = new BitSet(FeatureMetric.values().length);
         LogicalPlan analyzed = execute(plan);
         LogicalPlan verified = verify(analyzed, gatherPreAnalysisMetrics(plan, partialMetrics));
-        // verify throws on failure, so we only reach here once the plan is valid: flush the warnings deferred during analysis.
+        // verify throws on failure, so we only reach here once the plan is valid: flush the warnings deferred during analysis, and
+        // record FILLNULL usage detail from the pre-analysis plan, where a target pattern is still told apart from an explicit name.
+        verifier.recordFillNullUsage(plan);
         context().deferredHeaderWarnings().forEach(HeaderWarning::addWarning);
         String viewBoundaryWarning = viewBoundaryNullFillWarning(context().viewBoundaryNullFills());
         if (viewBoundaryWarning != null) {
@@ -1097,7 +1099,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 bindResult.schema(),
                 resolvedSource.fileList(),
                 resolvedSource.schemaMap(),
-                plan.datasetReference(),
+                plan.datasetName(),
                 bindResult.unresolvedMetadata(),
                 resolvedSource.declaredReadSpec()
             );
@@ -1182,9 +1184,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 emitted.add(name);
             }
             if (shadowed != null) {
-                DatasetReference reference = plan.datasetReference();
-                context.deferredHeaderWarnings()
-                    .add(shadowedExternalColumnsWarning(reference == null ? null : reference.describe(), shadowed));
+                context.deferredHeaderWarnings().add(shadowedExternalColumnsWarning(plan.datasetName(), shadowed));
             }
             List<Attribute> resolvedSchema = enriched == null ? baseSchema : List.copyOf(enriched);
             List<? extends NamedExpression> unresolvedList = unresolved == null ? List.of() : List.copyOf(unresolved);
@@ -5479,9 +5479,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             // no METADATA grammar to be selective, so KEEP is how the user picks what surfaces. On
             // the FROM <dataset> path the user names metadata explicitly in a METADATA clause, so it
             // must surface unconditionally — KEEP there is ordinary projection, not a metadata gate.
-            // The two are distinguishable on the relation by whether a dataset stands behind it at all: every
-            // FROM <dataset> leaf references one, named or defined inline, and the shim's leaf references none.
-            boolean hasExternalCommandRelation = plan.anyMatch(p -> p instanceof ExternalRelation er && er.datasetReference() == null);
+            // The two are distinguishable on the relation by whether a data source stands behind it: every
+            // FROM <dataset> leaf is configured from one, registered or written inline (DATASET(...), which
+            // has no dataset name), and the EXTERNAL shim's leaf is not.
+            boolean hasExternalCommandRelation = plan.anyMatch(
+                p -> p instanceof ExternalRelation er
+                    && er.metadata().config().containsKey(ExternalSourceResolver.DATASET_CONTEXT_KEY) == false
+            );
             List<Attribute> output = plan.output();
             List<Attribute> newOutput = new ArrayList<>(output.size());
             for (Attribute attr : output) {

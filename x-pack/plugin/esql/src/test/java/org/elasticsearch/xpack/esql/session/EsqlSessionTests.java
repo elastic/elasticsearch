@@ -45,7 +45,6 @@ import org.elasticsearch.xpack.esql.core.querydsl.QueryDslTimestampBoundsExtract
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.datasources.DatasetClosedException;
-import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceResolution;
@@ -1903,7 +1902,7 @@ public class EsqlSessionTests extends ESTestCase {
             Literal.keyword(Source.EMPTY, "s3://bucket/data.parquet"),
             Map.of(),
             List.of(),
-            datasetName == null ? null : new DatasetReference.Named(datasetName)
+            datasetName
         );
     }
 

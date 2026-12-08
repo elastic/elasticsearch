@@ -17,7 +17,6 @@ import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.NodeStringMapper;
 import org.elasticsearch.xpack.esql.core.tree.NodeUtils;
 import org.elasticsearch.xpack.esql.core.tree.Source;
-import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
 import org.elasticsearch.xpack.esql.datasources.ExternalSchema;
 import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
@@ -65,6 +64,7 @@ import java.util.Set;
 public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator, ClassifiedAs.Dataset {
 
     private static final TransportVersion ESQL_EXTERNAL_SOURCE_READ_SCHEMA = TransportVersion.fromName("esql_external_source_read_schema");
+    private static final TransportVersion ESQL_EXTERNAL_DATASET_NAME = TransportVersion.fromName("esql_external_dataset_name");
     private static final TransportVersion DATASET_DECLARED_SCHEMA = TransportVersion.fromName("dataset_declared_schema");
 
     public static final NamedWriteableRegistry.Entry ENTRY = new NamedWriteableRegistry.Entry(
@@ -79,11 +79,10 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     private final FileList fileList;
     // Coordinator-only — not serialized. Drives FileSplit.readSchema + UBN SchemaAdaptingIterator.
     private final Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap;
-    // Which dataset is read: a registered name, or a definition the query supplied. Null only for a source with
-    // no dataset behind it. Resolved on the reading node (DatasetConfigResolver), whose own registry holds the
-    // credentials under either arm.
+    // Registered dataset identifier (from FROM <dataset>), or null for inline EXTERNAL. Threaded
+    // to the operator factory so the per-file _index synthesizer can emit the user-facing name.
     @Nullable
-    private final DatasetReference datasetReference;
+    private final String datasetName;
     /**
      * METADATA-clause expressions threaded through from the parser for the verifier to discover
      * if any remain unresolvable after analysis. Mirrors the indexed {@code EsRelation} pattern:
@@ -131,9 +130,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         List<Attribute> output,
         FileList fileList,
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
-        @Nullable DatasetReference datasetReference
+        @Nullable String datasetName
     ) {
-        this(source, sourcePath, metadata, output, fileList, schemaMap, datasetReference, List.of(), DeclaredReadSpec.NONE);
+        this(source, sourcePath, metadata, output, fileList, schemaMap, datasetName, List.of(), DeclaredReadSpec.NONE);
     }
 
     public ExternalRelation(
@@ -143,11 +142,11 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         List<Attribute> output,
         FileList fileList,
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
-        @Nullable DatasetReference datasetReference,
+        @Nullable String datasetName,
         List<? extends NamedExpression> metadataFields,
         DeclaredReadSpec declaredReadSpec
     ) {
-        this(source, sourcePath, metadata, output, fileList, schemaMap, datasetReference, metadataFields, declaredReadSpec, null);
+        this(source, sourcePath, metadata, output, fileList, schemaMap, datasetName, metadataFields, declaredReadSpec, null);
     }
 
     private ExternalRelation(
@@ -157,7 +156,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         List<Attribute> output,
         FileList fileList,
         Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
-        @Nullable DatasetReference datasetReference,
+        @Nullable String datasetName,
         List<? extends NamedExpression> metadataFields,
         DeclaredReadSpec declaredReadSpec,
         @Nullable ListingContinuation listingContinuation
@@ -177,7 +176,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         this.output = output;
         this.fileList = fileList;
         this.schemaMap = schemaMap != null ? schemaMap : Map.of();
-        this.datasetReference = datasetReference;
+        this.datasetName = datasetName;
         this.metadataFields = metadataFields != null ? metadataFields : List.of();
         this.declaredReadSpec = declaredReadSpec != null ? declaredReadSpec : DeclaredReadSpec.NONE;
         this.listingContinuation = listingContinuation;
@@ -201,7 +200,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         List<Attribute> sourceSchema = in.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)
             ? in.readNamedWriteableCollectionAsList(Attribute.class)
             : output;
-        DatasetReference datasetReference = DatasetReference.readOptionalFrom(in);
+        String datasetName = in.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME) ? in.readOptionalString() : null;
         DeclaredReadSpec declaredReadSpec = in.getTransportVersion().supports(DATASET_DECLARED_SCHEMA)
             ? DeclaredReadSpec.readFrom(in)
             : DeclaredReadSpec.NONE;
@@ -213,7 +212,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             output,
             FileList.UNRESOLVED,
             Map.of(),
-            datasetReference,
+            datasetName,
             List.of(),
             declaredReadSpec
         );
@@ -231,7 +230,9 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
         if (out.getTransportVersion().supports(ESQL_EXTERNAL_SOURCE_READ_SCHEMA)) {
             out.writeNamedWriteableCollection(metadata.schema());
         }
-        DatasetReference.writeOptional(out, datasetReference);
+        if (out.getTransportVersion().supports(ESQL_EXTERNAL_DATASET_NAME)) {
+            out.writeOptionalString(datasetName);
+        }
         if (out.getTransportVersion().supports(DATASET_DECLARED_SCHEMA)) {
             declaredReadSpec.writeTo(out);
         } else if (declaredReadSpec.isEmpty() == false) {
@@ -268,7 +269,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             output,
             fileList,
             schemaMap,
-            datasetReference,
+            datasetName,
             metadataFields,
             declaredReadSpec
         );
@@ -291,12 +292,12 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
     }
 
     /**
-     * Which dataset this relation reads — a registered name, or a definition the query supplied — or {@code null}
-     * when there is no dataset behind the source. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
+     * Registered dataset identifier, or {@code null} when this relation was produced by the inline
+     * {@code EXTERNAL} command path. Carried to {@link ExternalSourceExec} via {@link #toPhysicalExec}.
      */
     @Nullable
-    public DatasetReference datasetReference() {
-        return datasetReference;
+    public String datasetName() {
+        return datasetName;
     }
 
     /**
@@ -355,7 +356,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             schemaMap,
             List.of()
         ).withUnifiedSchema(dataOnlyUnifiedSchema())
-            .withDatasetReference(datasetReference)
+            .withDatasetName(datasetName)
             .withDeclaredReadSpec(declaredReadSpec)
             .withListingContinuation(listingContinuation);
     }
@@ -396,7 +397,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
 
     @Override
     public int hashCode() {
-        return Objects.hash(sourcePath, metadata, output, fileList, schemaMap, datasetReference, metadataFields, declaredReadSpec);
+        return Objects.hash(sourcePath, metadata, output, fileList, schemaMap, datasetName, metadataFields, declaredReadSpec);
     }
 
     @Override
@@ -415,7 +416,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             && Objects.equals(output, other.output)
             && Objects.equals(fileList, other.fileList)
             && Objects.equals(schemaMap, other.schemaMap)
-            && Objects.equals(datasetReference, other.datasetReference)
+            && Objects.equals(datasetName, other.datasetName)
             && Objects.equals(metadataFields, other.metadataFields)
             && Objects.equals(declaredReadSpec, other.declaredReadSpec)
             && listingContinuation == other.listingContinuation;
@@ -461,7 +462,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             output,
             fileList,
             schemaMap,
-            datasetReference,
+            datasetName,
             metadataFields,
             declaredReadSpec,
             newListingContinuation
@@ -476,7 +477,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             newAttributes,
             fileList,
             schemaMap,
-            datasetReference,
+            datasetName,
             metadataFields,
             declaredReadSpec,
             listingContinuation
@@ -496,7 +497,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             output,
             newFileList,
             schemaMap,
-            datasetReference,
+            datasetName,
             metadataFields,
             declaredReadSpec,
             listingContinuation
@@ -516,7 +517,7 @@ public class ExternalRelation extends LeafPlan implements ExecutesOn.Coordinator
             output,
             fileList,
             newSchemaMap,
-            datasetReference,
+            datasetName,
             metadataFields,
             declaredReadSpec,
             listingContinuation

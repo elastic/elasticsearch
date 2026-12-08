@@ -55,8 +55,8 @@ import java.util.Set;
 import java.util.function.BiConsumer;
 
 /**
- * Rewrites {@code FROM <dataset>} into an {@link UnresolvedExternalRelation}, the one leaf every external read
- * converges on at the resolver and the analyzer, whether the definition was registered or written in the query.
+ * Rewrites {@code FROM <dataset>} into an {@link UnresolvedExternalRelation}, which the external source resolver and the
+ * analyzer then resolve.
  * Runs once on the parsed plan before pre-analysis.
  *
  * <p>Pattern expansion (wildcards, exclusions, date math, hidden flag) is <b>not</b> done here. It happens in the
@@ -325,8 +325,7 @@ public final class DatasetRewriter {
      *
      * <p>Throws {@link VerificationException} for: non-{@code STANDARD} {@link IndexMode} on a dataset, or
      * branch-cap exceeded. Designed
-     * to run once on the parsed plan before pre-analysis, so the analyzer sees a uniform
-     * {@code UnresolvedExternalRelation} tree whichever way the read was written.
+     * to run once on the parsed plan before pre-analysis, so the analyzer sees {@code UnresolvedExternalRelation} leaves.
      *
      * @param resolutions per-relation resolution keyed by relation identity (see {@link DatasetResolver}). A relation
      *                    absent from the map (e.g. remote-prefixed, or no pattern could match a dataset name) is left
@@ -671,23 +670,14 @@ public final class DatasetRewriter {
             );
         }
         Literal path = Literal.keyword(source, dataset.resource());
-        return new UnresolvedExternalRelation(
-            source,
-            path,
-            datasetConfig(parent, dataset),
-            metadataFields,
-            new DatasetReference.Named(name),
-            dataset.mapping()
-        );
+        return new UnresolvedExternalRelation(source, path, datasetConfig(parent, dataset), metadataFields, name, dataset.mapping());
     }
 
     /**
      * The query-time config a dataset is read under: its own settings, its data source's settings under
      * {@link ExternalSourceResolver#DATASOURCE_CONFIG_KEY}, the dataset context, and the
-     * {@link DefinitionVersion} of the two definitions. The single builder for both the coordinator, which
-     * puts it on the relation here, and the executing node, which rebuilds it from its own cluster state
-     * ({@link DatasetConfigResolver}) instead of trusting the copy that arrived with the plan. One builder,
-     * so the two cannot diverge.
+     * {@link DefinitionVersion} of the two definitions. Built once, on the coordinator, and carried in the plan;
+     * the executing node reads it as carried.
      */
     public static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset) {
         return datasetConfig(parent, dataset, dataset.name());
@@ -698,7 +688,7 @@ public final class DatasetRewriter {
      *
      * @param datasetName the name a diagnostic and a telemetry label report, or {@code null} when there is no
      *                    registered dataset to name. A definition a query supplied is validated as a registration,
-     *                    which requires a name, so its {@code Dataset} carries the data source's as a placeholder —
+     *                    which requires a name, so its {@code Dataset} carries the data source's as a placeholder,
      *                    and a placeholder must not reach anything a user reads.
      */
     public static Map<String, Object> datasetConfig(DataSource parent, Dataset dataset, @Nullable String datasetName) {
@@ -791,9 +781,7 @@ public final class DatasetRewriter {
             merged.put(ExternalSourceResolver.DATASOURCE_CONFIG_KEY, dsSettings);
         }
         // Attach dataset context so operators can annotate classified failures without the full path.
-        // Stripped from storageConfig() before reaching any provider; never sent to the object store. The dataset
-        // entry is absent when there is no registered dataset to name, which ExternalException.buildDatasetLabel
-        // reads as "say nothing about a dataset" rather than naming the data source twice.
+        // Stripped from storageConfig() before reaching any provider; never sent to the object store.
         Map<String, Object> context = new HashMap<>();
         if (datasetName != null) {
             context.put("dataset", datasetName);

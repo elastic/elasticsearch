@@ -14,8 +14,8 @@ import org.elasticsearch.cluster.metadata.Dataset;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.core.TimeValue;
-import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.DeclaredSchemaValidator;
+import org.elasticsearch.xpack.esql.datasources.InlineDataset;
 import org.elasticsearch.xpack.esql.datasources.PartitionSpec;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSource;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceMetadata;
@@ -59,7 +59,7 @@ public final class DatasetDefinitionValidator {
      * The same validation for a definition read inline, via the request a registration would have made. Its
      * {@code validate()} is run here because, unlike a REST registration, nothing in front of this will run it.
      */
-    public BoundDataset validateInline(ProjectMetadata project, DatasetReference.Inline inline) {
+    public BoundDataset validateInline(ProjectMetadata project, InlineDataset inline) {
         PutDatasetAction.Request request = inline.asRegistrationRequest(UNUSED_TIMEOUT);
         ActionRequestValidationException invalid = request.validate();
         if (invalid != null) {

@@ -41,10 +41,9 @@ import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * {@code FROM DATASET(...)} read end to end on a cluster with <b>two</b> data nodes, which is what makes it a test
- * of the node stage rather than of the coordinator: the definition only matters on a node that has to rebuild the
- * read configuration from it, and on one data node the coordinator is that node. Every query here is sent to a
- * pinned coordinator, so a driver reported on the other node's name is a node that bound a definition it did not
- * plan.
+ * of the node stage rather than of the coordinator: on one data node the coordinator is the reading node. Every query
+ * here is sent to a pinned coordinator, so a driver reported on the other node's name is a node that ran a read it did
+ * not plan, from the request alone.
  */
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 2, numClientNodes = 0, supportsDedicatedMasters = false)
 public class InlineDatasetReadIT extends AbstractExternalDataSourceIT {

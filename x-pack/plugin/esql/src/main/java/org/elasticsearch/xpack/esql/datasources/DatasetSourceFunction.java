@@ -28,9 +28,9 @@ import java.util.Map;
  * dataset first.
  * <p>
  * It denotes exactly what {@code FROM <dataset>} denotes — an {@link UnresolvedExternalRelation}, resolved by the
- * ordinary analyzer. The two differ in where the definition came from: a registered read names it and every node
- * looks it up, this one carries it ({@link DatasetReference.Inline}) and every node binds it against its own data
- * source registry.
+ * ordinary analyzer. The two differ only in where the definition comes from: a registered read looks it up by name,
+ * this one is given it ({@link InlineDataset}). Either way the coordinator binds the definition to its data source
+ * here, and a data node runs the read it is sent, so nothing about this function reaches a data node.
  * <p>
  * The second argument is a dataset definition in the shape a registration body has. A definition whose only field is
  * its resource may be written as that resource alone. It goes through the validator a registration goes through
@@ -39,8 +39,7 @@ import java.util.Map;
  * It checks no privilege of its own, and the facility checks none on its behalf. So a caller who may run the query
  * may describe a dataset against any data source registered in the project. That is why the function is registered
  * on snapshot builds only, in the registry's snapshot-only list where {@code EsqlPlugin} builds it: the permission model for
- * a dataset described where it is read is still being designed, and a release node refuses the definition on the
- * wire as well ({@link DatasetConfigResolver#rebind}).
+ * a dataset described where it is read is still being designed.
  */
 public final class DatasetSourceFunction implements SourceFunction {
 
@@ -69,15 +68,14 @@ public final class DatasetSourceFunction implements SourceFunction {
     }
 
     /**
-     * The data source is one registered name, not a way of asking for several: the reading node looks the name up
-     * in its own registry exactly, so a pattern, comma list, remote prefix or exclusion would resolve to nothing at
-     * all rather than to the several sources it looks like it asks for. The definition itself is checked by the
-     * validator that holds a registration to it.
+     * The data source is one registered name, not a way of asking for several: it is looked up exactly, so a pattern,
+     * comma list, remote prefix or exclusion would resolve to nothing at all rather than to the several sources it
+     * looks like it asks for. The definition itself is checked by the validator that holds a registration to it.
      */
     @Override
     public void validate(SourceFunctionInvocation call) {
         String dataSource = call.string(0);
-        if (ExternalSourceAuthorizer.isExactLocalName(dataSource) == false) {
+        if (isExactLocalName(dataSource) == false) {
             throw new ParsingException(call.arguments().get(0).source(), "[{}] reads one data source, found [{}]", call.name(), dataSource);
         }
     }
@@ -90,7 +88,7 @@ public final class DatasetSourceFunction implements SourceFunction {
         ProjectMetadata projectMetadata,
         ActionListener<LeafPlan> listener
     ) {
-        DatasetReference.Inline inline = new DatasetReference.Inline(call.string(0), definitionOf(call));
+        InlineDataset inline = new InlineDataset(call.string(0), definitionOf(call));
         ActionListener.completeWith(listener, () -> bind(call, metadataFields, projectMetadata, inline));
     }
 
@@ -98,7 +96,7 @@ public final class DatasetSourceFunction implements SourceFunction {
         SourceFunctionInvocation call,
         List<NamedExpression> metadataFields,
         ProjectMetadata projectMetadata,
-        DatasetReference.Inline inline
+        InlineDataset inline
     ) {
         DatasetDefinitionValidator.BoundDataset bound = definitionValidator.validateInline(projectMetadata, inline);
         // A closed data source reads nothing, whether the dataset over it was registered or written here. Refused at
@@ -111,9 +109,23 @@ public final class DatasetSourceFunction implements SourceFunction {
             Literal.keyword(call.source(), bound.dataset().resource()),
             DatasetRewriter.datasetConfig(bound.dataSource(), bound.dataset(), null),
             metadataFields,
-            inline,
+            null,
             bound.dataset().mapping()
         );
+    }
+
+    /**
+     * A name that can only mean one registered data source: non-empty, not an exclusion, no comma, no colon (a remote
+     * prefix or a selector), and nothing read as a pattern.
+     */
+    static boolean isExactLocalName(String name) {
+        return name.isEmpty() == false
+            && name.charAt(0) != '-'
+            && name.charAt(0) != '/'
+            && name.indexOf(',') < 0
+            && name.indexOf(':') < 0
+            && name.indexOf('*') < 0
+            && name.indexOf('?') < 0;
     }
 
     /** The definition the call supplied, with a resource written on its own expanded into the definition it means. */

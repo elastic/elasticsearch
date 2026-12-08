@@ -23,8 +23,8 @@ import static org.hamcrest.Matchers.equalTo;
 
 /**
  * What {@code DATASET(...)} accepts and refuses before anything is bound. The binding itself is
- * covered where the validator is ({@code InlineDefinitionValidationParityTests}) and where the node-side rebind is
- * ({@link DatasetConfigResolverTests}); nothing here needs a cluster.
+ * covered where the validator is ({@code DatasetDefinitionValidatorTests}) and end to end ({@code InlineDatasetReadIT});
+ * nothing here needs a cluster.
  */
 public class DatasetSourceFunctionTests extends ESTestCase {
 

@@ -27,11 +27,15 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.CoalescedSplit;
-import org.elasticsearch.xpack.esql.datasources.DatasetReference;
 import org.elasticsearch.xpack.esql.datasources.FileSplit;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
+import org.elasticsearch.xpack.esql.datasources.PartitionMetadata;
 import org.elasticsearch.xpack.esql.datasources.SplitCoalescer;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
 import org.elasticsearch.xpack.esql.expression.Order;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
@@ -275,19 +279,20 @@ public class ExternalDistributionTests extends ESTestCase {
         assertFalse(ComputeService.requestPagedListing(limitThenStats, QueryPragmas.EMPTY));
     }
 
-    public void testRequestPagedListingFilterStaysEager() {
+    public void testRequestPagedListingFilterThenLimitPages() {
         FieldAttribute field = new FieldAttribute(
             SRC,
             "x",
             new EsField("x", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
         );
-        PhysicalPlan filterThenLimit = new LimitExec(
+        PhysicalPlan filter = new FilterExec(
             SRC,
-            new FilterExec(SRC, createExternalSourceExec(), new GreaterThan(SRC, field, new Literal(SRC, 0, DataType.INTEGER))),
-            new Literal(SRC, 10, DataType.INTEGER),
-            null
+            createExternalSourceExec(),
+            new GreaterThan(SRC, field, new Literal(SRC, 0, DataType.INTEGER))
         );
-        assertFalse(ComputeService.requestPagedListing(filterThenLimit, QueryPragmas.EMPTY));
+        assertFalse(ComputeService.requestPagedListing(filter, QueryPragmas.EMPTY));
+        PhysicalPlan filterThenLimit = new LimitExec(SRC, filter, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertTrue(ComputeService.requestPagedListing(filterThenLimit, QueryPragmas.EMPTY));
     }
 
     // --- Exchange collapsing tests (safety net for PR5) ---
@@ -598,6 +603,30 @@ public class ExternalDistributionTests extends ESTestCase {
 
     // --- Split coalescing floor wiring ---
 
+    public void testLimitOnlyPlanKeepsListingOrder() {
+        int fileCount = SplitCoalescer.COALESCING_THRESHOLD + 8;
+        List<ExternalSplit> splits = new ArrayList<>(fileCount);
+        for (int i = 0; i < fileCount; i++) {
+            splits.add(
+                new FileSplit("csv", StoragePath.of("s3://bucket/part-" + i + ".csv"), 0, (i + 1) * 1024L, "csv", Map.of(), Map.of())
+            );
+        }
+        ExternalSourceExec exec = createExternalSourceExec().withSplits(splits);
+        PhysicalPlan eagerLimit = new LimitExec(SRC, exec, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertFalse("eager LIMIT still coalesces", ComputeService.keepListingOrder(eagerLimit));
+
+        ExternalSourceExec paged = exec.withListingContinuation(listingContinuation());
+        PhysicalPlan pagedLimit = new LimitExec(SRC, paged, new Literal(SRC, 10, DataType.INTEGER), null);
+        PhysicalPlan coalesced = ComputeService.coalesceSplits(pagedLimit, () -> 14);
+
+        List<ExternalSourceExec> sources = new ArrayList<>();
+        coalesced.forEachDown(ExternalSourceExec.class, sources::add);
+        assertEquals(1, sources.size());
+        assertEquals("paged LIMIT must not largest-first coalesce", splits, sources.get(0).splits());
+        assertTrue(ComputeService.keepListingOrder(pagedLimit));
+        assertFalse(ComputeService.keepListingOrder(exec));
+    }
+
     public void testCoalesceSplitsFloorsTopLevelSplitCount() {
         int fileCount = 200;
         int minGroupCount = 14;
@@ -731,7 +760,7 @@ public class ExternalDistributionTests extends ESTestCase {
     }
 
     public void testDatasetLoadKeysPhysicalSourceName() {
-        ExternalSourceExec source = createExternalSourceExec().withDatasetReference(new DatasetReference.Named("csv_load"));
+        ExternalSourceExec source = createExternalSourceExec().withDatasetName("csv_load");
         ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, source);
         assertEquals(ProjectId.DEFAULT, load.projectId());
         assertEquals(Set.of("csv_load"), load.datasets());
@@ -902,15 +931,7 @@ public class ExternalDistributionTests extends ESTestCase {
             new FieldAttribute(SRC, "name", new EsField("name", DataType.KEYWORD, Map.of(), false, EsField.TimeSeriesFieldType.NONE))
         );
         SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "parquet", "s3://bucket/data/*.parquet");
-        return new ExternalRelation(
-            SRC,
-            "s3://bucket/data/*.parquet",
-            metadata,
-            output,
-            null,
-            Map.of(),
-            new DatasetReference.Named(datasetName)
-        );
+        return new ExternalRelation(SRC, "s3://bucket/data/*.parquet", metadata, output, null, Map.of(), datasetName);
     }
 
     private static EsRelation createEsRelation() {
@@ -942,5 +963,16 @@ public class ExternalDistributionTests extends ESTestCase {
             Map.of(),
             null
         );
+    }
+
+    private static ListingContinuation listingContinuation() {
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        return new ListingContinuation(seed, new ListingResume("tok-1", 0, 0));
     }
 }

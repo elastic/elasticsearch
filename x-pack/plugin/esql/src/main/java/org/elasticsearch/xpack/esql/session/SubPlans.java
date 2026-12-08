@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.join.PendingSubPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanJoin;
 import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
@@ -225,10 +226,10 @@ public final class SubPlans {
             throw new IllegalStateException("no sub-plan for holder [" + id + "]");
         }
         int[] readers = new int[1];
-        rewrite(plan -> plan.transformUp(LogicalPlan.class, p -> {
+        rewritePieces(plan -> plan.transformUp(LogicalPlan.class, p -> {
             if (p instanceof SubPlanJoin join && join.right() instanceof SubPlanHolder holder && holder.id() == id) {
                 // A join may release the page of the result, or swap it for another, so a second join cannot read it yet.
-                // TODO: count the references to a result, so that several joins can read one holder (esql-planning#2430)
+                // TODO: count the references to a result, so that several joins can read one holder
                 if (readers[0]++ > 0) {
                     throw new IllegalStateException("more than one join reads the result of sub-plan [" + id + "]");
                 }
@@ -239,9 +240,56 @@ public final class SubPlans {
     }
 
     /**
-     * Rewrites the main plan and every sub-plan that has not run, the pieces that together are the plan the query was split from.
+     * Rewrites the plan the query was split from, as it is now: the main plan with every sub-plan that has not run back on the right
+     * side of its join.
+     * <p>
+     * The rewrite sees one plan, because what it may do to a sub-plan depends on the rest: a column of a sub-plan can only be pruned
+     * when nothing above its join reads it, and a join whose sub-plan adds no column can be removed with it. The plan is then split
+     * again, and each sub-plan keeps its id. A sub-plan whose join the rewrite removed stays behind without a reader, and
+     * {@link #next()} does not return it.
      */
     public void rewrite(UnaryOperator<LogicalPlan> rewrite) {
+        LogicalPlan rewritten = rewrite.apply(join(mainPlan));
+        mainPlan = rewritten.transformUp(LogicalPlan.class, p -> {
+            if (p instanceof SubPlanJoin join && join.right() instanceof PendingSubPlan subPlan) {
+                // Children are visited before their parent, so the sub-plans inside this one already have their holders back
+                LogicalPlan rightSide = subPlan.child();
+                Pending pendingSubPlan = pending.get(subPlan.id());
+                if (pendingSubPlan == null) {
+                    throw new IllegalStateException("no sub-plan for holder [" + subPlan.id() + "]");
+                }
+                pendingSubPlan.rightSide = rightSide;
+                return join.replaceRight(new SubPlanHolder(rightSide.source(), subPlan.id(), rightSide.output(), inputs(join, rightSide)));
+            }
+            return p;
+        });
+        if (mainPlan.anyMatch(p -> p instanceof PendingSubPlan)) {
+            throw new IllegalStateException("a sub-plan is no longer the right side of a join:\n" + mainPlan);
+        }
+        mainPlan.setOptimized();
+    }
+
+    /**
+     * Puts the sub-plans that have not run back in place of their holders, see {@link PendingSubPlan}.
+     */
+    private LogicalPlan join(LogicalPlan plan) {
+        return plan.transformUp(LogicalPlan.class, p -> {
+            if (p instanceof SubPlanJoin join && join.right() instanceof SubPlanHolder holder) {
+                Pending subPlan = pending.get(holder.id());
+                if (subPlan == null) {
+                    throw new IllegalStateException("no sub-plan for holder [" + holder.id() + "]");
+                }
+                return join.replaceRight(new PendingSubPlan(holder.source(), holder.id(), join(subPlan.rightSide)));
+            }
+            return p;
+        });
+    }
+
+    /**
+     * Rewrites the main plan and every sub-plan that has not run, one by one. This is for a rewrite of single nodes: each piece is
+     * rewritten without the others, with holders where they meet.
+     */
+    private void rewritePieces(UnaryOperator<LogicalPlan> rewrite) {
         mainPlan = rewrite.apply(mainPlan);
         mainPlan.setOptimized();
         for (Pending subPlan : pending.values()) {

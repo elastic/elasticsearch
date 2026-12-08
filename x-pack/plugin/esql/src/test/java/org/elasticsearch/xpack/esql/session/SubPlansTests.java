@@ -12,19 +12,26 @@ import org.elasticsearch.compute.data.BlockUtils;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.test.TestBlockFactory;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.predicate.nulls.IsNotNull;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
+import org.elasticsearch.xpack.esql.optimizer.rules.logical.PruneColumns;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
 import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.InlineJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes;
+import org.elasticsearch.xpack.esql.plan.logical.join.PendingSubPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.SemiJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.StubRelation;
 import org.elasticsearch.xpack.esql.plan.logical.join.SubPlanHolder;
@@ -173,6 +180,56 @@ public class SubPlansTests extends ESTestCase {
         subPlans.complete(1, inlineResult, CONTEXT);
         assertThat(subPlans.next(), nullValue());
         assertThat(as(subPlans.mainPlan(), InlineJoin.class).right(), sameInstance(inlineResult));
+    }
+
+    /**
+     * A rewrite sees the plan whole, so pruning columns removes from a sub-plan what nothing above its join reads. A sub-plan that is
+     * rewritten on its own would keep every column, and the result would carry them all.
+     */
+    public void testRewritePrunesColumnsOfPendingSubPlan() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        FieldAttribute value = getFieldAttribute("v", DataType.INTEGER);
+        Alias sum = new Alias(Source.EMPTY, "s", new Sum(Source.EMPTY, value));
+        Alias count = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, value));
+        LogicalPlan right = new Aggregate(
+            Source.EMPTY,
+            new StubRelation(Source.EMPTY, List.of(key, value)),
+            List.of(key),
+            List.of(sum, count, key)
+        );
+        InlineJoin join = new InlineJoin(Source.EMPTY, relation(key, value), right, JoinTypes.LEFT, List.of(key), List.of(key));
+        // Only one of the two aggregates is read
+        SubPlans subPlans = SubPlans.of(new Project(Source.EMPTY, join, List.of(value, sum.toAttribute(), key)));
+        SubPlanHolder holder = as(as(as(subPlans.mainPlan(), Project.class).child(), InlineJoin.class).right(), SubPlanHolder.class);
+        assertThat(holder.output(), equalTo(List.of(sum.toAttribute(), count.toAttribute(), key)));
+
+        subPlans.rewrite(new PruneColumns()::apply);
+
+        assertThat(subPlans.mainPlan().anyMatch(p -> p instanceof PendingSubPlan), is(false));
+        holder = as(as(as(subPlans.mainPlan(), Project.class).child(), InlineJoin.class).right(), SubPlanHolder.class);
+        assertThat(holder.id(), equalTo(0));
+        assertThat(holder.output(), equalTo(List.of(sum.toAttribute(), key)));
+        SubPlans.SubPlan subPlan = subPlans.next();
+        assertThat(subPlan.id(), equalTo(0));
+        assertThat(as(subPlan.plan(), Aggregate.class).aggregates(), equalTo(List.of(sum, key)));
+    }
+
+    /**
+     * A rewrite may find that a join adds nothing to the plan and remove it with its sub-plan, which then does not run.
+     */
+    public void testRewriteRemovesJoinWhoseSubPlanIsNotRead() {
+        FieldAttribute key = getFieldAttribute("k", DataType.INTEGER);
+        Alias count = new Alias(Source.EMPTY, "c", new Count(Source.EMPTY, key));
+        LogicalPlan right = new Aggregate(Source.EMPTY, new StubRelation(Source.EMPTY, List.of(key)), List.of(key), List.of(count, key));
+        InlineJoin join = new InlineJoin(Source.EMPTY, relation(key), right, JoinTypes.LEFT, List.of(key), List.of(key));
+        // The aggregate is not read, and without it the sub-plan has only the join key, which the left side has too
+        SubPlans subPlans = SubPlans.of(new Project(Source.EMPTY, join, List.of(key)));
+        assertThat(subPlans.next().id(), equalTo(0));
+
+        subPlans.rewrite(new PruneColumns()::apply);
+
+        assertThat(subPlans.mainPlan().anyMatch(p -> p instanceof SubPlanJoin || p instanceof PendingSubPlan), is(false));
+        assertThat(subPlans.next(), nullValue());
     }
 
     /**

@@ -1757,7 +1757,6 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
         );
         var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
         subPlans.complete(subPlan.id(), resultWrapper, null);
-        LogicalPlan newMainPlan = subPlans.mainPlan();
         // this is Second InlineJoin stubReplacedSubPlan
         firstSubPlan = subPlans.next().plan();
 
@@ -1915,7 +1914,6 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
         );
         var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
         subPlans.complete(subPlan.id(), resultWrapper, null);
-        LogicalPlan newMainPlan = subPlans.mainPlan();
         // this is Second InlineJoin stubReplacedSubPlan
         firstSubPlan = subPlans.next().plan();
 
@@ -2095,7 +2093,6 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
         );
         var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
         subPlans.complete(subPlan.id(), resultWrapper, null);
-        LogicalPlan newMainPlan = subPlans.mainPlan();
         // this is Second InlineJoin stubReplacedSubPlan
         firstSubPlan = subPlans.next().plan();
 
@@ -2323,7 +2320,6 @@ public class PushDownAndCombineFiltersTests extends AbstractLogicalPlanOptimizer
         );
         var resultWrapper = new LocalRelation(subPlan.plan().source(), schema, LocalSupplier.of(new Page(blocks)));
         subPlans.complete(subPlan.id(), resultWrapper, null);
-        LogicalPlan newMainPlan = subPlans.mainPlan();
         // this is Second InlineJoin stubReplacedSubPlan
         firstSubPlan = subPlans.next().plan();
 

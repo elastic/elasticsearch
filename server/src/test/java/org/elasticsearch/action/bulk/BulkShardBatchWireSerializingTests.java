@@ -42,7 +42,7 @@ public class BulkShardBatchWireSerializingTests extends AbstractWireSerializingT
         return randomBulkShardBatch(newDocCount);
     }
 
-    private static BulkShardBatch randomBulkShardBatch(int docCount) {
+    static BulkShardBatch randomBulkShardBatch(int docCount) {
         List<BytesReference> sources = new ArrayList<>(docCount);
         for (int i = 0; i < docCount; i++) {
             sources.add(randomJsonDoc(i));

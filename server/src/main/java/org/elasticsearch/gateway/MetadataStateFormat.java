@@ -26,6 +26,7 @@ import org.elasticsearch.common.xcontent.LoggingDeprecationHandler;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Tuple;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.transport.Transports;
 import org.elasticsearch.xcontent.NamedXContentRegistry;
 import org.elasticsearch.xcontent.XContentBuilder;
@@ -135,7 +136,9 @@ public abstract class MetadataStateFormat<T> {
             CodecUtil.writeFooter(out);
         }
 
+        final long fsyncStartNanos = System.nanoTime();
         stateDir.sync(Collections.singleton(tmpFileName));
+        ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.SHARD_STATE_FILE_FSYNC, stateDir, fsyncStartNanos);
     }
 
     private static void copyStateToExtraLocations(List<Tuple<Path, Directory>> stateDirs, String tmpFileName) throws WriteStateException {
@@ -184,7 +187,13 @@ public abstract class MetadataStateFormat<T> {
     private static void performStateDirectoriesFsync(List<Tuple<Path, Directory>> stateDirectories) throws WriteStateException {
         for (int i = 0; i < stateDirectories.size(); i++) {
             try {
+                final long fsyncStartNanos = System.nanoTime();
                 stateDirectories.get(i).v2().syncMetaData();
+                ICSSApplyStats.recordIfApplying(
+                    ICSSApplyStats.Op.SHARD_STATE_DIRECTORY_FSYNC,
+                    stateDirectories.get(i).v1(),
+                    fsyncStartNanos
+                );
             } catch (IOException e) {
                 throw new WriteStateException(true, "meta data directory fsync has failed " + stateDirectories.get(i).v1(), e);
             }

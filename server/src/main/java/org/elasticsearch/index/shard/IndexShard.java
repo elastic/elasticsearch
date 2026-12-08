@@ -155,6 +155,7 @@ import org.elasticsearch.index.warmer.WarmerStats;
 import org.elasticsearch.indices.IndexingMemoryController;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.cluster.ICSSApplyStats;
 import org.elasticsearch.indices.cluster.IndicesClusterStateService;
 import org.elasticsearch.indices.recovery.FailureStrategy;
 import org.elasticsearch.indices.recovery.PeerRecoveryTargetService;
@@ -4231,7 +4232,9 @@ public class IndexShard extends AbstractIndexShardComponent implements IndicesCl
                 indexSettings.getUUID(),
                 newRouting.allocationId()
             );
+            final long persistStartNanos = System.nanoTime();
             ShardStateMetadata.FORMAT.writeAndCleanup(newShardStateMetadata, shardPath.getShardStatePath());
+            ICSSApplyStats.recordIfApplying(ICSSApplyStats.Op.PERSIST_SHARD_STATE, shardId, persistStartNanos);
         } else {
             logger.trace("{} skip writing shard state, has been written before", shardId);
         }

@@ -1,0 +1,14 @@
+area: ES|QL
+breaking:
+  area: ES|QL
+  details: Please describe the details of this change for the release notes. You can
+    use asciidoc.
+  impact: Please describe the impact of this change to users
+  notable: false
+  title: "[Dedup] Reject union-type columns like LIMIT BY"
+issues:
+ - 168225
+ - 164588
+pr: 169226
+summary: "[Dedup] Reject union-type columns like LIMIT BY"
+type: breaking

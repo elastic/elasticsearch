@@ -946,10 +946,10 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
     ) {
         logger.debug(
             () -> Strings.format(
-                "%s uploading batch compound commit %s: %s",
+                "%s uploading batch compound commit %s with commit generations %s",
                 virtualBcc.getShardId(),
                 virtualBcc.getPrimaryTermAndGeneration(),
-                virtualBcc.getPendingCompoundCommits().stream().map(pc -> pc.getCommitReference().getSegmentsFileName()).toList()
+                virtualBcc.getPendingCompoundCommits().stream().map(pc -> pc.getGeneration()).toList()
             )
         );
         // The CommitUpload listener is called after releasing the reference to the Lucene commit,
@@ -1009,10 +1009,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
                     // Use the largest translog release file from all CCs to release translog files for cleaning.
                     // markBccUploaded fires the local-upload generation listeners, allowing the next upload to
                     // start immediately without waiting for copies to split targets to complete.
-                    commitState.markBccUploaded(
-                        uploadedBcc,
-                        virtualBcc.getLastPendingCompoundCommit().getCommitReference().getTranslogReleaseEndFile()
-                    );
+                    commitState.markBccUploaded(uploadedBcc, virtualBcc.getLastPendingCompoundCommit().getTranslogReleaseEndFile());
                 } catch (Exception e) {
                     // TODO: we should assert false here once we fix ES-8336
                     logger.warn(
@@ -2218,21 +2215,11 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             assert isDeleted == false : "shard " + shardId + " is deleted when trying to add commit data";
             assert commitReferencesInfos.keySet().containsAll(virtualBcc.getPendingCompoundCommitGenerations())
                 : "Commit references infos should be populated when new commits are appended";
-            final var commitFiles = virtualBcc.getPendingCompoundCommits()
+            final var internalFilesExcludingCopies = virtualBcc.getPendingCompoundCommits()
                 .stream()
-                .flatMap(pc -> pc.getCommitReference().getCommitFiles().stream())
+                .flatMap(pc -> pc.getInternalFilesExcludingCopies().stream())
                 .collect(Collectors.toUnmodifiableSet());
-            final var additionalFiles = virtualBcc.getPendingCompoundCommits()
-                .stream()
-                .flatMap(pc -> pc.getCommitReference().getAdditionalFiles().stream())
-                .collect(Collectors.toUnmodifiableSet());
-
-            var internalFiles = virtualBcc.getPendingCompoundCommits()
-                .stream()
-                // StatelessCompoundCommit#internalFiles contains additionalFiles + copied generational files
-                .flatMap(pendingCompoundCommit -> pendingCompoundCommit.getStatelessCompoundCommit().internalFiles().stream())
-                .collect(Collectors.toSet());
-            final Set<String> trackedGenerationalFiles = additionalFiles.stream()
+            final Set<String> trackedGenerationalFiles = internalFilesExcludingCopies.stream()
                 .filter(StatelessCompoundCommit::isGenerationalFile)
                 .collect(Collectors.toUnmodifiableSet());
 
@@ -2241,33 +2228,38 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             // dependencies as we had to do before such tracking was introduced. Additionally, if a VBCC that's being uploaded needs
             // to read a generational file to copy it into the new blob, the VBCC holds a Lucene commit reference that guarantees that
             // the file won't be deleted until the upload finishes.
-            var referencedBCCs = commitFiles.stream().filter(fileName -> internalFiles.contains(fileName) == false).peek(fileName -> {
-                assert StatelessCompoundCommit.isGenerationalFile(fileName) == false;
-            }).map(fileName -> {
-                final var commitAndBlobLocation = blobLocations.get(fileName);
-                if (commitAndBlobLocation == null) {
-                    final var message = Strings.format(
-                        """
-                            [%s] blobLocations missing [%s]; \
-                            primaryTerm=%d, generation=%d, commitFiles=%s, additionalFiles=%s, blobLocations=%s""",
-                        shardId,
-                        fileName,
-                        virtualBcc.getPrimaryTermAndGeneration().primaryTerm(),
-                        virtualBcc.getPrimaryTermAndGeneration().generation(),
-                        commitFiles,
-                        additionalFiles,
-                        blobLocations.keySet()
-                    );
-                    assert false : message;
-                    throw new IllegalStateException(message);
-                }
-                return commitAndBlobLocation.blobReference;
-            }).collect(Collectors.toUnmodifiableSet());
+            var referencedBCCs = virtualBcc.getPendingCompoundCommits()
+                .stream()
+                .flatMap(pc -> pc.getStatelessCompoundCommit().commitFiles().entrySet().stream())
+                // the files that are not stored in the new BCC are referenced from another blob
+                .filter(commitFile -> virtualBcc.blob().equals(commitFile.getValue().blob()) == false)
+                .map(Map.Entry::getKey)
+                .map(fileName -> {
+                    assert StatelessCompoundCommit.isGenerationalFile(fileName) == false : fileName;
+                    final var commitAndBlobLocation = blobLocations.get(fileName);
+                    if (commitAndBlobLocation == null) {
+                        final var message = Strings.format(
+                            """
+                                [%s] blobLocations missing [%s]; \
+                                primaryTerm=%d, generation=%d, internalFilesExcludingCopies=%s, blobLocations=%s""",
+                            shardId,
+                            fileName,
+                            virtualBcc.getPrimaryTermAndGeneration().primaryTerm(),
+                            virtualBcc.getPrimaryTermAndGeneration().generation(),
+                            internalFilesExcludingCopies,
+                            blobLocations.keySet()
+                        );
+                        assert false : message;
+                        throw new IllegalStateException(message);
+                    }
+                    return commitAndBlobLocation.blobReference;
+                })
+                .collect(Collectors.toUnmodifiableSet());
 
             // create a compound commit blob instance for the new BCC
             var blobReference = new BlobReference(
                 virtualBcc.blob(),
-                additionalFiles,
+                internalFilesExcludingCopies,
                 referencedBCCs,
                 virtualBcc.getPendingCompoundCommitGenerations(),
                 trackedGenerationalFiles,
@@ -3649,7 +3641,8 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
         final class BlobReference extends AbstractRefCounted {
             private final Blob blob;
             private final Set<PrimaryTermAndGeneration> includedCommitGenerations;
-            private final Set<String> internalFiles;
+            // The files whose blob location belongs to this blob reference: they are removed from blobLocations when it is released
+            private final Set<String> ownedFiles;
             private volatile Set<BlobReference> references;
             private final AtomicBoolean readersClosed = new AtomicBoolean();
             /**
@@ -3711,14 +3704,14 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
 
             BlobReference(
                 Blob blob,
-                Set<String> internalFiles,
+                Set<String> ownedFiles,
                 Set<BlobReference> references,
                 Set<PrimaryTermAndGeneration> includedCommitGenerations,
                 Set<String> trackedGenerationalFiles,
                 Set<String> searchNodes
             ) {
                 this.blob = Objects.requireNonNull(blob);
-                this.internalFiles = Set.copyOf(internalFiles);
+                this.ownedFiles = Set.copyOf(ownedFiles);
                 this.references = references;
                 this.includedCommitGenerations = Set.copyOf(includedCommitGenerations);
                 this.localCommitsRef = new AtomicReference<>(Set.copyOf(includedCommitGenerations));
@@ -3964,7 +3957,7 @@ public class StatelessCommitService extends AbstractLifecycleComponent implement
             private void clearResources() {
                 logger.trace(() -> format("%s cleared all references to %s", shardId, blob));
                 final BlobReference released = this;
-                internalFiles.forEach(fileName -> {
+                ownedFiles.forEach(fileName -> {
                     blobLocations.compute(fileName, (file, commitAndBlobLocation) -> {
                         var existing = commitAndBlobLocation.blobReference();
                         if (released != existing) {

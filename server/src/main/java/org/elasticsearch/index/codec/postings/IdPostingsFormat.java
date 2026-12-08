@@ -22,7 +22,7 @@ import java.io.IOException;
 /// Files are named after the postings format that wrote them (e.g., `_3_Lucene104_0.tim`), and a segment writes that
 /// name and not that of the class. While reading the segments, we resolve the name back to a class with SPI ([PostingsFormat#forName]).
 /// So the only way to get the `_id` fields into files of their own, with a name that tells them apart from the files of other fields
-/// is to write them with a format registered under a name of its own (e.g., `_3_IdLucene104_0.tim`).
+/// is to write them with a format registered under a name of its own.
 public abstract class IdPostingsFormat extends PostingsFormat {
     private final PostingsFormat delegate;
 

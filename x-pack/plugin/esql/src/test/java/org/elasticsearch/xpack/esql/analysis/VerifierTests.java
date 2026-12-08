@@ -5716,6 +5716,16 @@ public class VerifierTests extends AnalyzerTestCase {
         unsupportedInEverySubqueryAnalyzer().query("FROM (FROM ranges | KEEP x, name), (FROM ints_longs | KEEP name) | DEDUP");
     }
 
+    public void testDedupIgnoresUnsupportedColumnMissingFromAnotherSubqueryWithUnmappedFieldsLoadAll() {
+        assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
+        assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());
+        assumeTrue("requires LOAD_ALL", EsqlCapabilities.Cap.OPTIONAL_FIELDS_LOAD_ALL_V2.isEnabled());
+        unsupportedInEverySubqueryAnalyzer().statement("SET unmapped_fields=\"load_all\"; FROM (FROM ranges), (ROW name = \"a\") | DEDUP");
+        unsupportedInEverySubqueryAnalyzer().statement(
+            "SET unmapped_fields=\"load_all\"; FROM (FROM ranges | KEEP x, name), (FROM ints_longs | KEEP name) | DEDUP"
+        );
+    }
+
     public void testDedupRejectsTimeSeriesRoleConflictMergedWithNullSubqueryLikeLimitBy() {
         assumeTrue("requires DEDUP", EsqlCapabilities.Cap.DEDUP_COMMAND.isEnabled());
         assumeTrue("requires subqueries in FROM", EsqlCapabilities.Cap.SUBQUERY_IN_FROM_COMMAND.isEnabled());

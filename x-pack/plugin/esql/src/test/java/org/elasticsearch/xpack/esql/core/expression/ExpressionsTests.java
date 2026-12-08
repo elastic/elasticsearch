@@ -40,11 +40,11 @@ public class ExpressionsTests extends ESTestCase {
         assertKeptWithAlwaysNull(kept.getFirst(), existing, false);
     }
 
-    public void testKeepExistingUnsupportedAttributesClearsAlwaysNullWhenColumnIsSupported() {
+    public void testKeepExistingUnsupportedAttributesKeepsAlwaysNullOverNullKeywordFill() {
         UnsupportedAttribute existing = unsupported(true);
-        Attribute supported = new ReferenceAttribute(Source.EMPTY, "x", DataType.KEYWORD);
-        List<Attribute> kept = Expressions.keepExistingUnsupportedAttributes(List.of(supported), List.of(existing));
-        assertKeptWithAlwaysNull(kept.getFirst(), existing, false);
+        Attribute nullFill = new ReferenceAttribute(Source.EMPTY, "x", DataType.KEYWORD);
+        List<Attribute> kept = Expressions.keepExistingUnsupportedAttributes(List.of(nullFill), List.of(existing));
+        assertThat(kept.getFirst(), sameInstance(existing));
     }
 
     public void testKeepExistingUnsupportedAttributesNeverSetsAlwaysNull() {

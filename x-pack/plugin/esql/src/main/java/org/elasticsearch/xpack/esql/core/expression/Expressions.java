@@ -117,8 +117,9 @@ public final class Expressions {
      * attribute on the union output while the children hold null-keyword aliases so they can still execute; rebuilding
      * from the children would report {@code keyword} and drop {@code original_types}.
      * <p>
-     * A kept attribute stays {@link UnsupportedAttribute#isAlwaysNull() always null} only if the rebuilt column is an always
-     * null unsupported column too: a column that may now hold values must not be ignored as always null.
+     * A kept attribute loses {@link UnsupportedAttribute#isAlwaysNull() always null} when the rebuilt column is an unsupported
+     * column that is not always null, so a column that may now hold values is not ignored as always null. A rebuilt column of a
+     * supported type does not clear it: it can be the null keyword those branches hold in place of the unsupported column.
      */
     public static List<Attribute> keepExistingUnsupportedAttributes(List<Attribute> converted, List<Attribute> existingOutput) {
         Map<String, UnsupportedAttribute> existing = existingOutput.stream()
@@ -133,7 +134,7 @@ public final class Expressions {
             if (kept == null) {
                 return attr;
             }
-            return kept.withAlwaysNull(kept.isAlwaysNull() && attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull());
+            return attr instanceof UnsupportedAttribute ua && ua.isAlwaysNull() == false ? kept.withAlwaysNull(false) : kept;
         }).toList());
     }
 

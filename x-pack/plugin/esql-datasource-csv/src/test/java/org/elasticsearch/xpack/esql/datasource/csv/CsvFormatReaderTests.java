@@ -423,6 +423,46 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * A pin lifts the width bound only up to {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS}: a file one column wider
+     * is refused under a pin in each place {@code schema()} resolves a width, and a headered file is refused where its
+     * header is split to bind a settled schema's columns by name, both when the header names are handed to later splits
+     * and when the first split of a declared read names them itself.
+     */
+    public void testAPinnedSchemaIsRefusedPastTheReadableWidth() throws Exception {
+        int width = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS + 1;
+        String typedHeader = IntStream.range(0, width).mapToObj(i -> "c" + i + ":integer").collect(Collectors.joining(","));
+        String row = "1,".repeat(width - 1) + "1\n";
+        record Shape(String name, String csv, Map<String, Object> config) {}
+        List<Attribute> pinned = List.of(new ReferenceAttribute(Source.EMPTY, null, "c0", DataType.INTEGER));
+        for (Shape shape : List.of(
+            new Shape("typed header", typedHeader + "\n" + row, Map.of()),
+            new Shape("untyped header", header(width) + "\n" + row, Map.of()),
+            new Shape("headerless", row + row, Map.of("header_row", false))
+        )) {
+            CsvFormatReader reader = ((CsvFormatReader) new CsvFormatReader(blockFactory).withSchemaMaxFields(3)
+                .withConfigTrackingConsumedKeys(shape.config())
+                .value()).withSchema(pinned);
+            Exception e = expectThrows(ExternalClientException.class, shape.name(), () -> reader.schema(createStorageObject(shape.csv())));
+            assertThat(shape.name(), e.getMessage(), containsString("the most that can be read"));
+            if (shape.config().isEmpty()) {
+                e = expectThrows(
+                    ExternalClientException.class,
+                    shape.name(),
+                    () -> reader.fileHeaderColumns(createStorageObject(shape.csv()))
+                );
+                assertThat(shape.name(), e.getMessage(), containsString("the most that can be read"));
+                CsvFormatReader declared = reader.withDeclaredProvenanceBinding(true);
+                e = expectThrows(
+                    ExternalClientException.class,
+                    shape.name(),
+                    () -> readRowCount(declared, createStorageObject(shape.csv()), pinned, null)
+                );
+                assertThat(shape.name(), e.getMessage(), containsString("the most that can be read"));
+            }
+        }
+    }
+
+    /**
      * A read with no read schema resolves its own from the file it opens, so {@code schema_max_fields} bounds it, as it
      * bounds {@code schema()}. The reader's {@code withSchema} is the query's output there, not a pin
      * ({@code FileSourceFactory} sets it on every read), so it lifts nothing. All three places the read resolves a

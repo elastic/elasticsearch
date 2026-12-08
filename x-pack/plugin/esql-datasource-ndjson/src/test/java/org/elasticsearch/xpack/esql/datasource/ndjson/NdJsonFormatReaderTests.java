@@ -178,6 +178,13 @@ public class NdJsonFormatReaderTests extends ESTestCase {
 
         FormatReader emptyPin = capped.withSchema(List.of());
         expectThrows(ExternalClientException.class, () -> emptyPin.metadata(new BytesObject(record)));
+
+        // The pin lifts the bound only up to MAX_SETTLED_SCHEMA_FIELDS: a record one field wider is refused.
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> capped.withSchema(pinned).metadata(new BytesObject(flatRecord(ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS + 1)))
+        );
+        assertThat(e.getMessage(), containsString("the most that can be read"));
     }
 
     /** A value that is not a number at all is refused with a message naming the key, not the JDK's bare one. */

@@ -696,3 +696,8 @@ tests:
   - :qa:packaging:destructiveDistroTest.default-dockerWolfi
   method: test10Install
   issue: https://github.com/elastic/elasticsearch/issues/169155
+- class: org.elasticsearch.packaging.test.DockerTests
+  tasks:
+  - :qa:packaging:destructiveDistroTest.default-dockerIronBank
+  method: test010Install
+  issue: https://github.com/elastic/elasticsearch/issues/169160

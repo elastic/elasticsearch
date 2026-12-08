@@ -930,28 +930,6 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
         String indexName = backingIndex.getIndex().getName();
         String downsampleIndexName = downsampleIndex.getName();
         return switch (downsampleStatus) {
-            case UNKNOWN -> {
-                if (currentRound.equals(lastRound)) {
-                    // target downsampling index exists and is not a downsampling index (name clash?)
-                    // we fail now but perhaps we should just randomise the name?
-                    errorStore.recordAndLogError(
-                        projectId,
-                        indexName,
-                        new ResourceAlreadyExistsException(downsampleIndexName),
-                        String.format(
-                            Locale.ROOT,
-                            "Data stream lifecycle service is unable to downsample backing index [%s] for data "
-                                + "stream [%s] and donwsampling round [%s] because the target downsample index [%s] already exists",
-                            indexName,
-                            dataStream.getName(),
-                            currentRound,
-                            downsampleIndexName
-                        ),
-                        signallingErrorRetryInterval
-                    );
-                }
-                yield null;
-            }
             case STARTED -> {
                 // Being here means that we have a downsampled index created, but there is no persistent task yet (otherwise
                 // we would have skipped the index).
@@ -979,6 +957,10 @@ public class DataStreamLifecycleService implements ClusterStateListener, Closeab
                     replaceBackingIndexWithDownsampleIndexOnce(projectId, dataStream, indexName, downsampleIndexName);
                     yield downsampleIndex;
                 }
+                yield null;
+            }
+            case UNKNOWN -> {
+                assert false : "An non valid downsampling target for the source index has been handled already";
                 yield null;
             }
         };

@@ -6984,7 +6984,8 @@ public class FromDatasetIT extends AbstractExternalDataSourceIT {
         assertThat(dropWarnings, hasItem(containsString("skipping the file's rows")));
         assertThat(firstRowOf("FROM bool_declared_skip_row | STATS c = COUNT(x)"), equalTo(List.of(2L)));
         assertThat(firstRowOf("FROM bool_declared_skip_row | STATS mn = MIN(x), mx = MAX(x)"), equalTo(List.of(1, 2)));
-        assertThat(documentsReadBy("FROM bool_declared_skip_row | STATS c = COUNT(x)"), equalTo(4L));
+        // The scan reads part-a's two rows; part-b's are dropped before they are counted.
+        assertThat(documentsReadBy("FROM bool_declared_skip_row | STATS c = COUNT(x)"), equalTo(2L));
 
         // Only null_field reads the column as nulls, so only there do the files' statistics answer the count.
         assertThat(columnValues("FROM bool_declared_null_field | KEEP x"), containsInAnyOrder(1, 2, null, null));

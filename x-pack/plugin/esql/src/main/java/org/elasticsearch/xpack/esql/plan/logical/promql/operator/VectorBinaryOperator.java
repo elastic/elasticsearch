@@ -47,6 +47,7 @@ import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.promql.AcrossSeriesReduction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.CountValuesAggregate;
+import org.elasticsearch.xpack.esql.plan.logical.promql.MetadataManipulationFunction;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlCommand;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlDataType;
 import org.elasticsearch.xpack.esql.plan.logical.promql.PromqlLabels;
@@ -410,6 +411,14 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             && (PromqlLabels.metricName(left()) != null || PromqlLabels.metricName(right()) != null);
     }
 
+    /**
+     * Whether the metric name may be all that keeps two series of the result apart before it drops the name: the match lists
+     * {@code __name__}, or an operand holds a union of different metrics, each branch's series with its own name.
+     */
+    private boolean namesKeepSeriesApart() {
+        return listsMetricName() || PromqlCommand.holdsUnionOfMetrics(left()) || PromqlCommand.holdsUnionOfMetrics(right());
+    }
+
     private boolean listsMetricName() {
         return match.filter() == VectorMatch.Filter.ON && match.filterLabels().contains(LabelMatcher.NAME);
     }
@@ -462,9 +471,9 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
      * operands disagreeing on {@code offset}, as one aggregate has one evaluation time, or in an instant query on the window
      * they read, as it has one bucket; an operand aggregated across series beside a raw one, or nested aggregations, which
      * no single aggregate computes; a {@code topk}-like reduction, which ranks after its own aggregate; a filter comparison,
-     * of the two vectors or within one of them, which drops series after its own aggregate; and operands reading different
-     * metrics stored as separate series, which never share a series. Without the label container functions the verifier
-     * rejects most of these and the others fold.
+     * of the two vectors or within one of them, which drops series after its own aggregate; a relabel, which changes the
+     * labels of one operand's series only; and operands reading different metrics stored as separate series, which never
+     * share a series. Without the label container functions the verifier rejects most of these and the others fold.
      * <p>
      * Other operands keep sharing an aggregate: there a {@code scalar()} of a vector without an element at a step is
      * {@code NaN} as long as the other operand has samples, as it is in the join, which keeps the other operand's rows.
@@ -484,6 +493,11 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         if (context.cmd().storesMetricName()
             && readsDifferentMetrics()
             && (hasPackedLabels(left().output()) || hasPackedLabels(right().output()))) {
+            return true;
+        }
+        // A relabel changes the series' labels, which one shared aggregate does not carry for both operands.
+        if (left().anyMatch(MetadataManipulationFunction.class::isInstance)
+            || right().anyMatch(MetadataManipulationFunction.class::isInstance)) {
             return true;
         }
         if (hasSourceBackedExpression(left()) == false || hasSourceBackedExpression(right()) == false) {
@@ -853,6 +867,17 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
                     List.of(labelsAlias.toAttribute()),
                     TranslationContext.DUPLICATE_MATCH
                 );
+            } else if (dropMetricName && namesKeepSeriesApart()) {
+                // A match on __name__ pairs the series of each metric with its own, and an operand holding a union of metrics
+                // carries one name per branch: a result dropping the name can leave one label set twice, which Prometheus
+                // fails.
+                plan = TranslationContext.uniqueSeries(
+                    cmd.source(),
+                    plan,
+                    step,
+                    List.of(labelsAlias.toAttribute()),
+                    TranslationContext.DUPLICATE_LABELSET
+                );
             }
         }
         plan = new Eval(cmd.source(), plan, List.of(valueAlias, stepAlias));
@@ -1105,7 +1130,7 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
             ? Kind.AFTER_INITIAL_AGGREGATE
             : Kind.BEFORE_INITIAL_AGGREGATE;
         IntermediateResult result = context.eval(new IntermediateResult(plan, shape, null, left.step(), filter, kind), binaryExpr);
-        return dropMetricName ? context.withoutMetricName(result) : result;
+        return dropMetricName ? context.withoutMetricName(result, List.of(left(), right())) : result;
     }
 
     /** Whether an operand joins operands of its own while both operands read the source. */
@@ -1209,16 +1234,20 @@ public abstract sealed class VectorBinaryOperator extends BinaryPlan implements 
         List<Alias> definitions = new ArrayList<>(List.of(valueAlias, stepAlias));
         List<Alias> nullFills = defined(output);
         LogicalPlan plan = join;
-        if (match.grouping() != Joining.NONE && context.enableTsMetaFunctions()) {
+        boolean groupMatch = match.grouping() != Joining.NONE;
+        if ((groupMatch || dropMetricName && namesKeepSeriesApart()) && context.enableTsMetaFunctions()) {
             // Prometheus fails a group_left/group_right match before it compares values: copying the one side's labels over
-            // the many side's can leave two many side series with the same labels. The check reads the labels below the
-            // result's value: that value is named like an operand's, which a filter comparison above the check still reads.
-            // Without the label container functions the match plans as before them and keeps both series.
+            // the many side's can leave two many side series with the same labels. A match on __name__ pairs each metric's
+            // series with its own, and a result dropping the name it matched on can leave one label set twice too. The check
+            // reads the labels below the result's value: that value is named like an operand's, which a filter comparison
+            // above the check still reads. Without the label container functions the match plans as before them and keeps
+            // both series.
             if (nullFills.isEmpty() == false) {
                 plan = new Eval(cmd.source(), plan, nullFills);
             }
             List<Attribute> labels = output.stream().map(NamedExpression::toAttribute).toList();
-            plan = TranslationContext.uniqueSeries(cmd.source(), plan, step, labels, TranslationContext.DUPLICATE_MATCH);
+            String message = groupMatch ? TranslationContext.DUPLICATE_MATCH : TranslationContext.DUPLICATE_LABELSET;
+            plan = TranslationContext.uniqueSeries(cmd.source(), plan, step, labels, message);
         } else {
             definitions.addAll(nullFills);
         }

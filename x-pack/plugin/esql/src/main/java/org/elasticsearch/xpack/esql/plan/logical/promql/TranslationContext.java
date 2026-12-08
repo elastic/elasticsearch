@@ -133,6 +133,15 @@ public record TranslationContext(
     /** The name of the label container of all the labels of a series, under which the branches of a union line up. */
     private static final String LABELS = RESERVED + "labels";
 
+    /**
+     * Whether {@code name} is a column the translation keeps to itself where it uses the label container functions: the label
+     * container, or a column it derives. A label written as a column of that name, as a relabel writes its destination,
+     * would take its place.
+     */
+    public static boolean isReserved(String name) {
+        return MetadataAttribute.isTimeSeriesAttributeName(name) || name.startsWith(RESERVED);
+    }
+
     /** The command exposes every label of the result series: the full open label space. */
     public TranslationContext(PromqlCommand cmd, AnalyzerContext analyzer) {
         this(
@@ -165,6 +174,15 @@ public record TranslationContext(
      * the full series identity. The upward counterpart of {@link #withoutMetricName()}.
      */
     public IntermediateResult withoutMetricName(IntermediateResult result) {
+        return withoutMetricName(result, List.of());
+    }
+
+    /**
+     * {@link #withoutMetricName(IntermediateResult)} for a node dropping the name of the series of {@code operands}: where one
+     * holds a union of different metrics, each branch's series carry their own name, which may be all that keeps two of them
+     * apart, as a name of its own does.
+     */
+    public IntermediateResult withoutMetricName(IntermediateResult result, List<LogicalPlan> operands) {
         if (enableTsMetaFunctions() == false) {
             return result;
         }
@@ -172,7 +190,12 @@ public record TranslationContext(
         assert result.schema().isOpen() == false || required.isOpen() == false || schema.isOpen()
             : "invariant: a child translated without the metric name must carry a packing without it when one is required, got "
                 + result.schema();
-        return reshape(result, schema);
+        // A metric name that is a label of its own, as a relabel writes one and a by (__name__) outputs one, or the names of the
+        // branches of a union of metrics, may be all that kept two series apart, which then share a label set. The check reads
+        // the labels the table holds, before it is narrowed to the ones the enclosing translation asks for.
+        boolean ownLabel = result.kind().afterInitialAggregation
+            && (result.schema().labels().contains(LabelMatcher.NAME) || operands.stream().anyMatch(PromqlCommand::holdsUnionOfMetrics));
+        return reshape(ownLabel ? unique(result, List.of(LabelMatcher.NAME)) : result, schema);
     }
 
     /**
@@ -202,11 +225,12 @@ public record TranslationContext(
     }
 
     /**
-     * Whether results drop the metric name as Prometheus does: only a source storing it as a dimension holds one to drop,
-     * and only with the label container functions, as an {@code or} matches its branches on the labels without it.
+     * Whether results drop the metric name as Prometheus does: only a source storing it as a dimension holds one to drop, or
+     * the series of a query whose relabel writes one, and only with the label container functions, as an {@code or} matches
+     * its branches on the labels without it.
      */
     public boolean dropsMetricName() {
-        return cmd.storesMetricName() && enableTsMetaFunctions();
+        return (cmd.storesMetricName() || cmd.writesMetricName()) && enableTsMetaFunctions();
     }
 
     /** Translate an independent child without changing the enclosing branch's timing or aggregation state. */
@@ -833,9 +857,10 @@ public record TranslationContext(
 
     /**
      * The column carrying {@code label} in {@code input}, or null when the table lacks it. A node dropping the metric name
-     * leaves {@code __name__} in the plan below - the relation still holds it - but not in its schema; it reads as absent.
+     * leaves {@code __name__} in the plan below - the relation still holds it, or the column of a relabel that wrote one -
+     * but not in its schema; it reads as absent.
      */
-    private Attribute carrier(IntermediateResult input, String label) {
+    public Attribute carrier(IntermediateResult input, String label) {
         if (LabelMatcher.NAME.equals(label) && enableTsMetaFunctions() && input.schema().holds(label) == false) {
             return null;
         }
@@ -965,10 +990,14 @@ public record TranslationContext(
      */
     public static final String DUPLICATE_MATCH = "multiple matches for labels: grouping labels must ensure unique matches";
 
+    /** How Prometheus fails a vector holding one label set twice, as a relabel or a dropped metric name may leave it. */
+    public static final String DUPLICATE_LABELSET = "vector cannot contain metrics with the same labelset";
+
     /**
      * {@code plan} failing the query with {@code message} where two of its series share a label set at a step, as Prometheus
-     * fails a result vector holding one label set twice, with Prometheus' own text for the node that checks, as
-     * {@link #DUPLICATE_MATCH} for a match. {@code labels} are the columns the label set reads from.
+     * fails a result vector holding one label set twice, with Prometheus' own text for the node that checks:
+     * {@link #DUPLICATE_MATCH} for a match, {@link #DUPLICATE_LABELSET} for a relabel or a dropped metric name. {@code labels}
+     * are the columns the label set reads from.
      */
     public static LogicalPlan uniqueSeries(Source source, LogicalPlan plan, Attribute step, List<Attribute> labels, String message) {
         // Binary, not keyword: a sort the optimizer pushes below the result's projection carries it along. Named apart from
@@ -980,6 +1009,48 @@ public record TranslationContext(
         var keys = new ArrayList<Attribute>(List.of(step));
         keys.addAll(labels);
         return new DistinctBy(source, new PackDims(source, plan, keys, packed), packed, true, message);
+    }
+
+    /**
+     * {@code table} failing the query where two of its series share a label set at a step, as Prometheus fails a vector
+     * holding one label set twice.
+     */
+    public IntermediateResult unique(IntermediateResult table) {
+        return unique(table, List.of());
+    }
+
+    /**
+     * {@code table} failing the query where two of its series share a label set at a step once {@code dropped} labels leave
+     * it. The check reads every other label of a series: the table's label columns, with its packing when it has one. A
+     * label the packing leaves out without a column for it is one a node below dropped, so no series holds it. A row
+     * without a value is no series and leaves the table here, before the check reads it: an operator folded over two
+     * metrics holds one for each series of one metric alone.
+     */
+    private IntermediateResult unique(IntermediateResult table, List<String> dropped) {
+        Source source = cmd.source();
+        LogicalPlan plan = new Filter(source, table.plan(), new IsNotNull(source, table.value()));
+        var labels = new ArrayList<Attribute>();
+        Set<String> finest = table.schema().finestSkip();
+        Attribute packing = finest == null ? null : packed(table, finest);
+        if (packing != null) {
+            Expression kept = unset(packing, dropped.stream().filter(label -> finest.contains(label) == false));
+            if (kept == packing) {
+                labels.add(packing);
+            } else {
+                Alias key = new Alias(source, SIGNATURE, kept);
+                plan = new Eval(source, plan, List.of(key));
+                labels.add(key.toAttribute());
+            }
+        }
+        for (String label : table.schema().labels()) {
+            Attribute column = dropped.contains(label) ? null : table.label(label);
+            if (column != null) {
+                labels.add(column);
+            }
+        }
+        // The keys the check derives are no columns of the table: a union above would group its branches by them.
+        LogicalPlan unique = uniqueSeries(source, plan, table.step(), labels, DUPLICATE_LABELSET);
+        return table.with(new Project(source, unique, table.plan().output()), table.schema(), table.value());
     }
 
     /**

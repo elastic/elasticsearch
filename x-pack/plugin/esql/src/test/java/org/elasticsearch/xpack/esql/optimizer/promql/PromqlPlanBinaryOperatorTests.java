@@ -1435,6 +1435,39 @@ public class PromqlPlanBinaryOperatorTests extends AbstractPromqlPlanOptimizerTe
         }
     }
 
+    /**
+     * A relabel writing {@code __name__} gives its series a metric name whatever they carried before: a match on
+     * {@code __name__} beside it reads the name it wrote, as do the labels another operand copies from it, and an aggregate
+     * above the relabel drops the name again. A relabel to another label leaves operands without a name without one.
+     */
+    public void testMatchingOnMetricNameBesideARelabel() {
+        assumeTrue("a relabel as an operand requires the label container functions", containerFunctions());
+        for (String query : List.of(
+            "label_replace(sum by (cluster) (network.eth0.tx), \"__name__\", \"x\", \"cluster\", \".*\") "
+                + "/ on (__name__, cluster) sum by (cluster) (network.eth0.rx)",
+            "sum by (cluster) (network.eth0.tx) / on (__name__, cluster) "
+                + "label_join(sum by (cluster) (network.eth0.rx), \"__name__\", \"-\", \"cluster\")",
+            "sum by (cluster, pod) (network.eth0.tx) * on (cluster) group_left (__name__) "
+                + "label_replace(sum by (cluster) (network.eth0.rx), \"__name__\", \"x\", \"cluster\", \".*\")",
+            "sum by (cluster) (label_replace(network.eth0.tx, \"__name__\", \"x\", \"cluster\", \".*\")) "
+                + "/ on (__name__, cluster) sum by (cluster) (network.eth0.rx)"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+        }
+        for (String query : List.of(
+            "label_replace(sum by (cluster) (network.eth0.tx), \"site\", \"$1\", \"cluster\", \"(.*)\") "
+                + "/ on (__name__, cluster) sum by (cluster) (network.eth0.rx)",
+            "label_replace(sum by (cluster, pod) (network.eth0.tx), \"site\", \"$1\", \"cluster\", \"(.*)\") "
+                + "* on (cluster) group_left (__name__) sum by (cluster) (network.eth0.rx)"
+        )) {
+            LogicalPlan plan = planPromql("PROMQL index=k8s step=5m result=(" + query + ")");
+            assertThat(query, plan.collect(HashJoin.class), hasSize(1));
+            // Neither operand carries a name: the match writes none into the labels it compares, and the copy writes none.
+            assertThat(query, writtenMetricNames(plan), empty());
+        }
+    }
+
     public void testVectorMatchOpaqueWithoutOperand() {
         assumeTrue("PromQL vector matching is required", EsqlCapabilities.Cap.PROMQL_VECTOR_MATCHING_V0.isEnabled());
         String query = "PROMQL index=k8s step=5m result=(sum without (pod) (network.eth0.tx) "

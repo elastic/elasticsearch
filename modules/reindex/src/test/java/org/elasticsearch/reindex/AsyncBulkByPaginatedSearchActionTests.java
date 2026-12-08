@@ -567,16 +567,168 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         configurePitOrScroll();
         var maxDocs = between(1, 100);
         testRequest.setMaxDocs(maxDocs);
-        testRequest.getSearchRequest().source().size(100);
 
-        // when receiving bulk response
-        var responses = randomArray(0, maxDocs, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
-        new DummyAsyncBulkByPaginatedSearchAction().onBulkResponse(new BulkResponse(responses, 0), () -> fail("should not be called"));
+        // when receiving bulk response for a page that has no hits left, short of max_docs so the max_docs check doesn't finish the job
+        var responses = randomArray(0, maxDocs - 1, BulkItemResponse[]::new, AsyncBulkByPaginatedSearchActionTests::createBulkResponse);
+        var action = new DummyAsyncBulkByPaginatedSearchAction();
+        var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
+            new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return createPaginatedResponse(false, false, emptyList(), 0, emptyList(), null, null);
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {
+                    fail("there is no next page to fetch");
+                }
+            }
+        );
+        action.onBulkResponse(new BulkResponse(responses, 0), () -> action.notifyDone(System.nanoTime(), usedUpPage, responses.length));
 
         // then should refresh and finish
         assertThat(listener.isDone(), equalTo(true));
         var status = listener.actionGet().getStatus();
         assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) responses.length));
+    }
+
+    /**
+     * Assert the job completes without error when a no-scroll page has every hit skipped by {@code accept}.
+     */
+    public void testNoScrollPageOfOnlyNoopsCompletes() {
+        final boolean usePit = configurePitOrScroll();
+        final int pageSize = between(1, 20);
+        final var page = noScrollPage(usePit, pageSize);
+        final var action = actionSkipping(Set.copyOf(page.hitIds()));
+
+        action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo(0L));
+        assertThat(page.nextPageRequested().get(), equalTo(false));
+        assertThat(client.bulksAttempts.get(), equalTo(0));
+    }
+
+    /**
+     * Assert the job keeps going to {@code max_docs} when a no-scroll page is larger than {@code max_docs} and a hit among the first
+     * {@code max_docs} is skipped.
+     */
+    public void testNoScrollPageLargerThanMaxDocsWithNoopAmongFirstHitsProcessesMaxDocs() {
+        final boolean usePit = configurePitOrScroll();
+        final int maxDocs = between(1, 10);
+        final int pageSize = maxDocs + between(1, 10);
+        testRequest.setMaxDocs(maxDocs);
+        final var page = noScrollPage(usePit, pageSize);
+        final var action = actionSkipping(Set.of(page.hitIds().get(between(0, maxDocs - 1))));
+
+        action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) maxDocs));
+        assertThat(page.nextPageRequested().get(), equalTo(false));
+    }
+
+    /**
+     * Assert the job finishes after a no-scroll page with fewer hits than the page size when no {@code max_docs} is set.
+     */
+    public void testNoScrollPageWithFewerHitsThanPageSizeFinishesAfterThePage() {
+        final boolean usePit = configurePitOrScroll();
+        final int hitCount = between(1, 20);
+        testRequest.getSearchRequest().source().size(hitCount + between(1, 100));
+        final var page = noScrollPage(usePit, hitCount);
+        final var action = actionSkipping(Set.of());
+
+        action.onPaginatedSearchResponse(System.nanoTime(), 0, page.consumable());
+
+        final var status = safeGet(listener).getStatus();
+        assertThat(status.getCreated() + status.getUpdated() + status.getDeleted(), equalTo((long) hitCount));
+        assertThat(page.nextPageRequested().get(), equalTo(false));
+        assertThat(client.bulksAttempts.get(), equalTo(1));
+    }
+
+    /**
+     * Assert a no-scroll page that is used up finishes the job with no resume info when relocation is requested and a node is available.
+     */
+    public void testNoScrollPageFinishesInsteadOfRelocatingWhenRelocationIsRequested() {
+        configurePitOrScroll();
+        testTask.requestRelocation();
+        worker.setHasNodeToRelocateToSupplier(() -> true);
+        final var action = actionSkipping(Set.of());
+        final var usedUpPage = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
+            new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return createPaginatedResponse(false, false, emptyList(), 0, emptyList(), null, null);
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {
+                    fail("there is no next page to fetch");
+                }
+            }
+        );
+
+        action.notifyDone(System.nanoTime(), usedUpPage, 0);
+
+        assertThat(safeGet(listener).getTaskResumeInfo().isPresent(), equalTo(false));
+    }
+
+    /**
+     * A page of hits with a unique id each, whose source has no pagination cursor. It also carries a flag that is set when the action
+     * asks for the next page.
+     */
+    private record NoScrollPage(
+        List<String> hitIds,
+        AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse consumable,
+        AtomicBoolean nextPageRequested
+    ) {}
+
+    private NoScrollPage noScrollPage(boolean usePit, int hitCount) {
+        final List<PaginatedHitSource.BasicHit> hits = new ArrayList<>();
+        for (int i = 0; i < hitCount; i++) {
+            hits.add(new PaginatedHitSource.BasicHit("idx", "id-" + i, -1).setSource(new BytesArray("{}"), XContentType.JSON));
+        }
+        final var response = createPaginatedResponse(
+            usePit,
+            false,
+            emptyList(),
+            hitCount,
+            hits,
+            null,
+            usePit ? new Object[] { "sa" } : null
+        );
+        final var nextPageRequested = new AtomicBoolean();
+        final var consumable = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
+            new PaginatedHitSource.AsyncResponse() {
+                @Override
+                public PaginatedHitSource.Response response() {
+                    return response;
+                }
+
+                @Override
+                public void done(TimeValue extraKeepAlive) {
+                    nextPageRequested.set(true);
+                }
+            }
+        );
+        return new NoScrollPage(hits.stream().map(PaginatedHitSource.BasicHit::getId).toList(), consumable, nextPageRequested);
+    }
+
+    /**
+     * An action that writes every hit as an index request except the hits whose ids are given, which {@code accept} skips as noops.
+     */
+    private DummyAsyncBulkByPaginatedSearchAction actionSkipping(Set<String> skippedIds) {
+        return new DummyAsyncBulkByPaginatedSearchAction() {
+            @Override
+            protected boolean accept(Hit doc) {
+                return skippedIds.contains(doc.getId()) == false;
+            }
+
+            @Override
+            protected RequestWrapper<?> buildRequest(Hit doc) {
+                return wrap(new IndexRequest("test").id(doc.getId()).source(doc.getSource(), doc.getXContentType()));
+            }
+        };
     }
 
     public void testHandlesBulkWhenMaxDocsIsReached() {
@@ -2392,6 +2544,8 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         worker.setHasNodeToRelocateToSupplier(() -> true);
 
         final DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction();
+        // The source has a next page, so relocation is reached, but the response carries no search_after values to resume from.
+        action.setSearchAfterValues(new Object[] { "search_after" });
         final var asyncResponse = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {
                 @Override
@@ -2449,13 +2603,15 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
         worker.setHasNodeToRelocateToSupplier(() -> true);
 
         final DummyAsyncBulkByPaginatedSearchAction action = new DummyAsyncBulkByPaginatedSearchAction(TimeValue.timeValueHours(1));
+        final String nextScrollId = scrollId();
+        action.setScroll(nextScrollId);
 
         final AtomicBoolean doneCalled = new AtomicBoolean();
         final var asyncResponse = new AbstractAsyncBulkByPaginatedSearchAction.PaginatedSearchConsumableHitsResponse(
             new PaginatedHitSource.AsyncResponse() {
                 @Override
                 public PaginatedHitSource.Response response() {
-                    return new PaginatedHitSource.Response(false, emptyList(), 0, emptyList(), scrollId());
+                    return new PaginatedHitSource.Response(false, emptyList(), 0, emptyList(), nextScrollId);
                 }
 
                 @Override

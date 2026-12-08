@@ -74,13 +74,13 @@ public class DatafeedProjectRoutingDiagnosticsTests extends ESTestCase {
         assertThat(enriched.getCause().getMessage(), equalTo(CAUSE_TEXT));
     }
 
-    /** A linked project that the routing excludes: linking it again cannot help, so the message points at the routing. */
-    public void testEnrichWhenRoutingExcludesALinkedProjectShouldAdviseChangingTheRouting() {
+    /** The routing suffix does not say whether the project is linked, so the message offers both linking and changing the routing. */
+    public void testEnrichWhenCoreReasonCarriesRoutingShouldAdviseLinkingAndChangingTheRouting() {
         NoMatchingProjectException coreFailure = new NoMatchingProjectException("remote1", "_alias:other");
         String message = enrich(DatafeedProjectRoutingDiagnostics.Action.START, coreFailure).getMessage();
         assertThat(message, containsString("(No such project: [remote1] with project routing [_alias:other])"));
-        assertThat(message, containsString("Change the project routing so that it includes the project."));
-        assertThat(message, not(containsString("Link the missing project")));
+        assertThat(message, containsString("change the project routing so that it includes the project."));
+        assertThat(message, containsString("Link the missing project in Elastic Cloud project settings."));
     }
 
     /** A missing qualifier in a non-empty scope: the message must not claim that the routing matched nothing. */

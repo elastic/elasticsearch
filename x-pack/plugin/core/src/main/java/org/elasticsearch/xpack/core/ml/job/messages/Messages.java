@@ -49,7 +49,8 @@ public final class Messages {
     public static final String DATAFEED_PROJECT_ROUTING_LINK_MISSING_PROJECT =
         "Link the missing project in Elastic Cloud project settings. Or correct the project name in the query or the indices.";
     public static final String DATAFEED_PROJECT_ROUTING_EXCLUDES_PROJECT =
-        "Change the project routing so that it includes the project. Or correct the project name in the query or the indices.";
+        "Link the missing project in Elastic Cloud project settings. Or change the project routing so that it includes the project. "
+            + "Or correct the project name in the query or the indices.";
     public static final String DATAFEED_PROJECT_ROUTING_CORRECT_ROUTING = "Correct the project routing that the search uses.";
     /** Arg {0} of the ES|QL datafeed messages below: the subject without and with the datafeed id. */
     public static final String DATAFEED_ESQL_SUBJECT = "ES|QL datafeed";

@@ -14,10 +14,11 @@ import java.util.Arrays;
 /**
  * A shadow cache with LFU eviction and history: frequencies come from a count-min sketch, so a key that was popular before it was
  * evicted is remembered. Held keys are kept in one LRU list per frequency level, so the victim (the least frequent key, the least
- * recently used among those) and every update are O(1) array operations. Levels are exact below 16 and powers of two above, where
- * telling a key seen 40 times from one seen 50 times does not matter. A held key's level is the sketch's estimate at its last access,
- * refreshed for all held keys whenever the sketch halves; it is deliberately not re-read at eviction time, which would cost a sketch
- * lookup per victim for counts that only differ because other keys share the key's counters.
+ * recently used among those) and every update are O(1) array operations. As in TinyLFU, a new key seen less often than that victim
+ * is not admitted. Levels are exact below 16 and powers of two above, where telling a key seen 40 times from one seen 50 times does
+ * not matter. A held key's level is the sketch's estimate at its last access, refreshed for all held keys whenever the sketch halves;
+ * it is deliberately not re-read at eviction time, which would cost a sketch lookup per victim for counts that only differ because
+ * other keys share the key's counters.
  */
 final class GhostLfu extends Ghost {
     private static final int NONE = -1;
@@ -82,6 +83,9 @@ final class GhostLfu extends Ghost {
         if (weight > maxWeight) {
             return REJECTED;
         }
+        if (held > 0 && total + weight > maxWeight && levelOf(estimate) < Long.numberOfTrailingZeros(nonEmpty)) {
+            return REJECTED;
+        }
         while (total + weight > maxWeight && held > 0) {
             evictLeastFrequent(listener);
         }
@@ -105,6 +109,17 @@ final class GhostLfu extends Ghost {
             listener.evicted(directory.fingerprint(id), id);
         }
         directory.drop(id);
+    }
+
+    /** The number of keys held. */
+    int held() {
+        return held;
+    }
+
+    /** Halves the sketch now instead of at its next periodic halving, because its history has gone stale. */
+    void age() {
+        sketch.halve();
+        rebuild();
     }
 
     /** After the sketch was halved every level is stale: put every held key on the level of its new estimate, keeping the order. */

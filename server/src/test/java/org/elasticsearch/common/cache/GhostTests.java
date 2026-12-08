@@ -103,6 +103,28 @@ public class GhostTests extends ESTestCase {
     }
 
     /**
+     * As in TinyLFU, the LFU ghost does not admit a new key seen less often than the key it would evict, and admits it once it has been
+     * seen as often.
+     */
+    public void testLfuAdmitsNewKeyOnlyOnceSeenAsOftenAsTheVictim() {
+        final KeyDirectory directory = new KeyDirectory();
+        final GhostLfu lfu = new GhostLfu(2, 1 << 12, 10 << 12, directory);
+        for (int i = 0; i < 5; i++) {
+            access(directory, 1, 1, null, lfu);
+            access(directory, 2, 1, null, lfu);
+        }
+        for (int i = 1; i < 5; i++) {
+            assertThat("access " + i + " of the new key", access(directory, 3, 1, null, lfu)[0], equalTo(Ghost.REJECTED));
+            assertTrue(holds(directory, lfu, 1));
+            assertTrue(holds(directory, lfu, 2));
+        }
+        assertThat(access(directory, 3, 1, null, lfu)[0], equalTo(Ghost.ADMITTED));
+        assertTrue(holds(directory, lfu, 3));
+        assertFalse("the least recently used of the least frequent keys is evicted", holds(directory, lfu, 1));
+        checkConsistency(directory, lfu);
+    }
+
+    /**
      * Weighted traffic on an LRU and an LFU ghost that share a key directory, with a sketch that halves every few dozen accesses: both
      * must stay within their maximum weight, reject keys that can never fit, and agree with the directory on who holds which key.
      */
@@ -120,8 +142,15 @@ public class GhostTests extends ESTestCase {
             }
             final int[] statuses = access(directory, hash, weight, null, ghosts);
             for (int g = 0; g < ghosts.length; g++) {
-                final int expected = heldBefore[g] ? Ghost.HIT : weight > maxWeight ? Ghost.REJECTED : Ghost.ADMITTED;
-                assertThat(statuses[g], equalTo(expected));
+                if (heldBefore[g]) {
+                    assertThat(statuses[g], equalTo(Ghost.HIT));
+                } else if (weight > maxWeight) {
+                    assertThat(statuses[g], equalTo(Ghost.REJECTED));
+                } else if (ghosts[g] instanceof GhostLru) {
+                    assertThat(statuses[g], equalTo(Ghost.ADMITTED));
+                }
+                // the LFU ghost may also reject a key that fits: one seen less often than the key it would evict
+                assertThat(holds(directory, ghosts[g], hash), equalTo(statuses[g] != Ghost.REJECTED));
             }
             if (i % 100 == 0) {
                 checkConsistency(directory, ghosts);

@@ -38,6 +38,7 @@ import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.compute.data.ElementType;
 import org.elasticsearch.compute.data.LocalCircuitBreaker;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.compute.expression.DictionaryEvaluator;
 import org.elasticsearch.compute.expression.ExpressionEvaluator;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.query.DataPartitioning;
@@ -1750,11 +1751,49 @@ public class LocalExecutionPlanner {
                 context.analysisRegistry(),
                 context.plannerSettings
             );
+            evaluatorSupplier = perDictionaryEntry(field.child(), layout, evaluatorSupplier);
             outputLayout.append(field.toAttribute());
             pendingAliases.add(field.id());
             operatorFactories.add(new EvalOperatorFactory(evaluatorSupplier));
         }
         return source.with(operatorFactories, outputLayout.build());
+    }
+
+    /**
+     * An expression of keyword columns only, such as a label read or rewritten, evaluates once per distinct combination of
+     * their dictionary entries when those columns come dictionary encoded. A bare reference has nothing to evaluate.
+     */
+    private static ExpressionEvaluator.Factory perDictionaryEntry(
+        Expression expression,
+        Layout layout,
+        ExpressionEvaluator.Factory factory
+    ) {
+        // full text functions read the documents behind the rows, not just the referenced columns
+        if (expression instanceof Attribute || expression.anyMatch(e -> e instanceof FullTextFunction)) {
+            return factory;
+        }
+        var references = expression.references();
+        if (references.isEmpty()) {
+            return factory;
+        }
+        int[] channels = new int[references.size()];
+        int i = 0;
+        for (Attribute input : references) {
+            if (DataType.isString(input.dataType()) == false) {
+                return factory;
+            }
+            Layout.ChannelAndType channel = layout.get(input.id());
+            if (channel == null) {
+                return factory;
+            }
+            for (int j = 0; j < i; j++) {
+                if (channels[j] == channel.channel()) {
+                    return factory;
+                }
+            }
+            channels[i++] = channel.channel();
+        }
+        return new DictionaryEvaluator.Factory(factory, channels);
     }
 
     private static boolean refersToPendingAlias(Expression expression, Set<NameId> pendingAliases) {
@@ -2929,19 +2968,15 @@ public class LocalExecutionPlanner {
         LocalExecutionPlannerContext context
     ) {
         // TODO: should this be extracted into a separate eval block?
-        return source.with(
-            new FilterOperatorFactory(
-                EvalMapper.toEvaluator(
-                    context.foldCtx(),
-                    condition,
-                    source.layout,
-                    context.shardContexts,
-                    context.analysisRegistry(),
-                    context.plannerSettings
-                )
-            ),
-            source.layout
+        var evaluator = EvalMapper.toEvaluator(
+            context.foldCtx(),
+            condition,
+            source.layout,
+            context.shardContexts,
+            context.analysisRegistry(),
+            context.plannerSettings
         );
+        return source.with(new FilterOperatorFactory(perDictionaryEntry(condition, source.layout, evaluator)), source.layout);
     }
 
     /**

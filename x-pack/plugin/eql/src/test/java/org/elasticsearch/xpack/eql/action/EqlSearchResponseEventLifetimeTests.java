@@ -65,7 +65,7 @@ public class EqlSearchResponseEventLifetimeTests extends ESTestCase {
         hit.setDocumentField(new DocumentField("action", List.of("a")));
 
         EqlSearchResponse.Event event = new EqlSearchResponse.Event(hit);
-        hit.decRef();
+        assertTrue(hit.decRef());
 
         assertThat(event.fetchFields().keySet(), containsInAnyOrder("user", "action"));
         assertThat(event.fetchFields().get("user").getValues(), equalTo(List.of("u1")));

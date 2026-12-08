@@ -374,7 +374,7 @@ public class EqlSearchResponse extends ActionResponse implements ToXContentObjec
 
         // Detach from SearchHit's map, which is cleared on SearchHit#decRef.
         private static Map<String, DocumentField> copyFetchFields(Map<String, DocumentField> fields) {
-            return fields.isEmpty() ? Map.of() : Map.copyOf(fields);
+            return Map.copyOf(fields);
         }
 
         private Event(StreamInput in) throws IOException {

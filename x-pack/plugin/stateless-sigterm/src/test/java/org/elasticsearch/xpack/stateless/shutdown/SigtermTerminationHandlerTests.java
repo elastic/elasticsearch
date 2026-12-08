@@ -444,7 +444,9 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                 .getMeasurements(InstrumentType.DOUBLE_HISTOGRAM, SigtermShutdownMetrics.SHUTDOWN_DURATION_HISTOGRAM);
             assertThat(shutdownMeasurements.getFirst().getDouble(), greaterThanOrEqualTo(timeout.millis() / 1000.0));
         } finally {
-            testThreadPool.shutdownNow();
+            // Polling outlives the timeout. Wait for the in-flight poll so the warning it logs when its reschedule is rejected cannot
+            // leak into the next test's MockLog.
+            terminate(testThreadPool);
         }
     }
 

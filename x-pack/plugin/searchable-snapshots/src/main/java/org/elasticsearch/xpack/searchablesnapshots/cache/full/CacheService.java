@@ -143,6 +143,10 @@ public class CacheService extends AbstractLifecycleComponent {
     private final ByteSizeValue rangeSize;
     private final ByteSizeValue recoveryRangeSize;
     private final Map<ShardEviction, PlainActionFuture<?>> pendingShardsEvictions;
+    /// Pending shard evictions that were requested again after their processing started. Such a request may concern cache files created
+    /// after the cache was scanned for the shard's cache files, so the eviction must be processed again. Guarded by
+    /// [#shardsEvictionsMutex].
+    private final Set<ShardEviction> repeatedShardsEvictions;
     private final ReadWriteLock shardsEvictionsLock;
     private final Object shardsEvictionsMutex;
 
@@ -179,6 +183,7 @@ public class CacheService extends AbstractLifecycleComponent {
         this.cacheSyncStopTimeout = SNAPSHOT_CACHE_SYNC_SHUTDOWN_TIMEOUT.get(settings);
         this.shardsEvictionsLock = new ReentrantReadWriteLock();
         this.pendingShardsEvictions = new HashMap<>();
+        this.repeatedShardsEvictions = new HashSet<>();
         this.shardsEvictionsMutex = new Object();
         this.allowShardsEvictions = true;
     }
@@ -351,6 +356,12 @@ public class CacheService extends AbstractLifecycleComponent {
         synchronized (shardsEvictionsMutex) {
             if (allowShardsEvictions) {
                 final ShardEviction shardEviction = new ShardEviction(snapshotUUID, snapshotIndexName, shardId);
+                if (pendingShardsEvictions.containsKey(shardEviction)) {
+                    // The pending eviction may have already scanned the cache, so it must be processed again to evict any cache file
+                    // created since.
+                    repeatedShardsEvictions.add(shardEviction);
+                    return;
+                }
                 pendingShardsEvictions.computeIfAbsent(shardEviction, shard -> {
                     final PlainActionFuture<?> future = new UnsafePlainActionFuture<>(ThreadPool.Names.GENERIC);
                     threadPool.generic().execute(new AbstractRunnable() {
@@ -405,41 +416,64 @@ public class CacheService extends AbstractLifecycleComponent {
 
         shardsEvictionsLock.readLock().lock();
         try {
+            boolean completed = false;
             try {
-                final boolean canEvict;
-                synchronized (shardsEvictionsMutex) {
-                    canEvict = allowShardsEvictions;
-                }
-                if (canEvict) {
-                    final List<CacheFile> cacheFilesToEvict = new ArrayList<>();
-                    cache.forEach((cacheKey, cacheFile) -> {
-                        if (shardEviction.matches(cacheKey)) {
-                            cacheFilesToEvict.add(cacheFile);
+                while (!completed) {
+                    final boolean canEvict;
+                    synchronized (shardsEvictionsMutex) {
+                        canEvict = allowShardsEvictions;
+                    }
+                    if (canEvict) {
+                        final List<CacheFile> cacheFilesToEvict = new ArrayList<>();
+                        cache.forEach((cacheKey, cacheFile) -> {
+                            if (shardEviction.matches(cacheKey)) {
+                                cacheFilesToEvict.add(cacheFile);
+                            }
+                        });
+                        for (CacheFile cacheFile : cacheFilesToEvict) {
+                            try {
+                                cache.invalidate(cacheFile.getCacheKey(), cacheFile);
+                            } catch (RuntimeException e) {
+                                logger.warn(() -> format("failed to evict cache file %s", cacheFile.getCacheKey()), e);
+                                assert false : e;
+                            }
                         }
-                    });
-                    for (CacheFile cacheFile : cacheFilesToEvict) {
-                        try {
-                            cache.invalidate(cacheFile.getCacheKey(), cacheFile);
-                        } catch (RuntimeException e) {
-                            logger.warn(() -> format("failed to evict cache file %s", cacheFile.getCacheKey()), e);
-                            assert false : e;
+                        logger.debug(
+                            "shard eviction [{}] processed with [{}] cache files invalidated",
+                            shardEviction,
+                            cacheFilesToEvict.size()
+                        );
+                    }
+                    // Deciding whether to process the eviction again and completing it must be atomic, otherwise a request arriving in
+                    // between would be lost.
+                    synchronized (shardsEvictionsMutex) {
+                        final boolean repeatRequested = repeatedShardsEvictions.remove(shardEviction);
+                        if (!repeatRequested) {
+                            completePendingShardEviction(shardEviction);
+                            completed = true;
                         }
                     }
-                    logger.debug(
-                        "shard eviction [{}] processed with [{}] cache files invalidated",
-                        shardEviction,
-                        cacheFilesToEvict.size()
-                    );
                 }
             } finally {
-                synchronized (shardsEvictionsMutex) {
-                    final PlainActionFuture<?> removedFuture = pendingShardsEvictions.remove(shardEviction);
-                    removedFuture.onResponse(null);
+                if (!completed) {
+                    // Processing failed before the eviction was completed; complete it anyway so that its waiters are not left hanging.
+                    synchronized (shardsEvictionsMutex) {
+                        completePendingShardEviction(shardEviction);
+                    }
                 }
             }
         } finally {
             shardsEvictionsLock.readLock().unlock();
         }
+    }
+
+    /// Removes the shard eviction from the pending ones and completes the future that waiters of the eviction hold. Must be called while
+    /// holding [#shardsEvictionsMutex].
+    private void completePendingShardEviction(ShardEviction shardEviction) {
+        assert Thread.holdsLock(shardsEvictionsMutex);
+        repeatedShardsEvictions.remove(shardEviction);
+        final PlainActionFuture<?> removedFuture = pendingShardsEvictions.remove(shardEviction);
+        removedFuture.onResponse(null);
     }
 
     /**

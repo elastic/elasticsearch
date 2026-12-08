@@ -15,16 +15,12 @@ import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExecutesOn.ExecuteLocation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
-import java.util.TreeSet;
 
-import static org.elasticsearch.transport.RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
 import static org.elasticsearch.xpack.esql.core.type.DataType.NULL;
 import static org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison.areTypesCompatible;
@@ -36,6 +32,10 @@ import static org.elasticsearch.xpack.esql.expression.predicate.operator.compari
  * The subquery is an independent query: it runs before the main query and only its result reaches the join, so plan walks that
  * reason about the main query stop at its right side (see {@link IndependentSubqueryJoin}). The optimizer's last batch before Plan
  * Fetch replaces this node with a {@link HashJoin}, so it is never serialized.
+ * <p>
+ * Either side may read remote clusters or linked projects. The subquery runs on the coordinating cluster, which reads its remote
+ * indices as any query does, and its result never leaves that cluster: when the left side reads a remote index, the join runs on
+ * the coordinator (see {@code ReplaceSubqueryJoinWithHashJoin}).
  * <p>
  * The subquery's columns are {@link Join#makeReference references} in the join's output: they come from the subquery's result,
  * not from an index the main query reads, so rules that look fields up in the main query's indices must not see them as fields.
@@ -133,13 +133,6 @@ public class SubqueryJoin extends Join implements IndependentSubqueryJoin {
                 );
             }
         }
-
-        Set<String> remoteIndexPatterns = new TreeSet<>();
-        collectRemoteIndexPatterns(left(), remoteIndexPatterns);
-        collectRemoteIndexPatterns(right(), remoteIndexPatterns);
-        if (remoteIndexPatterns.isEmpty() == false) {
-            failures.add(fail(this, "JOIN subquery does not support remote indices yet, found {}", remoteIndexPatterns));
-        }
     }
 
     /**
@@ -157,23 +150,5 @@ public class SubqueryJoin extends Join implements IndependentSubqueryJoin {
             return areTypesCompatible(leftType, rightType);
         }
         return leftType.noText() == rightType.noText();
-    }
-
-    /**
-     * Collects the remote index patterns read by {@code plan}'s own query. A nested {@code SubqueryJoin} reports both of its own
-     * sides, so that a remote index is reported once. The right side of any other {@link IndependentSubqueryJoin} runs on its own and
-     * is not this join's to check.
-     */
-    private static void collectRemoteIndexPatterns(LogicalPlan plan, Set<String> remoteIndexPatterns) {
-        if (plan instanceof SubqueryJoin) {
-            return;
-        }
-        if (plan instanceof EsRelation relation
-            && relation.concreteIndices().keySet().stream().anyMatch(cluster -> cluster.equals(LOCAL_CLUSTER_GROUP_KEY) == false)) {
-            remoteIndexPatterns.add(relation.indexPattern());
-        }
-        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
-            collectRemoteIndexPatterns(child, remoteIndexPatterns);
-        }
     }
 }

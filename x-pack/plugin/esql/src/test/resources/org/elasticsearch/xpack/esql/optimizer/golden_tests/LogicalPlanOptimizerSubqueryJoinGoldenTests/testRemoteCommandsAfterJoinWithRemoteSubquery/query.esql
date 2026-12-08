@@ -1,0 +1,6 @@
+FROM employees
+| EVAL language_code = languages
+| LEFT OUTER JOIN (FROM remote:languages | STATS c = COUNT(*) BY language_code) ON language_code
+| ENRICH _remote:languages_remote ON language_code
+| LOOKUP JOIN languages_lookup ON language_code
+| KEEP emp_no, c, language_name

@@ -1248,6 +1248,12 @@ public class EsqlCapabilities {
         INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
+         * {@code LEFT OUTER JOIN} and {@code INNER JOIN} on a subquery with remote clusters or linked projects on either side. A
+         * join whose left side reads a remote index runs on the coordinator.
+         */
+        JOIN_ON_SUBQUERY_REMOTE(JOIN_ON_SUBQUERY.isEnabled()),
+
+        /**
          * LOOKUP JOIN with TEXT fields on the right (right side of the join) (#119473)
          */
         LOOKUP_JOIN_TEXT(JOIN_LOOKUP_V12.isEnabled()),

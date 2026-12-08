@@ -7,12 +7,17 @@
 
 package org.elasticsearch.xpack.esql.optimizer;
 
+import org.elasticsearch.core.Strings;
+import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.planner.mapper.Mapper;
 import org.elasticsearch.xpack.esql.session.Versioned;
 import org.junit.Before;
+
+import java.util.List;
+import java.util.Map;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.hamcrest.Matchers.containsString;
@@ -85,6 +90,41 @@ public class LogicalPlanOptimizerSubqueryJoinTests extends AbstractLogicalPlanOp
             """);
         IllegalStateException e = expectThrows(IllegalStateException.class, () -> new Mapper().map(new Versioned<>(plan, minimumVersion)));
         assertThat(e.getMessage(), containsString("JOIN on a subquery must be replaced with a hash join before mapping"));
+    }
+
+    /**
+     * A join whose left side reads a remote cluster runs on the coordinator, so the subquery's result stays on the coordinating
+     * cluster. A remote {@code LOOKUP JOIN} or {@code ENRICH} can't follow it, as after {@code LOOKUP JOIN _coordinator:}. Once
+     * optimized, the join's right side is still the subquery, which runs on its own: only the join itself blocks the command, not
+     * the {@code LIMIT} and {@code STATS} of its subquery.
+     */
+    public void testRemoteCommandsAfterJoinWithRemoteLeftSide() {
+        TestAnalyzer analyzer = analyzer().addIndex("test,remote:test", "mapping-default.json")
+            .addLanguages()
+            .addLanguagesLookup()
+            .addAnalysisTestsEnrichResolution();
+        for (String joinType : List.of("LEFT OUTER", "INNER")) {
+            String join = joinType
+                + " JOIN (FROM languages | SORT language_code | LIMIT 3 | STATS c = COUNT(*) BY language_code) ON language_code";
+            for (var commandAndError : Map.of(
+                "LOOKUP JOIN languages_lookup ON language_code",
+                "LOOKUP JOIN with remote indices",
+                "ENRICH _remote:languages_remote ON language_code",
+                "ENRICH with remote policy"
+            ).entrySet()) {
+                VerificationException e = expectThrows(VerificationException.class, () -> optimize(analyzer.query(Strings.format("""
+                    FROM test,remote:test
+                    | EVAL language_code = languages
+                    | %s
+                    | %s
+                    """, join, commandAndError.getKey()))));
+                assertThat(e.getMessage(), containsString("Found 1 problem"));
+                assertThat(
+                    e.getMessage(),
+                    containsString("line 4:3: " + commandAndError.getValue() + " can't be executed after [" + join + "]@3:3")
+                );
+            }
+        }
     }
 
     private LogicalPlan optimizedJoinPlan(String query) {

@@ -126,4 +126,28 @@ public class CrossClusterEnrichAndLookupJoinIT extends AbstractEnrichBasedCrossC
                 """, test[0], test[1]), null).close());
         }
     }
+
+    /**
+     * A JOIN on a subquery whose left side reads a remote cluster runs on the coordinator, which keeps the subquery's result on the
+     * coordinating cluster, so a remote {@code ENRICH} can only come before it. One on the coordinator can follow it.
+     */
+    public void testEnrichAroundJoinOnSubquery() {
+        assumeTrue("requires JOIN on a subquery with remote indices", EsqlCapabilities.Cap.JOIN_ON_SUBQUERY_REMOTE.isEnabled());
+        String join = randomFrom("LEFT OUTER", "INNER") + " JOIN (FROM ip_lookup)";
+        for (var test : List.of(new String[] { "ENRICH _remote:hosts", join }, new String[] { join, "ENRICH _coordinator:hosts" })) {
+            try (EsqlQueryResponse resp = runQuery(Strings.format("""
+                FROM *:events
+                | EVAL ip = TO_STR(host)
+                | %s ON ip
+                | %s ON ip
+                | STATS c = COUNT(*) BY os, location
+                | SORT os
+                """, test[0], test[1]), null)) {
+                // An INNER JOIN drops the rows without an ip, which are the last row of the LEFT OUTER JOIN.
+                List<List<Object>> expected = join.startsWith("INNER") ? EXPECTED_ROWS.subList(0, EXPECTED_ROWS.size() - 1) : EXPECTED_ROWS;
+                assertThat(join, getValuesList(resp), equalTo(expected));
+                assertTrue(resp.getExecutionInfo().isCrossClusterSearch());
+            }
+        }
+    }
 }

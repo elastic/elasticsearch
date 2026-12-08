@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.plan.GeneratingPlan;
 import org.elasticsearch.xpack.esql.plan.logical.join.AbstractInSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.HashJoin;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -289,7 +290,10 @@ public class Enrich extends UnaryPlan
         if (plan instanceof ExecutesOn ex && ex.executesOn() == ExecuteLocation.COORDINATOR) {
             failures.add(fail(this, remoteEnrichBlockedBy(plan)));
         }
-        for (LogicalPlan child : plan.children()) {
+        // Once optimized, a JOIN on a subquery is a hash join whose right side is still the subquery, which runs on its own. The
+        // join itself blocks this ENRICH when it runs on the coordinator, as it does when its left side reads a remote cluster.
+        List<LogicalPlan> children = HashJoin.isEsqlJoin(plan) ? List.of(((HashJoin) plan).left()) : plan.children();
+        for (LogicalPlan child : children) {
             checkForRemoteEnrichBlockers(child, failures);
         }
     }

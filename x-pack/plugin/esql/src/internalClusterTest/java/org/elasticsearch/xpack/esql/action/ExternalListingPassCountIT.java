@@ -135,8 +135,9 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
     }
 
     /**
-     * A row-reading query over the same glob. Resolution and split discovery each hold a listing extent, so this
-     * covers the second of the two listings the subsystem performs.
+     * A row-reading {@code LIMIT} over the same hive glob. Schema listing is one {@code listObjects};
+     * paged split discovery does not reuse that cache, so LIMIT pays one extra {@code listObjectsPage}.
+     * A discarded bounded pass that then re-lists unbounded would be two {@code listObjects} and zero pages.
      */
     public void testRowReadingQueryDoesNotListRepeatedly() throws Exception {
         String dataset = registerCountingDataset("pass_rows", PADDING_FOLDERS);
@@ -148,10 +149,11 @@ public class ExternalListingPassCountIT extends AbstractExternalDataSourceIT {
         }
 
         assertThat(
-            "resolution and split discovery must not each pay a discarded bounded pass",
+            "schema listing plus one paged LIMIT LIST; not a discarded unbounded re-list",
             CountingStorageProvider.listingPasses(),
-            equalTo(1L)
+            equalTo(2L)
         );
+        assertThat("the extra pass is a LIST page", CountingStorageProvider.listingPages(), equalTo(1L));
     }
 
     /**

@@ -39,7 +39,8 @@ resolve_toolchains() {
   done
 }
 
-branches=($(cat "$ROOT_DIR/branches.json" | jq -r '.branches[].branch'))
+# -b, or jq.exe ends each line with CRLF in Git Bash
+branches=($(jq -br '.branches[].branch' "$ROOT_DIR/branches.json"))
 for branch in "${branches[@]}"; do
   echo "Resolving toolchains for ${branch} branch"
   rm -rf "checkout/$branch"

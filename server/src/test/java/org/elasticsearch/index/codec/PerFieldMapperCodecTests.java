@@ -39,6 +39,9 @@ import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.MapperTestUtils;
 import org.elasticsearch.index.codec.bloomfilter.ES87BloomFilterPostingsFormat;
 import org.elasticsearch.index.codec.postings.ES812PostingsFormat;
+import org.elasticsearch.index.codec.postings.IdES812PostingsFormat;
+import org.elasticsearch.index.codec.postings.IdLucene104PostingsFormat;
+import org.elasticsearch.index.codec.postings.IdPostingsFormat;
 import org.elasticsearch.index.codec.tsdb.TSDBSyntheticIdPostingsFormat;
 import org.elasticsearch.index.codec.tsdb.es819.ES819TSDBDocValuesFormat;
 import org.elasticsearch.index.codec.tsdb.es95.ES95TSDBDocValuesFormat;
@@ -67,6 +70,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 public class PerFieldMapperCodecTests extends ESTestCase {
 
@@ -207,7 +211,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
     public void testUseBloomFilterWithTimestampFieldEnabled_noTimeSeriesMode() throws IOException {
         PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplier(true, false, false, false);
         assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
-        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(IdLucene104PostingsFormat.class));
     }
 
     public void testUseBloomFilterWithTimestampFieldEnabled_noTimeSeriesMode_dataStreamTimestampSettingEnabled() throws IOException {
@@ -233,7 +237,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
             dataStreamTimestampBloomFilterNodeSettings()
         );
         assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
-        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(IdLucene104PostingsFormat.class));
         assertWarnings(
             "[index.bloom_filter_for_id_field.enabled] setting was deprecated in Elasticsearch and will be removed in a future release. "
                 + "See the deprecation documentation for the next major version."
@@ -255,19 +259,19 @@ public class PerFieldMapperCodecTests extends ESTestCase {
             dataStreamTimestampBloomFilterNodeSettings()
         );
         assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
-        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(IdLucene104PostingsFormat.class));
     }
 
     public void testUseBloomFilter_idBloomFilterDisabled() throws IOException {
         PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplierWithIdBloomFilter(false, false, false, Settings.EMPTY);
         assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
-        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(IdLucene104PostingsFormat.class));
     }
 
     public void testUseBloomFilter_idBloomFilterEnabled_disableBloomFilter() throws IOException {
         PerFieldFormatSupplier perFieldMapperCodec = createFormatSupplierWithIdBloomFilter(randomBoolean(), true, true, Settings.EMPTY);
         assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
-        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(Lucene104PostingsFormat.class));
+        assertThat(perFieldMapperCodec.getPostingsFormatForField("_id"), instanceOf(IdLucene104PostingsFormat.class));
         assertWarnings(
             "[index.bloom_filter_for_id_field.enabled] setting was deprecated in Elasticsearch and will be removed in a future release. "
                 + "See the deprecation documentation for the next major version."
@@ -296,7 +300,7 @@ public class PerFieldMapperCodecTests extends ESTestCase {
         assertThat(perFieldMapperCodec.useBloomFilter("_id"), is(false));
         assertThat(
             perFieldMapperCodec.getPostingsFormatForField("_id"),
-            instanceOf(randomSyntheticId ? TSDBSyntheticIdPostingsFormat.class : ES812PostingsFormat.class)
+            instanceOf(randomSyntheticId ? TSDBSyntheticIdPostingsFormat.class : IdES812PostingsFormat.class)
         );
         assertWarnings(
             "[index.bloom_filter_for_id_field.enabled] setting was deprecated in Elasticsearch and will be removed in a future release. "
@@ -441,7 +445,33 @@ public class PerFieldMapperCodecTests extends ESTestCase {
             false
         );
         var result = perFieldMapperCodec.getPostingsFormatForField("_id");
-        assertThat(result, (instanceOf(Lucene104PostingsFormat.class)));
+        assertThat(result, (instanceOf(IdLucene104PostingsFormat.class)));
+    }
+
+    public void testUseIdPostingsFormatForIdField() throws IOException {
+        final var useLegacyPostingsFormat = randomBoolean();
+        final var versionOnOrAfterIdFieldOwnPostingsFiles = IndexVersionUtils.randomVersionBetween(
+            IndexVersions.ID_FIELD_OWN_POSTINGS_FILES,
+            IndexVersion.current()
+        );
+        final var indexSettings = Settings.builder()
+            .put(IndexSettings.USE_ES_812_POSTINGS_FORMAT.getKey(), useLegacyPostingsFormat)
+            .build();
+
+        PostingsFormat result = idPostingsFormat(createTempDir(), versionOnOrAfterIdFieldOwnPostingsFiles, indexSettings);
+        assertThat(result, instanceOf(useLegacyPostingsFormat ? IdES812PostingsFormat.class : IdLucene104PostingsFormat.class));
+    }
+
+    public void testUseDefaultPostingsFormatForIdFieldBeforeIdPostingsFormat() throws IOException {
+        final var useLegacyPostingsFormat = randomBoolean();
+        final var versionBeforeIdFieldOwnPostingsFiles = IndexVersionUtils.getPreviousVersion(IndexVersions.ID_FIELD_OWN_POSTINGS_FILES);
+        final var indexSettings = Settings.builder()
+            .put(IndexSettings.USE_ES_812_POSTINGS_FORMAT.getKey(), useLegacyPostingsFormat)
+            .build();
+
+        PostingsFormat result = idPostingsFormat(createTempDir(), versionBeforeIdFieldOwnPostingsFiles, indexSettings);
+        assertThat(result, not(instanceOf(IdPostingsFormat.class)));
+        assertThat(result, instanceOf(useLegacyPostingsFormat ? ES812PostingsFormat.class : Lucene104PostingsFormat.class));
     }
 
     public void testUseES87TSDBEncodingForTimestampField() throws IOException {

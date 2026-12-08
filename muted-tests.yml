@@ -325,11 +325,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testRetryWhileFirstTryStillReadsUploadsCorrectBcc
   issue: https://github.com/elastic/elasticsearch/issues/163111
-- class: org.elasticsearch.xpack.esql.action.EsqlStreamDisruptionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testSlowConsumerUnderNetworkDelay
-  issue: https://github.com/elastic/elasticsearch/issues/163264
 - class: org.elasticsearch.upgrades.UpgradeXpackClusterClientYamlTestSuiteIT
   tasks:
   - :x-pack:qa:rolling-upgrade:v9.0.8#yamlBwcTest
@@ -733,3 +728,13 @@ tests:
   - :x-pack:plugin:ml:test
   method: testDeletedResolvedDfaModelShouldZeroOnPeriodicRevalidation
   issue: https://github.com/elastic/elasticsearch/issues/169309
+- class: org.elasticsearch.xpack.esql.action.IntoIT
+  tasks:
+  - :x-pack:plugin:esql:internalClusterTest
+  method: testRefreshFalseLeavesRowsInvisibleUntilRefreshed
+  issue: https://github.com/elastic/elasticsearch/issues/169324
+- class: org.elasticsearch.upgrades.ColumnarNullElementsRollingUpgradeIT
+  tasks:
+  - :qa:rolling-upgrade:v9.5.8#bwcTest
+  method: testNullElements {upgradedNodes=3}
+  issue: https://github.com/elastic/elasticsearch/issues/169327

@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /**
  * DSL keyword behavior duel of a columnar-mode index created just before the ColumNAR codec (the ES819 tsdb
@@ -114,14 +115,23 @@ public class ES819KeywordDslBehaviorDuelIT extends ESIntegTestCase {
         runDuel(KeywordScenarios.singleValued());
     }
 
+    /** A ColumNAR contender at the current version, with documents whose arrays hold no null element. */
+    public void testMultiDenseOnCurrentVersion() {
+        runDuel(KeywordScenarios.multiDense(), DuelIndexConfig::columnarAtCurrentVersion);
+    }
+
     private void runDuel(final DuelScenario scenario) {
+        runDuel(scenario, DuelIndexConfig::columnar);
+    }
+
+    private void runDuel(final DuelScenario scenario, final BiFunction<String, IndexMode, DuelIndexConfig> contender) {
         final BehaviorDuelHarness harness = new BehaviorDuelHarness(client(), this::indexSettings, this::docValuesFormats);
         harness.run(
             DUEL_NAME,
             scenario,
             BehaviorWritePlan.random(),
             DuelIndexConfig.es819("kw_baseline", IndexMode.COLUMNAR),
-            DuelIndexConfig.columnar("kw_contender", IndexMode.COLUMNAR),
+            contender.apply("kw_contender", IndexMode.COLUMNAR),
             List.of(DuelField.keyword(KEYWORD_FIELD, checks()))
         );
     }

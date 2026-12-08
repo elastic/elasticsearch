@@ -5,8 +5,6 @@
  * 2.0.
  */
 
-import org.elasticsearch.gradle.testclusters.StandaloneRestIntegTestTask
-
 apply plugin: 'elasticsearch.internal-java-rest-test'
 apply plugin: 'elasticsearch.esql-csv-spec-tests'
 apply plugin: 'elasticsearch.esql-datasource-bwc'
@@ -294,7 +292,7 @@ tasks.named('processCsvSpecTestResources').configure {
 // Runs the four csv-spec ITs in their own JVM, separate from javaRestTest. All four extend
 // AbstractCsvExternalSpecTestCase, which declares the shared ElasticsearchCluster at the
 // abstract-class level — INGEST fires exactly once for the entire suite.
-def csvSpecTests = tasks.register('csvSpecTests', StandaloneRestIntegTestTask) {
+def csvSpecTests = restTests.register('csvSpecTests') {
   dependsOn 'syncCsvIcebergFixtures', 'syncCsvIcebergMultifileFixtures', 'syncCsvIcebergMultifileUbnFixtures',
     'syncCsvIcebergMultifileTypeDriftFixtures', 'generateStandaloneTsvFixtures', 'generateMultifileCsvSplit_employees',
     'generateBomCsvFixtures'
@@ -320,3 +318,14 @@ esqlDataSourceBwc {
   systemProperty 'tests.rest.client_timeout', '60'
   systemProperty 'tests.rest.socket_timeout', '60'
 }
+
+// Compressed variants of the CSV/TSV fixtures for the LOCAL storage backend. They are generated
+// here because the test tasks of this project share the resource directory and run in parallel.
+ext.serverProject = serverProject
+ext.compressedFixtureInputRoots = [csvIcebergFixtureRoot, tsvFixtureOutputRoot]
+ext.compressedFixtureInputTasks = [
+  'syncCsvIcebergFixtures', 'syncCsvIcebergMultifileFixtures', 'syncCsvIcebergMultifileUbnFixtures',
+  'syncCsvIcebergMultifileTypeDriftFixtures', 'generateStandaloneTsvFixtures', 'generateMultifileCsvSplit_employees',
+  'generateBomCsvFixtures'
+]
+apply from: serverProject.file('compressed-text-fixtures.gradle')

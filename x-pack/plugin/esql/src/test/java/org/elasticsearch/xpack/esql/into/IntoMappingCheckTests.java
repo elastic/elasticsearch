@@ -9,10 +9,8 @@ package org.elasticsearch.xpack.esql.into;
 
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
-import org.elasticsearch.xcontent.json.JsonXContent;
 import org.elasticsearch.xpack.esql.common.Failure;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
@@ -183,26 +181,6 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(warnings(mapping, column("unknown", LONG)), empty());
     }
 
-    // The writer leaves out a column of nulls, so the destination would see no timestamp at all
-    public void testDataStreamRejectsATimestampColumnOfNulls() {
-        IntoDestinationMapping dataStream = dataStreamMapping("{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}");
-        assertThat(
-            failures(dataStream, column("@timestamp", NULL)),
-            contains("INTO destination [dest] is a data stream and needs a [@timestamp] column that is not null")
-        );
-    }
-
-    public void testTimestampFailureIsNotDroppedAmongOtherFailures() {
-        IntoDestinationMapping dataStream = dataStreamMapping("{\"dynamic\": \"strict\", \"properties\": {}}");
-        assertThat(
-            failures(dataStream, column("unknown", LONG)),
-            containsInAnyOrder(
-                "INTO cannot write column [unknown]: [dest] does not map it and its root object is [dynamic: strict]",
-                "INTO destination [dest] is a data stream and needs a [@timestamp] column"
-            )
-        );
-    }
-
     // What a leaf takes below it is up to the destination, and the mapping lists neither a multi-field nor a flattened key
     public void testColumnBelowALeafIsMapped() {
         IntoDestinationMapping mapping = mapping("""
@@ -220,13 +198,12 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(failures(mapping, column("b", IP), column("l", DOUBLE)), empty());
     }
 
-    public void testDataStreamNeedsATimestampColumn() {
-        IntoDestinationMapping dataStream = dataStreamMapping("{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}");
-        assertThat(
-            failures(dataStream, column("k", KEYWORD)),
-            contains("INTO destination [dest] is a data stream and needs a [@timestamp] column")
-        );
-        assertThat(failures(dataStream, column("k", KEYWORD), column("@timestamp", DATETIME)), empty());
+    // A mapping can fill @timestamp from another field, so whether the destination gets one is left to indexing
+    public void testDataStreamWithoutATimestampColumnIsLeftToTheDestination() {
+        IntoDestinationMapping dataStream = mapping("""
+            {"properties": {"@timestamp": {"type": "date"}, "ts": {"type": "date", "copy_to": "@timestamp"}}}""");
+        assertThat(failures(dataStream, column("ts", DATETIME)), empty());
+        assertThat(failures(dataStream, column("ts", DATETIME), column("@timestamp", NULL)), empty());
     }
 
     public void testNullColumnIsNeverChecked() {
@@ -260,10 +237,6 @@ public class IntoMappingCheckTests extends ESTestCase {
 
     private static Attribute column(String name, DataType type) {
         return new ReferenceAttribute(Source.EMPTY, name, type);
-    }
-
-    private static IntoDestinationMapping dataStreamMapping(String json) {
-        return IntoDestinationMapping.fromMapping(XContentHelper.convertToMap(JsonXContent.jsonXContent, json, false), true);
     }
 
     private static IntoDestinationMapping mapping(String json) {

@@ -7,21 +7,18 @@
 
 package org.elasticsearch.xpack.esql.into;
 
-import org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper;
 import org.elasticsearch.index.mapper.DocCountFieldMapper;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.indices.IndicesModule;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
-import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.DynamicScope;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
@@ -35,8 +32,8 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * not apply to them.
  * <p>
  * Only what is certain without knowing how a mapper parses its values is checked: a column that an object with
- * {@code dynamic: strict} (the root included) does not map, a column that is not an object written to an object, and the
- * timestamp of a data stream. Whether a value fits its field is left to the destination.
+ * {@code dynamic: strict} (the root included) does not map, and a column that is not an object written to an object. Whether a
+ * value fits its field, or a data stream gets its timestamp, is left to the destination.
  */
 public final class IntoMappingCheck {
     private IntoMappingCheck() {}
@@ -64,25 +61,6 @@ public final class IntoMappingCheck {
         if (unindexed.isEmpty() == false) {
             warnings.accept(unindexedWarning(into, unindexed));
         }
-        if (mapping.dataStream()) {
-            checkTimestamp(into, failures);
-        }
-    }
-
-    /** A data stream rejects a document without a timestamp, and the writer leaves out a column of nulls. */
-    private static void checkTimestamp(Into into, Failures failures) {
-        Optional<Attribute> timestamp = into.child()
-            .output()
-            .stream()
-            .filter(column -> column.name().equals(DataStreamTimestampFieldMapper.DEFAULT_PATH))
-            .findFirst();
-        if (timestamp.filter(column -> holdsOnlyNulls(column) == false).isPresent()) {
-            return;
-        }
-        // Failures are deduplicated by node, so this one is attached to a node of its own rather than to the command.
-        Attribute at = new ReferenceAttribute(into.source(), DataStreamTimestampFieldMapper.DEFAULT_PATH, DataType.DATETIME);
-        String message = timestamp.isPresent() ? TIMESTAMP_IS_NULL : TIMESTAMP_IS_MISSING;
-        failures.add(fail(at, message, into.destination(), DataStreamTimestampFieldMapper.DEFAULT_PATH));
     }
 
     /** Such a column holds only nulls, which the writer omits, so the destination never sees it. */
@@ -142,6 +120,4 @@ public final class IntoMappingCheck {
         "INTO cannot write column [{}]: [{}] does not map it and its root object is [dynamic: strict]";
     private static final String STRICT_UNMAPPED_IN_OBJECT =
         "INTO cannot write column [{}]: [{}] does not map it and its object [{}] is [dynamic: strict]";
-    private static final String TIMESTAMP_IS_MISSING = "INTO destination [{}] is a data stream and needs a [{}] column";
-    private static final String TIMESTAMP_IS_NULL = TIMESTAMP_IS_MISSING + " that is not null";
 }

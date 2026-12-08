@@ -35,7 +35,6 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(mapping.isMapped("k"), equalTo(true));
         assertThat(mapping.isMapped("l"), equalTo(true));
         assertThat(mapping.isMapped("missing"), equalTo(false));
-        assertThat(mapping.dataStream(), equalTo(false));
         assertThat(mapping.dynamicFor("missing"), equalTo(new DynamicScope("", Dynamic.TRUE)));
     }
 
@@ -71,7 +70,6 @@ public class IntoDestinationMappingTests extends ESTestCase {
 
         IntoDestinationMapping mapping = IntoDestinationMapping.resolve(builder.build(), "logs-ds");
 
-        assertThat(mapping.dataStream(), equalTo(true));
         assertThat(mapping.isMapped("@timestamp"), equalTo(true));
         assertThat(mapping.isMapped("msg"), equalTo(true));
     }

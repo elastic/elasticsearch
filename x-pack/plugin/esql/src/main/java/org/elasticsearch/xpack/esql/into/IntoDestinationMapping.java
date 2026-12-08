@@ -27,9 +27,9 @@ import java.util.Set;
  * An index, alias or data stream resolves to the mapping of its write index. The parsed mapping is searched for the few paths
  * a query writes, instead of being flattened up front, as a destination may map thousands of fields.
  * <p>
- * Information disclosure: resolving and checking a destination tells the caller whether it exists, whether it is a data
- * stream, its field names and its {@code dynamic} settings. Callers must therefore run this only after the caller's
- * write access to the destination has been authorized.
+ * Information disclosure: resolving and checking a destination tells the caller whether it exists, its field names and its
+ * {@code dynamic} settings. Callers must therefore run this only after the caller's write access to the destination has been
+ * authorized.
  */
 public final class IntoDestinationMapping {
     /** The root object's path. */
@@ -64,13 +64,11 @@ public final class IntoDestinationMapping {
     /** A strict columnar index keeps the settings of its objects here, keyed by the path of the object, and not in {@code properties}. */
     private final Map<?, ?> prefixes;
     private final Map<?, ?> runtime;
-    private final boolean dataStream;
 
-    private IntoDestinationMapping(Map<String, Object> root, boolean dataStream) {
+    private IntoDestinationMapping(Map<String, Object> root) {
         this.root = root;
         this.prefixes = root.get(PREFIX_PROPERTIES) instanceof Map<?, ?> map ? map : Map.of();
         this.runtime = root.get(RUNTIME) instanceof Map<?, ?> map ? map : Map.of();
-        this.dataStream = dataStream;
     }
 
     /**
@@ -84,8 +82,8 @@ public final class IntoDestinationMapping {
     }
 
     /** Wraps a parsed mapping source, which has no {@code _doc} wrapper. */
-    static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream) {
-        return new IntoDestinationMapping(root, dataStream);
+    static IntoDestinationMapping fromMapping(Map<String, Object> root) {
+        return new IntoDestinationMapping(root);
     }
 
     /**
@@ -109,11 +107,6 @@ public final class IntoDestinationMapping {
     public boolean isObject(String path) {
         // A prefix only carries settings: a leaf of the same name may sit next to its sub-fields.
         return prefixes.get(path) instanceof Map<?, ?> == false && field(path) instanceof Map<?, ?> object && parsesAsObject(object);
-    }
-
-    /** Whether the destination is a data stream, or the alias of one. */
-    public boolean dataStream() {
-        return dataStream;
     }
 
     /**
@@ -193,6 +186,6 @@ public final class IntoDestinationMapping {
         IndexMetadata index = project.index(writeIndex);
         MappingMetadata mapping = index == null ? null : index.mapping();
         Map<String, Object> source = mapping == null ? Map.of() : mapping.sourceAsMap();
-        return fromMapping(source, abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null);
+        return fromMapping(source);
     }
 }

@@ -23,6 +23,7 @@ You activate a set of changes that collectively align the {{es}} storage model w
 - Mappings are always flat, and object and passthrough fields in mappings are always auto-flattened. Nested fields are not auto flattened.
 - Depending on your license, you can choose between two [`_source` modes](#columnar-source). If using synthetic source, a flattened or columnar representation of the source is generated automatically when it's requested at query time. Alternatively, this columnar source can be generated at index time and stored to the disk as doc values.
 - New multi-value semantics: the original ordering of multiple values per field per document (for example, in arrays) is preserved by default. Optionally, fields in mappings can be configured to only allow one value per document.
+- {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` `null` values are dropped. After a field's `null_value` is applied, any remaining `null` is removed, whether it's the field's whole value or an element of an array. A field with only `null` values has no value, and `["a", null, "b"]` is stored as `["a", "b"]`.
 - Fields in mappings can be configured to reject documents that have no value for them.
 - Metadata fields like `_routing` and `_id` are stored using doc values as well.
 - An optimized doc values format is used by default, further reducing storage footprint, especially when combined with index sorting.
@@ -185,16 +186,10 @@ In line with the columnar premise of storing each field once using doc values, d
 
 Dynamic mapping behavior is controlled by the [`dynamic`](/reference/elasticsearch/mapping-reference/dynamic.md) configuration parameter, which can be set to:
 - `true` (default): Turns on the dynamic mapping behavior as described in the preceding paragraphs.
-- `false`: Unmapped fields are not mapped or stored. Data in unmapped fields are lost.
 - `strict`: Documents containing unmapped fields don't get indexed, raising indexing errors instead.
+- `false`: {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` Columnar modes can't keep unmapped fields, so `false`, which would drop them, is ignored and returns a deprecation warning. The object inherits its parent's `dynamic` setting. In columnar indices created before 9.7, unmapped fields are not mapped or stored, and their data is lost.
 
 Note that the `runtime` option is not supported in columnar mode.
-
-:::{warning}
-
-If you configure `"dynamic": false`, then only fields that are explicitly mapped in the mappings are stored.
-Fields that are not explicitly mapped in the mappings are not stored and therefore lost.
-:::
 
 ## Auto flattening [auto-flattening]
 
@@ -204,7 +199,7 @@ The same applies to dynamic mapping updates during indexing.
 During `object` flattening, the `enabled` and `dynamic` settings are preserved and separately tracked.
 Same applies to `passthrough` fields, along with their `priority` setting.
 
-For example, given a mapping with an `attributes` object (`dynamic: false`) and a `labels` passthrough field (`priority: 10`):
+For example, given a mapping with an `attributes` object (`dynamic: strict`) and a `labels` passthrough field (`priority: 10`):
 
 ```console
 PUT my-index
@@ -216,7 +211,7 @@ PUT my-index
     "properties": {
       "attributes": {
         "type": "object",
-        "dynamic": false,
+        "dynamic": "strict",
         "properties": {
           "host": { "type": "keyword" },
           "ip":   { "type": "ip" }
@@ -242,7 +237,7 @@ The processed mapping shows the object mappers removed and their settings captur
     "mappings": {
       "prefix_properties": {
         "attributes": {
-          "dynamic": "false"
+          "dynamic": "strict"
         },
         "labels": {
           "passthrough": 10
@@ -258,7 +253,7 @@ The processed mapping shows the object mappers removed and their settings captur
 }
 ```
 
-The `attributes` and `labels` object mappers are gone from `properties`; only the flat dotted-path leaf fields remain. The `dynamic: false` from `attributes` is preserved under `prefix_properties.attributes.dynamic`, preventing new fields under `attributes.*` from being auto-mapped at index time. The `priority: 10` from `labels` is preserved under `prefix_properties.labels.passthrough`.
+The `attributes` and `labels` object mappers are gone from `properties`; only the flat dotted-path leaf fields remain. The `dynamic: strict` from `attributes` is preserved under `prefix_properties.attributes.dynamic`, rejecting documents that introduce new fields under `attributes.*` at index time. The `priority: 10` from `labels` is preserved under `prefix_properties.labels.passthrough`.
 
 ## Columnar `_source` [columnar-source]
 
@@ -279,8 +274,12 @@ Columnar `_source` is reconstructed from the values of mapped fields, over an [a
 **Field paths are flat**
 :   Objects are returned as dotted leaf paths, so a document indexed as `{"host": {"name": "host-1"}}` is returned as `{"host.name": "host-1"}`. Use the dotted paths in `_source` include and exclude filters as well.
 
-**Leaf arrays are preserved**
-:   A multi-valued leaf field is returned as it was indexed, including the original order of its values and any duplicates.
+**Leaf arrays keep their order and duplicates, but not their nulls**
+:   A multi-valued leaf field is returned with the original order of its values and any duplicates
+
+    How `null` elements are handled depends on your version: 
+    * {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` `null` elements are dropped, so `["a", null, "b"]` is returned as `["a", "b"]`, an array left with a single value is returned as that value, and a field with only `null` values is missing from `_source`. A field's [`null_value`](/reference/elasticsearch/mapping-reference/null-value.md) replaces each `null` in its position before anything is dropped.
+    * {applies_to}`stack: preview 9.5-9.6` `null` elements are preserved.
 
 **Arrays of objects lose their grouping**
 :   Auto-flattening turns an array of objects into one multi-valued leaf field per property. Which values belonged to which object is not retained and can't be recovered.
@@ -289,7 +288,7 @@ Columnar `_source` is reconstructed from the values of mapped fields, over an [a
 :   [`nested`](/reference/elasticsearch/mapping-reference/nested.md) fields are not auto-flattened, so an array of nested objects is returned as an array of objects, with each object's values intact. Columnar modes support only a single level of nesting.
 
 **Unmapped content is dropped**
-:   Anything in a document that doesn't reach a mapped field is lost: fields skipped because of `dynamic: false`, subtrees under `enabled: false`, and, with [`index.mapping.total_fields.ignore_dynamic_beyond_limit`](/reference/elasticsearch/index-settings/mapping-limit.md#ignore-dynamic-beyond-limit) enabled, dynamic fields skipped at the total fields limit, whose names are still added to [`_ignored`](/reference/elasticsearch/mapping-reference/mapping-ignored-field.md). Values that a mapped field accepts but can't index normally are still returned in `_source`.
+:   Anything in a document that doesn't reach a mapped field is lost: subtrees under `enabled: false`, fields skipped because of `dynamic: false` (in indices created before 9.7), and, with [`index.mapping.total_fields.ignore_dynamic_beyond_limit`](/reference/elasticsearch/index-settings/mapping-limit.md#ignore-dynamic-beyond-limit) enabled, dynamic fields skipped at the total fields limit, whose names are still added to [`_ignored`](/reference/elasticsearch/mapping-reference/mapping-ignored-field.md). Values that a mapped field accepts but can't index normally are still returned in `_source`.
 
 ::::{note}
 There's no way to opt a single field or object into keeping its original source. The `synthetic_source_keep` mapping parameter, the `index.mapping.synthetic_source_keep` index setting, and `store: true` are all rejected in columnar modes.
@@ -330,7 +329,7 @@ Both `logsdb` and the columnar modes default to synthetic `_source`, but they ma
 | | `logsdb` | `logsdb_columnar` |
 | --- | --- | --- |
 | Object structure | Objects as named in the mapping; dotted input is expanded into objects | Always flat, dotted leaf paths |
-| Leaf arrays | Preserved by default; order and duplicates are lost where `synthetic_source_keep` is set to `none` | Always preserved |
+| Leaf arrays | Preserved by default; order and duplicates are lost where `synthetic_source_keep` is set to `none` | Order and duplicates always preserved<br><br>{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` `null` elements dropped |
 | Arrays of objects | Preserved | Flattened into one multi-valued field per property, grouping lost |
 | Nested fields | Preserved, any depth | Preserved, single level of nesting only |
 | Unmapped, `dynamic: false`, or `enabled: false` content | Retained in `_source` | Dropped |
@@ -365,7 +364,8 @@ The following features are not supported in columnar index modes:
 - **Incompatible field types**: Field types that don't support doc values are not supported in columnar mode (for example, `search_as_you_type`).
 - **Turning off `_source`**: Setting `"_source": {"enabled": false}` is not allowed.
 - **Stored source mode**: The traditional `stored` source mode is not supported; only synthetic columnar and columnar stored modes are available. See [Columnar `_source`](#columnar-source).
-- **`dynamic: false` and `enabled: false`** are lossy: Setting `dynamic: false` on an object prevents unmapped sub-fields from being stored; their data is permanently lost. Setting `enabled: false` ignores the entire object subtree; its data is permanently lost.
+- **`dynamic: false` is ignored**: {applies_to}`stack: preview 9.7` {applies_to}`serverless: preview` On the root and on any object, with a deprecation warning. The object inherits its parent's `dynamic` setting instead. See [Dynamic mappings](#dynamic-mappings). In columnar indices created before 9.7, setting `dynamic: false` on an object prevents unmapped sub-fields from being stored; their data is permanently lost.
+- **`enabled: false`** is lossy: Setting `enabled: false` ignores the entire object subtree; its data is permanently lost.
 - **Per-field source retention**: The `synthetic_source_keep` mapping parameter, the `index.mapping.synthetic_source_keep` index setting, and `store: true` are rejected. A field or object can't opt into keeping its original source, so the flattening described in [What columnar `_source` preserves](#columnar-source-fidelity) can't be avoided for individual fields.
 - **Default query fields**: The `index.query.default_field` index setting in columnar mode will by default only include fields that are indexed (by default text based fields are indexed).
 - **[`ignore_above`](/reference/elasticsearch/mapping-reference/ignore-above.md) has no effect**: {applies_to}`stack: preview 9.6` {applies_to}`serverless: preview` Because `_source` is reconstructed from doc values, every value is stored regardless of length, whether or not the field is indexed. The parameter is accepted rather than rejected and is echoed back by `GET _mapping`, but nothing is dropped and nothing is added to `_ignored`. Consequently `ignore_above` no longer guards Lucene's term byte-length limit: a value longer than `32766` bytes fails the indexing request. Indices created before 9.6 keep the previous behavior.

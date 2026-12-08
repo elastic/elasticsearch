@@ -272,9 +272,20 @@ public class SimdJsonDirectWalkerTests extends SimdJsonTestCase {
         assertEquals(List.of("x\ny", "pAq", "r", "", "t\"u", "v/w"), copyAll(values));
     }
 
+    public void testMalformedEscapeInAnObjectValueIsFoundWhenCopied() {
+        assertMalformedEscapeIsFoundWhenCopied("{\"a\":\"x\\qy\"}");
+    }
+
+    public void testMalformedEscapeInAnArrayElementIsFoundWhenCopied() {
+        assertMalformedEscapeIsFoundWhenCopied("{\"arr\":[\"ok\",\"x\\u12G4y\"]}");
+    }
+
+    public void testMalformedEscapeInAnObjectInAnArrayIsFoundWhenCopied() {
+        assertMalformedEscapeIsFoundWhenCopied("{\"objs\":[{\"a\":\"x\\qy\"}]}");
+    }
+
     /** Nothing reads a string value during the walk, so a malformed escape is only found when the value is copied. */
-    public void testMalformedEscapeIsFoundWhenCopied() {
-        String json = randomFrom("{\"a\":\"x\\qy\"}", "{\"arr\":[\"ok\",\"x\\u12G4y\"]}", "{\"objs\":[{\"a\":\"x\\qy\"}]}");
+    private void assertMalformedEscapeIsFoundWhenCopied(String json) {
         List<Utf8Value> values = new ArrayList<>();
         walkKeepingRawStrings(json, values);
         expectThrows(JsonParsingException.class, () -> copyAll(values));
@@ -282,13 +293,19 @@ public class SimdJsonDirectWalkerTests extends SimdJsonTestCase {
         expectThrows(JsonParsingException.class, () -> walkJson(json));
     }
 
+    public void testDocumentEndingInsideAStringValueInABatch() {
+        assertDocumentEndingInsideAStringInABatch("{\"a\":\"x", "\"}");
+    }
+
+    public void testDocumentEndingInsideAStringArrayElementInABatch() {
+        assertDocumentEndingInsideAStringInABatch("{\"arr\":[\"x", "\"]}");
+    }
+
     /**
      * Stage 1 runs over a whole batch, so a document that ends inside a string can have the closing quote in the next document.
      * Its window then has no structural index after the string to bound it, and the handler never gets the value.
      */
-    public void testDocumentEndingInsideAStringInABatch() {
-        String first = randomFrom("{\"a\":\"x", "{\"arr\":[\"x");
-        String second = first.contains("[") ? "\"]}" : "\"}";
+    private void assertDocumentEndingInsideAStringInABatch(String first, String second) {
         List<Utf8Value> values = new ArrayList<>();
         expectThrows(JsonParsingException.class, () -> walkKeepingRawStrings(first + second, first.length(), values));
         assertEquals(List.of(), values);

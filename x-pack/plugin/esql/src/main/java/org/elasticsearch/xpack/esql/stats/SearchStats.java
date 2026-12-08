@@ -89,6 +89,14 @@ public interface SearchStats {
         return false;
     }
 
+    /**
+     * Whether every shard here can look up {@code field} in its terms dictionary under the resolved field name.
+     * See {@link SearchContextStats#holdsValuesAsTerms(MappedFieldType)}.
+     */
+    default boolean holdsValuesAsTerms(FieldName field) {
+        return false;
+    }
+
     boolean hasExactSubfield(FieldName field);
 
     long count();
@@ -211,6 +219,14 @@ public interface SearchStats {
      */
     default MappedFieldType fieldType(FieldName name) {
         return null;
+    }
+
+    /**
+     * Returns true if the field's doc-values support full geometry reconstruction. This is used by the
+     * optimizer to decide whether shape fields can be read from doc-values instead of source.
+     */
+    default boolean supportsGeometryDocValueReconstruction(FieldName name) {
+        return false;
     }
 
     /**

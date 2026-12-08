@@ -65,6 +65,7 @@ import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.node.PluginComponentBinding;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.plugins.ActionPlugin;
 import org.elasticsearch.plugins.ExtensiblePlugin;
 import org.elasticsearch.plugins.Plugin;
@@ -305,8 +306,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     /**
      * Bounds how long a sender waits for newer routing after every currently eligible copy has failed as unavailable.
-     * Zero disables the wait and restores the previous routing retry: on active copies only, leaving out a node that could not be
-     * reached for the shard.
+     * Zero turns the wait off. A shard whose copies have all failed is then resolved again at once on the current routing: untried
+     * copies first, relocation targets included, then the active copies, leaving out a node that could not be reached for the shard.
      */
     public static final Setting<TimeValue> SHARD_ROUTING_WAIT_TIMEOUT = Setting.timeSetting(
         "esql.query.shard_routing_wait_timeout",
@@ -749,6 +750,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
                 blockFactoryProvider.blockFactory()
             ),
             new ComputeExecutor(services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME), services.threadPool().getThreadContext()),
+            new ReplicaSelectionStats(
+                new ResponseCollectorService(services.clusterService()),
+                services.threadPool().executor(ESQL_WORKER_THREAD_POOL_NAME)
+            ),
             blockFactoryProvider,
             dataSourceModule,
             dataSourceCredentials,

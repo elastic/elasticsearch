@@ -98,6 +98,7 @@ import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.datasources.DatasetConfigResolver;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.OperatorFactoryRegistry;
 import org.elasticsearch.xpack.esql.datasources.Phase2Reservation;
 import org.elasticsearch.xpack.esql.datasources.SchemaReconciliation;
@@ -125,6 +126,7 @@ import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.MetricsInfo;
 import org.elasticsearch.xpack.esql.plan.logical.TsInfo;
@@ -134,6 +136,7 @@ import org.elasticsearch.xpack.esql.plan.physical.ExchangeSinkExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExchangeSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FragmentExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.OutputExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.StreamingOutputExec;
@@ -303,7 +306,8 @@ public class ComputeService {
         Client client,
         ExternalWorkerReadiness externalWorkerReadiness,
         EscfBulkService escfBulkService,
-        SearchTransportService searchTransportService
+        SearchTransportService searchTransportService,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         this.externalWorkerReadiness = externalWorkerReadiness;
         this.escfBulkService = escfBulkService;
@@ -339,7 +343,8 @@ public class ComputeService {
             transportService,
             exchangeService,
             searchExecutor,
-            client
+            client,
+            replicaSelectionStats
         );
         this.clusterComputeHandler = new ClusterComputeHandler(
             this,
@@ -481,7 +486,7 @@ public class ComputeService {
             Executor ioExecutor = ExternalIoExecutors.restoring(
                 threadPool.executor(EsqlPlugin.externalBlobStorePool()),
                 threadPool.getThreadContext().newRestorableContext(true),
-                null
+                isCancelled
             );
             try (var ignored = activatePlanningIo(execInfo)) {
                 SplitDiscoveryPhase.resolveExternalSplitsWithStatsAsync(
@@ -494,6 +499,8 @@ public class ComputeService {
                     discoveryMemory(run),
                     configuration.pragmas().taskConcurrency(clusterService.getSettings()),
                     minTransportVersion(),
+                    false,
+                    requestPagedListing(plan, configuration.pragmas()),
                     ioExecutor,
                     ActionListener.wrap(result -> {
                         try {
@@ -564,9 +571,13 @@ public class ComputeService {
      * majority of queries carry no external source that needs coalescing at all.
      */
     static PhysicalPlan coalesceSplits(PhysicalPlan plan, IntSupplier minGroupCount) {
+        boolean limitOnly = hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
         // externalCoalesceFloor never returns less than one, so zero is a safe "not yet resolved" marker.
         int[] resolvedFloor = new int[1];
         return plan.transformUp(ExternalSourceExec.class, exec -> {
+            if (limitOnly && exec.listingContinuation() != null) {
+                return exec;
+            }
             List<ExternalSplit> splits = exec.splits();
             if (SplitCoalescer.shouldCoalesce(splits.size()) == false) {
                 return exec;
@@ -662,6 +673,61 @@ public class ComputeService {
     }
 
     /**
+     * Whether Phase-2 should list one page and return a resume. LIMIT queries that stay on the
+     * coordinator (adaptive or {@code coordinator_only}) can page, including {@code WHERE | LIMIT}.
+     * A reducing operator ({@code STATS}, {@code SORT}/{@code TopN}, {@code LIMIT BY}) or a
+     * distributing pragma stays eager.
+     */
+    static boolean requestPagedListing(PhysicalPlan plan, QueryPragmas pragmas) {
+        String value = pragmas.externalDistribution();
+        if ("round_robin".equals(value) || "weighted_round_robin".equals(value)) {
+            return false;
+        }
+        if (ExternalDistributionStrategy.hasReducingOperator(plan)) {
+            return false;
+        }
+        return hasLimit(plan);
+    }
+
+    private static boolean hasLimit(PhysicalPlan plan) {
+        return plan.anyMatch(
+            n -> n instanceof LimitExec || (n instanceof FragmentExec fragment && fragment.fragment().anyMatch(Limit.class::isInstance))
+        );
+    }
+
+    /**
+     * Paged LIMIT keeps provider listing order. {@link SplitCoalescer} otherwise sorts
+     * largest-first, so a dense filter on the first listed file opened 21–25 files.
+     * Eager LIMIT (including implicit 1000) still coalesces. {@link #coalesceSplits}
+     * applies this per {@link ExternalSourceExec}: a continuation on one source does
+     * not skip coalescing another.
+     */
+    static boolean keepListingOrder(PhysicalPlan plan) {
+        return hasListingContinuation(plan) && hasLimit(plan) && ExternalDistributionStrategy.hasReducingOperator(plan) == false;
+    }
+
+    /** True when any relation or exec on {@code plan} still holds a paged-listing resume. */
+    static boolean hasListingContinuation(PhysicalPlan plan) {
+        boolean[] found = { false };
+        plan.forEachDown(ExternalSourceExec.class, exec -> {
+            if (exec.listingContinuation() != null) {
+                found[0] = true;
+            }
+        });
+        if (found[0]) {
+            return true;
+        }
+        plan.forEachDown(FragmentExec.class, fragment -> {
+            fragment.fragment().forEachDown(ExternalRelation.class, relation -> {
+                if (relation.listingContinuation() != null) {
+                    found[0] = true;
+                }
+            });
+        });
+        return found[0];
+    }
+
+    /**
      * CPU-only distribution after splits are already collected. Must not perform object-store IO.
      */
     ExternalDistributionResult applyExternalDistributionStrategy(
@@ -688,6 +754,10 @@ public class ComputeService {
         );
 
         ExternalDistributionPlan distributionPlan = strategy.planDistribution(context);
+        if (hasListingContinuation(resolvedPlan) && distributionPlan.distributed()) {
+            assert false : "paged listing continuation cannot be distributed";
+            return localExternalScanResult(resolvedPlan, externalSplits, clusterService.localNode().getId());
+        }
 
         if (distributionPlan.distributed()) {
             LOGGER.debug(
@@ -811,8 +881,9 @@ public class ComputeService {
             isCancelled,
             run,
             configuration.pragmas().taskConcurrency(clusterService.getSettings()),
+            requestPagedListing(plan, configuration.pragmas()),
             ActionListener.wrap(rewritten -> {
-                if (SplitCoalescer.shouldCoalesce(splits.size())) {
+                if (keepListingOrder(rewritten) == false && SplitCoalescer.shouldCoalesce(splits.size())) {
                     List<ExternalSplit> coalesced = SplitCoalescer.coalesce(splits, externalCoalesceFloor(configuration));
                     splits.clear();
                     splits.addAll(coalesced);
@@ -891,6 +962,9 @@ public class ComputeService {
      * format reader.
      */
     private static boolean canSkipForAggregateOverExternal(Aggregate agg, ExternalRelation ext, FormatReaderRegistry registry) {
+        if (ext.listingContinuation() != null) {
+            return false;
+        }
         Map<String, Object> meta = ext.metadata().sourceMetadata();
         if (meta == null
             || meta.containsKey(SourceStatisticsSerializer.STATS_ROW_COUNT) == false
@@ -1017,6 +1091,7 @@ public class ComputeService {
         BooleanSupplier isCancelled,
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
+        boolean pagedListing,
         ActionListener<PhysicalPlan> listener
     ) {
         if (operatorFactoryRegistry == null) {
@@ -1037,7 +1112,7 @@ public class ComputeService {
         Executor ioExecutor = ExternalIoExecutors.restoring(
             threadPool.executor(EsqlPlugin.externalBlobStorePool()),
             threadPool.getThreadContext().newRestorableContext(true),
-            null
+            isCancelled
         );
         discoverFragmentWork(
             workItems,
@@ -1049,6 +1124,7 @@ public class ComputeService {
             isCancelled,
             run,
             taskConcurrency,
+            pagedListing,
             ioExecutor,
             ActionListener.wrap(ignored -> listener.onResponse(rewriteSettledFragments(plan, settled)), listener::onFailure)
         );
@@ -1064,6 +1140,7 @@ public class ComputeService {
         BooleanSupplier isCancelled,
         ExternalPlanningReservation.Run run,
         int taskConcurrency,
+        boolean pagedListing,
         Executor ioExecutor,
         ActionListener<Void> listener
     ) {
@@ -1090,6 +1167,7 @@ public class ComputeService {
                 taskConcurrency,
                 minTransportVersion(),
                 work.guarded().filteredLimit(),
+                pagedListing,
                 ioExecutor,
                 ActionListener.wrap(result -> {
                     try {
@@ -1113,6 +1191,7 @@ public class ComputeService {
                         isCancelled,
                         run,
                         taskConcurrency,
+                        pagedListing,
                         ioExecutor,
                         listener
                     );
@@ -1161,7 +1240,8 @@ public class ComputeService {
     private record SettledListing(
         ExternalRelation relation,
         FileList fileList,
-        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        ListingContinuation listingContinuation
     ) {}
 
     /**
@@ -1177,10 +1257,14 @@ public class ComputeService {
      * the top-level path read what discovery found.
      */
     private static SettledListing settledListing(ExternalRelation relation, ExternalSourceExec discovered) {
+        // Continuation is copied even when splits exist: PlannerUtils.localPlan later stamps
+        // coordinatorExternalSplits onto a new exec from ExternalRelation.toPhysicalExec, which
+        // must still carry the resume. fileList still becomes EMPTY when splits exist.
+        ListingContinuation continuation = discovered.listingContinuation();
         if (discovered.splits().isEmpty() == false) {
-            return new SettledListing(relation, FileList.EMPTY, Map.of());
+            return new SettledListing(relation, FileList.EMPTY, Map.of(), continuation);
         }
-        return new SettledListing(relation, discovered.fileList(), discovered.schemaMap());
+        return new SettledListing(relation, discovered.fileList(), discovered.schemaMap(), continuation);
     }
 
     private static LogicalPlan rewriteFragmentListing(LogicalPlan fragment, List<SettledListing> settled) {
@@ -1192,10 +1276,14 @@ public class ComputeService {
                 if (candidate.relation() != relation) {
                     continue;
                 }
-                if (candidate.fileList() == relation.fileList() && candidate.schemaMap() == relation.schemaMap()) {
+                if (candidate.fileList() == relation.fileList()
+                    && candidate.schemaMap() == relation.schemaMap()
+                    && candidate.listingContinuation() == relation.listingContinuation()) {
                     return relation;
                 }
-                return relation.withFileList(candidate.fileList()).withSchemaMap(candidate.schemaMap());
+                return relation.withFileList(candidate.fileList())
+                    .withSchemaMap(candidate.schemaMap())
+                    .withListingContinuation(candidate.listingContinuation());
             }
             return relation;
         });
@@ -1425,6 +1513,8 @@ public class ComputeService {
             final UnaryOperator<DiscoveryNodes> ready = externalWorkerReadiness::readyNodes;
             if (collected.splits().isEmpty()
                 || pinnedToCoordinator(configuration.pragmas())
+                || requestPagedListing(collected.plan(), configuration.pragmas())
+                || hasListingContinuation(collected.plan())
                 || allExternalWorkersJoining(clusterService.state().nodes(), ready) == false) {
                 runAfterDiscovery.accept(0L);
                 return;

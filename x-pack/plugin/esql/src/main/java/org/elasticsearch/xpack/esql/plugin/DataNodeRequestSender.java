@@ -23,7 +23,6 @@ import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.project.ProjectResolver;
-import org.elasticsearch.cluster.routing.AllocationId;
 import org.elasticsearch.cluster.routing.IndexRoutingTable;
 import org.elasticsearch.cluster.routing.IndexShardRoutingTable;
 import org.elasticsearch.cluster.routing.RoutingTable;
@@ -91,6 +90,7 @@ import static org.elasticsearch.core.TimeValue.timeValueNanos;
 abstract class DataNodeRequestSender {
 
     private static final Logger LOGGER = LogManager.getLogger(DataNodeRequestSender.class);
+    // log4j, not org.elasticsearch.logging: ClusterStateObserver takes a log4j logger
     private static final org.apache.logging.log4j.Logger OBSERVER_LOGGER = org.apache.logging.log4j.LogManager.getLogger(
         DataNodeRequestSender.class
     );
@@ -115,11 +115,11 @@ abstract class DataNodeRequestSender {
     private final CancellableTask rootTask;
     private final ThreadPool threadPool;
     private final TimeValue routingWaitTimeout;
-    private final ShardResolutionMetrics metrics;
     /**
      * The project of the query, read once from the thread that builds the sender, which carries the query's context. Every routing
-     * lookup made later takes this id. Some of them run where that context is not installed: the predicate of a routing wait runs
-     * on the cluster applier thread, where {@link ProjectResolver} would name another project or throw.
+     * lookup made later takes this id, since the responses that trigger them arrive on threads that do not carry that context. The
+     * predicate of a routing wait runs on the cluster applier thread, where {@link ProjectResolver} would name another project or
+     * throw.
      */
     private final ProjectId projectId;
 
@@ -136,15 +136,19 @@ abstract class DataNodeRequestSender {
     private final Map<ShardId, ShardFailure> shardFailures = ConcurrentCollections.newConcurrentMap();
     /**
      * For each shard, the nodes that were {@link NodeFailure#UNREACHABLE unreachable} for a request that held it. Read only when
-     * the routing wait is switched off, where it is what {@link #triedCopies} is otherwise. Such a node is left out when that shard
-     * is resolved again, also where the routing still places a copy on it: nothing waits between two passes then, so a request to
-     * a node that is still not connected fails at once, and asking it again in every pass would only use up the resolution attempts
-     * that other shards need. The node is not left out for other shards, since a lost connection may be transient.
+     * the routing wait is switched off; with the wait on, the {@link #triedCopies} do its job, by allocation. Such a node is left
+     * out when that shard is resolved again, also where the routing still places a copy on it: nothing waits between two passes
+     * then, so a request to a node that is still not connected fails at once, and asking it again in every pass would only use up
+     * the resolution attempts that other shards need. The node is not left out for other shards, since a lost connection may be
+     * transient.
      */
     private final Map<ShardId, Set<DiscoveryNode>> unreachableNodes = ConcurrentCollections.newConcurrentMap();
     /**
-     * The copies of a shard that failed as unavailable, by {@link AllocationId#getId}. The value says whether the routing showed
-     * the copy active when the request was sent: a copy tried while initializing is untried again once active.
+     * The copies of a shard that a request failed on, by allocation id. Only a shard that failed as unavailable is resolved again, so
+     * only those entries are read. The value says whether the routing showed the copy active when the request was sent: a copy tried
+     * while it was the target of a relocation is untried again once it is active. The latest send wins: for one allocation id the
+     * routing only goes from relocation target to active, and the sender keeps one request per node outstanding, so a later send
+     * shows the copy at least as active as an earlier one.
      * <p>
      * Copies are told apart by allocation id and not by node, so that a shard that comes back on a node that failed it before, under
      * a new allocation, is tried there again, while the same copy is not asked twice under unchanged routing.
@@ -159,8 +163,11 @@ abstract class DataNodeRequestSender {
     // waitsToStart but not yet added to activeWaits still ends with QUERY_FAILED instead of running until timeout.
     private volatile boolean reportedFailure = false;
     private final AtomicInteger remainingUnavailableShardResolutionAttempts;
-    private final AtomicBoolean attemptsExhaustedCounted = new AtomicBoolean();
+    private final ShardResolutionMetrics metrics;
+    private boolean attemptsExhaustedCounted = false; // guarded by sendingLock
+    private final ReplicaSelectionStats replicaSelectionStats;
 
+    /** The shards parked for a {@link RoutingWait}: neither resolved again nor failed until the wait ends. */
     private final Set<ShardId> waitingShards = new HashSet<>(); // guarded by sendingLock
     /**
      * When the stall of a shard ends, in relative millis, or {@link #STALL_EXPIRED}. Guarded by {@link #sendingLock}.
@@ -172,9 +179,13 @@ abstract class DataNodeRequestSender {
      */
     private static final long STALL_EXPIRED = Long.MIN_VALUE;
     private boolean clusterServiceClosed; // guarded by sendingLock
+    /** The outcomes of the waits that ended, applied by the next pass. */
     private final Queue<EndedWait> endedWaits = ConcurrentCollections.newQueue();
+    /** The waits created by a pass, started once the pass has released {@link #sendingLock}. */
     private final Queue<RoutingWait> waitsToStart = ConcurrentCollections.newQueue();
+    /** The waits started and not ended, which the hooks on cancellation and on the end of the query end. */
     private final Set<RoutingWait> activeWaits = ConcurrentCollections.newConcurrentSet();
+    /** The hooks cannot be removed once added, so they are added once per sender, by the first wait that starts. */
     private final AtomicBoolean hooksRegistered = new AtomicBoolean();
 
     DataNodeRequestSender(
@@ -191,7 +202,8 @@ abstract class DataNodeRequestSender {
         int concurrentRequests,
         int unavailableShardResolutionAttempts,
         TimeValue routingWaitTimeout,
-        ShardResolutionMetrics metrics
+        ShardResolutionMetrics metrics,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         this.clusterService = clusterService;
         this.projectResolver = projectResolver;
@@ -201,7 +213,6 @@ abstract class DataNodeRequestSender {
         this.rootTask = rootTask;
         this.threadPool = transportService.getThreadPool();
         this.routingWaitTimeout = routingWaitTimeout;
-        this.metrics = metrics;
         this.originalIndices = originalIndices;
         this.requestFilter = requestFilter;
         this.slices = slices;
@@ -211,6 +222,8 @@ abstract class DataNodeRequestSender {
         this.remainingUnavailableShardResolutionAttempts = new AtomicInteger(
             unavailableShardResolutionAttempts >= 0 ? unavailableShardResolutionAttempts : Integer.MAX_VALUE
         );
+        this.metrics = metrics;
+        this.replicaSelectionStats = replicaSelectionStats;
     }
 
     /**
@@ -295,72 +308,11 @@ abstract class DataNodeRequestSender {
             while (sendingLock.tryLock()) {
                 try {
                     if (changed.compareAndSet(true, false)) {
-                        applyEndedWaits();
-                        var pendingRetries = new HashSet<ShardId>();
-                        for (ShardId shardId : pendingShardIds) {
-                            if (waitingShards.contains(shardId) == false && targetShards.getShard(shardId).remainingNodes.isEmpty()) {
-                                if (isRetryableFailure(shardFailures.get(shardId))) {
-                                    pendingRetries.add(shardId);
-                                }
-                            }
-                        }
-                        final Set<ShardId> parked = new HashSet<>();
-                        ClusterState resolvedOn = null;
-                        if (pendingRetries.isEmpty() == false) {
-                            if (routingWaitTimeout.millis() == 0) {
-                                resolveAgain(targetShards, pendingRetries);
-                            } else {
-                                resolvedOn = resolveAgainOrPark(targetShards, pendingRetries, parked);
-                            }
-                        }
-                        // Once the failures were reported their entries are gone, while the shards stay pending. A pass that runs
-                        // after that, for the outcome of a wait or a late response, must not read a missing entry as a shard
-                        // without copies and report that on top of the failure the shard really had.
-                        if (reportedFailure == false) {
-                            for (ShardId shardId : pendingShardIds) {
-                                if (targetShards.getShard(shardId).remainingNodes.isEmpty()
-                                    && waitingShards.contains(shardId) == false
-                                    && (isRetryableFailure(shardFailures.get(shardId)) == false || pendingRetries.contains(shardId))) {
-                                    shardFailures.compute(
-                                        shardId,
-                                        (k, v) -> new ShardFailure(
-                                            true,
-                                            false,
-                                            v == null ? new NoShardAvailableActionException(shardId, "no shard copies found") : v.failure
-                                        )
-                                    );
-                                }
-                            }
-                        }
-                        if (reportedFailure
-                            || (allowPartialResults == false
-                                && shardFailures.values().stream().anyMatch(shardFailure -> shardFailure.fatal))) {
-                            reportedFailure = true;
+                        if (reportedFailure) {
                             reportFailures(computeListener);
-                            RoutingWait queuedWait;
-                            while ((queuedWait = waitsToStart.poll()) != null) {
-                                queuedWait.end(WaitOutcome.QUERY_FAILED);
-                            }
-                            for (RoutingWait wait : List.copyOf(activeWaits)) {
-                                wait.end(WaitOutcome.QUERY_FAILED);
-                            }
+                            endWaitsOnReportedFailure();
                         } else {
-                            if (parked.isEmpty() == false) {
-                                long deadline = parked.stream().mapToLong(stallDeadlines::get).min().orElseThrow();
-                                waitsToStart.add(
-                                    new RoutingWait(
-                                        resolvedOn,
-                                        parked,
-                                        deadline,
-                                        computeListener.acquireAvoid(),
-                                        targetShards,
-                                        computeListener
-                                    )
-                                );
-                            }
-                            for (NodeRequest request : selectNodeRequests(targetShards)) {
-                                sendOneNodeRequest(targetShards, computeListener, request);
-                            }
+                            failOrSendPendingShards(targetShards, computeListener);
                         }
                     }
                 } finally {
@@ -382,12 +334,78 @@ abstract class DataNodeRequestSender {
     }
 
     /**
+     * Applies the outcomes of the routing waits that ended, fails the pending shards that have no copy left to try and are not
+     * parked for a wait, and then either reports the failures, if one of them fails the query, or queues a wait for the shards
+     * parked in this pass and sends the next node requests.
+     * <p>
+     * Only runs until a failure is reported. Nothing is sent after that, and later passes only report the failures that arrived since.
+     * Reporting a failure forgets it, so a shard it left pending without copies would look here as if it never had any, and fail with
+     * "no shard copies found". That failure would win over the cancellation that usually follows the first failure.
+     */
+    private void failOrSendPendingShards(TargetShards targetShards, ComputeListener computeListener) {
+        assert sendingLock.isHeldByCurrentThread();
+        assert reportedFailure == false;
+        applyEndedWaits();
+        var pendingRetries = new HashSet<ShardId>();
+        for (ShardId shardId : pendingShardIds) {
+            if (waitingShards.contains(shardId) == false && targetShards.getShard(shardId).remainingNodes.isEmpty()) {
+                if (isRetryableFailure(shardFailures.get(shardId))) {
+                    pendingRetries.add(shardId);
+                }
+            }
+        }
+        final Set<ShardId> parked = new HashSet<>();
+        ClusterState resolvedOn = null;
+        if (pendingRetries.isEmpty() == false) {
+            if (routingWaitTimeout.millis() == 0) {
+                resolveAgain(targetShards, pendingRetries);
+            } else {
+                resolvedOn = resolveAgainOrPark(targetShards, pendingRetries, parked);
+            }
+        }
+        for (ShardId shardId : pendingShardIds) {
+            // A parked shard keeps its retryable failure, but is not failed for it: its wait decides.
+            if (targetShards.getShard(shardId).remainingNodes.isEmpty()
+                && waitingShards.contains(shardId) == false
+                && (isRetryableFailure(shardFailures.get(shardId)) == false || pendingRetries.contains(shardId))) {
+                shardFailures.compute(
+                    shardId,
+                    (k, v) -> new ShardFailure(
+                        true,
+                        false,
+                        v == null ? new NoShardAvailableActionException(shardId, "no shard copies found") : v.failure
+                    )
+                );
+            }
+        }
+        if (allowPartialResults == false && shardFailures.values().stream().anyMatch(shardFailure -> shardFailure.fatal)) {
+            reportedFailure = true;
+            reportFailures(computeListener);
+            endWaitsOnReportedFailure();
+        } else {
+            if (parked.isEmpty() == false) {
+                long deadline = parked.stream().mapToLong(stallDeadlines::get).min().orElseThrow();
+                // the reference is taken here, before the pass releases its own
+                waitsToStart.add(
+                    new RoutingWait(resolvedOn, parked, deadline, computeListener.acquireAvoid(), targetShards, computeListener)
+                );
+            }
+            for (NodeRequest request : selectNodeRequests(targetShards)) {
+                sendOneNodeRequest(targetShards, computeListener, request);
+            }
+        }
+    }
+
+    /**
      * The retry of a sender whose routing wait is switched off. Resolves again the shards that have no copy left to try and whose
-     * failures allow it, on the routing this node has, and gives each the active copies it resolves to that are not on a node that
-     * was {@link #unreachableNodes unreachable} for this shard. A shard that gets none is failed by the caller in the same pass,
-     * with the failure it has.
+     * failures allow it, on the routing this node has, and gives each the copies that were not {@link #triedCopies tried},
+     * relocation targets included, so that a retry follows a shard that is moving. A shard whose copies have all been tried gets
+     * the active ones again, as it always did: nothing waits for newer routing, so a stall is retried on what the routing lists.
+     * None of these is a node that was {@link #unreachableNodes unreachable} for this shard. A shard that gets none is failed by
+     * the caller in the same pass, with the failure it has.
      * <p>
      * No shard gets a copy once the resolution attempts are spent: the query has resolved its shards as often as it is allowed to.
+     * The first time this is found, the sender is counted in {@link ShardResolutionMetrics#attemptsExhausted()}.
      * None gets one once the query is cancelled either: nothing is started on another node for the cancellation to stop.
      * <p>
      * The pass is charged against the resolution attempts once, if it gave a copy to a shard.
@@ -402,16 +420,16 @@ abstract class DataNodeRequestSender {
             return;
         }
         boolean charged = false;
-        for (var entry : resolveShards(pendingRetries).copies.entrySet()) {
+        for (var entry : resolveShards(pendingRetries).copies().entrySet()) {
             final ShardId shardId = entry.getKey();
-            final List<DiscoveryNode> remainingNodes = targetShards.getShard(shardId).remainingNodes;
+            final List<ShardCopy> copies = entry.getValue();
             final Set<DiscoveryNode> unreachable = unreachableNodes.getOrDefault(shardId, Set.of());
-            for (DiscoveryNode node : activeCopies(entry.getValue())) {
-                if (unreachable.contains(node) == false) {
-                    remainingNodes.add(node);
-                    charged = true;
-                }
+            List<DiscoveryNode> nodes = reachable(untriedCopies(copies, triedCopies.getOrDefault(shardId, Map.of())).nodes(), unreachable);
+            if (nodes.isEmpty()) {
+                nodes = reachable(activeCopies(copies), unreachable);
             }
+            targetShards.getShard(shardId).remainingNodes.addAll(nodes);
+            charged |= nodes.isEmpty() == false;
         }
         if (charged) {
             remainingUnavailableShardResolutionAttempts.decrementAndGet();
@@ -427,9 +445,10 @@ abstract class DataNodeRequestSender {
      * A shard whose wait timed out gets one last try of its active copies, tried or not, and is not resolved again after it.
      * <p>
      * The pass is charged against the resolution attempts once, if it gave an untried copy to a shard. With the attempts spent no
-     * shard gets one and none is parked, since the copy it would wait for could not be charged. The last try is not charged and
-     * not held back. Nothing is resolved for a query that is cancelled, whose shards end as cancelled, or that needs no more
-     * results, whose shards are skipped.
+     * shard gets one and none is parked, since the copy it would wait for could not be charged; the first time this is found, the
+     * sender is counted in {@link ShardResolutionMetrics#attemptsExhausted()}. The last try is not charged and not held back.
+     * Nothing is resolved for a query that is cancelled, whose shards end as cancelled, or that needs no more results, whose shards
+     * are skipped.
      *
      * @param parked receives the shards that were parked
      * @return the state the shards were resolved on, which the wait of the parked ones observes from, or {@code null}
@@ -460,7 +479,7 @@ abstract class DataNodeRequestSender {
                 continue;
             }
             final List<DiscoveryNode> remainingNodes = targetShards.getShard(shardId).remainingNodes;
-            final List<ShardCopy> copies = resolved.copies.get(shardId);
+            final List<ShardCopy> copies = resolved.copies().get(shardId);
             if (stallExpired(shardId)) {
                 remainingNodes.addAll(activeCopies(copies));
                 stallDeadlines.remove(shardId);
@@ -468,10 +487,10 @@ abstract class DataNodeRequestSender {
                 continue;
             }
             final RoutingAnswer answer = untriedCopies(copies, triedCopies.getOrDefault(shardId, Map.of()));
-            switch (answer.kind) {
+            switch (answer.kind()) {
                 case COPY -> {
                     if (budgetLeft) {
-                        remainingNodes.addAll(answer.nodes);
+                        remainingNodes.addAll(answer.nodes());
                         stallDeadlines.remove(shardId);
                         charged = true;
                     } else {
@@ -493,9 +512,14 @@ abstract class DataNodeRequestSender {
         if (charged) {
             remainingUnavailableShardResolutionAttempts.decrementAndGet();
         }
-        return resolved.state;
+        return resolved.state();
     }
 
+    /**
+     * Applies the outcomes of the waits that ended. The two signals that end every wait are read again here, on the search pool:
+     * an outcome can have waited in the executor's queue while the query was cancelled or finished, and only one outcome per wait
+     * is ever queued.
+     */
     private void applyEndedWaits() {
         assert sendingLock.isHeldByCurrentThread();
         final boolean cancelled = rootTask.isCancelled();
@@ -534,6 +558,22 @@ abstract class DataNodeRequestSender {
         }
     }
 
+    /**
+     * Once a failure is reported nothing is resolved or sent any more, so no shard waits for routing: every wait queued or started
+     * ends with {@link WaitOutcome#QUERY_FAILED}, rather than hold the compute listener until its timeout. The outcomes of the waits
+     * that ended are dropped unapplied, since applying them would only resolve, skip or fail shards of a query that has failed.
+     */
+    private void endWaitsOnReportedFailure() {
+        assert sendingLock.isHeldByCurrentThread();
+        assert reportedFailure;
+        RoutingWait queuedWait;
+        while ((queuedWait = waitsToStart.poll()) != null) {
+            queuedWait.end(WaitOutcome.QUERY_FAILED);
+        }
+        endAll(WaitOutcome.QUERY_FAILED);
+        endedWaits.clear();
+    }
+
     /** Whether the wait of the shard timed out, so that the shard is due its last try. */
     private boolean stallExpired(ShardId shardId) {
         assert sendingLock.isHeldByCurrentThread();
@@ -541,7 +581,9 @@ abstract class DataNodeRequestSender {
         return deadline != null && deadline == STALL_EXPIRED;
     }
 
+    /** The query needs no more results: the shard is counted as skipped and forgotten, not failed. */
     private void skipShard(ShardId shardId) {
+        assert sendingLock.isHeldByCurrentThread();
         if (pendingShardIds.remove(shardId)) {
             skippedShards.incrementAndGet();
         }
@@ -551,7 +593,9 @@ abstract class DataNodeRequestSender {
     }
 
     private void countAttemptsExhausted() {
-        if (attemptsExhaustedCounted.compareAndSet(false, true)) {
+        assert sendingLock.isHeldByCurrentThread();
+        if (attemptsExhaustedCounted == false) {
+            attemptsExhaustedCounted = true;
             metrics.attemptsExhausted();
         }
     }
@@ -592,6 +636,9 @@ abstract class DataNodeRequestSender {
     }
 
     private void sendOneNodeRequest(TargetShards targetShards, ComputeListener computeListener, NodeRequest request) {
+        assert sendingLock.isHeldByCurrentThread();
+        // The copy each shard is sent to is read from one applied state now: by the time the request fails, the routing may show
+        // another copy on the node, or this one started.
         final ClusterState applied = clusterService.state();
         final Map<ShardId, SentCopy> sent = new HashMap<>();
         for (DataNodeRequest.Shard shard : request.shards) {
@@ -601,9 +648,13 @@ abstract class DataNodeRequestSender {
             }
         }
         final ActionListener<DriverCompletionInfo> listener = computeListener.acquireCompute();
+        final String nodeId = request.node.getId();
+        final long startNanos = System.nanoTime();
+        replicaSelectionStats.onRequestSent(nodeId);
         sendRequest(request.node, request.shards, request.aliasFilters, new NodeListener() {
 
             void onAfterRequest() {
+                replicaSelectionStats.onRequestCompleted(nodeId);
                 nodePermits.get(request.node).release();
                 if (concurrentRequests != null) {
                     concurrentRequests.release();
@@ -614,6 +665,8 @@ abstract class DataNodeRequestSender {
             @Override
             public void onResponse(DataNodeComputeResponse response) {
                 try {
+                    // ranks the copies for the queries that start from now on
+                    replicaSelectionStats.onResponse(nodeId, response, System.nanoTime() - startNanos);
                     // remove failures of successful shards
                     for (var shard : request.shards) {
                         ShardId shardId = shard.shardId();
@@ -752,6 +805,9 @@ abstract class DataNodeRequestSender {
         return allowPartialResults ? classifyNodeFailure(e) : NodeFailure.OTHER;
     }
 
+    /**
+     * @param sentCopy the copy the failed request went to, or {@code null} if the routing showed none on its node
+     */
     private void trackShardLevelFailure(
         ShardId shardId,
         boolean fatal,
@@ -766,9 +822,9 @@ abstract class DataNodeRequestSender {
             case UNREACHABLE -> true;
             case OTHER -> e instanceof NoShardAvailableActionException;
         };
-        if (resolvable && sentCopy != null) {
+        if (sentCopy != null) {
             triedCopies.computeIfAbsent(shardId, ignored -> ConcurrentCollections.newConcurrentMap())
-                .merge(sentCopy.allocationId, sentCopy.active, Boolean::logicalOr);
+                .put(sentCopy.allocationId, sentCopy.active);
         }
         // A node that could not be reached, without holding results, sends the shard elsewhere, and the failure of an earlier copy
         // says more than this one. If the node may hold results the shard fails here, with this failure.
@@ -847,7 +903,7 @@ abstract class DataNodeRequestSender {
     /**
      * One searchable copy as the routing lists it.
      *
-     * @param allocationId {@link AllocationId#getId}, which a relocation target keeps when it starts. It tells a copy that was
+     * @param allocationId the allocation id of the copy, which a relocation target keeps when it starts. It tells a copy that was
      *                     tried from a new one on the same node.
      */
     record ShardCopy(DiscoveryNode node, String allocationId, CopyState state) {}
@@ -864,8 +920,8 @@ abstract class DataNodeRequestSender {
      * The copy a request was sent to, as the applied state showed it when the request was sent. It is recorded then and read when
      * the request fails, since by that time the routing may show another copy on the node, or the same one started.
      *
-     * @param active whether the routing showed the copy active; a copy that failed while it was initializing is tried again once
-     *               it is active
+     * @param active whether the routing showed the copy active; a copy that failed while it was a relocation target is tried again
+     *               once it is active
      */
     record SentCopy(String allocationId, boolean active) {}
 
@@ -888,8 +944,10 @@ abstract class DataNodeRequestSender {
     record RoutingAnswer(Untried kind, List<DiscoveryNode> nodes) {}
 
     /**
-     * Compares the copies the routing lists for a shard with the ones that were tried. Static and total, since it also runs in the
-     * predicate of a routing wait on the cluster applier thread, where it must neither throw nor read anything of the pass.
+     * Compares the copies the routing lists for a shard with the ones that were tried, and gives the nodes of the copies that were
+     * not: the active ones first, then the relocation targets. An initializing copy is never one of them. Static and total, since it
+     * also runs in the predicate of a routing wait on the cluster applier thread, where it must neither throw nor read anything of
+     * the pass.
      *
      * @param copies the copies of the shard as {@link #resolve} lists them, or {@code null} when the routing does not have the shard
      * @param tried  the copies that failed as unavailable, see {@link #triedCopies}
@@ -911,7 +969,14 @@ abstract class DataNodeRequestSender {
         return nodes.isEmpty() ? new RoutingAnswer(Untried.NONE_YET, List.of()) : new RoutingAnswer(Untried.COPY, nodes);
     }
 
-    /** The nodes of the active copies, which is what a sender that does not wait for routing retries on, as does a last try. */
+    private static List<DiscoveryNode> reachable(List<DiscoveryNode> nodes, Set<DiscoveryNode> unreachable) {
+        return nodes.stream().filter(node -> unreachable.contains(node) == false).toList();
+    }
+
+    /**
+     * The nodes of the active copies, which is what a shard whose copies were all tried is retried on without the routing wait, and
+     * what the last try of a wait that timed out goes to. None for a shard that the routing does not have.
+     */
     private static List<DiscoveryNode> activeCopies(@Nullable List<ShardCopy> copies) {
         return copies == null ? List.of() : copies.stream().filter(copy -> copy.state == CopyState.ACTIVE).map(ShardCopy::node).toList();
     }
@@ -1058,13 +1123,20 @@ abstract class DataNodeRequestSender {
         return false;
     }
 
+    /**
+     * Attempts to resolve shards locations after they have been moved, on the applied state, which it returns with them
+     */
     ResolvedShards resolveShards(Set<ShardId> shardIds) {
         ClusterState state = clusterService.state();
         return new ResolvedShards(state, resolve(state, projectId, shardIds));
     }
 
     /**
-     * Resolves without throwing or consulting thread context, since routing-wait predicates run on the cluster applier thread.
+     * The searchable copies of the shards in the routing of the project: the active ones in routing order, then the target of each
+     * relocating one, then the ones that initialize without a relocation. Neither throws nor consults the thread context, since the
+     * predicate of a routing wait runs it on the cluster applier thread. There is no entry for a shard whose index or shard table
+     * the state does not have, as for all of them when it does not have the project. A copy on a node the state does not list is
+     * left out.
      */
     static Map<ShardId, List<ShardCopy>> resolve(ClusterState state, ProjectId projectId, Set<ShardId> shardIds) {
         RoutingTable routingTable = state.globalRoutingTable().routingTables().get(projectId);
@@ -1073,28 +1145,25 @@ abstract class DataNodeRequestSender {
         }
         Map<ShardId, List<ShardCopy>> result = new HashMap<>();
         for (ShardId shardId : shardIds) {
-            IndexRoutingTable index = routingTable.index(shardId.getIndex());
-            if (index == null) {
-                continue;
-            }
-            IndexShardRoutingTable shardTable = index.shard(shardId.id());
+            IndexShardRoutingTable shardTable = shardTable(routingTable, shardId);
             if (shardTable == null) {
                 continue;
             }
             List<ShardCopy> copies = new ArrayList<>();
-            List<ShardRouting> routings = shardTable.allShards().toList();
+            List<ShardRouting> routings = searchableCopies(shardTable);
             for (ShardRouting shard : routings) {
-                if (shard.active() && shard.isSearchable()) {
+                if (shard.active()) {
                     addCopy(state, copies, shard, CopyState.ACTIVE);
                 }
             }
             for (ShardRouting shard : routings) {
-                if (shard.relocating() && shard.isSearchable()) {
+                if (shard.relocating()) {
                     addCopy(state, copies, shard.getTargetRelocatingShard(), CopyState.RELOCATION_TARGET);
                 }
             }
+            // allShards() does not list relocation targets, so these are the copies that initialize on their own
             for (ShardRouting shard : routings) {
-                if (shard.initializing() && shard.isSearchable()) {
+                if (shard.initializing()) {
                     addCopy(state, copies, shard, CopyState.INITIALIZING);
                 }
             }
@@ -1105,28 +1174,40 @@ abstract class DataNodeRequestSender {
 
     private static void addCopy(ClusterState state, List<ShardCopy> copies, ShardRouting shard, CopyState copyState) {
         DiscoveryNode node = state.nodes().get(shard.currentNodeId());
-        if (node != null && shard.allocationId() != null) {
+        if (node != null) {
             copies.add(new ShardCopy(node, shard.allocationId().getId(), copyState));
         }
     }
 
+    @Nullable
+    private static IndexShardRoutingTable shardTable(RoutingTable routingTable, ShardId shardId) {
+        IndexRoutingTable index = routingTable.index(shardId.getIndex());
+        return index == null ? null : index.shard(shardId.id());
+    }
+
+    /** The copies whose role allows a search: the only ones that are resolved to, and so the only ones recorded as tried. */
+    private static List<ShardRouting> searchableCopies(IndexShardRoutingTable shardTable) {
+        return shardTable.allShards().filter(ShardRouting::isSearchable).toList();
+    }
+
     /**
-     * Finds which allocation was targeted using one applied state, so later routing changes cannot rewrite the send's identity.
+     * The copy of the shard that a request to the node goes to in the applied state: the active searchable copy on the node, or the
+     * target of a relocation of a searchable copy to it, which is not active. {@code null} if the state shows none, e.g. for a
+     * deleted index.
+     * <p>
+     * Overridable so that the legacy test harness can return {@code new SentCopy(node.getId(), true)}: the older tests publish no
+     * routing, and with a copy recorded per node they still pin the fallback of a stall to the active copies.
      */
     @Nullable
     SentCopy sentCopy(ClusterState applied, ShardId shardId, DiscoveryNode node) {
         RoutingTable routingTable = applied.globalRoutingTable().routingTables().get(projectId);
-        if (routingTable == null) {
-            return null;
-        }
-        IndexRoutingTable index = routingTable.index(shardId.getIndex());
-        IndexShardRoutingTable shardTable = index == null ? null : index.shard(shardId.id());
+        IndexShardRoutingTable shardTable = routingTable == null ? null : shardTable(routingTable, shardId);
         if (shardTable == null) {
             return null;
         }
-        for (ShardRouting shard : shardTable.allShards().toList()) {
-            if (node.getId().equals(shard.currentNodeId()) && (shard.active() || shard.initializing())) {
-                return new SentCopy(shard.allocationId().getId(), shard.active());
+        for (ShardRouting shard : searchableCopies(shardTable)) {
+            if (node.getId().equals(shard.currentNodeId()) && shard.active()) {
+                return new SentCopy(shard.allocationId().getId(), true);
             }
             if (shard.relocating()) {
                 ShardRouting target = shard.getTargetRelocatingShard();

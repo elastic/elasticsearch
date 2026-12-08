@@ -136,6 +136,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     private final ExchangeService exchangeService;
     private final Executor searchExecutor;
     private final ThreadPool threadPool;
+    private final ReplicaSelectionStats replicaSelectionStats;
     /**
      * Resolved once: {@link Federation#FEDERATION_ENABLED} is node scoped and takes effect only after a restart, so
      * every external request on this node gets the same answer.
@@ -159,7 +160,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         TransportService transportService,
         ExchangeService exchangeService,
         Executor searchExecutor,
-        Client client
+        Client client,
+        ReplicaSelectionStats replicaSelectionStats
     ) {
         this.computeService = computeService;
         this.clusterService = clusterService;
@@ -169,6 +171,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
         this.exchangeService = exchangeService;
         this.searchExecutor = searchExecutor;
         this.threadPool = transportService.getThreadPool();
+        this.replicaSelectionStats = replicaSelectionStats;
         this.shardResolutionMetrics = new ShardResolutionMetrics(transportService.getTelemetryProvider().getMeterRegistry());
         this.federationAvailable = Federation.isAvailable(clusterService.getSettings());
         this.externalSourceAuthorizer = new ExternalSourceAuthorizer(
@@ -222,7 +225,8 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
             maxConcurrentNodesPerCluster == null ? -1 : maxConcurrentNodesPerCluster,
             configuration.pragmas().unavailableShardResolutionAttempts(),
             shardRoutingWaitTimeout.get(),
-            shardResolutionMetrics
+            shardResolutionMetrics,
+            replicaSelectionStats
         ) {
             @Override
             boolean isQueryFinished() {
@@ -1811,7 +1815,9 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
      * state, then the one {@link ReadyDeadline} every later wait of the same request draws on.
      */
     private void receive(DataNodeRequest request, TransportChannel channel, Task task, @Nullable ReadyDeadline deadline) {
-        ActionListener<DataNodeComputeResponse> channelListener = new ChannelActionListener<>(channel);
+        ActionListener<DataNodeComputeResponse> channelListener = new ChannelActionListener<DataNodeComputeResponse>(channel).map(
+            replicaSelectionStats::withLocalLoad
+        );
         // Old coordinators receive warnings as transport response headers rather than the ESQL_DRIVER_WARNINGS
         // wire field. Emit them here — before the channel serialises its ThreadContext — so they are included.
         final ActionListener<DataNodeComputeResponse> listener = channel.getVersion().supports(DriverCompletionInfo.ESQL_DRIVER_WARNINGS)

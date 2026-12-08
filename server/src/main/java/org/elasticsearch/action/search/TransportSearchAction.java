@@ -431,8 +431,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             searchRequest
         );
         QueryScheduler.QueryPart coordination = searchService.coordinate(task);
+        // Close before the caller listener. A multi-search starts its next item from that listener.
         queryInterceptor.wrapAndRun(
-            ActionListener.releaseAfter(listener, coordination),
+            ActionListener.releaseBefore(coordination, listener),
             searchCaptureContextBuilder,
             l -> ActionListener.run(
                 l,
@@ -2094,6 +2095,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 searchRequest.getLocalClusterAlias(),
                 indicesAndAliases,
                 concreteLocalIndices,
+                responseCollectorService,
+                searchTransportService.getPendingSearchRequests(),
                 false
             );
 
@@ -2813,6 +2816,9 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
     /**
      * Create a list of {@link SearchShardIterator}s for the local indices we are searching.
      * This resolves aliases and index expressions.
+     *
+     * @param collector       the statistics that adaptive replica selection ranks the copies of each shard by
+     * @param pendingRequests the requests in flight per node id, a copy that the ranking changes
      */
     List<SearchShardIterator> getLocalShardsIterator(
         ProjectState projectState,
@@ -2820,6 +2826,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
         String clusterAlias,
         Set<ResolvedExpression> indicesAndAliases,
         String[] concreteIndices,
+        ResponseCollectorService collector,
+        Map<String, Long> pendingRequests,
         boolean shouldSort
     ) {
         concreteIndices = ignoreBlockedIndices(projectState, concreteIndices);
@@ -2830,15 +2838,7 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
             searchRequest.indices()
         );
         List<SearchShardRouting> shardRoutings = clusterService.operationRouting()
-            .searchShards(
-                projectState,
-                concreteIndices,
-                routingMap,
-                searchRequest.preference(),
-                responseCollectorService,
-                searchTransportService.getPendingSearchRequests(),
-                shouldSort
-            );
+            .searchShards(projectState, concreteIndices, routingMap, searchRequest.preference(), collector, pendingRequests, shouldSort);
         final Map<String, OriginalIndices> originalIndices = buildPerIndexOriginalIndices(
             projectState,
             indicesAndAliases,

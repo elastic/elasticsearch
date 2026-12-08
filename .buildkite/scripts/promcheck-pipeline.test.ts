@@ -11,14 +11,14 @@ const catalog = parseAllDocuments(readFileSync(resolve(ROOT, "catalog-info.yaml"
 const pullRequests = JSON.parse(readFileSync(resolve(ROOT, ".buildkite/pull-requests.json"), "utf8"));
 
 // These are Buildkite expressions evaluated at upload, before any job runs.
-const ONESHOT_CONDITION = 'build.source != "schedule"';
+const ON_DEMAND_CONDITION = 'build.source != "schedule"';
 const NIGHTLY_CONDITION = 'build.source == "schedule"';
 
 describe("shared promcheck YAML pipeline", () => {
   test.each([
     { args: [], message: "Unknown promcheck mode: <unset>" },
     { args: ["unknown"], message: "Unknown promcheck mode: unknown" },
-    { args: ["oneshot", "unknown"], message: "Unknown oneshot action: unknown" },
+    { args: ["--on-demand", "unknown"], message: "Unknown on-demand action: unknown" },
   ])("rejects invalid invocation $args before starting work", ({ args, message }) => {
     const result = spawnSync("bash", [resolve(ROOT, ".buildkite/scripts/validate-prometheus-compliance.sh"), ...args], {
       encoding: "utf8",
@@ -47,6 +47,7 @@ describe("shared promcheck YAML pipeline", () => {
     { comment: "buildkite run promcheck please", workload: undefined },
     { comment: "@elasticmachine run promcheck", workload: undefined },
     { comment: "buildkite run promcheck with prometheus-go", workload: "prometheus-go" },
+    { comment: "buildkite run promcheck with prometheus-go ", workload: "prometheus-go" },
     { comment: "buildkite run promcheck with grafanalabs-top100 please", workload: "grafanalabs-top100" },
     { comment: "@elasticsearchmachine run promcheck with prometheus-go", workload: "prometheus-go" },
   ])("the comment [$comment] starts a build with the corpus $workload", ({ comment, workload }) => {
@@ -72,7 +73,7 @@ describe("shared promcheck YAML pipeline", () => {
   );
 
   test("build source alone selects nightly or the PR-only steps", () => {
-    expect(pipeline.steps.filter((step) => step.if === ONESHOT_CONDITION).map((step) => step.key)).toEqual([
+    expect(pipeline.steps.filter((step) => step.if === ON_DEMAND_CONDITION).map((step) => step.key)).toEqual([
       "notify", "validate-prometheus-compliance",
     ]);
     expect(pipeline.steps.filter((step) => step.if === NIGHTLY_CONDITION).map((step) => step.key)).toEqual(["prometheus-nightly"]);
@@ -81,7 +82,7 @@ describe("shared promcheck YAML pipeline", () => {
   test("both modes and the notification use the single script", () => {
     const script = ".buildkite/scripts/validate-prometheus-compliance.sh";
     expect(pipeline.steps.map((step) => step.command)).toEqual([
-      `${script} oneshot notify`, `${script} oneshot`, `${script} nightly`,
+      `${script} --on-demand notify`, `${script} --on-demand`, `${script} --nightly --group-by "$.labels.dashboard[*]"`,
     ]);
   });
 
@@ -95,10 +96,13 @@ describe("shared promcheck YAML pipeline", () => {
   });
 
   test("Overview configuration is scoped to the experimental nightly step", () => {
-    expect(pipeline.env.PROMCHECK_RESULTS_SECRET).toBeUndefined();
+    expect(pipeline.env.PROMCHECK_RESULTS_SECRET_PATH).toBeUndefined();
     expect(pipeline.env.PROMCHECK_RESULTS_NAMESPACE).toBeUndefined();
     const nightly = pipeline.steps.find((step) => step.key === "prometheus-nightly");
+    expect(nightly.matrix).toEqual(["grafanalabs-top100", "compliance-tester"]);
+    expect(nightly.env.PROMCHECK_WORKLOAD).toBe("{{matrix}}");
     expect(nightly.env.PROMCHECK_RESULTS_NAMESPACE).toBe("experimental");
+    expect(nightly.env.PROMCHECK_RESULTS_SECRET_PATH).toBe("secret/ci/elastic-elasticsearch/promcheck-results");
     expect(nightly.env.PROMCHECK_RESULTS_URL).toBe("https://overview-elastic-cloud-com.es.us-east-1.aws.found.io");
   });
 });

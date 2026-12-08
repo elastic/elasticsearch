@@ -55,7 +55,8 @@ final class ShardResolutionMetrics {
     }
 
     /**
-     * A sender failed a shard because its resolution attempts were spent. Counted once per sender, the first time it happens.
+     * A sender found its resolution attempts spent while a shard had no copy left to try, so it will not resolve that shard again.
+     * Counted once per sender, the first time it happens. A sender whose attempts are set to zero counts at its first such shard.
      * <p>
      * This counts senders and not queries. A query has one sender per executed plan and per cluster, and nothing is shared between
      * the senders of a query that could tell them that another one has counted already. The number is an upper bound of the number

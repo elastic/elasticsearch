@@ -713,3 +713,8 @@ tests:
   - :x-pack:plugin:esql:internalClusterTest
   method: testStopWhileParkedOnFilteredRefill
   issue: https://github.com/elastic/elasticsearch/issues/169207
+- class: org.elasticsearch.smoketest.SmokeTestMultiNodeClientYamlTestSuiteIT
+  tasks:
+  - :qa:smoke-test-multinode:yamlRestTest
+  method: test {yaml=search/612_columnar_null_only_documents/exists matches only documents with a non-null value on a keyword field after a merge}
+  issue: https://github.com/elastic/elasticsearch/issues/169273

@@ -10,11 +10,12 @@ breaking:
     `esql.external.schema_max_fields` and a dataset's `schema_max_fields` now limit the schema a
     query reads with, rather than every file's width. When that schema is already fixed, by
     `mappings` or by the first file under `first_file_wins`, a later file is read with it even if
-    the file has more columns than the limit, where under `first_file_wins` that file was refused.
+    the file has more columns than the limit. Under `first_file_wins`, a later CSV, TSV, or
+    compressed NDJSON file that wide was previously refused.
   impact: >-
-    A CSV, TSV, NDJSON, or Parquet file with more columns than `esql.external.schema_max_fields`
-    allows, reached under `first_file_wins` behind a narrower first file, is now read rather than
-    refused. In the other direction, a dataset that declares its columns is now refused over a file
+    A CSV or TSV file, or a compressed NDJSON file, with more columns or fields than
+    `esql.external.schema_max_fields` allows, reached under `first_file_wins` behind a narrower
+    first file, is now read rather than refused. In the other direction, a dataset that declares its columns is now refused over a file
     wider than `esql.external.schema_max_fields` can be set to (100,000), where the file was
     previously read: a CSV or TSV file whose header has more than 100,000 columns, a headerless CSV
     or TSV file read in parallel whose sampled rows have more than 100,000 columns, and an NDJSON

@@ -31,8 +31,11 @@ public interface IngestedSourceWriter {
      * Sets the source of {@code request}, whose metadata, such as the index that it targets, is already what the pipelines made it.
      *
      * <p>The size that {@code request.indexSource().byteLength()} reports afterwards is what the document is taken to occupy: its
-     * growth over the size before is charged to the {@link IngestMemoryAccountant}, and if that is rejected the request is given
-     * its original source again and fails.
+     * growth over the size before is charged to the {@link IngestMemoryAccountant}.
+     *
+     * <p>If the writer throws, or if that charge is rejected, the document fails and the request is given its original source
+     * again. That is all that is undone: the writer is not called again, so anything else that it changed is its own responsibility
+     * to undo.
      *
      * <p>Only the source of the request is for the writer to change. Its metadata is left as the pipelines made it.
      *
@@ -40,8 +43,7 @@ public interface IngestedSourceWriter {
      * @param source the source that the pipelines left, already checked for references to itself. It is not used again by the
      *               ingest service once this returns, apart from reading its {@code @timestamp}, so it may be kept but must
      *               not be changed.
-     * @throws RuntimeException if the source cannot be written, which fails the document as a pipeline failing does. The request is
-     *                          given its original source again, so the writer need not undo what it did before it failed.
+     * @throws RuntimeException if the source cannot be written, which fails the document as a pipeline failing does
      */
     void write(IndexRequest request, Map<String, Object> source);
 }

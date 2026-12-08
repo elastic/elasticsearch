@@ -1,0 +1,1 @@
+FROM dns | WHERE NOT NESTED_ANY(answers, answers.ttl < 60) | KEEP question

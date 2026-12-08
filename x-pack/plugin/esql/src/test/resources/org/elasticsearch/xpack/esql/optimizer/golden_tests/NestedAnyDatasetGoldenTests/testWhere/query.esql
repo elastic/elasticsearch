@@ -1,0 +1,1 @@
+FROM dns | WHERE NESTED_ANY(answers, answers.type == "CNAME" AND answers.ttl < 60) | KEEP question

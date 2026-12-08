@@ -50,6 +50,14 @@ public final class PushDownNestedPredicateEvalPastLimit extends OptimizerRules.O
         return new Project(eval.source(), new Eval(eval.source(), pushed, others), eval.output());
     }
 
+    /**
+     * Whether the {@link Eval} holds a nested predicate that only a dataset's reader can evaluate. A {@link Limit} must stay above such
+     * an {@link Eval}, also on a data node: pushing it below would leave the {@link Eval} off the source and undo this rule.
+     */
+    public static boolean needsReader(Eval eval) {
+        return eval.fields().stream().anyMatch(field -> isNestedPredicate(field.child())) && readsFromExternalRelation(eval);
+    }
+
     private static boolean isNestedPredicate(Expression value) {
         return value instanceof NestedPredicate || (value instanceof Not not && not.field() instanceof NestedPredicate);
     }

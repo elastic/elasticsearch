@@ -1,0 +1,5 @@
+Project[[question{r}#0, hit{r}#1]]
+\_Limit[1000[INTEGER],false,false]
+  \_Eval[[NESTEDPREDICATE(answers.ttl{r}#2 < 60[INTEGER]) AS hit#1]]
+    \_Filter[question{r}#0 == www.example.com[KEYWORD]]
+      \_ExternalRelation[dns.parquet][parquet][question{r}#0]

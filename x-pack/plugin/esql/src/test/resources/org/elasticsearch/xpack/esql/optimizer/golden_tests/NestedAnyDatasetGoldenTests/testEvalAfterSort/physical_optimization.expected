@@ -1,0 +1,8 @@
+ProjectExec[[question{r}#0, hit{r}#1]]
+\_TopNExec[[Order[question{r}#0,ASC,LAST]],1000[INTEGER],null]
+  \_ExchangeExec[[question{r}#0, hit{r}#1],false]
+    \_FragmentExec[filter=null, estimatedRowSize=0, reducer=[], fragment=[<>
+Project[[question{r}#0, hit{r}#1]]
+\_TopN[[Order[question{r}#0,ASC,LAST]],1000[INTEGER],false]
+  \_Eval[[NESTEDPREDICATE(answers.ttl{r}#2 < 60[INTEGER]) AS hit#1]]
+    \_ExternalRelation[dns.parquet][parquet][question{r}#0]<>]]

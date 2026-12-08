@@ -1,0 +1,1 @@
+FROM dns | WHERE question == "www.example.com" | EVAL hit = NESTED_ANY(answers, answers.ttl < 60) | KEEP question, hit

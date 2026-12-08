@@ -28,13 +28,18 @@ import org.elasticsearch.xpack.esql.datasources.cache.ExternalSourceCacheSetting
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractTestStorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.AdmissionTracker;
 import org.elasticsearch.xpack.esql.datasources.spi.FileDataSourceValidator;
+import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReadContext;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
+import org.elasticsearch.xpack.esql.datasources.spi.ListingResume;
 import org.elasticsearch.xpack.esql.datasources.spi.NoConfigFormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.PassThroughRowPositionStrategy;
 import org.elasticsearch.xpack.esql.datasources.spi.RowPositionStrategy;
+import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -48,7 +53,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+
+import static org.hamcrest.Matchers.hasItem;
 
 /**
  * Regression tests for the wiring inside {@link FileSourceFactory#operatorFactory()}.
@@ -265,6 +273,58 @@ public class FileSourceFactoryTests extends ESTestCase {
                 assertEquals(3, built.filteredLimitRampCap());
             }
         }
+    }
+
+    /**
+     * A refill {@link SplitDiscoveryResult#warnings()} must land in {@link DriverContext} after operator
+     * close. Exclusion notices do not: a listing that still has files logs them and does not carry them.
+     * This stub is the listing-warning source the emit path still has to carry, including
+     * partition-fit warnings a hive page can now produce.
+     */
+    public void testPagedRefillWarningsReachTheDriverSink() {
+        String warning = "paged listing warning from page 2";
+        FileSplit pageTwo = new FileSplit("file", StoragePath.of("s3://bucket/part-0002.csv"), 0, 1024, "csv", Map.of(), Map.of());
+        SplitDiscoveryContext seed = new SplitDiscoveryContext(
+            new SimpleSourceMetadata(List.of(), "csv", "s3://bucket/*.csv"),
+            FileList.EMPTY,
+            Map.of(),
+            PartitionMetadata.EMPTY,
+            List.of()
+        ).withPagedListing(true);
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(), new ListingContinuation(seed, new ListingResume("tok-2", 2, 2)));
+        queue.setRefill(
+            (cont, cancelled, listener) -> listener.onResponse(
+                new SplitDiscoveryResult(List.of(pageTwo), 1, false, 0L, null, null, List.of(warning))
+            )
+        );
+
+        FormatReader csvReader = new StubFormatReader("test-csv", ".csv", new AtomicReference<>());
+        AsyncExternalSourceOperatorFactory factory = AsyncExternalSourceOperatorFactory.builder(
+            new StubStorageProvider(),
+            csvReader,
+            StoragePath.of("s3://bucket/*.csv"),
+            List.of(field("value", DataType.INTEGER)),
+            100,
+            10,
+            Runnable::run
+        ).sliceQueue(queue).producerExecutor(Runnable::run).build();
+
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, BLOCK_FACTORY, null);
+        SourceOperator operator = factory.get(driverContext);
+        try {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (operator.isFinished() == false && System.nanoTime() < deadline) {
+                Page page = operator.getOutput();
+                if (page != null) {
+                    page.releaseBlocks();
+                }
+            }
+            assertTrue("producer must finish after the refill page", operator.isFinished());
+        } finally {
+            operator.close();
+        }
+        driverContext.finish();
+        assertThat(driverContext.warnings(), hasItem(warning));
     }
 
     /** Opens one read through the whole factory and hands back the context the reader was called with. */

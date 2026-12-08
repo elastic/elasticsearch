@@ -1033,6 +1033,44 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         assertThat(searchService.queryScheduler().queries(), equalTo(0));
     }
 
+    /**
+     * The coordination part closes before the listener passed to the search action runs. The node client removes the
+     * search task before its own callback, and that removal closes the part on its own, so this calls the transport
+     * action with a task that is still registered.
+     */
+    public void testCoordinationClosesBeforeTheCallerListener() {
+        createIndex("close-before-listener");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        TransportSearchAction action = getInstanceFromNode(TransportSearchAction.class);
+        TaskManager taskManager = getInstanceFromNode(TransportService.class).getTaskManager();
+        SearchRequest request = new SearchRequest("close-before-listener");
+        request.source(new SearchSourceBuilder().query(QueryBuilders.wrapperQuery("{")));
+        Task task = taskManager.register("transport", TransportSearchAction.NAME, request);
+        CountDownLatch done = new CountDownLatch(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        try {
+            action.execute(task, request, ActionListener.wrap(response -> {
+                failure.set(new AssertionError("rewrite failure expected"));
+                done.countDown();
+            }, e -> {
+                try {
+                    assertThat(searchService.queryScheduler().queries(), equalTo(0));
+                    assertThat(e, instanceOf(XContentParseException.class));
+                } catch (AssertionError assertion) {
+                    failure.set(assertion);
+                } finally {
+                    done.countDown();
+                }
+            }));
+            safeAwait(done);
+        } finally {
+            taskManager.unregister(task);
+        }
+        if (failure.get() instanceof Error error) {
+            throw error;
+        }
+    }
+
     public void testMissingIndexReleasesCoordination() {
         SearchService searchService = getInstanceFromNode(SearchService.class);
         expectThrows(IndexNotFoundException.class, () -> client().prepareSearch("no-such-index").get());
@@ -2890,6 +2928,71 @@ public class SearchServiceSingleNodeTests extends ESSingleNodeTestCase {
         future.actionGet();
         assertThat(searchService.getActiveContexts(), equalTo(1));
         assertTrue(searchService.freeReaderContext(future.actionGet()));
+    }
+
+    public void testRenewPointInTimeReader() throws Exception {
+        createIndex("index");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ShardSearchContextId id = openReaderContext(searchService, shardId);
+        try {
+            ReaderContext reader = searchService.findReaderContext(id, plainShardRequest(shardId), shardId);
+            assertTrue(searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5)));
+            assertThat(reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(5).millis()));
+            assertTrue(searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(2)));
+            assertThat("a renewal never shortens it", reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(5).millis()));
+            expectThrows(
+                IllegalArgumentException.class,
+                () -> searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueDays(365))
+            );
+
+            assertTrue(searchService.markContextAsRelocating(id));
+            assertFalse(
+                "a relocating reader can't be kept",
+                searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5))
+            );
+        } finally {
+            searchService.freeReaderContext(id);
+        }
+        assertFalse("the reader is gone", searchService.renewPointInTimeReader(shardId, id, TimeValue.timeValueMinutes(5)));
+    }
+
+    /**
+     * A renewal doesn't check who owns a scroll, so it must leave its reader alone.
+     */
+    public void testRenewIgnoresOtherReaders() {
+        createIndex("index");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ReaderContext reader = searchService.createOrGetReaderContext(new ShardScrollRequestTest(shardId), null);
+        try {
+            assertNotNull(reader.scrollContext());
+            assertFalse(searchService.renewPointInTimeReader(shardId, reader.id(), TimeValue.timeValueMinutes(5)));
+            assertThat(reader.keepAlive(), equalTo(TimeValue.timeValueMinutes(1).millis()));
+        } finally {
+            searchService.freeReaderContext(reader.id());
+        }
+    }
+
+    /**
+     * Like a search, a renewal rejects a reader named under another shard.
+     */
+    public void testRenewRejectsReaderOfAnotherShard() throws Exception {
+        createIndex("index");
+        createIndex("other");
+        SearchService searchService = getInstanceFromNode(SearchService.class);
+        ShardId shardId = new ShardId(resolveIndex("index"), 0);
+        ShardSearchContextId id = openReaderContext(searchService, shardId);
+        try {
+            ShardId other = new ShardId(resolveIndex("other"), 0);
+            IllegalArgumentException e = expectThrows(
+                IllegalArgumentException.class,
+                () -> searchService.renewPointInTimeReader(other, id, TimeValue.timeValueMinutes(5))
+            );
+            assertThat(e.getMessage(), equalTo("search context id is not valid"));
+        } finally {
+            searchService.freeReaderContext(id);
+        }
     }
 
     public void testFindReaderContextRejectsMismatchedShard() {

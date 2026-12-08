@@ -708,15 +708,20 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
             )
         );
 
-        // GCS accepts both forms for the fields of each listed object
-        final String fields = randomFrom("items(name,size),nextPageToken,prefixes", "items/name,items/size,nextPageToken,prefixes");
+        // GCS accepts both forms for the fields of each listed object; the last one is what the Java client sends
+        final String fields = randomFrom(
+            "items(name,size),nextPageToken,prefixes",
+            "items/name,items/size,nextPageToken,prefixes",
+            "nextPageToken,prefixes,items/bucket,items/name,items/size"
+        );
         XContentTestUtils.JsonMapView listing = listBlobsWithFields(handler, bucket, "/", null, fields, null);
         assertNull(listing.get("kind"));
         assertEquals(Set.of("a/"), new HashSet<>(listing.get("prefixes")));
         final List<?> items = listing.get("items");
         assertEquals(Set.of("c", "d", "e"), items.stream().map(i -> ((Map<?, ?>) i).get("name")).collect(Collectors.toSet()));
+        final Set<String> expectedItemFields = fields.contains("items/bucket") ? Set.of("bucket", "name", "size") : Set.of("name", "size");
         for (Object item : items) {
-            assertEquals(Set.of("name", "size"), ((Map<?, ?>) item).keySet());
+            assertEquals(expectedItemFields, ((Map<?, ?>) item).keySet());
         }
 
         // paging still works when the mask keeps the page token

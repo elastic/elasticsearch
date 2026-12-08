@@ -78,6 +78,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.Queue;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -681,6 +682,29 @@ public class GoogleCloudStorageBlobContainerRetriesTests extends AbstractBlobCon
         // registers are tiny, so gzip would only cost CPU
         assertThat(uploads.get(), greaterThanOrEqualTo(2));
         assertEquals(0, gzippedUploads.get());
+    }
+
+    public void testListingsOnlyAskForNameAndSize() throws IOException {
+        final GoogleCloudStorageHttpHandler handler = new GoogleCloudStorageHttpHandler("bucket");
+        final Queue<String> listFields = new ConcurrentLinkedQueue<>();
+        httpServer.createContext("/", safeHandler(exchange -> {
+            if (exchange.getRequestMethod().equals("GET") && exchange.getRequestURI().getPath().equals("/storage/v1/b/bucket/o")) {
+                final var fields = RequestParams.fromQueryString(exchange.getRequestURI().getQuery()).get("fields");
+                listFields.add(Objects.requireNonNullElse(fields, "<none>"));
+            }
+            handler.handle(exchange);
+        }));
+
+        final BlobContainer container = blobContainerBuilder().build();
+        container.writeBlob(randomPurpose(), randomIdentifier(), new BytesArray(randomBytes(between(1, 100))), false);
+        container.listBlobs(randomPurpose()); // listBlobsByPrefix
+        container.children(randomPurpose()); // listChildren
+        container.delete(randomPurpose()); // deleteDirectory
+
+        assertThat(listFields.size(), greaterThanOrEqualTo(3));
+        for (String fields : listFields) {
+            assertEquals(Set.of("items/bucket", "items/name", "items/size", "nextPageToken", "prefixes"), Set.of(fields.split(",")));
+        }
     }
 
     public void testContentsChangeWhileStreaming() throws IOException {

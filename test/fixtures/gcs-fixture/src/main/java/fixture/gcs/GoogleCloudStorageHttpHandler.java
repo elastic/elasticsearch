@@ -592,8 +592,9 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
     /**
      * The fields a list request asked for with the {@code fields} parameter. Real GCS leaves out every field that the
      * request did not ask for, so the fixture does the same. That way a test fails if the client reads a field that its
-     * field mask does not include. Accepts the two forms GCS accepts for fields of the listed objects:
-     * {@code items/name} and {@code items(name,size)}.
+     * field mask does not include. Supports only simple field names and the two forms GCS accepts for fields of the
+     * listed objects, {@code items/name} and {@code items(name,size)}, which covers what the Java client sends. Anything
+     * else, such as {@code *} or a deeper path, fails loudly so that a change in the client shows up clearly.
      *
      * @param topLevel   the fields to include at the top level of the response, or null for all of them
      * @param itemFields the fields to include for each listed object, or null for all of them
@@ -609,12 +610,17 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
             final Set<String> topLevel = new HashSet<>();
             Set<String> itemFields = new HashSet<>();
             for (String field : splitTopLevel(fieldsParam)) {
+                if (field.contains("*") || field.indexOf('/') != field.lastIndexOf('/')) {
+                    throw failAndThrow("Unsupported fields parameter: " + fieldsParam);
+                }
                 final int paren = field.indexOf('(');
                 final int slash = field.indexOf('/');
                 final String name;
                 final List<String> subFields;
                 if (paren >= 0) {
-                    assert field.endsWith(")") : field;
+                    if (field.endsWith(")") == false || slash >= 0) {
+                        throw failAndThrow("Unsupported fields parameter: " + fieldsParam);
+                    }
                     name = field.substring(0, paren);
                     subFields = splitTopLevel(field.substring(paren + 1, field.length() - 1));
                 } else if (slash >= 0) {

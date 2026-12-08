@@ -286,11 +286,11 @@ class GoogleCloudStorageBlobStore implements BlobStore {
     }
 
     /**
-     * Listings only read each object's name and size, so they ask GCS for just those fields. Without this mask, GCS sends
-     * about 1 KB of metadata per object, which the master has to download and parse for every shard folder it lists during a
-     * snapshot deletion. The client always adds the bucket and name, the page token and the directory prefixes to the mask,
-     * so paging and directory listings still work. If a listing ever reads another field of a listed {@link Blob}, add that
-     * field here, or the field will be null.
+     * Every listing in this class reads only the name and size of each listed object, so it asks GCS for just those fields.
+     * Otherwise GCS sends all of each object's metadata, about 1 KB per object, and all of it has to be downloaded and parsed.
+     * This matters most for snapshot deletions, which list every affected shard folder on the master. The client always adds
+     * the bucket and name, the page token and the directory prefixes to the mask, so paging and directory listings still
+     * work. If a listing ever reads another field of a listed {@link Blob}, add that field here, or it will be null.
      */
     private static final BlobListOption LIST_FIELDS = BlobListOption.fields(Storage.BlobField.NAME, Storage.BlobField.SIZE);
 

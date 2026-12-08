@@ -382,6 +382,7 @@ public class MetadataStateFormatTests extends ESTestCase {
 
         writeAndReadStateSuccessfully(format, paths);
     }
+
     public void testWriteWithoutFsync() throws IOException {
         final var paths = new Path[randomIntBetween(1, 5)];
         for (int i = 0; i < paths.length; i++) {

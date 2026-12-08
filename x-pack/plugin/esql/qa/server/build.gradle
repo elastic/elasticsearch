@@ -20,6 +20,8 @@ configurations {
   ndjsonFixtureGenerator
   // TsvFixtureGenerator: CSV → TSV for external-format QA (no Hadoop).
   tsvFixtureGenerator
+  // CompressedFixtureGenerator: .gz/.zst/.bz2 variants of the text fixtures (compression libs only).
+  compressedFixtureGenerator
 }
 
 sourceSets {
@@ -34,6 +36,9 @@ sourceSets {
   }
   tsvFixtureGenerator {
     compileClasspath += configurations.tsvFixtureGenerator
+  }
+  compressedFixtureGenerator {
+    compileClasspath += configurations.compressedFixtureGenerator
   }
 }
 
@@ -107,4 +112,8 @@ dependencies {
   tsvFixtureGenerator project(xpackModule('esql-datasource-csv'))
   tsvFixtureGenerator "org.slf4j:slf4j-api:${versions.slf4j}"
   tsvFixtureGenerator "org.slf4j:slf4j-nop:${versions.slf4j}"
+
+  compressedFixtureGenerator project(':libs:core')
+  compressedFixtureGenerator "com.github.luben:zstd-jni:${versions.zstdJni}"
+  compressedFixtureGenerator "org.apache.commons:commons-compress:${versions.esql_commons_compress}"
 }

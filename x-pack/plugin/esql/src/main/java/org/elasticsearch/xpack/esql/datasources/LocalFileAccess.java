@@ -143,6 +143,10 @@ public class LocalFileAccess {
      * are resolved without consulting the filesystem, so a symbolic link inside a root is followed when the file is
      * opened. Non-{@code file} schemes are returned unchanged.
      *
+     * <p>An absolute path without {@code ..} opens where it was checked, so it is returned as is; that keeps the
+     * {@code .} and {@code //} segments glob matching compares against. Any other path is replaced by the checked one,
+     * and refused if that does not convert back to the same file (on POSIX a {@code \\} is part of a file name, but
+     * {@link StoragePath#ofLocalPath} turns it into a separator).
      *
      * @throws IllegalArgumentException if local-disk access is disabled or the path is outside every allowed root
      */
@@ -157,12 +161,33 @@ public class LocalFileAccess {
         // Resolve the way LocalStorageProvider opens it: against the process directory, then normalized.
         Path opened = PathUtils.get(path.localPath());
         Path resolved = opened.toAbsolutePath().normalize();
+        boolean underARoot = false;
         for (Path root : allowedRoots) {
             if (resolved.startsWith(root)) {
-                return resolved.equals(opened) ? path : StoragePath.ofLocalPath(resolved);
+                underARoot = true;
+                break;
             }
         }
-        throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
+        if (underARoot == false) {
+            throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
+        }
+        if (opened.isAbsolute() && hasParentSegment(opened) == false) {
+            return path;
+        }
+        StoragePath checked = StoragePath.ofLocalPath(resolved);
+        if (PathUtils.get(checked.localPath()).equals(resolved) == false) {
+            throw new IllegalArgumentException(PATH_OUTSIDE_ALLOWLIST_PREFIX + path.objectName());
+        }
+        return checked;
+    }
+
+    private static boolean hasParentSegment(Path path) {
+        for (Path name : path) {
+            if (name.toString().equals("..")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

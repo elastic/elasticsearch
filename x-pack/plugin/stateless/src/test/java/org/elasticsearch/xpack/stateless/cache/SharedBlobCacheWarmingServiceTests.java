@@ -1472,6 +1472,11 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                 assertThat(queuedRegions(meterRegistry), equalTo(0L));
                 releaseThirdBlobRead.countDown();
                 safeGet(thirdFuture);
+                assertThat(enqueuedBlobs(meterRegistry), equalTo(0L));
+                assertThat(runningBlobs(meterRegistry), equalTo(0L));
+                assertThat(queuedRegions(meterRegistry), equalTo(0L));
+                // the slot of the last region is released after the listener of its blob is completed, so it may not be released yet
+                assertBusy(() -> assertThat(runningRegions(meterRegistry), equalTo(0L)));
             } finally {
                 releaseFirstBlobRegion0Read.countDown();
                 releaseThirdBlobRead.countDown();
@@ -1543,6 +1548,7 @@ public class SharedBlobCacheWarmingServiceTests extends ESTestCase {
                     ),
                     equalTo(2L)
                 );
+                assertBusy(() -> assertThat(runningRegions(meterRegistry), equalTo(0L)));
             } finally {
                 releaseFirstBlobRegion0Read.countDown();
             }

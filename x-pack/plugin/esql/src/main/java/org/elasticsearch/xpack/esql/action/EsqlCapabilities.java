@@ -1248,9 +1248,9 @@ public class EsqlCapabilities {
         INNER_JOIN_ON_SUBQUERY(JOIN_ON_SUBQUERY.isEnabled()),
 
         /**
-         * A {@code JOIN} on a subquery under every {@code unmapped_fields} mode. The subquery is a scope of its own: a name used after
-         * the join resolves against the left side only, a name inside the subquery follows the mode there, and under {@code LOAD_ALL}
-         * the {@code _unmapped_fields} column comes from the left side only.
+         * A {@code JOIN} on a subquery under every {@code unmapped_fields} mode. The subquery is a scope of its own: a name after the
+         * join that neither side outputs is nullified or loaded on the left side only, a name inside the subquery follows the mode
+         * there, and under {@code LOAD_ALL} the {@code _unmapped_fields} column comes from the left side only.
          */
         JOIN_ON_SUBQUERY_UNMAPPED_FIELDS(JOIN_ON_SUBQUERY.isEnabled()),
 

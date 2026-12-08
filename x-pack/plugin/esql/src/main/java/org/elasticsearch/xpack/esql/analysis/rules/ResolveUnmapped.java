@@ -99,9 +99,9 @@ import static org.elasticsearch.xpack.esql.core.util.CollectionUtils.combine;
  * Re-enabled inside a body only by a future SET unmapped_fields in the view definition itself.
  * <p>
  * The subquery of a {@link SubqueryJoin} is a scope of its own too, but under the same setting: a reference written in it is
- * nullified or loaded in its own sources, while a reference after the join resolves against the left side only, so the walks for
- * it skip the subquery (see {@link #isOtherScope}). A subquery source that also received the field would shadow the left side's
- * column, as the right side of a join wins a name clash.
+ * nullified or loaded in its own sources, while a reference after the join that neither side outputs is nullified or loaded on
+ * the left side only, so the walks for it skip the subquery (see {@link #isOtherScope}). A subquery source that also received the
+ * field would shadow the left side's column, as the right side of a join wins a name clash.
  */
 public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan, AnalyzerContext> {
 
@@ -205,7 +205,8 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
 
     /**
      * Whether {@code parent}'s child at {@code childIndex} belongs to another scope than {@code parent}: a view body, or the subquery
-     * of a {@link SubqueryJoin}. A reference of {@code parent}'s scope is neither nullified nor loaded in there.
+     * of a {@link SubqueryJoin}. A reference of {@code parent}'s scope is neither nullified nor loaded in there. The subquery of an
+     * IN is walked: the join an IN becomes outputs none of the subquery's columns, so a field added in there can't replace a left one.
      */
     private static boolean isOtherScope(LogicalPlan parent, int childIndex) {
         return ViewUtils.isViewBody(parent, childIndex)
@@ -325,7 +326,7 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         Set<UnresolvedAttribute> unresolved,
         BiConsumer<BranchIdentity, String> onViewNullFill
     ) {
-        // TODO: this will need to be revisited for non-lookup joining or scenarios where we won't want extraction from specific sources
+        // TODO: this will need to be revisited for scenarios where we won't want extraction from specific sources
         if (plan.anyMatch(p -> p instanceof UnionAll)) {
             // Outer references only: a name already surfaced by a branch resolves through the merge output. #142033
             Set<String> surfacedByAnyBranch = mainSpineUnionBranchOutputNames(plan);
@@ -348,8 +349,9 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * {@code _source} lacks the field; under NULLIFY the same untyped null every other nullified source produces.
      * The boundary is each view branch of a {@link BranchPlan}, found by descending non-view branches; the Eval sits
      * atop the whole branch, making the null a column of the view's output rather than an input to the body's own
-     * processing, and the view's body is never entered. A {@link Join}'s right side is an independent scope whose
-     * output must keep its arity (lookup index or IN-subquery RHS), so only the left side is walked.
+     * processing, and the view's body is never entered. A {@link Join}'s right side is an independent scope, so only the
+     * left side is walked: a lookup index or an IN-subquery RHS must keep the arity of its output, and a fill in the subquery
+     * of a JOIN on a subquery would add a column that replaces the left side's.
      * <p>
      * {@code onViewNullFill} receives the view branch's identity and the field name of every fill that only happened because
      * the mode stops at the view boundary; see {@link #nullFillViewOutput}.
@@ -649,7 +651,12 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         } else if (node instanceof SubqueryJoin sj) {
             // The generic else-branch would mask an unmapped left key that the subquery outputs. A right key is not a candidate: the
             // subquery is a scope of its own, so a key it does not output fails verification as an unknown column of the right side.
-            collectUnresolvedLeftKeys(sj, new HashSet<>(Expressions.names(sj.left().output())), sink);
+            // Nor is a left key while the subquery lacks a right key: the join fails on that key anyway, and a left key nullified or
+            // loaded alongside would be reported without the side of the join it is missing from.
+            Set<String> rightOutputNames = new HashSet<>(Expressions.names(sj.right().output()));
+            if (sj.config().rightFields().stream().allMatch(key -> key.resolved() || rightOutputNames.contains(key.name()))) {
+                collectUnresolvedLeftKeys(sj, new HashSet<>(Expressions.names(sj.left().output())), sink);
+            }
         } else {
             Set<String> childOutputNames = new HashSet<>();
             for (LogicalPlan child : node.children()) {

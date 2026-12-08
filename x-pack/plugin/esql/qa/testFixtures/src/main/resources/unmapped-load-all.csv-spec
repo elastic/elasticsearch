@@ -9220,7 +9220,7 @@ FROM partial_mapping_sample_data
 2024-10-23T12:27:28.948Z | 173.21.2.113 | 2764888 | Connected to 10.1.0.2! | 1 | 43 | "{""unmapped_message"":""Disconnected from 10.1.0.2"",""unmapped_event_duration"":""2764890"",""unmapped.nested"":""f"",""language_code"":""3""}"
 ;
 
-// A name used in the subquery is loaded from the subquery's index. The left index has no unmapped fields.
+// The left index has no unmapped fields.
 loadAllSubqueryJoinUnmappedFieldInSubquery
 required_capability: join_on_subquery
 required_capability: join_on_subquery_unmapped_fields

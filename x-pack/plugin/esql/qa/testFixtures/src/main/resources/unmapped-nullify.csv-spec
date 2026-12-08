@@ -2125,7 +2125,6 @@ emp_no:integer | language_code:integer | foo:null
 10003          | 4                     | null
 ;
 
-// A name used in the subquery is nullified in the subquery.
 nullifySubqueryJoinUnmappedFieldInSubquery
 required_capability: join_on_subquery
 required_capability: join_on_subquery_unmapped_fields

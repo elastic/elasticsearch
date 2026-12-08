@@ -169,9 +169,9 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
-     * A name used after the join resolves against the left side only, so it is nullified or loaded there and nowhere in the
-     * subquery: a subquery column of that name would replace the left side's. A {@code DROP} passes on whatever its input gains, so
-     * a field added to the subquery's index would reach the join.
+     * A name after the join that neither side outputs is nullified or loaded on the left side only, and nowhere in the subquery: a
+     * subquery column of that name would replace the left side's. A {@code DROP} passes on whatever its input gains, so a field
+     * added to the subquery's index would reach the join.
      */
     public void testNameAfterJoinStaysOutOfSubquery() {
         for (String joinType : JOIN_TYPES) {
@@ -252,13 +252,30 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     public void testRightKeyMissingFromSubquery() {
         for (String joinType : JOIN_TYPES) {
             for (UnmappedResolution resolution : UnmappedResolution.values()) {
-                for (String key : List.of("emp_no", "does_not_exist")) {
-                    analyzer().unmappedResolution(resolution)
-                        .error(
-                            "FROM test | " + joinType + " JOIN (FROM languages) ON " + key,
-                            containsString("Unknown column [" + key + "] in right side of join")
-                        );
-                }
+                analyzer().unmappedResolution(resolution)
+                    .error(
+                        "FROM test | " + joinType + " JOIN (FROM languages) ON emp_no",
+                        containsString("Unknown column [emp_no] in right side of join")
+                    );
+            }
+        }
+    }
+
+    /**
+     * A left key missing from the left side too is not nullified or loaded there while the join fails on the right key anyway, so
+     * its error still names the side it is missing from.
+     */
+    public void testKeyMissingFromBothSides() {
+        for (String joinType : JOIN_TYPES) {
+            for (UnmappedResolution resolution : UnmappedResolution.values()) {
+                analyzer().unmappedResolution(resolution)
+                    .error(
+                        "FROM test | " + joinType + " JOIN (FROM languages) ON does_not_exist",
+                        allOf(
+                            containsString("Unknown column [does_not_exist] in left side of join"),
+                            containsString("Unknown column [does_not_exist] in right side of join")
+                        )
+                    );
             }
         }
     }

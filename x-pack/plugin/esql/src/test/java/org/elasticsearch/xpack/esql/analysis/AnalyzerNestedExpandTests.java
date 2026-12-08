@@ -19,6 +19,7 @@ import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.common.Failures;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
@@ -395,6 +396,23 @@ public class AnalyzerNestedExpandTests extends AnalyzerTestCase {
                 "1:12: nested_expand [NESTED_EXPAND items] in the time-series before the first aggregation [STATS max(cpu)] is not allowed"
             )
         );
+    }
+
+    /** Only an expansion of a dataset's list is refused after analysis. */
+    public void testIndexExpansionIsNotRejected() {
+        NestedRowChecks.rejectOverDatasets(nestedAnalyzer().query("FROM ne | NESTED_EXPAND items"));
+        NestedRowChecks.rejectOverDatasets(nestedAnalyzer().query("FROM ne | LOOKUP JOIN ne_lookup_note ON id | NESTED_EXPAND items"));
+    }
+
+    /**
+     * Nullifying adds a visible {@code items} below the bound expansion. It is no dataset list, so the expansion keeps it, as
+     * before datasets could be expanded.
+     */
+    public void testNullifiedColumnNamedLikeTheCollectionStays() {
+        LogicalPlan plan = nestedAnalyzer().statement("SET unmapped_fields=\"nullify\"; FROM ne | NESTED_EXPAND items | KEEP items");
+        assertThat(names(plan.output()), contains("items"));
+        assertThat(types(plan.output()), contains(DataType.NULL));
+        assertThat(names(expand(plan).output()), hasItem("items"));
     }
 
     private TestAnalyzer nestedAnalyzer() {

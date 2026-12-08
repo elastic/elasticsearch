@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -24,9 +25,11 @@ import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.TypeConflictedField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
+import org.elasticsearch.xpack.esql.datasources.spi.NestedColumns;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.rule.ParameterizedRule;
@@ -95,6 +98,10 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             }
             LogicalPlan input = p.children().getFirst();
             return p.transformExpressionsOnlyUp(NestedAny.class, any -> {
+                String list = datasetList(any, input);
+                if (list != null) {
+                    throw error(any, "NESTED_ANY is not supported over datasets, so it cannot read [" + list + "]");
+                }
                 // An aggregate drops the nested documents before the fields can be bound, so report that first.
                 LogicalPlan aggregate = NestedRowChecks.aggregateBelow(input);
                 if (aggregate != null) {
@@ -103,6 +110,37 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 return any.resolved() ? bind(any, input, context.configuration()) : any;
             });
         });
+    }
+
+    /**
+     * The dataset list of structures {@code nested} names, by any name in it or a dotted prefix of one, or {@code null}. By name
+     * on purpose: whether or not a column of the query shadows the list, the predicate cannot be read over a dataset.
+     */
+    @Nullable
+    private static String datasetList(NestedAny nested, LogicalPlan input) {
+        ExternalRelation dataset = NestedRowChecks.datasetBelow(input);
+        if (dataset == null) {
+            return null;
+        }
+        NestedColumns lists = dataset.metadata().nestedColumns();
+        if (lists.columns().isEmpty()) {
+            return null;
+        }
+        String[] found = new String[1];
+        nested.forEachDown(Attribute.class, attribute -> {
+            for (String name = attribute.name(); found[0] == null && name != null; name = parentPath(name)) {
+                if (lists.get(name) != null) {
+                    found[0] = name;
+                }
+            }
+        });
+        return found[0];
+    }
+
+    @Nullable
+    private static String parentPath(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot < 0 ? null : name.substring(0, dot);
     }
 
     private static NestedAny find(LogicalPlan plan) {

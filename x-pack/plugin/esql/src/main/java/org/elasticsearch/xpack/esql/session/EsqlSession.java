@@ -90,6 +90,7 @@ import org.elasticsearch.xpack.esql.analysis.LetResolver;
 import org.elasticsearch.xpack.esql.analysis.PreAnalyzer;
 import org.elasticsearch.xpack.esql.analysis.UnmappedResolution;
 import org.elasticsearch.xpack.esql.analysis.Verifier;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedRowChecks;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
 import org.elasticsearch.xpack.esql.anonymizer.PlanAnonymizer;
 import org.elasticsearch.xpack.esql.approximation.ApproximationDriver;
@@ -921,6 +922,15 @@ public class EsqlSession {
                         EsqlPlugin.externalBlobStorePool()
                     );
                     assert planningCpu.isMeteringCurrentThread() : "analyzed-plan callback reached on an unmetered thread";
+
+                    // Before the analyze-only answer, so that validating a view's body warns about it as well. A throw here does
+                    // not reach the listener on its own.
+                    try {
+                        NestedRowChecks.rejectOverDatasets(analyzedPlan.inner());
+                    } catch (Exception e) {
+                        listener.onFailure(e);
+                        return;
+                    }
 
                     TransportVersion minimumVersion = analyzedPlan.minimumVersion();
                     analyzedOutput = analyzedPlan.inner().output();

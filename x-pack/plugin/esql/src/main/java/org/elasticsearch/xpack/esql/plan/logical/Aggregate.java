@@ -34,7 +34,7 @@ import org.elasticsearch.xpack.esql.expression.function.fulltext.FullTextFunctio
 import org.elasticsearch.xpack.esql.expression.function.grouping.Categorize;
 import org.elasticsearch.xpack.esql.expression.function.grouping.GroupingFunction;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 
 import java.io.IOException;
 import java.util.List;
@@ -43,14 +43,7 @@ import java.util.function.Consumer;
 
 import static java.util.Collections.emptyList;
 import static org.elasticsearch.xpack.esql.common.Failure.fail;
-import static org.elasticsearch.xpack.esql.core.type.DataType.AGGREGATE_METRIC_DOUBLE;
-import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_PERIOD;
-import static org.elasticsearch.xpack.esql.core.type.DataType.DATE_RANGE;
 import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
-import static org.elasticsearch.xpack.esql.core.type.DataType.EXPONENTIAL_HISTOGRAM;
-import static org.elasticsearch.xpack.esql.core.type.DataType.PARTIAL_AGG;
-import static org.elasticsearch.xpack.esql.core.type.DataType.TDIGEST;
-import static org.elasticsearch.xpack.esql.core.type.DataType.TIME_DURATION;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputAttributes;
 import static org.elasticsearch.xpack.esql.plan.logical.Filter.checkFilterConditionDataType;
 
@@ -71,7 +64,7 @@ public class Aggregate extends UnaryPlan
     protected final List<Expression> groupings;
     protected final List<? extends NamedExpression> aggregates;
 
-    protected List<Attribute> lazyOutput;
+    protected volatile List<Attribute> lazyOutput;
 
     public Aggregate(Source source, LogicalPlan child, List<Expression> groupings, List<? extends NamedExpression> aggregates) {
         super(source, child);
@@ -258,20 +251,38 @@ public class Aggregate extends UnaryPlan
     }
 
     static void checkUnsupportedGroupingType(Expression e, Failures failures) {
-        if ((e instanceof FieldAttribute f && f.dataType().isCounter())
-            || e.dataType() == AGGREGATE_METRIC_DOUBLE
-            || e.dataType() == DATE_PERIOD
-            || e.dataType() == DATE_RANGE
-            || e.dataType() == EXPONENTIAL_HISTOGRAM
-            || e.dataType() == PARTIAL_AGG
-            || e.dataType() == TDIGEST
-            || e.dataType() == TIME_DURATION) {
-            failures.add(fail(e, "cannot group by on [{}] type for grouping [{}]", e.dataType().typeName(), e.sourceText()));
+        if (isUnsupportedGrouping(e)) {
+            failures.add(
+                fail(
+                    e,
+                    "cannot group by on [{}] type for grouping [{}]; use a groupable type or drop it",
+                    e.dataType().typeName(),
+                    e.sourceText()
+                )
+            );
         }
+    }
+
+    /**
+     * A type {@link org.elasticsearch.xpack.esql.core.type.DataType#isGroupable()} rejects, except a counter
+     * reached indirectly.
+     * <p>
+     * Counters are not groupable. A direct counter field is a {@link FieldAttribute} and stays rejected.
+     * {@code RENAME} and {@code BY c = <counter>} are not a {@link FieldAttribute}, and those queries group
+     * today. Making counters groupable is a follow-up of
+     * <a href="https://github.com/elastic/elasticsearch/issues/163024">#163024</a>.
+     */
+    static boolean isUnsupportedGrouping(Expression e) {
+        if (e.dataType().isGroupable()) {
+            return false;
+        }
+        return e.dataType().isCounter() == false || e instanceof FieldAttribute;
     }
 
     private static void checkUnsupportedStatsGroupingType(Expression e, Failures failures) {
         checkUnsupportedGroupingType(e, failures);
+        // BlockHash cannot group dense_vector values. LIMIT BY and DEDUP encode their keys row by row, which can,
+        // so the type stays groupable and only STATS rejects it. Remove this exception when BlockHash supports it.
         if (e.dataType() == DENSE_VECTOR) {
             failures.add(fail(e, "cannot group by on [{}] type for grouping [{}]", e.dataType().typeName(), e.sourceText()));
         }
@@ -305,7 +316,7 @@ public class Aggregate extends UnaryPlan
 
     /**
      * Returns {@code true} if {@code plan} (or any non-{@link UnionAll} descendant, excluding the right-hand side
-     * of an {@link AbstractSubqueryJoin}) holds an {@link EsRelation} in time-series index mode.
+     * of an {@link IndependentSubqueryJoin}) holds an {@link EsRelation} in time-series index mode.
      * <p>
      * Traversal stops at {@link UnionAll} boundaries so that a {@code TS} source nested inside a {@code FROM}
      * subquery (e.g. {@code FROM (TS k8s), (FROM sample_data)}) does not allow time-series aggregate functions
@@ -319,10 +330,7 @@ public class Aggregate extends UnaryPlan
         if (plan instanceof UnionAll) {
             return false;
         }
-        if (plan instanceof AbstractSubqueryJoin join) {
-            return hasTimeSeriesSource(join.left());
-        }
-        for (LogicalPlan child : plan.children()) {
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(plan)) {
             if (hasTimeSeriesSource(child)) {
                 return true;
             }

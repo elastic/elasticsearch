@@ -8,6 +8,8 @@
 package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.index.IndexMode;
+import org.elasticsearch.xpack.esql.EsqlTestUtils.TestConfigurableSearchStats;
+import org.elasticsearch.xpack.esql.EsqlTestUtils.TestConfigurableSearchStats.Config;
 import org.elasticsearch.xpack.esql.analysis.Analyzer;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
@@ -103,6 +105,37 @@ public class InferNonNullAggConstraintTests extends AbstractLocalLogicalPlanOpti
             var field = as(isNotNull.field(), FieldAttribute.class);
             assertEquals("long", field.fieldName().string());
         }
+    }
+
+    public void testInferNonNullAggConstraintDocValuesField() {
+        var stats = new TestConfigurableSearchStats().exclude(Config.INDEXED, "long");
+        var plan = allTypes().searchStats(stats).localPlan("FROM test_all | STATS COUNT_DISTINCT(long)");
+        var aggregate = as(plan.collectFirstChildren(Aggregate.class::isInstance).get(0), Aggregate.class);
+        var filters = new ArrayList<Filter>();
+        aggregate.forEachDown(Filter.class, filters::add);
+        assertThat(filters, hasSize(1));
+        var isNotNull = as(filters.get(0).condition(), IsNotNull.class);
+        assertEquals("long", as(isNotNull.field(), FieldAttribute.class).fieldName().string());
+    }
+
+    public void testInferNonNullAggConstraintIndexedField() {
+        var stats = new TestConfigurableSearchStats().exclude(Config.DOC_VALUES, "long");
+        var plan = allTypes().searchStats(stats).localPlan("FROM test_all | STATS COUNT_DISTINCT(long)");
+        var aggregate = as(plan.collectFirstChildren(Aggregate.class::isInstance).get(0), Aggregate.class);
+        var filters = new ArrayList<Filter>();
+        aggregate.forEachDown(Filter.class, filters::add);
+        assertThat(filters, hasSize(1));
+        var isNotNull = as(filters.get(0).condition(), IsNotNull.class);
+        assertEquals("long", as(isNotNull.field(), FieldAttribute.class).fieldName().string());
+    }
+
+    public void testInferNonNullAggConstraintNeitherIndexedNorDocValues() {
+        var stats = new TestConfigurableSearchStats().exclude(Config.INDEXED, "long").exclude(Config.DOC_VALUES, "long");
+        var plan = allTypes().searchStats(stats).localPlan("FROM test_all | STATS COUNT_DISTINCT(long)");
+        var aggregate = as(plan.collectFirstChildren(Aggregate.class::isInstance).get(0), Aggregate.class);
+        var filters = new ArrayList<Filter>();
+        aggregate.forEachDown(Filter.class, filters::add);
+        assertThat(filters, empty());
     }
 
     public void testInferNonNullAggConstraint_orMultipleFieldFilters() {

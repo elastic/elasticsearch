@@ -24,7 +24,9 @@ import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.TermRangeQuery;
 import org.apache.lucene.search.TwoPhaseIterator;
 import org.apache.lucene.search.Weight;
+import org.apache.lucene.util.Accountable;
 import org.apache.lucene.util.BytesRef;
+import org.apache.lucene.util.RamUsageEstimator;
 import org.apache.lucene.util.automaton.Automaton;
 import org.apache.lucene.util.automaton.ByteRunAutomaton;
 import org.apache.lucene.util.automaton.TooComplexToDeterminizeException;
@@ -35,8 +37,9 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.fielddata.MultiValuedSortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fielddata.SortingArrayOrderBinaryDocValues;
-import org.elasticsearch.lucene.queries.BinaryDocValuesScanCost;
+import org.elasticsearch.lucene.queries.BinaryDocValuesDecodeCharge;
 import org.elasticsearch.search.internal.ContextIndexSearcher;
+import org.elasticsearch.search.internal.ContextIndexSearcher.LeafCharger;
 
 import java.io.IOException;
 import java.util.Arrays;
@@ -48,7 +51,7 @@ import java.util.function.Supplier;
  * match a provided approximation query which is key to getting good performance).
  */
 
-abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesScanCost {
+abstract class BinaryDvConfirmedQuery extends Query {
 
     protected final String field;
     protected final Query approxQuery;
@@ -74,13 +77,15 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         BytesRef upper,
         boolean includeLower,
         boolean includeUpper,
-        boolean arrayOrder
+        boolean arrayOrder,
+        @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new RangeAutomatonProvider(lower, upper, includeLower, includeUpper),
-            arrayOrder
+            arrayOrder,
+            breaker
         );
     }
 
@@ -96,13 +101,15 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         String field,
         String matchPattern,
         boolean caseInsensitive,
-        boolean arrayOrder
+        boolean arrayOrder,
+        @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new PatternAutomatonProvider(matchPattern, caseInsensitive),
-            arrayOrder
+            arrayOrder,
+            breaker
         );
     }
 
@@ -120,13 +127,15 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         int syntaxFlags,
         int matchFlags,
         int maxDeterminizedStates,
-        boolean arrayOrder
+        boolean arrayOrder,
+        @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new RegexAutomatonProvider(value, syntaxFlags, matchFlags, maxDeterminizedStates),
-            arrayOrder
+            arrayOrder,
+            breaker
         );
     }
 
@@ -137,12 +146,20 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
      * {@link org.elasticsearch.index.mapper.MultiValuedBinaryDocValuesField.ArrayOrderInlineNull ArrayOrderInlineNull} format when
      * {@code arrayOrder} is {@code true} (high-cardinality columnar fields in strictly columnar index mode).
      */
-    public static Query fromFuzzyQuery(Query approximation, String field, String searchTerm, FuzzyQuery fuzzyQuery, boolean arrayOrder) {
+    public static Query fromFuzzyQuery(
+        Query approximation,
+        String field,
+        String searchTerm,
+        FuzzyQuery fuzzyQuery,
+        boolean arrayOrder,
+        @Nullable CircuitBreaker breaker
+    ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new FuzzyQueryAutomatonProvider(searchTerm, fuzzyQuery),
-            arrayOrder
+            arrayOrder,
+            breaker
         );
     }
 
@@ -161,13 +178,15 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         String field,
         Supplier<Automaton> automatonSupplier,
         String description,
-        boolean arrayOrder
+        boolean arrayOrder,
+        @Nullable CircuitBreaker breaker
     ) {
         return new BinaryDvConfirmedAutomatonQuery(
             approximation,
             field,
             new SuppliedAutomatonProvider(automatonSupplier, description),
-            arrayOrder
+            arrayOrder,
+            breaker
         );
     }
 
@@ -183,7 +202,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         return new BinaryDvConfirmedTermsQuery(approximation, field, terms, arrayOrder);
     }
 
-    protected abstract BinaryDVMatcher getBinaryDVMatcher(@Nullable CircuitBreaker breaker);
+    protected abstract BinaryDVMatcher getBinaryDVMatcher();
 
     protected abstract Query rewrite(Query approxRewrite) throws IOException;
 
@@ -202,8 +221,8 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         final Weight approxWeight = approxQuery.createWeight(searcher, scoreMode, boost);
-        final CircuitBreaker breaker = ContextIndexSearcher.circuitBreakerOrNull(searcher);
-        final BinaryDVMatcher matcher = getBinaryDVMatcher(breaker);
+        final LeafCharger charger = ContextIndexSearcher.getLeafCharger(searcher);
+        final BinaryDVMatcher matcher = getBinaryDVMatcher();
         return new ConstantScoreWeight(this, boost) {
 
             @Override
@@ -217,11 +236,12 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
                 return new ScorerSupplier() {
                     @Override
                     public Scorer get(long leadCost) throws IOException {
-                        // Checkpoint before opening the binary doc values reader for this surviving clause/segment pair.
-                        ContextIndexSearcher.checkBinaryDvDecodeBreaker(breaker);
                         final SortableBinaryDocValues values = arrayOrder
                             ? SortingArrayOrderBinaryDocValues.from(context.reader(), field)
                             : MultiValuedSortableBinaryDocValues.fromMultiValued(context.reader(), field);
+                        // The reader allocates its decode buffer on the first decode, so reserve it now, once per surviving clause/segment
+                        // pair.
+                        BinaryDocValuesDecodeCharge.charge(charger, context, values.maxDecodeBytes());
                         final Scorer approxScorer = approxScorerSupplier.get(leadCost);
                         final DocIdSetIterator approxDisi = approxScorer.iterator();
                         final TwoPhaseIterator twoPhase = new TwoPhaseIterator(approxDisi) {
@@ -276,11 +296,6 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
     }
 
     @Override
-    public String field() {
-        return field;
-    }
-
-    @Override
     public void visit(QueryVisitor visitor) {
         if (visitor.acceptField(field)) {
             approxQuery.visit(visitor.getSubVisitor(BooleanClause.Occur.MUST, this));
@@ -292,23 +307,49 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         boolean matchesBinaryDV(SortableBinaryDocValues values) throws IOException;
     }
 
-    private static class BinaryDvConfirmedAutomatonQuery extends BinaryDvConfirmedQuery {
+    /**
+     * Builds its automaton when the query is built, not when its weight is created, so that the retained automaton is a part of the
+     * query that {@link org.elasticsearch.search.internal.MaxClauseCountQueryVisitor} can charge to the request breaker through
+     * {@link Accountable}. {@code automatonProvider} is kept only because the automaton has no value equality.
+     */
+    private static class BinaryDvConfirmedAutomatonQuery extends BinaryDvConfirmedQuery implements Accountable {
 
+        /**
+         * Not used to build anything after construction. It stays for {@code equals}, {@code hashCode} and {@code toString}: it has cheap
+         * value equality on the source parameters and can print the pattern, neither of which the built automaton offers.
+         */
         private final AutomatonProvider automatonProvider;
+        private final ByteRunAutomaton byteRunAutomaton;
 
         private BinaryDvConfirmedAutomatonQuery(
             Query approximation,
             String field,
             AutomatonProvider automatonProvider,
+            boolean arrayOrder,
+            @Nullable CircuitBreaker breaker
+        ) {
+            this(approximation, field, automatonProvider, automatonProvider.getAutomaton(field, breaker), arrayOrder);
+        }
+
+        private BinaryDvConfirmedAutomatonQuery(
+            Query approximation,
+            String field,
+            AutomatonProvider automatonProvider,
+            ByteRunAutomaton byteRunAutomaton,
             boolean arrayOrder
         ) {
             super(approximation, field, arrayOrder);
             this.automatonProvider = automatonProvider;
+            this.byteRunAutomaton = byteRunAutomaton;
         }
 
         @Override
-        protected BinaryDVMatcher getBinaryDVMatcher(@Nullable CircuitBreaker breaker) {
-            final ByteRunAutomaton byteRunAutomaton = automatonProvider.getAutomaton(field, breaker);
+        public long ramBytesUsed() {
+            return byteRunAutomaton.ramBytesUsed() + RamUsageEstimator.shallowSizeOf(this);
+        }
+
+        @Override
+        protected BinaryDVMatcher getBinaryDVMatcher() {
             return (values) -> {
                 int count = values.docValueCount();
                 for (int i = 0; i < count; i++) {
@@ -323,7 +364,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
 
         @Override
         protected Query rewrite(Query approxRewrite) {
-            return new BinaryDvConfirmedAutomatonQuery(approxRewrite, field, automatonProvider, arrayOrder);
+            return new BinaryDvConfirmedAutomatonQuery(approxRewrite, field, automatonProvider, byteRunAutomaton, arrayOrder);
         }
 
         @Override
@@ -356,7 +397,7 @@ abstract class BinaryDvConfirmedQuery extends Query implements BinaryDocValuesSc
         }
 
         @Override
-        protected BinaryDVMatcher getBinaryDVMatcher(@Nullable CircuitBreaker breaker) {
+        protected BinaryDVMatcher getBinaryDVMatcher() {
             return (values) -> {
                 int count = values.docValueCount();
                 for (int i = 0; i < count; i++) {

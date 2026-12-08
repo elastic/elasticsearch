@@ -46,10 +46,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -59,8 +61,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.instanceOf;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
 /**
@@ -132,11 +135,12 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
             // col_a and col_b coalesce into one 160-byte read [100, 260)
             assertEquals(HeapFootprint.byteArrayBytes(160), breaker.getUsed());
             NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> result = prefetched.chunks();
-            assertThat(result.size(), greaterThanOrEqualTo(2));
+            assertEquals(1, result.size());
 
             ColumnChunkPrefetcher.PrefetchedChunk chunkA = result.get(100L);
             assertThat(chunkA, notNullValue());
             assertThat(chunkA.covers(100, 50), equalTo(true));
+            assertThat(chunkA.covers(200, 60), equalTo(true));
             byte[] expected = new byte[50];
             System.arraycopy(fileData, 100, expected, 0, 50);
             byte[] actual = new byte[50];
@@ -186,6 +190,11 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
         StorageObject storage = new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return "v1";
+            }
 
             @Override
             public StorageIdentity storageIdentity() {
@@ -279,6 +288,11 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
 
             @Override
+            public String version() {
+                return "v1";
+            }
+
+            @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
             }
@@ -361,6 +375,11 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
 
             @Override
+            public String version() {
+                return "v1";
+            }
+
+            @Override
             public StorageIdentity storageIdentity() {
                 return AbstractTestStorageObject.NOOP;
             }
@@ -418,6 +437,11 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
         StorageObject storage = new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return "v1";
+            }
 
             @Override
             public StorageIdentity storageIdentity() {
@@ -682,7 +706,7 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
     }
 
     public void testComputePrefetchBytesWithProjection() {
-        // col_a [100,600) and col_c [1100,1300): gap of 500 < 512KB, merged to [100, 1300) = 1200
+        // col_a [100,600) and col_c [1100,1300): gap of 500 < 512KB and no larger than col_a, merged to [100, 1300) = 1200
         BlockMetaData block = createBlockWithColumns(
             new ColMeta("col_a", 100, 500),
             new ColMeta("col_b", 700, 300),
@@ -710,7 +734,7 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
     }
 
     public void testComputePrefetchBytesIncludesCoalescingGaps() {
-        // Two columns separated by a gap smaller than DEFAULT_MAX_COALESCE_GAP (512KB).
+        // Two columns separated by a gap smaller than DEFAULT_MAX_COALESCE_GAP (512KB) and no larger than the first.
         // The merged range should include the gap bytes, not just the column data.
         BlockMetaData block = createBlockWithColumns(new ColMeta("col_a", 0, 100), new ColMeta("col_b", 200, 100));
         long prefetchBytes = ColumnChunkPrefetcher.computePrefetchBytes(block, null);
@@ -833,6 +857,268 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
         }
     }
 
+    /**
+     * Narrow projection over interleaved columns: a hole is fetched only while the holes of its merged range stay
+     * within the useful bytes, so no read buffer is more than half waste.
+     */
+    public void testInterleavedProjectionBoundsBufferedBytes() throws Exception {
+        // a | wide | b | narrow | c | wide | d: only the hole between b and c is small enough to share a GET.
+        BlockMetaData block = createBlockWithColumns(
+            new ColMeta("a", 1000, 4000),
+            new ColMeta("wide_1", 5000, 60_000),
+            new ColMeta("b", 65_000, 4000),
+            new ColMeta("narrow", 69_000, 1000),
+            new ColMeta("c", 70_000, 4000),
+            new ColMeta("wide_2", 74_000, 60_000),
+            new ColMeta("d", 134_000, 4000)
+        );
+        Set<String> projection = Set.of("a", "b", "c", "d");
+        List<Long> expectedGets = List.of(4000L, 9000L, 4000L);
+        long useful = 16_000;
+        long buffered = 2 * HeapFootprint.byteArrayBytes(4000) + HeapFootprint.byteArrayBytes(9000);
+        // Fixture sanity: the expected buffers respect the bound, the whole span would not.
+        assertThat(buffered, lessThanOrEqualTo(2 * useful));
+        assertThat("the plain gap rule buffers the whole span", HeapFootprint.byteArrayBytes(137_000), greaterThan(2 * useful));
+        assertThat(ColumnChunkPrefetcher.computePrefetchBytes(block, projection), equalTo(buffered));
+
+        List<Long> gets = new ArrayList<>();
+        StorageObject storage = new TestStorageObject() {
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                gets.add(length);
+                return super.newStream(position, length);
+            }
+        };
+        ColumnChunkPrefetcher.PrefetchedChunks sync = ColumnChunkPrefetcher.fetchSync(storage, block, projection, breaker);
+        try {
+            assertThat(breaker.getUsed(), equalTo(buffered));
+            assertThat(gets, equalTo(expectedGets));
+            assertThat(sync.chunks().keySet(), equalTo(Set.of(1000L, 65_000L, 134_000L)));
+        } finally {
+            sync.release().close();
+        }
+        gets.clear();
+        // The default async read runs inline on the caller, so the future is already complete.
+        ColumnChunkPrefetcher.PrefetchedChunks async = ColumnChunkPrefetcher.prefetchAsync(storage, block, projection, breaker).get();
+        try {
+            assertThat(breaker.getUsed(), equalTo(buffered));
+            assertThat(gets, equalTo(expectedGets));
+        } finally {
+            async.release().close();
+        }
+    }
+
+    /**
+     * Filtered page ranges keep their holes out: merged in, a hole would pass for useful bytes at read time and
+     * let the read take a second hole on top of it.
+     */
+    public void testFilteredPageRangesDoNotCountHolesAsUseful() {
+        BlockMetaData block = createBlockWithColumns(new ColMeta("col", 1000, 7000));
+        // Pages of 20 rows; the row ranges skip the second (1000 bytes) and the fourth (3000 bytes).
+        try (
+            PreloadedRowGroupMetadata metadata = offsetIndexMetadata(
+                block,
+                new PageLocation(1000, 1000, 0),
+                new PageLocation(2000, 1000, 20),
+                new PageLocation(3000, 1000, 40),
+                new PageLocation(4000, 3000, 60),
+                new PageLocation(7000, 1000, 80)
+            )
+        ) {
+            RowRanges rowRanges = RowRanges.ofSorted(new long[] { 0, 40, 80 }, new long[] { 20, 60, 100 }, block.getRowCount());
+            List<CoalescedRangeReader.ByteRange> ranges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+                block,
+                rowRanges,
+                metadata,
+                0,
+                Set.of("col"),
+                block.getRowCount()
+            );
+            assertThat(
+                ranges,
+                equalTo(
+                    List.of(
+                        new CoalescedRangeReader.ByteRange(1000, 1000),
+                        new CoalescedRangeReader.ByteRange(3000, 1000),
+                        new CoalescedRangeReader.ByteRange(7000, 1000)
+                    )
+                )
+            );
+            // The read takes the first hole (1000 <= 1000 useful) but not the second (3000 > 2000 useful - 1000 waste).
+            long buffered = HeapFootprint.byteArrayBytes(3000) + HeapFootprint.byteArrayBytes(1000);
+            assertThat(ColumnChunkPrefetcher.computePrefetchBytes(ranges), equalTo(buffered));
+            ColumnChunkPrefetcher.PrefetchedChunks fetched = ColumnChunkPrefetcher.fetchSync(
+                new TestStorageObject(),
+                block,
+                Set.of("col"),
+                rowRanges,
+                metadata,
+                0,
+                block.getRowCount(),
+                breaker
+            );
+            try {
+                assertThat(breaker.getUsed(), equalTo(buffered));
+            } finally {
+                fetched.release().close();
+            }
+        }
+    }
+
+    /**
+     * Surviving pages reach the read unmerged, so a run of adjacent pages too long for one GET tops up the GET
+     * before it: merged first, the run would leave the page ahead of it in a GET of its own.
+     */
+    public void testFilteredPageRangesLetLongRunFillPrecedingRead() {
+        long page = CoalescedRangeReader.MAX_MERGED_RANGE_BYTES / 8;
+        BlockMetaData block = createBlockWithColumns(new ColMeta("col", 1000, 1500 + 9 * page));
+        // Eleven pages of 9 rows, the last taking the rest; the row ranges skip the second (500 bytes).
+        PageLocation[] pages = new PageLocation[11];
+        pages[0] = new PageLocation(1000, 1000, 0);
+        pages[1] = new PageLocation(2000, 500, 9);
+        for (int p = 2; p < pages.length; p++) {
+            pages[p] = new PageLocation(2500 + (p - 2) * page, (int) page, 9L * p);
+        }
+        try (PreloadedRowGroupMetadata metadata = offsetIndexMetadata(block, pages)) {
+            List<CoalescedRangeReader.ByteRange> ranges = ColumnChunkPrefetcher.computeFilteredPageRanges(
+                block,
+                RowRanges.ofSorted(new long[] { 0, 18 }, new long[] { 9, 100 }, block.getRowCount()),
+                metadata,
+                0,
+                Set.of("col"),
+                block.getRowCount()
+            );
+            // The first page, the hole and seven large pages fill one read; the last two large pages share the next.
+            assertEquals(2, CoalescedRangeReader.mergeRanges(ranges, CoalescedRangeReader.DEFAULT_MAX_COALESCE_GAP, true).size());
+        }
+    }
+
+    public void testFilteredManySmallPagesRetainOneChunkPerMergedRead() throws Exception {
+        int pageCount = 101;
+        int pageSize = 10;
+        long firstOffset = 1000;
+        BlockMetaData block = createBlockWithColumns(new ColMeta("col", firstOffset, pageCount * pageSize));
+        block.setRowCount(pageCount);
+        PageLocation[] pages = new PageLocation[pageCount];
+        for (int p = 0; p < pageCount; p++) {
+            pages[p] = new PageLocation(firstOffset + (long) p * pageSize, pageSize, p);
+        }
+        AtomicInteger reads = new AtomicInteger();
+        StorageObject storage = new TestStorageObject() {
+            @Override
+            public InputStream newStream(long position, long length) throws IOException {
+                reads.incrementAndGet();
+                byte[] data = new byte[(int) length];
+                for (int i = 0; i < data.length; i++) {
+                    data[i] = (byte) ((position + i) & 0xFF);
+                }
+                return new ByteArrayInputStream(data);
+            }
+        };
+        RowRanges selected = RowRanges.of(0, pageCount - 1L, pageCount);
+        try (PreloadedRowGroupMetadata metadata = offsetIndexMetadata(block, pages)) {
+            ColumnChunkPrefetcher.PrefetchedChunks sync = ColumnChunkPrefetcher.fetchSync(
+                storage,
+                block,
+                Set.of("col"),
+                selected,
+                metadata,
+                0,
+                pageCount,
+                breaker
+            );
+            try {
+                assertEquals(1, reads.get());
+                assertMergedPageCoverage(sync, firstOffset, pageSize, pageCount - 1);
+            } finally {
+                sync.release().close();
+            }
+            assertEquals(0L, breaker.getUsed());
+
+            ColumnChunkPrefetcher.PrefetchedChunks async = ColumnChunkPrefetcher.prefetchAsync(
+                storage,
+                block,
+                Set.of("col"),
+                selected,
+                metadata,
+                0,
+                pageCount,
+                breaker
+            ).get();
+            try {
+                assertEquals(2, reads.get());
+                assertMergedPageCoverage(async, firstOffset, pageSize, pageCount - 1);
+            } finally {
+                async.release().close();
+            }
+            assertEquals(0L, breaker.getUsed());
+        }
+    }
+
+    private static void assertMergedPageCoverage(
+        ColumnChunkPrefetcher.PrefetchedChunks fetched,
+        long firstOffset,
+        int pageSize,
+        int selectedPages
+    ) {
+        assertEquals(1, fetched.chunks().size());
+        for (int page : new int[] { 0, selectedPages / 2, selectedPages - 1 }) {
+            long pageOffset = firstOffset + (long) page * pageSize;
+            Map.Entry<Long, ColumnChunkPrefetcher.PrefetchedChunk> entry = fetched.chunks().floorEntry(pageOffset);
+            assertNotNull(entry);
+            ColumnChunkPrefetcher.PrefetchedChunk chunk = entry.getValue();
+            assertTrue(chunk.covers(pageOffset, pageSize));
+            int offsetInChunk = Math.toIntExact(pageOffset - chunk.offset());
+            assertEquals(0, chunk.data().position());
+            assertEquals((byte) (pageOffset & 0xFF), chunk.data().get(offsetInChunk));
+            assertEquals((byte) ((pageOffset + pageSize - 1) & 0xFF), chunk.data().get(offsetInChunk + pageSize - 1));
+        }
+    }
+
+    /** Pages sharing an offset in a corrupt OffsetIndex are represented by one covering merged buffer. */
+    public void testFilteredFetchCoalescesSharedOffsetRanges() {
+        BlockMetaData block = createBlockWithColumns(new ColMeta("col", 1000, 400));
+        try (
+            PreloadedRowGroupMetadata metadata = offsetIndexMetadata(
+                block,
+                new PageLocation(1000, 100, 0),
+                new PageLocation(1000, 300, 20),
+                new PageLocation(1000, 200, 40),
+                new PageLocation(1300, 100, 60)
+            )
+        ) {
+            ColumnChunkPrefetcher.PrefetchedChunks fetched = ColumnChunkPrefetcher.fetchSync(
+                new TestStorageObject(),
+                block,
+                Set.of("col"),
+                RowRanges.of(0, 60, block.getRowCount()),
+                metadata,
+                0,
+                block.getRowCount(),
+                breaker
+            );
+            try {
+                assertEquals(1, fetched.chunks().size());
+                assertEquals(300, fetched.chunks().get(1000L).length());
+            } finally {
+                fetched.release().close();
+            }
+        }
+    }
+
+    /** Metadata holding an OffsetIndex of {@code pages} for the only column of {@code block}. */
+    private static PreloadedRowGroupMetadata offsetIndexMetadata(BlockMetaData block, PageLocation... pages) {
+        ColumnChunkMetaData column = block.getColumns().getFirst();
+        return new PreloadedRowGroupMetadata(
+            Map.of(),
+            Map.of(
+                PreloadedRowGroupMetadata.key(0, column),
+                ParquetMetadataConverter.fromParquetOffsetIndex(new org.apache.parquet.format.OffsetIndex(List.of(pages)))
+            ),
+            Types.buildMessage().required(PrimitiveType.PrimitiveTypeName.INT64).named(column.getPath().toDotString()).named("test")
+        );
+    }
+
     public void testPrefetchedChunkCovers() {
         ByteBuffer data = ByteBuffer.allocate(100);
         ColumnChunkPrefetcher.PrefetchedChunk chunk = new ColumnChunkPrefetcher.PrefetchedChunk(200, 100, data);
@@ -843,6 +1129,31 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
         assertFalse(chunk.covers(199, 50));
         assertFalse(chunk.covers(250, 51));
         assertFalse(chunk.covers(300, 1));
+    }
+
+    public void testFindCoveringChunkLooksPastShorterOverlap() {
+        ColumnChunkPrefetcher.PrefetchedChunk outer = new ColumnChunkPrefetcher.PrefetchedChunk(100, 300, ByteBuffer.allocate(300));
+        ColumnChunkPrefetcher.PrefetchedChunk inner = new ColumnChunkPrefetcher.PrefetchedChunk(200, 100, ByteBuffer.allocate(100));
+        NavigableMap<Long, ColumnChunkPrefetcher.PrefetchedChunk> chunks = new TreeMap<>(Map.of(100L, outer, 200L, inner));
+
+        assertSame(inner, ColumnChunkPrefetcher.findCoveringChunk(chunks, 250, 50));
+        assertSame(outer, ColumnChunkPrefetcher.findCoveringChunk(chunks, 300, 50));
+        assertNull(ColumnChunkPrefetcher.findCoveringChunk(chunks, 400, 1));
+    }
+
+    public void testPrefetchedChunkSliceUsesBufferPosition() {
+        ByteBuffer data = ByteBuffer.allocate(110);
+        for (int i = 0; i < data.capacity(); i++) {
+            data.put(i, (byte) i);
+        }
+        data.position(10);
+        ColumnChunkPrefetcher.PrefetchedChunk chunk = new ColumnChunkPrefetcher.PrefetchedChunk(200, 100, data);
+
+        ByteBuffer slice = chunk.slice(250, 2);
+        assertEquals(0, slice.position());
+        assertEquals(2, slice.remaining());
+        assertEquals((byte) 60, slice.get(0));
+        assertEquals((byte) 61, slice.get(1));
     }
 
     public void testFetchSyncEmptyRanges() {
@@ -948,6 +1259,11 @@ public class ColumnChunkPrefetcherTests extends ESTestCase {
         return new StorageObject() {
             @Override
             public void attachMetrics(ExternalSourceMetrics metrics, String scheme) {}
+
+            @Override
+            public String version() {
+                return "v1";
+            }
 
             @Override
             public StorageIdentity storageIdentity() {

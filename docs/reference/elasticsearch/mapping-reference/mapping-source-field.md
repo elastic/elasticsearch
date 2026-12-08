@@ -318,7 +318,14 @@ The columnar index modes use columnar source. By default this content gets gener
 But this content can also be stored on disk at index time by using `columnar_stored` source mode.
 The `columnar_stored` source mode can be useful for queries that fetch all or most of the fields in the index.
 
-Both modes return the same content, which differs from the document that was sent at index time: field paths are flattened, arrays of objects lose their grouping, and content that no mapped field can hold is dropped. For details, and for a comparison with `logsdb` synthetic source, see [What columnar `_source` preserves](/reference/elasticsearch/columnar/index.md#columnar-source-fidelity).
+Both modes return the same content, which differs from the document that was sent at index time:
+
+- Field paths are flattened.
+- Arrays of objects lose their grouping.
+- {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` `null` values are dropped.
+- Content that no mapped field can hold is dropped.
+
+For details, and for a comparison with `logsdb` synthetic source, see [What columnar `_source` preserves](/reference/elasticsearch/columnar/index.md#columnar-source-fidelity).
 
 To use columnar-stored source:
 
@@ -338,7 +345,7 @@ PUT my-columnar-index
 }
 ```
 
-{applies_to}`stack: preview 9.6` {applies_to}`serverless: preview` When a field is mapped with [`doc_values: {multi_value: false, on_failure: ignore}`](/reference/elasticsearch/mapping-reference/doc-values.md#doc-values-on-failure) or with [`ignore_malformed: true`](/reference/elasticsearch/mapping-reference/ignore-malformed.md), both columnar source modes reconstruct the full original values in `_source` from the field's hidden `._on_failure` sidecar column. Source fidelity is therefore maintained even though only the first (or non-malformed) value per document participates in search, aggregation, and ES|QL queries.
+{applies_to}`stack: preview 9.6` {applies_to}`serverless: preview` When a field is mapped with [`multi_value: false, on_failure: ignore`](/reference/elasticsearch/mapping-reference/doc-values.md#doc-values-on-failure) or with [`ignore_malformed: true`](/reference/elasticsearch/mapping-reference/ignore-malformed.md), both columnar source modes reconstruct the full original values in `_source` from the field's hidden `._on_failure` sidecar column. Source fidelity is therefore maintained even though only the first (or non-malformed) value per document participates in search, aggregation, and ES|QL queries.
 
 Turning off `_source` entirely (`"_source": {"enabled": false}`) is **not allowed** in columnar modes.
 

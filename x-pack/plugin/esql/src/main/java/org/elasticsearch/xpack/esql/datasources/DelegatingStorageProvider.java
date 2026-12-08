@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageChildren;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
 import org.elasticsearch.xpack.esql.datasources.spi.StoragePath;
@@ -53,8 +54,33 @@ public abstract class DelegatingStorageProvider implements StorageProvider {
     }
 
     @Override
+    public StorageObject newObject(StoragePath path, long length, Instant lastModified, String version) {
+        return delegate().newObject(path, length, lastModified, version);
+    }
+
+    @Override
     public StorageIterator listObjects(StoragePath prefix, boolean recursive) throws IOException {
         return delegate().listObjects(prefix, recursive);
+    }
+
+    /**
+     * Forwarded, because {@link StorageProvider}'s default drops the name prefix and lists the whole directory. A
+     * wrapper that inherited that default would silently widen every narrowed listing passing through it, which is
+     * a slowdown rather than a wrong answer and so would not show up as a failure.
+     */
+    @Override
+    public StorageIterator listObjects(StoragePath prefix, String namePrefix, boolean recursive) throws IOException {
+        return delegate().listObjects(prefix, namePrefix, recursive);
+    }
+
+    /**
+     * Forwarded, because {@link StorageProvider}'s default returns {@code null} and forces the
+     * caller onto the eager iterator. A wrapper that inherited that default would silently disable
+     * paged listing for every provider that actually implements it.
+     */
+    @Override
+    public ListingPage listObjectsPage(StoragePath dir, String namePrefix, boolean recursive, @Nullable String token) throws IOException {
+        return delegate().listObjectsPage(dir, namePrefix, recursive, token);
     }
 
     @Override

@@ -13,9 +13,9 @@ import org.apache.lucene.index.IndexWriter;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.mapper.AbstractColumnarMapperCompatibilityTestCase;
-import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.test.index.IndexVersionUtils;
 
 import java.io.IOException;
@@ -27,10 +27,7 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
     private static final String FIELD = "flat";
 
     private static Settings columnarSettings() {
-        return Settings.builder()
-            .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
-            .put(RecoverySettings.INDICES_RECOVERY_SOURCE_ENABLED_SETTING.getKey(), false)
-            .build();
+        return Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
     }
 
     public void testSingleKey() throws IOException {
@@ -67,6 +64,20 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
+    /** Dots in the key above the field's own path still give it one object, as do the nested spellings of that path. */
+    public void testDottedKeyAboveFieldPath() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject("a.flat").field("type", "flattened").endObject()),
+            columnarSettings(),
+            batch(
+                "dotted key above field path",
+                1L,
+                doc("d1", 1L, "{\"a.flat\":{\"k\":\"v\"}}"),
+                doc("d2", 2L, "{\"a\":{\"flat\":{\"k\":\"w\",\"x\":{\"y\":\"z\"}}}}")
+            )
+        );
+    }
+
     /** Array order and duplicates must survive: the keyed channel is document-order with no dedup. */
     public void testArrayValuesPreserveOrderAndDuplicates() throws IOException {
         assertColumnarMatchesXContent(
@@ -94,9 +105,21 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
-    /** A JSON null with no {@code null_value} becomes a null slot carrying its key inline. */
+    /**
+     * A JSON null with no {@code null_value} is dropped, or, in an index created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, becomes a null slot carrying its key inline.
+     */
     public void testExplicitNull() throws IOException {
+        assertExplicitNull(IndexVersion.current());
+    }
+
+    public void testExplicitNullOnLegacyIndex() throws IOException {
+        assertExplicitNull(legacyVersion());
+    }
+
+    private void assertExplicitNull(IndexVersion version) throws IOException {
         assertColumnarMatchesXContent(
+            version,
             mapping(b -> b.startObject(FIELD).field("type", "flattened").endObject()),
             columnarSettings(),
             batch(
@@ -109,17 +132,42 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
-    /** An all-null document still writes a keyed blob, because null slots carry their keys. */
+    /**
+     * An all-null document writes nothing, or, in an index created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, still writes a keyed blob, because null slots carry their keys.
+     */
     public void testAllNullDocument() throws IOException {
+        assertAllNullDocument(IndexVersion.current());
+    }
+
+    public void testAllNullDocumentOnLegacyIndex() throws IOException {
+        assertAllNullDocument(legacyVersion());
+    }
+
+    private void assertAllNullDocument(IndexVersion version) throws IOException {
         assertColumnarMatchesXContent(
+            version,
             mapping(b -> b.startObject(FIELD).field("type", "flattened").endObject()),
             columnarSettings(),
             batch("all null document", 1L, doc("d1", 1L, "{\"flat\":{\"k1\":null,\"k2\":null}}"))
         );
     }
 
+    private static IndexVersion legacyVersion() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
+    }
+
     public void testNullValueSubstitution() throws IOException {
+        assertNullValueSubstitution(IndexVersion.current());
+    }
+
+    public void testNullValueSubstitutionOnLegacyIndex() throws IOException {
+        assertNullValueSubstitution(legacyVersion());
+    }
+
+    private void assertNullValueSubstitution(IndexVersion version) throws IOException {
         assertColumnarMatchesXContent(
+            version,
             mapping(b -> b.startObject(FIELD).field("type", "flattened").field("null_value", "NULL").endObject()),
             columnarSettings(),
             batch(
@@ -371,6 +419,23 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
     }
 
     /**
+     * The row path counts the objects it enters, not the dots in a key, so a dotted field name adds no depth. The
+     * columnar path must accept the same keys, even though their joined form has more dots than {@code depth_limit}.
+     */
+    public void testDepthLimitIgnoresDotsInFieldNames() throws IOException {
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "flattened").field("depth_limit", 1).endObject()),
+            columnarSettings(),
+            batch("dotted leaf name", 1L, doc("d1", 1L, "{\"flat\":{\"a.b.c\":\"v\"}}"))
+        );
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "flattened").field("depth_limit", 2).endObject()),
+            columnarSettings(),
+            batch("dotted object name", 1L, doc("d1", 1L, "{\"flat\":{\"a.b\":{\"c\":\"v\"}}}"))
+        );
+    }
+
+    /**
      * A literal dotted key inside the flattened value ({@code {"flat":{"a.b":"v"}}}) produces the same
      * field set as the equivalent nested object ({@code {"flat":{"a":{"b":"v"}}}}), on both paths.
      */
@@ -406,17 +471,44 @@ public class FlattenedFieldMapperColumnarCompatibilityTests extends AbstractColu
         );
     }
 
-    public void testImmenseKeyedValueIsRejectedOnBatchPath() {
-        String immenseValue = "v".repeat(IndexWriter.MAX_TERM_LENGTH);
+    public void testKeyedValueLongerThanMaxTermLengthMatchesRowPath() throws IOException {
+        // Strict columnar mode does not index the field by default, so only binary doc values are written.
+        String longValue = "v".repeat(IndexWriter.MAX_TERM_LENGTH);
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "flattened").endObject()),
+            columnarSettings(),
+            batch(
+                "keyed value longer than max term length",
+                1L,
+                doc("d1", 1L, "{\"flat\":{\"k\":\"" + longValue + "\"}}"),
+                doc("d2", 2L, "{\"flat\":{\"k\":\"short\"}}")
+            )
+        );
+    }
+
+    public void testKeyedValueLongerThanNonIndexedFieldLimitIsRejectedOnBatchPath() throws IOException {
+        Settings settings = Settings.builder()
+            .put(columnarSettings())
+            .put(IndexSettings.NON_INDEXED_FIELD_MAX_VALUE_LENGTH_SETTING.getKey(), "64kb")
+            .build();
+        // The keyed encoding "k\0" + value adds 2 bytes to the value.
+        String valueAtLimit = "v".repeat(64 * 1024 - 2);
+        assertColumnarMatchesXContent(
+            mapping(b -> b.startObject(FIELD).field("type", "flattened").endObject()),
+            settings,
+            batch("keyed value at the limit", 1L, doc("d1", 1L, "{\"flat\":{\"k\":\"" + valueAtLimit + "\"}}"))
+        );
+
+        String immenseValue = valueAtLimit + "v";
         IllegalArgumentException e = expectThrows(
             IllegalArgumentException.class,
             () -> assertColumnarMatchesXContent(
                 mapping(b -> b.startObject(FIELD).field("type", "flattened").endObject()),
-                columnarSettings(),
+                settings,
                 batch("immense keyed value", 1L, doc("d1", 1L, "{\"flat\":{\"k\":\"" + immenseValue + "\"}}"))
             )
         );
-        assertThat(e.getMessage(), containsString("immense field"));
-        assertThat(e.getMessage(), containsString(String.valueOf(IndexWriter.MAX_TERM_LENGTH)));
+        assertThat(e.getMessage(), containsString("whose keyed encoding is longer than the allowed max length"));
+        assertThat(e.getMessage(), containsString("allowed max length of 65536 bytes"));
     }
 }

@@ -279,6 +279,9 @@ public class InternalUsersTests extends ESTestCase {
             ".fleet-fileds*",
             ".workflows*",
             ".kibana_change_history*",
+            ".kibana-notifications*",
+            ".context-engine-session-events*",
+            ".context-engine-session-memory*",
             ".serverless-recovery-history"
         );
         for (var group : role.indices().groups()) {

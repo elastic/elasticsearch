@@ -236,7 +236,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /**
      * Whether the sort column's own parquet annotation makes decode scale relative to the raw statistics
      * (TIMESTAMP/TIME(MICROS), DATE, DECIMAL) even when the ES|QL type is a plain LONG — e.g. a declared {@code long}
-     * over a TIMESTAMP(MICROS) column, or an inferred TIME(MICROS). Without this the raw stat would be compared
+     * over a TIMESTAMP(MICROS) column, or over a TIME(MICROS) one. Without this the raw stat would be compared
      * against a decoded-unit bound and skip the wrong groups. Consulted alongside the declared relation; this is the
      * same authority the pushdown side uses ({@code ParquetColumnDecoding.integralDecodeScalesRelativeToRawStats}).
      */
@@ -398,9 +398,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     /**
      * Memoizes the dictionary-match bitmap computed by {@link ParquetPushedExpressions} for
      * every pushed leaf predicate, so the predicate is evaluated against the dictionary
-     * once per row group rather than once per batch. The underlying {@code BytesRefArray}
-     * is fixed for the lifetime of a row group (see {@code PageColumnReader#ensureCachedDictArray}),
-     * which is what makes the entries valid across batches.
+     * once per row group rather than once per batch. Parquet dictionary ids are fixed for a
+     * row group; this map does not hold the ordinal-path dict vector. Validity is the stamp
+     * wipe in {@link #dictionaryBitmapsForCurrentRowGroup}.
      *
      * <p>Lifecycle by stamp, not by callback: {@link #dictionaryBitmapsForCurrentRowGroup}
      * compares the cached row-group ordinal with the current one and wipes the map on a
@@ -461,6 +461,19 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         DECODING,
         PHASE2_IO_PENDING,
         DONE
+    }
+
+    /**
+     * Outcome of re-issuing I/O for the current required row group.
+     * {@link #FAIL} is a real miss — never used to hide a GET that produced nothing.
+     */
+    private enum ReticketOutcome {
+        /** Ticket, grant, or GET is outstanding. */
+        WORK,
+        /** Current group is dominated, or {@code noFurtherCandidates}/{@code budgetExhausted}. */
+        SKIP,
+        /** Real miss: the group is still required and nothing is outstanding. */
+        FAIL
     }
 
     private volatile ReadinessPhase readinessPhase = ReadinessPhase.DECODING;
@@ -866,14 +879,21 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return;
         }
         grantedIo = null;
-        if (closed.get() || ticketAbandoned.get()) {
+        if (closed.get() || ticketAbandoned.get() || exhausted) {
             discardUnusedGrant(granted);
             signalReady();
             return;
         }
         if (rowGroupDominatedByThreshold(granted.block)) {
             discardUnusedGrant(granted);
-            signalReady();
+            if (closed.get() || ticketAbandoned.get() || exhausted) {
+                // close() already published DONE; setPhase(DECODING) would overwrite it.
+                signalReady();
+                return;
+            }
+            // Unpark waiters so advanceRowGroup can skip this group. Bare signalReady() leaves
+            // GROUP_TICKET_PENDING / OPEN_PENDING and waitForReady parks with nothing outstanding.
+            setPhase(ReadinessPhase.DECODING);
             return;
         }
         boolean reserved = true;
@@ -913,6 +933,30 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
             failReady(e);
         }
+    }
+
+    /**
+     * Ends the scan once LIMIT is filled or a TopN threshold rules out every remaining group. No further row group can
+     * add rows, so a granted ticket must not start its GET, and a still-pending ticket must be cancelled so its
+     * reservation is released rather than held until {@link #close()}. Marking the ticket abandoned is what the ticket
+     * and prefetch cancellation predicates observe.
+     */
+    // Visible for testing: a pending or granted ticket cannot be staged deterministically through tryAdvance().
+    void endScan() {
+        exhausted = true;
+        ticketAbandoned.set(true);
+        boolean hadPendingTicket = pendingTicket != null;
+        pendingTicket = null;
+        dropGrantedIo();
+        ParquetIoWatermark watermark = formatReader.ioWatermark();
+        if (hadPendingTicket && watermark != null) {
+            // Only a queued ticket needs the node-wide wait queue to notice its cancellation; scanning it for
+            // unrelated waiters would be wasted work.
+            watermark.nodeByteBudget().wakeWaiters();
+        }
+        setPhase(ReadinessPhase.DONE);
+        releaseHeldIo();
+        signalReady();
     }
 
     private void publishGrantedIo(GrantedIo granted) {
@@ -1102,7 +1146,9 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     }
 
     private boolean isReadyNow() {
-        if (pendingFailure != null || closed.get() || exhausted) {
+        // An exhausted LIMIT is ready: no further row group can add rows, so a caller must not park
+        // on an in-flight prefetch; tryAdvance() then returns EOF and releases it.
+        if (pendingFailure != null || closed.get() || exhausted || budgetExhausted()) {
             return true;
         }
         if (hasBufferedRows()) {
@@ -1152,7 +1198,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private void failReady(Exception e) {
         dropGrantedIo();
         closePhase2Pending();
-        if (closed.get()) {
+        if (closed.get() || ticketAbandoned.get()) {
+            // A ticket abandoned by close() or by LIMIT EOF is cancelled on purpose; that is not a read failure.
             signalReady();
             return;
         }
@@ -1229,6 +1276,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             consumeGrantedIo();
             return null;
         }
+        if (budgetExhausted()) {
+            endScan();
+            return null;
+        }
         consumeGrantedIo();
         if (hasBufferedRows() == false) {
             if (isReadyNow() == false) {
@@ -1238,7 +1289,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 if (advanceRowGroup() == false) {
                     return null;
                 }
-            } catch (IOException e) {
+            } catch (IOException | IllegalArgumentException e) {
                 throw ParquetReadFailures.wrap(
                     e,
                     "Failed to read Parquet row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]"
@@ -1249,6 +1300,12 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             }
         }
         return emitReadyPage();
+    }
+
+    @Override
+    public boolean isExhausted() {
+        throwIfFailed();
+        return closed.get() || exhausted || budgetExhausted();
     }
 
     private boolean budgetExhausted() {
@@ -1458,11 +1515,14 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 // A plain long sort column has no relation and its raw value is its decoded value. A rescaled temporal
                 // one must be mapped into the decoded domain the threshold bound lives in, or the comparison skips the
-                // wrong groups. A null relation on a temporal column (TIME/DECIMAL/unsigned) declines the skip — safe.
+                // wrong groups. A null relation on a temporal column (DECIMAL/unsigned, or TIME under a declared
+                // type the relation does not cover) declines the skip — safe.
                 if (sortDecodeRelation == null) {
                     // Decline the skip when decode scales relative to the raw stats but no exact relation was
-                    // resolved: a temporal column with no relation (TIME/DECIMAL/unsigned), OR a plain LONG whose
-                    // annotation still scales (declared long over TIMESTAMP(MICROS), inferred TIME(MICROS)) — the
+                    // resolved: a temporal column with no relation (DECIMAL/unsigned, or TIME where the declared
+                    // type is not date_nanos), OR a plain LONG whose annotation still scales (declared long over
+                    // TIMESTAMP(MICROS) or over TIME(MICROS); an INFERRED TIME(MICROS) is date_nanos now, not a
+                    // long, and resolves a ScaleUp relation rather than arriving here) — the
                     // comparison would otherwise skip the wrong groups. Only a genuinely non-scaling long passes its
                     // raw value through.
                     yield (sortColumnIsTemporal || sortColumnAnnotationScales) ? null : raw;
@@ -1827,9 +1887,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return false;
         }
         if (budgetExhausted()) {
-            exhausted = true;
-            setPhase(ReadinessPhase.DONE);
-            releaseHeldIo();
+            endScan();
             return false;
         }
         // Serve rows already materialized for the current row group before consulting the
@@ -1845,9 +1903,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
             return true;
         }
         if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
-            exhausted = true;
-            setPhase(ReadinessPhase.DONE);
-            releaseHeldIo();
+            endScan();
             return false;
         }
         try {
@@ -1877,7 +1933,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                 }
                 return false;
             }
-        } catch (IOException e) {
+        } catch (IOException | IllegalArgumentException e) {
             throw ParquetReadFailures.wrap(
                 e,
                 "Failed to read Parquet row group [" + (rowGroupOrdinal + 1) + "] in file [" + fileLocation + "]"
@@ -2024,8 +2080,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     // held for a possible fallback barrier.
                     prefetch.close();
                 } else if (useTwoPhase) {
-                    if (retryOrFailRequiredGroupMiss(prefetch)) {
-                        return false;
+                    switch (retryOrFailRequiredGroupMiss(prefetch)) {
+                        case WORK -> {
+                            return false;
+                        }
+                        case SKIP -> {
+                            continue;
+                        }
+                        case FAIL -> {
+                            // Sync fallback below.
+                        }
                     }
                     // Local / non-async storage still uses breaker-accounted sync I/O.
                     prefetch.drainForFallback(detachPendingPrefetches(), rowGroupOrdinal);
@@ -2118,8 +2182,16 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                     buildRowRanges = null;
                 }
                 if (syncFallback) {
-                    if (retryOrFailRequiredGroupMiss(prefetch)) {
-                        return false;
+                    switch (retryOrFailRequiredGroupMiss(prefetch)) {
+                        case WORK -> {
+                            return false;
+                        }
+                        case SKIP -> {
+                            continue;
+                        }
+                        case FAIL -> {
+                            // Sync fallback below.
+                        }
                     }
                     // Delay the barrier until after the empty-range branch above. An empty
                     // row group needs no fallback and later queued prefetches remain useful.
@@ -2429,7 +2501,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
         // Predicate readers are exhausted; their per-column dictionary caches are still useful
         // only if we kept reading predicates, which we don't. Releasing them now frees the
-        // BytesRefArray refcounts before we hand the projection store to the same field.
+        // cached dict-vector refs before we hand the projection store to the same field.
         closePageColumnReaders();
         dropCurrentDecodeBudget();
         rowGroup.close();
@@ -2952,41 +3024,44 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
      * instead of joining look-ahead and {@code fetchSync} on {@code esql_worker}. Local disk
      * still falls through to {@code drainForFallback} + {@code fetchSync}. An empty queue after
      * {@link #revokeOvershootOnPark} is not a GET miss — re-issue without spending the retry.
-     *
-     * @return {@code true} when a retry GET is in flight (caller must {@code return false} from
-     *         {@code tryAdvance}); {@code false} when the caller should use sync I/O
+     * A dominated discard, {@code noFurtherCandidates}, or {@code budgetExhausted} is
+     * {@link ReticketOutcome#SKIP} so the caller continues instead of treating a successful
+     * skip as a GET miss.
      */
-    private boolean retryOrFailRequiredGroupMiss(PendingPrefetchSelection prefetch) {
+    private ReticketOutcome retryOrFailRequiredGroupMiss(PendingPrefetchSelection prefetch) {
         if (storageObject == null || storageObject.supportsNativeAsync() == false) {
-            return false;
+            return ReticketOutcome.FAIL;
         }
-        if (prefetch.isTransientMiss()) {
-            if (reticketCurrentGroup(prefetch, true)) {
-                return true;
-            }
+        boolean consumeRetry = prefetch.isTransientMiss();
+        ReticketOutcome outcome = reticketCurrentGroup(prefetch, consumeRetry);
+        if (outcome != ReticketOutcome.FAIL) {
+            return outcome;
+        }
+        if (consumeRetry) {
             RuntimeException failure = prefetch.takeTransientFailure();
             if (failure != null) {
                 throw failure;
             }
-            throw new ElasticsearchException(
-                "async storage I/O failed for required row group [" + rowGroupOrdinal + "] in [" + fileLocation + "]"
-            );
-        }
-        if (reticketCurrentGroup(prefetch, false)) {
-            return true;
         }
         throw new ElasticsearchException(
             "async storage I/O failed for required row group [" + rowGroupOrdinal + "] in [" + fileLocation + "]"
         );
     }
 
-    private boolean reticketCurrentGroup(PendingPrefetchSelection prefetch, boolean consumeRetry) {
+    /**
+     * Re-issues the current group's ticket/GET. Outstanding work is {@link ReticketOutcome#WORK}.
+     * Empty after fill is {@link ReticketOutcome#SKIP} when the group is no longer required
+     * (dominated, no further candidates, or the row budget is spent) so a real GET miss stays
+     * {@link ReticketOutcome#FAIL}. A second transient miss returns {@code FAIL} without a skip
+     * re-check — that bookkeeping must not hide a failed GET.
+     */
+    private ReticketOutcome reticketCurrentGroup(PendingPrefetchSelection prefetch, boolean consumeRetry) {
         if (storageObject == null || storageObject.supportsNativeAsync() == false) {
-            return false;
+            return ReticketOutcome.FAIL;
         }
         if (consumeRetry) {
             if (groupPrefetchRetried) {
-                return false;
+                return ReticketOutcome.FAIL;
             }
             groupPrefetchRetried = true;
         }
@@ -2996,7 +3071,24 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         prefetch.close();
         fillPrefetchQueue(rowGroupOrdinal, true);
         consumeGrantedIo();
-        return pendingTicket != null || grantedIo != null || queuedPrefetchFor(rowGroupOrdinal);
+        if (pendingTicket != null || grantedIo != null || queuedPrefetchFor(rowGroupOrdinal)) {
+            return ReticketOutcome.WORK;
+        }
+        if (currentGroupNoLongerRequired()) {
+            return ReticketOutcome.SKIP;
+        }
+        return ReticketOutcome.FAIL;
+    }
+
+    private boolean currentGroupNoLongerRequired() {
+        if (budgetExhausted()) {
+            return true;
+        }
+        if (dynamicThreshold != null && dynamicThreshold.noFurtherCandidates()) {
+            return true;
+        }
+        List<BlockMetaData> rowGroups = reader.getRowGroups();
+        return rowGroupOrdinal >= 0 && rowGroupOrdinal < rowGroups.size() && rowGroupDominatedByThreshold(rowGroups.get(rowGroupOrdinal));
     }
 
     private void closePhase2Pending() {
@@ -3175,9 +3267,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     private void initColumnReaders(RowRanges currentRowRanges) {
         // Close any readers from the previous row group before discarding the array — each reader
-        // holds a ref-counted BytesRefArray (the cached dictionary) that must be released here.
-        // Pages already emitted are unaffected: they own their own BytesRefArrayVector wrappers,
-        // which hold independent refs to the underlying array.
+        // holds a ref-counted BytesRefVector (the cached dictionary) that must be released here.
+        // Pages already emitted are unaffected: they keep the vector alive via their own refs.
         closePageColumnReaders();
         pageColumnReaders = new PageColumnReader[columnInfos.length];
         columnReaders = null;
@@ -4547,7 +4638,7 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
 
     /**
      * Closes any non-null entries in {@link #pageColumnReaders}, releasing each reader's cached
-     * dictionary {@link org.elasticsearch.common.util.BytesRefArray}. Idempotent — null entries
+     * dictionary {@link org.elasticsearch.compute.data.BytesRefVector}. Idempotent — null entries
      * and a null array are both fine. The array is then discarded by the caller.
      */
     private void closePageColumnReaders() {

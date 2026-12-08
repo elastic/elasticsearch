@@ -38,7 +38,7 @@ public class TopNPreFilterOperatorTests extends OperatorTestCase {
 
     @Override
     protected TopNPreFilterOperator.Factory simple(SimpleOptions options) {
-        return new TopNPreFilterOperator.Factory(ElementType.LONG, 0, true, false, LIMIT);
+        return new TopNPreFilterOperator.Factory(ElementType.LONG, 0, true, false, LIMIT, null);
     }
 
     @Override
@@ -194,22 +194,52 @@ public class TopNPreFilterOperatorTests extends OperatorTestCase {
         }
     }
 
+    public void testPublishesTheWorstOfTheBestKeys() {
+        DriverContext ctx = driverContext();
+        boolean asc = randomBoolean();
+        var keyConfig = new SharedMinCompetitive.KeyConfig(ElementType.LONG, TopNEncoder.DEFAULT_SORTABLE, asc, false);
+        var supplier = new SharedMinCompetitive.Supplier(ctx.breaker(), List.of(keyConfig));
+        try (
+            SharedMinCompetitive minCompetitive = supplier.get();
+            TopNPreFilterOperator op = new TopNPreFilterOperator(ctx, 0, asc, false, 2, supplier)
+        ) {
+            op.addInput(page(ctx, 5L));
+            op.getOutput().releaseBlocks();
+            assertThat(minCompetitive.get(ctx.blockFactory()), nullValue());
+            op.addInput(page(ctx, 9L, 3L));
+            op.getOutput().releaseBlocks();
+            assertBound(ctx, minCompetitive, 5L);
+            op.addInput(page(ctx, asc ? 1L : 11L));
+            op.getOutput().releaseBlocks();
+            assertBound(ctx, minCompetitive, asc ? 3L : 9L);
+        }
+    }
+
+    private static void assertBound(DriverContext ctx, SharedMinCompetitive minCompetitive, long expected) {
+        Page bound = minCompetitive.get(ctx.blockFactory());
+        try {
+            assertThat(((LongBlock) bound.getBlock(0)).getLong(0), equalTo(expected));
+        } finally {
+            bound.releaseBlocks();
+        }
+    }
+
     public void testFactoryRejectsInvalidArguments() {
         int limit = randomIntBetween(Integer.MIN_VALUE, 0);
         Exception e = expectThrows(
             IllegalArgumentException.class,
-            () -> new TopNPreFilterOperator.Factory(ElementType.LONG, 0, true, false, limit)
+            () -> new TopNPreFilterOperator.Factory(ElementType.LONG, 0, true, false, limit, null)
         );
         assertThat(e.getMessage(), equalTo("limit must be positive; got [" + limit + "]"));
         e = expectThrows(
             UnsupportedOperationException.class,
-            () -> new TopNPreFilterOperator.Factory(ElementType.BYTES_REF, 0, true, false, 10)
+            () -> new TopNPreFilterOperator.Factory(ElementType.BYTES_REF, 0, true, false, 10, null)
         );
         assertThat(e.getMessage(), equalTo("TopNPreFilterOperator doesn't support BYTES_REF"));
     }
 
     private static TopNPreFilterOperator operator(DriverContext ctx, boolean asc, boolean nullsFirst, int limit) {
-        return new TopNPreFilterOperator(ctx, 0, asc, nullsFirst, limit);
+        return new TopNPreFilterOperator(ctx, 0, asc, nullsFirst, limit, null);
     }
 
     private static Page page(DriverContext ctx, Object... keys) {

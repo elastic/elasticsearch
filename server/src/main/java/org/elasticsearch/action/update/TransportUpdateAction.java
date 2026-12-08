@@ -73,6 +73,8 @@ import org.elasticsearch.injection.guice.Inject;
 import org.elasticsearch.node.NodeClosedException;
 import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
+import org.elasticsearch.snapshots.RestoreService;
+import org.elasticsearch.snapshots.ShardRestoringException;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.threadpool.ThreadPool.Names;
@@ -329,6 +331,11 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                         IndexRequest indexRequest = result.action();
                         // we fetch it from the index request so we don't generate the bytes twice, its already done in the index request
                         final BytesReference indexSourceBytes = indexRequest.source();
+                        final XContentType updatedSourceContentType = result.updateSourceContentType();
+                        // Only retain the source map when the response returns a filtered source.
+                        final Map<String, Object> updatedSourceAsMap = UpdateHelper.returnsFilteredSource(request)
+                            ? result.updatedSourceAsMap()
+                            : null;
                         client.bulk(
                             toSingleItemBulkRequest(indexRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DocWriteResponse>wrap(response -> {
@@ -349,8 +356,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                         response.getSeqNo(),
                                         response.getPrimaryTerm(),
                                         response.getVersion(),
-                                        result.updatedSourceAsMap(),
-                                        result.updateSourceContentType(),
+                                        updatedSourceAsMap,
+                                        updatedSourceContentType,
                                         indexSourceBytes
                                     )
                                 );
@@ -361,6 +368,11 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                     }
                     case DELETED -> {
                         DeleteRequest deleteRequest = result.action();
+                        final XContentType deletedSourceContentType = result.updateSourceContentType();
+                        // Only retain the source when the response returns a filtered source.
+                        final Map<String, Object> deletedSourceAsMap = UpdateHelper.returnsFilteredSource(request)
+                            ? result.updatedSourceAsMap()
+                            : null;
                         client.bulk(
                             toSingleItemBulkRequest(deleteRequest),
                             unwrappingSingleItemBulkResponse(ActionListener.<DeleteResponse>wrap(response -> {
@@ -381,8 +393,8 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                                         response.getSeqNo(),
                                         response.getPrimaryTerm(),
                                         response.getVersion(),
-                                        result.updatedSourceAsMap(),
-                                        result.updateSourceContentType(),
+                                        deletedSourceAsMap,
+                                        deletedSourceContentType,
                                         null
                                     )
                                 );
@@ -549,6 +561,7 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
         private final ActionListener<UpdateResponse> listener;
         private final UpdateRequest request;
         private volatile ProjectStateObserver observer;
+        private volatile ProjectId projectId;
         private ShardIterator shardIt;
 
         AsyncSingleAction(UpdateRequest request, ActionListener<UpdateResponse> listener) {
@@ -558,6 +571,7 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
 
         public void start() {
             final ProjectState state = getProjectState();
+            this.projectId = state.projectId();
             this.observer = new ProjectStateObserver(state, clusterService, request.timeout(), logger, threadPool.getThreadContext());
             doStart(state);
         }
@@ -647,28 +661,7 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
         void retry(@Nullable final Exception failure) {
             if (observer.isTimedOut()) {
                 // we running as a last attempt after a timeout has happened. don't retry
-                Exception listenFailure = failure;
-                if (listenFailure == null) {
-                    if (shardIt == null) {
-                        listenFailure = new UnavailableShardsException(
-                            request.concreteIndex(),
-                            -1,
-                            "Timeout waiting for [{}], request: {}",
-                            request.timeout(),
-                            actionName
-                        );
-                    } else {
-                        listenFailure = new UnavailableShardsException(
-                            shardIt.shardId(),
-                            "[{}] shardIt, [{}] active : Timeout waiting for [{}], request: {}",
-                            shardIt.size(),
-                            shardIt.sizeActive(),
-                            request.timeout(),
-                            actionName
-                        );
-                    }
-                }
-                listener.onFailure(listenFailure);
+                listener.onFailure(failureOnTimeout(failure));
                 return;
             }
 
@@ -704,6 +697,41 @@ public class TransportUpdateAction extends HandledTransportAction<UpdateRequest,
                     observer.observeLastAppliedState(this);
                 }
             }, request.timeout());
+        }
+
+        /**
+         * The failure to report once the request has timed out: the last failure if there was one, a {@link ShardRestoringException} if the
+         * shard is being restored by a restore that reports it, and otherwise an {@link UnavailableShardsException}.
+         */
+        private Exception failureOnTimeout(@Nullable Exception failure) {
+            if (failure != null) {
+                return failure;
+            }
+            if (shardIt == null) {
+                return new UnavailableShardsException(
+                    request.concreteIndex(),
+                    -1,
+                    "Timeout waiting for [{}], request: {}",
+                    request.timeout(),
+                    actionName
+                );
+            }
+            final ShardRestoringException restoringException = RestoreService.reportableRestoreException(
+                projectId,
+                shardIt.shardId(),
+                clusterService.state()
+            );
+            if (restoringException != null) {
+                return restoringException;
+            }
+            return new UnavailableShardsException(
+                shardIt.shardId(),
+                "[{}] shardIt, [{}] active : Timeout waiting for [{}], request: {}",
+                shardIt.size(),
+                shardIt.sizeActive(),
+                request.timeout(),
+                actionName
+            );
         }
     }
 }

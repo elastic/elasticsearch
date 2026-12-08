@@ -3073,12 +3073,13 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                     mergeCanSurface
                 );
                 case Aggregate unused -> false;
-                case Join join when join.config().type() == JoinTypes.LEFT -> canSurfaceFromSource(
-                    join.left(),
-                    name,
-                    consultResolvingProject,
-                    mergeCanSurface
-                );
+                case Join join when join.config().type() == JoinTypes.LEFT
+                    || (join instanceof SubqueryJoin && join.config().type() == JoinTypes.INNER) -> canSurfaceFromSource(
+                        join.left(),
+                        name,
+                        consultResolvingProject,
+                        mergeCanSurface
+                    );
                 case UnaryPlan unaryPlan -> canSurfaceFromSource(unaryPlan.child(), name, consultResolvingProject, mergeCanSurface);
                 case MergePlan mergePlan when mergeCanSurface != null -> mergeCanSurface.test(mergePlan);
                 case null, default -> false;

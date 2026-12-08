@@ -252,6 +252,29 @@ public class AnalyzerSubqueryJoinTests extends AnalyzerTestCase {
     }
 
     /**
+     * A field that one {@code FORK} branch loads after the join is loaded on the left side of a sibling branch that returns it too,
+     * rather than null-filled there: the left side's columns pass through an INNER join as through a LEFT OUTER one.
+     */
+    public void testUnmappedFieldLoadedInOneForkBranch() {
+        for (String joinType : JOIN_TYPES) {
+            for (UnmappedResolution resolution : List.of(UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL)) {
+                LogicalPlan plan = analyzer().unmappedResolution(resolution).query(Strings.format("""
+                    FROM test
+                    | EVAL language_code = languages
+                    | %s JOIN (FROM languages) ON language_code
+                    | FORK (KEEP emp_no, foo) (WHERE true)
+                    """, joinType));
+                String description = joinType + ", " + resolution.settingValue();
+                List<LogicalPlan> joins = plan.collect(SubqueryJoin.class::isInstance);
+                assertThat(description, joins, hasSize(2));
+                for (LogicalPlan join : joins) {
+                    assertTrue(description, ((SubqueryJoin) join).left().anyMatch(p -> p instanceof EsRelation && hasColumn(p, "foo")));
+                }
+            }
+        }
+    }
+
+    /**
      * A left key missing from the left side is nullified or loaded there, as in {@code LOOKUP JOIN}. A loaded key is a keyword,
      * which the integer key of the subquery doesn't match.
      */

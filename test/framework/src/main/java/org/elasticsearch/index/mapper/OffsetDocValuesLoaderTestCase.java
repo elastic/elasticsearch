@@ -19,6 +19,9 @@ import org.elasticsearch.common.xcontent.XContentHelper;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
 import org.hamcrest.Matchers;
@@ -519,6 +522,96 @@ public abstract class OffsetDocValuesLoaderTestCase extends MapperServiceTestCas
             var exception = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(b -> b.field("field", values))));
             assertThat(exception.getCause().getMessage(), Matchers.containsString("encoded offsets of field [field.offsets]"));
             assertThat(exception.getCause().getMessage(), Matchers.containsString("cannot be preserved in [_ignored_source]"));
+        }
+    }
+
+    private static final String TIMESTAMP = "2024-01-01T00:00:00.000Z";
+
+    private MapperService createStrictColumnarMapperService(IndexVersion version) throws IOException {
+        Settings settings = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR).getName())
+            .build();
+        XContentBuilder mapping = jsonBuilder().startObject().startObject("_doc").startObject("properties");
+        mapping.startObject("@timestamp").field("type", "date").endObject();
+        mapping.startObject("field");
+        minimalMapping(mapping);
+        mapping.endObject();
+        mapping.startObject("obj").startObject("properties").startObject("field");
+        minimalMapping(mapping);
+        mapping.endObject().endObject().endObject();
+        mapping.endObject().endObject().endObject();
+        return createMapperService(version, settings, mapping);
+    }
+
+    /**
+     * A strictly columnar index drops every null that remains after {@code null_value}, whichever way the field stores array order
+     * (see {@link ColumnarNullPolicy}): a bare null, on its own or under an object, and a null in an array of objects or in the
+     * field's own array is the field being absent.
+     */
+    public void testStrictColumnarDropsNulls() throws Exception {
+        assertStrictColumnarNulls(IndexVersion.current(), true);
+    }
+
+    /**
+     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} counts a null only as an element of the
+     * field's own array: a bare null, on its own or under an object, is the field being absent, and a null in an array of objects is
+     * dropped like any other bare null. A null inside the field's own array keeps its slot.
+     */
+    public void testLegacyStrictColumnarKeepsOnlyNullsInsideTheFieldsArray() throws Exception {
+        assertStrictColumnarNulls(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), false);
+    }
+
+    private void assertStrictColumnarNulls(IndexVersion version, boolean dropsNulls) throws Exception {
+        try (var mapperService = createStrictColumnarMapperService(version)) {
+            assertEquals(dropsNulls, ColumnarNullPolicy.dropsNulls(mapperService.getIndexSettings()));
+            DocumentMapper mapper = mapperService.documentMapper();
+            String absent = syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP));
+            assertEquals(absent, syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP).nullField("field")));
+            assertEquals(
+                absent,
+                syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP).startObject("obj").nullField("field").endObject())
+            );
+
+            Object value = randomValue();
+            int nullsBefore = between(0, 3);
+            int nullsAfter = between(nullsBefore == 0 ? 1 : 0, 3);
+            String valueOnly = syntheticSource(
+                mapper,
+                b -> b.field("@timestamp", TIMESTAMP).startArray("obj").startObject().field("field", value).endObject().endArray()
+            );
+            assertEquals(valueOnly, syntheticSource(mapper, b -> {
+                b.field("@timestamp", TIMESTAMP).startArray("obj");
+                for (int i = 0; i < nullsBefore; i++) {
+                    b.startObject().nullField("field").endObject();
+                }
+                b.startObject().field("field", value).endObject();
+                for (int i = 0; i < nullsAfter; i++) {
+                    b.startObject().nullField("field").endObject();
+                }
+                b.endArray();
+            }));
+
+            int numNulls = between(1, 5);
+            String nulls = String.join(",", Collections.nCopies(numNulls, "null"));
+            String expected = dropsNulls ? absent : "{\"@timestamp\":\"" + TIMESTAMP + "\",\"field\":[" + nulls + "]}";
+            assertEquals(expected, syntheticSource(mapper, b -> {
+                b.field("@timestamp", TIMESTAMP).startArray("field");
+                for (int i = 0; i < numNulls; i++) {
+                    b.nullValue();
+                }
+                b.endArray();
+            }));
+
+            if (dropsNulls) {
+                // The values around the dropped nulls keep their order and their duplicates.
+                Object v1 = randomValue();
+                Object v2 = randomValueOtherThan(v1, this::randomValue);
+                String withoutNulls = syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP).array("field", v2, v1, v2));
+                assertEquals(
+                    withoutNulls,
+                    syntheticSource(mapper, b -> b.field("@timestamp", TIMESTAMP).array("field", null, v2, null, v1, v2, null))
+                );
+            }
         }
     }
 

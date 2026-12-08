@@ -9,22 +9,27 @@ package org.elasticsearch.xpack.stateless.commits;
 
 import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.CorruptIndexException;
+import org.apache.lucene.store.AlreadyClosedException;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ResourceNotFoundException;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.common.io.stream.FilterStreamInput;
 import org.elasticsearch.common.lucene.store.BytesReferenceIndexInput;
+import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.Streams;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
+import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
 import org.elasticsearch.xpack.stateless.test.FakeStatelessNode;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.Files;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -35,6 +40,7 @@ import java.util.Set;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.stream.Collectors;
 
 import static org.hamcrest.Matchers.anyOf;
 import static org.hamcrest.Matchers.containsString;
@@ -44,6 +50,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
@@ -62,6 +69,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
                 long firstCommitGeneration = indexCommits.get(0).getGeneration();
                 var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                     fakeNode.shardId,
+                    fakeNode.indexingStore.directory(),
                     "node-id",
                     primaryTerm,
                     firstCommitGeneration,
@@ -136,6 +144,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commit.getGeneration(),
@@ -208,6 +217,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             long firstCommitGeneration = commits.get(0).getGeneration();
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 firstCommitGeneration,
@@ -245,6 +255,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 4), randomBoolean(), true, closedCommitRefGenerations::add);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.get(0).getGeneration(),
@@ -351,6 +362,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(4, 20), randomBoolean(), true, closedCommitRefGenerations::add);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.get(0).getGeneration(),
@@ -446,6 +458,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             long firstCommitGeneration = commits.get(0).getGeneration();
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 firstCommitGeneration,
@@ -477,6 +490,148 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
         }
     }
 
+    /**
+     * Once frozen, a VBCC must pin the local Lucene files it is going to upload. The upload completing (which is when the
+     * {@link IndexDirectory} gives up its own reference to the files) must not free them: they have to stay on disk, and be served from
+     * there, until the VBCC is closed.
+     */
+    public void testFrozenVbccPinsLocalFilesUntilClosed() throws Exception {
+        var primaryTerm = 1;
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 3));
+            var vbcc = newVbcc(fakeNode, primaryTerm, commits);
+            assertTrue(vbcc.freeze());
+
+            final BytesReference uploadedBytes;
+            try (var output = new BytesStreamOutput(); var uploadStream = vbcc.getFrozenInputStreamForUpload()) {
+                Streams.copy(uploadStream, output, false);
+                uploadedBytes = output.bytes();
+            }
+
+            final Set<String> internalFiles = Set.copyOf(vbcc.getInternalLocations().keySet());
+            assertThat(internalFiles, is(not(empty())));
+            final var indexPath = fakeNode.indexingShardPath.resolveIndex();
+            internalFiles.forEach(
+                file -> assertTrue("file [" + file + "] must exist before upload", Files.exists(indexPath.resolve(file)))
+            );
+
+            markUploaded(fakeNode, vbcc);
+
+            // The upload completed, but the VBCC still pins the files
+            for (String file : internalFiles) {
+                assertTrue("file [" + file + "] must be pinned by the VBCC after upload", Files.exists(indexPath.resolve(file)));
+            }
+            try (var served = new BytesStreamOutput()) {
+                vbcc.getBytesByRange(0, vbcc.getTotalSizeInBytes(), served);
+                assertThat(served.bytes(), equalTo(uploadedBytes));
+            }
+
+            vbcc.close();
+
+            // Releasing the VBCC releases the files
+            for (String file : internalFiles) {
+                assertFalse("file [" + file + "] must be deleted once the VBCC is closed", Files.exists(indexPath.resolve(file)));
+            }
+            assertThat(fakeNode.indexingDirectory.estimateSizeInBytes(), equalTo(0L));
+        }
+    }
+
+    /**
+     * A repository can open a part of the upload after the upload released its reference. A part opened while the commit was alive keeps
+     * the commit readable until the part is closed, and a part requested once the commit is fully closed fails with an exception.
+     */
+    public void testRangedStreamKeepsTheCommitAliveAndLateOpensFail() throws Exception {
+        var primaryTerm = 1;
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            var commits = fakeNode.generateIndexCommits(randomIntBetween(1, 3));
+            var vbcc = newVbcc(fakeNode, primaryTerm, commits);
+            boolean creatorReferenceReleased = false;
+            try {
+                assertTrue(vbcc.freeze());
+
+                final BytesReference wholeBytes;
+                try (var output = new BytesStreamOutput(); var uploadStream = vbcc.openStream()) {
+                    Streams.copy(uploadStream, output, false);
+                    wholeBytes = output.bytes();
+                }
+                final int offset = randomIntBetween(0, wholeBytes.length() - 1);
+                final int length = randomIntBetween(1, wholeBytes.length() - offset);
+
+                try (var rangedStream = vbcc.openRangedStream(offset, length)) {
+                    vbcc.close();
+                    creatorReferenceReleased = true;
+                    assertTrue("an open part must keep the commit referenced", vbcc.hasReferences());
+                    assertThat(new BytesArray(rangedStream.readAllBytes()), equalTo(wholeBytes.slice(offset, length)));
+                }
+                assertFalse("closing the last part must release the commit", vbcc.hasReferences());
+                expectThrows(AlreadyClosedException.class, () -> vbcc.openRangedStream(offset, length));
+            } finally {
+                if (creatorReferenceReleased == false) {
+                    vbcc.close();
+                }
+            }
+        }
+    }
+
+    /**
+     * The commit references of a VBCC hold the store open. A shard that closed while the VBCC was waiting for the
+     * search tier leaves them as the last holders, so closing them closes the directory. The pinned local files have to be released before
+     * that, while the directory is still open. The directory goes away with the last commit reference.
+     */
+    public void testPinnedFilesAreReleasedWhileTheCommitReferencesStillKeepTheDirectoryOpen() throws Exception {
+        var primaryTerm = 1;
+        try (var fakeNode = createFakeNode(primaryTerm)) {
+            var numberOfCommits = randomIntBetween(1, 3);
+            var closedCommits = new AtomicInteger();
+            var commits = fakeNode.generateIndexCommits(numberOfCommits, false, true, generation -> {
+                if (closedCommits.incrementAndGet() == numberOfCommits) {
+                    // the last commit reference to go is the last holder of the store, and so of the directory
+                    IOUtils.closeWhileHandlingException(fakeNode.indexingDirectory);
+                }
+            });
+            var vbcc = newVbcc(fakeNode, primaryTerm, commits);
+            assertTrue(vbcc.freeze());
+            markUploaded(fakeNode, vbcc);
+
+            vbcc.close();
+            assertThat(closedCommits.get(), equalTo(numberOfCommits));
+        }
+    }
+
+    private static VirtualBatchedCompoundCommit newVbcc(FakeStatelessNode fakeNode, long primaryTerm, List<StatelessCommitRef> commits) {
+        var vbcc = new VirtualBatchedCompoundCommit(
+            fakeNode.shardId,
+            fakeNode.indexingStore.directory(),
+            "node-id",
+            primaryTerm,
+            commits.getFirst().getGeneration(),
+            (fileName) -> {
+                throw new AssertionError("Unexpected call");
+            },
+            ESTestCase::randomNonNegativeLong,
+            fakeNode.sharedCacheService.getRegionSize(),
+            randomIntBetween(0, fakeNode.sharedCacheService.getRegionSize())
+        );
+        for (StatelessCommitRef commit : commits) {
+            assertTrue(vbcc.appendCommit(commit, randomBoolean(), null));
+        }
+        return vbcc;
+    }
+
+    private static void markUploaded(FakeStatelessNode fakeNode, VirtualBatchedCompoundCommit vbcc) {
+        var bcc = vbcc.getFrozenBatchedCompoundCommit();
+        Map<String, BlobFileRanges> blobFileRanges = bcc.compoundCommits()
+            .stream()
+            .flatMap(cc -> cc.commitFiles().entrySet().stream())
+            .collect(Collectors.toMap(Map.Entry::getKey, e -> new BlobFileRanges(e.getValue()), (a, b) -> b));
+        fakeNode.indexingDirectory.updateCommit(
+            bcc.lastCompoundCommit().generation(),
+            bcc.lastCompoundCommit().getAllFilesSizeInBytes(),
+            blobFileRanges.keySet(),
+            blobFileRanges
+        );
+    }
+
     public void testReplicatedContent() throws IOException {
         var primaryTerm = 1;
         try (var fakeNode = createFakeNode(primaryTerm)) {
@@ -484,6 +639,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(numberOfNewCommits);
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.getFirst().getGeneration(),
@@ -567,6 +723,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var commits = fakeNode.generateIndexCommits(randomIntBetween(2, 4));
             var virtualBatchedCompoundCommit = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commits.getFirst().getGeneration(),
@@ -641,6 +798,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
             var noDeletionsCommits = fakeNode.generateIndexCommits(randomIntBetween(2, 5), false, false, generation -> {});
             var noDeletionsVbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 noDeletionsCommits.getFirst().getGeneration(),
@@ -669,6 +827,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var intermediaryVbcc = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithDeletions.getFirst().getGeneration(),
@@ -686,6 +845,7 @@ public class VirtualBatchedCompoundCommitTests extends ESTestCase {
 
             var vbccWithCopiedGenerationalFiles = new VirtualBatchedCompoundCommit(
                 fakeNode.shardId,
+                fakeNode.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithDeletions.get(intoNewVbcc).getGeneration(),

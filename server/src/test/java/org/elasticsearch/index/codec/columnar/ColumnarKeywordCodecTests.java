@@ -9,20 +9,27 @@
 
 package org.elasticsearch.index.codec.columnar;
 
+import org.apache.lucene.codecs.CodecUtil;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.IndexWriter;
 import org.apache.lucene.index.LeafReaderContext;
+import org.apache.lucene.store.IOContext;
+import org.apache.lucene.store.IndexInput;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.columnar.ColumnarFormat;
+import org.elasticsearch.columnar.FormatVersion;
+import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Strings;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.mapper.ColumnarNullPolicy;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.shard.IndexShard;
@@ -46,6 +53,7 @@ import java.util.Set;
 
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitCount;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
+import static org.hamcrest.Matchers.greaterThan;
 
 public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
 
@@ -151,39 +159,45 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
     }
 
     /**
-     * The codec stores a document's values separately and puts them back together on the way out, so an array
-     * with an inline null has to come back through {@code _source} exactly as it went in — position and all.
+     * The codec stores a document's values separately and puts them back together on the way out, so an array has to come back
+     * through {@code _source} as it went in, with its values in place. An inline null is dropped, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, which keeps its position.
      */
     public void testMultiValuedKeywordWithNullsRoundTripsThroughSource() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
-        createIndex(INDEX, columnarSettings(mode), "@timestamp", "type=date", "kw", "type=keyword");
-        // Each array as it goes in, beside what _source has to render it as; a lone value is not wrapped in a list.
-        final List<Map.Entry<String, Object>> cases = List.of(
-            Map.entry("[\"red\", null, \"blue\"]", Arrays.asList("red", null, "blue")),
-            Map.entry("[null, \"green\"]", Arrays.asList(null, "green")),
-            Map.entry("[\"solo\"]", "solo"),
-            Map.entry("[\"\", null, \"\"]", Arrays.asList("", null, "")),
-            Map.entry("[\"dup\", \"dup\"]", List.of("dup", "dup"))
-        );
-        for (int i = 0; i < cases.size(); i++) {
-            prepareIndex(INDEX).setId(Integer.toString(i))
-                .setSource("{\"@timestamp\":\"2024-01-01T00:00:0" + i + "Z\",\"kw\":" + cases.get(i).getKey() + "}", XContentType.JSON)
-                .get();
-        }
-        indicesAdmin().prepareRefresh(INDEX).get();
+        for (IndexVersion version : List.of(IndexVersion.current(), legacyNullsVersion())) {
+            final String index = INDEX + "-" + version.id();
+            createIndex(index, codecSettings(mode, version), "@timestamp", "type=date", "kw", "type=keyword");
+            final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(mode, version);
+            // Each array as it goes in, beside what _source has to render it as; a lone value is not wrapped in a list.
+            final List<Map.Entry<String, Object>> cases = List.of(
+                Map.entry("[\"red\", null, \"blue\"]", dropsNulls ? List.of("red", "blue") : Arrays.asList("red", null, "blue")),
+                Map.entry("[null, \"green\"]", dropsNulls ? "green" : Arrays.asList(null, "green")),
+                Map.entry("[\"solo\"]", "solo"),
+                Map.entry("[\"\", null, \"\"]", dropsNulls ? List.of("", "") : Arrays.asList("", null, "")),
+                Map.entry("[\"dup\", \"dup\"]", List.of("dup", "dup"))
+            );
+            for (int i = 0; i < cases.size(); i++) {
+                prepareIndex(index).setId(Integer.toString(i))
+                    .setSource("{\"@timestamp\":\"2024-01-01T00:00:0" + i + "Z\",\"kw\":" + cases.get(i).getKey() + "}", XContentType.JSON)
+                    .get();
+            }
+            indicesAdmin().prepareRefresh(index).get();
 
-        assertKeywordFieldUsesColumnarFormat(INDEX);
+            assertKeywordFieldUsesColumnarFormat(index);
 
-        for (int i = 0; i < cases.size(); i++) {
-            final Map<String, Object> source = client().prepareGet(INDEX, Integer.toString(i)).get().getSourceAsMap();
-            assertEquals(cases.get(i).getKey(), cases.get(i).getValue(), source.get("kw"));
+            for (int i = 0; i < cases.size(); i++) {
+                final Map<String, Object> source = client().prepareGet(index, Integer.toString(i)).get().getSourceAsMap();
+                assertEquals(version + " " + cases.get(i).getKey(), cases.get(i).getValue(), source.get("kw"));
+            }
         }
     }
 
     /**
      * The codec's payload has to reconstruct {@code _source} exactly as the encoding it replaces does, including for the shapes that
      * carry no value at all — an empty array, and an array holding nothing but nulls. Rather than hardcode what those render as, this
-     * indexes the same documents with the codec on and off and requires the two to agree.
+     * indexes the same documents with the codec on and off and requires the two to agree. Both keep null elements, see
+     * {@link #legacyNullsVersion()}.
      */
     public void testValuelessArraysRenderAsTheyDoWithoutTheCodec() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
@@ -191,7 +205,7 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
 
         final String withCodec = INDEX + "-codec";
         final String withoutCodec = INDEX + "-no-codec";
-        createIndex(withCodec, columnarSettings(mode, true), "@timestamp", "type=date", "kw", "type=keyword");
+        createIndex(withCodec, codecSettings(mode, legacyNullsVersion()), "@timestamp", "type=date", "kw", "type=keyword");
         createIndex(withoutCodec, columnarSettings(mode, false), "@timestamp", "type=date", "kw", "type=keyword");
 
         for (String index : List.of(withCodec, withoutCodec)) {
@@ -374,6 +388,184 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         }
     }
 
+    public void testThePlainSkipperIsPersistedOnlyForAPrimarySort() throws IOException {
+        final int numDocs = 3000;
+        final Map<String, Long> bytes = new LinkedHashMap<>();
+        for (String variant : new String[] { "ascending", "descending", "descending-secondary", "ascending-with-missing" }) {
+            final boolean secondary = variant.endsWith("secondary");
+            final boolean descending = variant.startsWith("descending");
+            final boolean missing = variant.endsWith("missing");
+            final String index = INDEX + "-skipper-" + variant;
+            final Settings.Builder settings = Settings.builder()
+                .put(columnarSettings(IndexMode.COLUMNAR, true))
+                .put("index.compound_format", false);
+            if (secondary) {
+                settings.putList("index.sort.field", "@timestamp", "kw").putList("index.sort.order", "asc", "desc");
+            } else {
+                settings.put("index.sort.field", "kw").put("index.sort.order", descending ? "desc" : "asc");
+            }
+            indicesAdmin().prepareCreate(index).setSettings(settings).setMapping("""
+                {
+                  "properties": {
+                    "@timestamp": { "type": "date" },
+                    "kw": { "type": "keyword", "index": false, "doc_values": { "multi_value": false } }
+                  }
+                }""").get();
+
+            final List<Integer> order = new ArrayList<>();
+            for (int i = 0; i < numDocs; i++) {
+                order.add(i);
+            }
+            Collections.shuffle(order, random());
+            final Map<String, String> values = new LinkedHashMap<>();
+            for (int batch = 0; batch < 3; batch++) {
+                final BulkRequestBuilder bulk = client().prepareBulk();
+                for (int i = batch * numDocs / 3; i < (batch + 1) * numDocs / 3; i++) {
+                    final int doc = order.get(i);
+                    final Map<String, Object> source = new LinkedHashMap<>();
+                    source.put("@timestamp", "2024-01-01T00:00:00Z");
+                    if (missing == false || doc % 10 != 0) {
+                        source.put("kw", Strings.format("v-%06d", doc));
+                        values.put(Integer.toString(doc), Strings.format("v-%06d", doc));
+                    }
+                    bulk.add(prepareIndex(index).setId(Integer.toString(doc)).setSource(source));
+                }
+                final var response = bulk.get();
+                assertFalse(response.buildFailureMessage(), response.hasFailures());
+                indicesAdmin().prepareRefresh(index).get();
+            }
+            for (int doc = 0; doc < numDocs; doc += 7) {
+                client().prepareDelete(index, Integer.toString(doc)).get();
+                values.remove(Integer.toString(doc));
+            }
+            indicesAdmin().prepareRefresh(index).get();
+            assertQueriesMatch(index, values);
+            indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(index).get();
+            assertKeywordFieldUsesColumnarFormat(index);
+            assertQueriesMatch(index, values);
+            bytes.put(variant, skipIndexBytes(index));
+        }
+        final long oneEntry = Long.BYTES + Integer.BYTES + Long.BYTES + Byte.BYTES;
+        assertEquals(
+            "ascending and descending primary sorts write the same bounds: " + bytes,
+            bytes.get("ascending"),
+            bytes.get("descending")
+        );
+        assertEquals(
+            "documents without the field do not change them: " + bytes,
+            bytes.get("ascending"),
+            bytes.get("ascending-with-missing")
+        );
+        assertTrue("a secondary sort key writes none: " + bytes, bytes.get("descending-secondary") + oneEntry <= bytes.get("descending"));
+    }
+
+    public void testAnIndexCreatedBeforeThePlainSkipperKeepsTheBaselineLayout() throws IOException {
+        final Map<String, String> values = new LinkedHashMap<>();
+        for (int doc = 0; doc < 3000; doc++) {
+            values.put(Integer.toString(doc), Strings.format("v-%06d", doc));
+        }
+        final Map<IndexVersion, Long> bytes = new LinkedHashMap<>();
+        final Map<IndexVersion, Integer> formatVersions = new LinkedHashMap<>();
+        for (IndexVersion created : List.of(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG, IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX)) {
+            final String index = INDEX + "-created-" + created.id();
+            final Settings.Builder settings = Settings.builder()
+                .put(columnarSettings(IndexMode.COLUMNAR, true))
+                .put(IndexMetadata.SETTING_VERSION_CREATED, created)
+                .put("index.compound_format", false)
+                .put("index.sort.field", "kw");
+            indicesAdmin().prepareCreate(index).setSettings(settings).setMapping("""
+                {
+                  "properties": {
+                    "kw": { "type": "keyword", "index": false, "doc_values": { "multi_value": false } }
+                  }
+                }""").get();
+            for (int batch = 0; batch < 2; batch++) {
+                final BulkRequestBuilder bulk = client().prepareBulk();
+                final int firstDoc = batch * values.size() / 2;
+                for (int doc = firstDoc; doc < firstDoc + values.size() / 2; doc++) {
+                    bulk.add(prepareIndex(index).setId(Integer.toString(doc)).setSource("kw", values.get(Integer.toString(doc))));
+                }
+                final var response = bulk.get();
+                assertFalse(response.buildFailureMessage(), response.hasFailures());
+                indicesAdmin().prepareRefresh(index).get();
+            }
+            indicesAdmin().prepareForceMerge(index).setMaxNumSegments(1).get();
+            indicesAdmin().prepareRefresh(index).get();
+            assertKeywordFieldUsesColumnarFormat(index);
+            assertQueriesMatch(index, values);
+            bytes.put(created, skipIndexBytes(index));
+            formatVersions.put(created, columnarFormatVersion(index));
+        }
+        final String both = INDEX + "-created-*";
+        assertHitCount(client().prepareSearch(both).setSize(0), 2L * values.size());
+        assertHitCount(
+            client().prepareSearch(both).setQuery(QueryBuilders.termQuery("kw", values.get(Integer.toString(between(0, 2999))))),
+            2
+        );
+        assertEquals(FormatVersion.BASELINE.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG));
+        assertEquals(FormatVersion.CURRENT.version(), (int) formatVersions.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX));
+        assertThat(
+            "only the newer index writes the bounds of its primary sort: " + bytes,
+            bytes.get(IndexVersions.COLUMNAR_PLAIN_SKIP_INDEX),
+            greaterThan(bytes.get(IndexVersions.COLUMNAR_CODEC_NO_FEATURE_FLAG))
+        );
+    }
+
+    private int columnarFormatVersion(String index) throws IOException {
+        final IndexShard shard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index)).getShard(0);
+        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+            final Set<Integer> versions = new HashSet<>();
+            for (LeafReaderContext leaf : searcher.getLeafContexts()) {
+                for (String file : Lucene.segmentReader(leaf.reader()).getSegmentInfo().files()) {
+                    if (file.endsWith(".cnm")) {
+                        try (IndexInput in = shard.store().directory().openInput(file, IOContext.READONCE)) {
+                            CodecUtil.readBEInt(in);
+                            in.readString();
+                            versions.add(CodecUtil.readBEInt(in));
+                        }
+                    }
+                }
+            }
+            assertEquals("one format version across the segments of [" + index + "] ", 1, versions.size());
+            return versions.iterator().next();
+        }
+    }
+
+    private void assertQueriesMatch(String index, Map<String, String> values) {
+        final List<String> present = new ArrayList<>(values.values());
+        for (int i = 0; i < 10; i++) {
+            final String value = present.get(between(0, present.size() - 1));
+            assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("kw", value)), 1);
+        }
+        assertHitCount(client().prepareSearch(index).setQuery(QueryBuilders.termQuery("kw", "v-absent")), 0);
+        final String low = Strings.format("v-%06d", between(0, 1500));
+        final String high = Strings.format("v-%06d", between(1500, 2999));
+        assertHitCount(
+            client().prepareSearch(index).setQuery(QueryBuilders.rangeQuery("kw").gte(low).lt(high)),
+            present.stream().filter(v -> v.compareTo(low) >= 0 && v.compareTo(high) < 0).count()
+        );
+        assertHitCount(
+            client().prepareSearch(index).setQuery(QueryBuilders.prefixQuery("kw", "v-001")),
+            present.stream().filter(v -> v.startsWith("v-001")).count()
+        );
+    }
+
+    private long skipIndexBytes(String index) throws IOException {
+        final IndexShard shard = getInstanceFromNode(IndicesService.class).indexServiceSafe(resolveIndex(index)).getShard(0);
+        long bytes = 0;
+        try (Engine.Searcher searcher = shard.acquireSearcher("test")) {
+            for (LeafReaderContext leaf : searcher.getLeafContexts()) {
+                for (String file : Lucene.segmentReader(leaf.reader()).getSegmentInfo().files()) {
+                    if (file.endsWith(".cns")) {
+                        bytes += shard.store().directory().fileLength(file);
+                    }
+                }
+            }
+        }
+        return bytes;
+    }
+
     /**
      * An index sorted by a multi-valued keyword with a {@code min} or {@code max} sort mode, merged from several segments that hold
      * deleted documents. The flushed segments are sorted from the indexing buffer, but the merged segment is sorted from the column
@@ -459,10 +651,15 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             assertFalse("deleted [" + id + "] is gone", merged.containsKey(id));
         }
 
-        // The merge rewrites every value it keeps, so each surviving document has to come back holding what was indexed for it.
+        // The merge rewrites every value it keeps, so each surviving document has to come back holding what was indexed for it, less
+        // the null elements where the index drops them.
+        final boolean dropsNulls = ColumnarNullPolicy.dropsNulls(IndexMode.LOGSDB_COLUMNAR, IndexVersion.current());
         for (var doc : merged.entrySet()) {
             final List<String> indexed = docs.get(Integer.parseInt(doc.getKey()));
-            assertEquals("values of [" + doc.getKey() + "], " + description, indexed == null ? List.of() : indexed, doc.getValue());
+            final List<String> expected = indexed == null ? List.of()
+                : dropsNulls ? indexed.stream().filter(v -> v != null).toList()
+                : indexed;
+            assertEquals("values of [" + doc.getKey() + "], " + description, expected, doc.getValue());
         }
 
         // The sort keys the surviving documents were indexed with, in the order the merged segment holds them, against the order the
@@ -597,7 +794,8 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
      * Every query shape the mapper can build, answered by the column and by the format it replaces, over the same
      * documents. The columnar path bisects, matches over ordinals and tests a term once for every value naming it,
      * which is a different implementation of every one of these - so the only thing that says it is right is that it
-     * agrees with the path it is standing in for, on documents holding several values, nulls, and the empty string.
+     * agrees with the path it is standing in for, on documents holding several values, nulls, and the empty string. Both keep null
+     * elements, see {@link #legacyNullsVersion()}.
      */
     public void testEveryQueryShapeAgreesWithTheFormatItReplaces() throws IOException {
         final IndexMode mode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
@@ -622,7 +820,10 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
         final String withoutCodec = INDEX + "-no-codec";
         for (boolean on : new boolean[] { true, false }) {
             final String index = on ? withCodec : withoutCodec;
-            indicesAdmin().prepareCreate(index).setSettings(columnarSettings(mode, on)).setMapping(mapping).get();
+            indicesAdmin().prepareCreate(index)
+                .setSettings(on ? codecSettings(mode, legacyNullsVersion()) : columnarSettings(mode, false))
+                .setMapping(mapping)
+                .get();
             for (int i = 0; i < docs.size(); i++) {
                 prepareIndex(index).setId(Integer.toString(i))
                     .setSource("{\"@timestamp\":\"2024-01-01T00:00:0" + (i % 10) + "Z\",\"kw\":" + docs.get(i) + "}", XContentType.JSON)
@@ -709,6 +910,19 @@ public class ColumnarKeywordCodecTests extends ESSingleNodeTestCase {
             );
         }
         return settings.build();
+    }
+
+    /** A strictly columnar index with the codec, created at {@code created}. */
+    private static Settings codecSettings(IndexMode mode, IndexVersion created) {
+        return Settings.builder().put(IndexSettings.MODE.getKey(), mode).put(IndexMetadata.SETTING_VERSION_CREATED, created).build();
+    }
+
+    /**
+     * The last version that keeps the null elements of an array, as the format the codec replaces does. A comparison of the codec
+     * against that format is only like for like in an index created at this version.
+     */
+    private static IndexVersion legacyNullsVersion() {
+        return IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS);
     }
 
     private void assertKeywordFieldUsesColumnarFormat(String index) throws IOException {

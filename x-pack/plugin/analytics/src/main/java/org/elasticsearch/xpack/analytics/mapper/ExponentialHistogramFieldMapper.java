@@ -32,6 +32,7 @@ import org.elasticsearch.exponentialhistogram.ExponentialHistogramUtils;
 import org.elasticsearch.exponentialhistogram.ExponentialHistogramXContent;
 import org.elasticsearch.exponentialhistogram.ZeroBucket;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.fielddata.FieldDataContext;
 import org.elasticsearch.index.fielddata.FormattedDocValues;
 import org.elasticsearch.index.fielddata.IndexFieldData;
@@ -101,10 +102,6 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
     // use the same default as numbers
     private static final Setting<Boolean> COERCE_SETTING = NumberFieldMapper.COERCE_SETTING;
 
-    private static ExponentialHistogramFieldMapper toType(FieldMapper in) {
-        return (ExponentialHistogramFieldMapper) in;
-    }
-
     /**
      * We store the zero-threshold as a separate doc value with this lucene field name.
      * We don't expect the zero threshold to be accessed independently of the other histogram data,
@@ -160,14 +157,9 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
         Builder(String name, boolean ignoreMalformedByDefault, boolean coerceByDefault, IndexSettings indexSettings) {
             super(name);
             this.indexSettings = indexSettings;
-            this.ignoreMalformed = FieldMapper.Parameter.explicitBoolParam(
-                "ignore_malformed",
-                true,
-                m -> toType(m).ignoreMalformed,
-                ignoreMalformedByDefault
-            );
-            this.coerce = Parameter.explicitBoolParam("coerce", true, m -> toType(m).coerce, coerceByDefault);
-            this.metric = TimeSeriesParams.metricParam(m -> toType(m).metricType, TimeSeriesParams.MetricType.HISTOGRAM);
+            this.ignoreMalformed = FieldMapper.Parameter.explicitBoolParam("ignore_malformed", true, ignoreMalformedByDefault);
+            this.coerce = Parameter.explicitBoolParam("coerce", true, coerceByDefault);
+            this.metric = TimeSeriesParams.metricParam(TimeSeriesParams.MetricType.HISTOGRAM);
         }
 
         public Builder metric(TimeSeriesParams.MetricType metric) {
@@ -202,11 +194,8 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
     );
 
     private final Explicit<Boolean> ignoreMalformed;
-    private final boolean ignoreMalformedByDefault;
 
     private final Explicit<Boolean> coerce;
-    private final boolean coerceByDefault;
-    private final TimeSeriesParams.MetricType metricType;
     private final IndexSettings indexSettings;
 
     ExponentialHistogramFieldMapper(
@@ -217,10 +206,7 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
     ) {
         super(simpleName, mappedFieldType, builderParams);
         this.ignoreMalformed = builder.ignoreMalformed.getValue();
-        this.ignoreMalformedByDefault = builder.ignoreMalformed.getDefaultValue().value();
         this.coerce = builder.coerce.getValue();
-        this.coerceByDefault = builder.coerce.getDefaultValue().value();
-        this.metricType = builder.metric.getValue();
         this.indexSettings = builder.indexSettings;
     }
 
@@ -236,11 +222,6 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
     @Override
     protected String contentType() {
         return CONTENT_TYPE;
-    }
-
-    @Override
-    public FieldMapper.Builder getMergeBuilder() {
-        return new Builder(leafName(), ignoreMalformedByDefault, coerceByDefault, indexSettings).metric(metricType).init(this);
     }
 
     @Override
@@ -538,6 +519,20 @@ public class ExponentialHistogramFieldMapper extends FieldMapper {
 
     @Override
     public ParseResult parse(DocumentParserContext context) throws IOException {
+        if (context.indexSettings().getIndexVersionCreated().before(IndexVersions.EXPONENTIAL_HISTOGRAM_NO_DOT_EXPANSION)) {
+            return doParse(context);
+        }
+        final boolean isWithinLeaf = context.path().isWithinLeafObject();
+        try {
+            // make sure that we don't expand dots in field names while parsing
+            context.path().setWithinLeafObject(true);
+            return doParse(context);
+        } finally {
+            context.path().setWithinLeafObject(isWithinLeaf);
+        }
+    }
+
+    private ParseResult doParse(DocumentParserContext context) throws IOException {
         context.path().add(leafName());
 
         boolean wasAlreadyIgnored = context.getIgnoredFields().contains(fullPath());

@@ -29,6 +29,7 @@ import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexSortConfig;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.script.IpFieldScript;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.index.IndexVersionUtils;
@@ -201,6 +202,19 @@ public class IpFieldMapperTests extends MapperTestCase {
     @Override
     protected List<ExampleMalformedValue> exampleMalformedValues() {
         return List.of(exampleMalformedValue(":1").errorMatches("':1' is not an IP string literal"));
+    }
+
+    public void testLegacyIndexRespectsDocValuesFalse() throws IOException {
+        MapperService service = createMapperService(IndexVersion.fromId(5000099), fieldMapping(b -> {
+            b.field("type", "ip");
+            b.field("doc_values", false);
+        }));
+        MappedFieldType ft = service.fieldType("field");
+        assertFalse(ft.hasDocValues());
+        assertEquals(IndexType.NONE, ft.indexType());
+        SearchExecutionContext context = createSearchExecutionContext(service);
+        Exception e = expectThrows(IllegalArgumentException.class, () -> ft.termQuery("192.168.0.1", context));
+        assertThat(e.getMessage(), containsString("of legacy index since it does not have doc values"));
     }
 
     public void testNullValue() throws IOException {
@@ -731,11 +745,21 @@ public class IpFieldMapperTests extends MapperTestCase {
     }
 
     public void testColumnarArrayOrderRoundTrip() throws IOException {
+        // A newer index drops the null.
+        assertColumnarArrayOrderRoundTrip(IndexVersion.current(), false);
+    }
+
+    public void testLegacyColumnarArrayOrderRoundTrip() throws IOException {
+        // An index created before the version keeps the null in its place.
+        assertColumnarArrayOrderRoundTrip(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS), true);
+    }
+
+    private void assertColumnarArrayOrderRoundTrip(IndexVersion version, boolean keepsNull) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(settings, mapping(b -> b.startObject("field").field("type", "ip").endObject()))
+        DocumentMapper mapper = createMapperService(version, settings, mapping(b -> b.startObject("field").field("type", "ip").endObject()))
             .documentMapper();
 
-        // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); duplicate and null must survive.
+        // Arrival order differs from the binary-sorted order (10.0.0.1 < 172.16.5.4 < 192.168.1.10); the duplicate must survive.
         String result = syntheticSource(mapper, b -> {
             b.startArray("field");
             b.value("192.168.1.10");
@@ -745,7 +769,8 @@ public class IpFieldMapperTests extends MapperTestCase {
             b.value("192.168.1.10");
             b.endArray();
         });
-        assertThat(result, containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\",null,\"172.16.5.4\",\"192.168.1.10\"]"));
+        String nullElement = keepsNull ? "null," : "";
+        assertThat(result, containsString("\"field\":[\"192.168.1.10\",\"10.0.0.1\"," + nullElement + "\"172.16.5.4\",\"192.168.1.10\"]"));
     }
 
     @Override
@@ -766,4 +791,14 @@ public class IpFieldMapperTests extends MapperTestCase {
     protected Object[] getThreeSampleValues() {
         return new Object[] { "192.168.0.1", "192.168.0.2", "192.168.0.3" };
     }
+
+    /** Runs the check of {@code MapperTestCase#testMultiValueFalseOnFailureIgnoreBlockLoaderSeesOneValue}, which this class skips. */
+    public void testOnFailureIgnoreDivertedValueIsNotLoaded() throws IOException {
+        assertDivertedValueIsNotLoaded(getSampleValueForDocument());
+    }
+
+    public void testScriptedFieldIsNotStaticallySingleValued() throws IOException {
+        assertScriptedFieldIsNotStaticallySingleValued("non-empty");
+    }
+
 }

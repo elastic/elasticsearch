@@ -10,7 +10,6 @@ steps:
             image:
               - debian-12
               - debian-13
-              - opensuse-leap-15
               - oraclelinux-8
               - oraclelinux-9
               - oraclelinux-10
@@ -338,8 +337,8 @@ steps:
         env:
           BWC_VERSION: 8.18.8
 
-      - label: "{{matrix.image}} / 8.19.25 / packaging-tests-upgrade"
-        command: ./.ci/scripts/packaging-test.sh -Dbwc.checkout.align=true destructiveDistroUpgradeTest.v8.19.25
+      - label: "{{matrix.image}} / 8.19.27 / packaging-tests-upgrade"
+        command: ./.ci/scripts/packaging-test.sh -Dbwc.checkout.align=true destructiveDistroUpgradeTest.v8.19.27
         timeout_in_minutes: 300
         matrix:
           setup:
@@ -352,7 +351,7 @@ steps:
           machineType: custom-16-32768
           buildDirectory: /dev/shm/bk
         env:
-          BWC_VERSION: 8.19.25
+          BWC_VERSION: 8.19.27
 
       - label: "{{matrix.image}} / 9.0.8 / packaging-tests-upgrade"
         command: ./.ci/scripts/packaging-test.sh -Dbwc.checkout.align=true destructiveDistroUpgradeTest.v9.0.8
@@ -434,8 +433,8 @@ steps:
         env:
           BWC_VERSION: 9.4.10
 
-      - label: "{{matrix.image}} / 9.5.6 / packaging-tests-upgrade"
-        command: ./.ci/scripts/packaging-test.sh -Dbwc.checkout.align=true destructiveDistroUpgradeTest.v9.5.6
+      - label: "{{matrix.image}} / 9.5.8 / packaging-tests-upgrade"
+        command: ./.ci/scripts/packaging-test.sh -Dbwc.checkout.align=true destructiveDistroUpgradeTest.v9.5.8
         timeout_in_minutes: 300
         matrix:
           setup:
@@ -448,10 +447,10 @@ steps:
           machineType: custom-16-32768
           buildDirectory: /dev/shm/bk
         env:
-          BWC_VERSION: 9.5.6
+          BWC_VERSION: 9.5.8
 
-      - label: "{{matrix.image}} / 9.6.0 / packaging-tests-upgrade"
-        command: ./.ci/scripts/packaging-test.sh -Dbwc.checkout.align=true destructiveDistroUpgradeTest.v9.6.0
+      - label: "{{matrix.image}} / 9.6.1 / packaging-tests-upgrade"
+        command: ./.ci/scripts/packaging-test.sh -Dbwc.checkout.align=true destructiveDistroUpgradeTest.v9.6.1
         timeout_in_minutes: 300
         matrix:
           setup:
@@ -464,7 +463,7 @@ steps:
           machineType: custom-16-32768
           buildDirectory: /dev/shm/bk
         env:
-          BWC_VERSION: 9.6.0
+          BWC_VERSION: 9.6.1
 
       - label: "{{matrix.image}} / 9.7.0 / packaging-tests-upgrade"
         command: ./.ci/scripts/packaging-test.sh -Dbwc.checkout.align=true destructiveDistroUpgradeTest.v9.7.0

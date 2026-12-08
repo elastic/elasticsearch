@@ -14,9 +14,11 @@ import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.IndexCommit;
 import org.apache.lucene.index.IndexFileNames;
 import org.apache.lucene.index.IndexWriter;
+import org.apache.lucene.index.IndexWriterConfig;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.index.OneMergeWrappingMergePolicy;
+import org.apache.lucene.index.SegmentCommitInfo;
 import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.index.SegmentReadState;
 import org.apache.lucene.index.StandardDirectoryReader;
@@ -54,6 +56,7 @@ import org.elasticsearch.index.engine.MergeMemoryEstimateProvider;
 import org.elasticsearch.index.engine.MergeMetrics;
 import org.elasticsearch.index.engine.SizeTrackingOneMerge;
 import org.elasticsearch.index.engine.ThreadPoolMergeExecutorService;
+import org.elasticsearch.index.mapper.BatchMappingContext;
 import org.elasticsearch.index.mapper.DateFieldMapper;
 import org.elasticsearch.index.mapper.IdFieldMapper;
 import org.elasticsearch.index.mapper.ParsedDocument;
@@ -76,6 +79,7 @@ import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
 import org.elasticsearch.xpack.stateless.commits.ShardLocalReadersTracker;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.engine.translog.TranslogRecoveryMetrics;
 import org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicator;
 import org.elasticsearch.xpack.stateless.engine.translog.TranslogReplicatorReader;
@@ -85,7 +89,9 @@ import org.elasticsearch.xpack.stateless.reshard.ReshardIndexService;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -100,7 +106,9 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
+import static org.elasticsearch.xpack.stateless.StatelessPlugin.MERGE_BLOBS_ENABLED;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.HOLLOW_TRANSLOG_RECOVERY_START_FILE;
+import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.isGenerationalFile;
 
 /**
  * {@link Engine} implementation for index shards
@@ -278,24 +286,48 @@ public class IndexEngine extends InternalEngine {
     }
 
     /**
-     * Reads the value range for the field with the date mapping type {@param timestampFieldMappedType} from the underlying
-     * lucene directory {@code indexCommit#getDirectory}.
+     * Reads, from the underlying lucene directory {@code indexCommit#getDirectory}, the value range for the field with the date mapping
+     * type {@param timestampFieldMappedType} and the sizes, keyed by segment name, of the segments that were created by a merge.
      * It only considers a subset of the segments (i.e. {@param subsetSegmentNames}) among those reachable from the
      * {@code indexCommit#getSegmentsFileName} commit file.
      * Note that soft deletes, which are persisted in generational files, are not considered (unless all docs in a particular
      * segment are deleted, which un-references the segment internally).
+     * The value range is {@code null} when {@param timestampFieldMappedType} is {@code null}.
+     *
+     * The merged segments are only collected when the {@code merge_blobs} feature flag is enabled; otherwise no merged segment is
+     * reported. When there is neither a timestamp field to read nor merged segments to collect (i.e. no timestamp field and the feature
+     * flag disabled), no file IO is performed.
      */
-    public static @Nullable StatelessCompoundCommit.TimestampFieldValueRange readTimestampFieldValueRangeAcrossSegments(
+    public static LuceneSegmentsMetadata readLuceneSegmentsMetadata(
         IndexCommit indexCommit,
         Set<String> subsetSegmentNames,
         @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType
     ) throws IOException {
-        if (timestampFieldMappedType == null || subsetSegmentNames.isEmpty()) {
-            return null;
+        return readLuceneSegmentsMetadata(indexCommit, subsetSegmentNames, timestampFieldMappedType, MERGE_BLOBS_ENABLED);
+    }
+
+    /**
+     * Variant of {@link #readLuceneSegmentsMetadata(IndexCommit, Set, DateFieldMapper.DateFieldType)} that takes whether to collect the
+     * merged segments as an explicit {@param collectMergedSegments} parameter instead of reading the {@code merge_blobs} feature flag.
+     * Visible for testing so that both the enabled and disabled collection paths can be exercised regardless of the ambient feature flag
+     * value.
+     */
+    public static LuceneSegmentsMetadata readLuceneSegmentsMetadata(
+        IndexCommit indexCommit,
+        Set<String> subsetSegmentNames,
+        @Nullable DateFieldMapper.DateFieldType timestampFieldMappedType,
+        boolean collectMergedSegments
+    ) throws IOException {
+        if (subsetSegmentNames.isEmpty() || (timestampFieldMappedType == null && collectMergedSegments == false)) {
+            return LuceneSegmentsMetadata.EMPTY;
         }
+
         long minTimestampValue = Long.MAX_VALUE;
         long maxTimestampValue = Long.MIN_VALUE;
-        boolean found = false;
+        boolean timestampExists = false;
+
+        final Map<String, Long> mergedSegmentSizesInBytes = collectMergedSegments ? new HashMap<>() : Map.of();
+
         final var segmentInfos = Lucene.readSegmentInfos(indexCommit);
         if (Assertions.ENABLED) {
             Set<String> allSegmentNames = StreamSupport.stream(segmentInfos.spliterator(), false)
@@ -320,79 +352,138 @@ public class IndexEngine extends InternalEngine {
             if (subsetSegmentNames.contains(segmentCommitInfo.info.name) == false) {
                 continue;
             }
-            var codec = segmentCommitInfo.info.getCodec();
-            Directory cfsIndexDirectory = null;
-            try {
-                if (segmentCommitInfo.info.getUseCompoundFile()) {
-                    cfsIndexDirectory = codec.compoundFormat().getCompoundReader(indexCommit.getDirectory(), segmentCommitInfo.info);
-                } else {
-                    cfsIndexDirectory = indexCommit.getDirectory();
-                }
-                var fieldsInfo = codec.fieldInfosFormat().read(cfsIndexDirectory, segmentCommitInfo.info, "", IOContext.DEFAULT);
-                var timestampFieldInfo = fieldsInfo.fieldInfo(timestampFieldMappedType.name());
-                if (timestampFieldInfo != null) {
-                    var segmentReadState = new SegmentReadState(cfsIndexDirectory, segmentCommitInfo.info, fieldsInfo, IOContext.DEFAULT);
-                    long segmentMinValue = minTimestampValue;
-                    long segmentMaxValue = maxTimestampValue;
-                    // logsdb and time_series index mode store the @timestamp field values as "doc values" (with a doc values skip index)
-                    if (timestampFieldInfo.docValuesSkipIndexType() == DocValuesSkipIndexType.RANGE) {
-                        assert timestampFieldMappedType.indexType().hasDocValuesSkipper();
-                        try (var fieldsProducer = codec.docValuesFormat().fieldsProducer(segmentReadState)) {
-                            var docValuesSkipper = fieldsProducer.getSkipper(timestampFieldInfo);
-                            segmentMinValue = docValuesSkipper.minValue();
-                            segmentMaxValue = docValuesSkipper.maxValue();
+            if (collectMergedSegments) {
+                var segmentDiagnostics = segmentCommitInfo.info.getDiagnostics();
+                if (segmentDiagnostics != null && IndexWriter.SOURCE_MERGE.equals(segmentDiagnostics.get(IndexWriter.SOURCE))) {
+                    // only the files of the segment itself, not the generational files (e.g. doc values updates, deletes)
+                    long segmentSizeInBytes = 0L;
+                    for (var file : segmentCommitInfo.info.files()) {
+                        if (isGenerationalFile(file) == false) {
+                            segmentSizeInBytes += segmentCommitInfo.info.dir.fileLength(file);
                         }
-                        found = true;
-                    } else if (timestampFieldInfo.getPointDimensionCount() == 1) {
-                        // standard index mode stores the @timestamp field values as uni-dimensional points data
-                        assert timestampFieldMappedType.indexType().hasPoints();
-                        try (var fieldsReader = codec.pointsFormat().fieldsReader(segmentReadState)) {
-                            var pointsReader = fieldsReader.getValues(timestampFieldMappedType.name());
-                            // Sometimes it's possible to get ghost points, since we're using a low level API
-                            // so we should skip those. This can happen when all the docs containing points
-                            // are deleted and the segments get merged.
-                            // See https://github.com/apache/lucene/issues/11393 for more details.
-                            if (pointsReader == null) {
-                                continue;
-                            }
-                            segmentMinValue = LongPoint.decodeDimension(pointsReader.getMinPackedValue(), 0);
-                            segmentMaxValue = LongPoint.decodeDimension(pointsReader.getMaxPackedValue(), 0);
-                        }
-                        found = true;
-                    } else {
-                        assert false : "Could not parse field value for [" + timestampFieldMappedType.name() + "] field";
                     }
-                    assert segmentMinValue <= segmentMaxValue
-                        : "Invalid timestamp values interval for commit ["
-                            + segmentCommitInfo
-                            + "], ["
-                            + segmentMinValue
-                            + ", "
-                            + segmentMaxValue
-                            + "]";
-                    minTimestampValue = Math.min(minTimestampValue, segmentMinValue);
-                    maxTimestampValue = Math.max(maxTimestampValue, segmentMaxValue);
+                    mergedSegmentSizesInBytes.put(segmentCommitInfo.info.name, segmentSizeInBytes);
                 }
-            } finally {
-                if (cfsIndexDirectory != null && segmentCommitInfo.info.getUseCompoundFile()) {
-                    assert cfsIndexDirectory != indexCommit.getDirectory();
-                    cfsIndexDirectory.close();
-                }
+            }
+            if (timestampFieldMappedType == null) {
+                continue;
+            }
+            final var segmentValues = readTimestampFieldValuesOfSegment(
+                indexCommit.getDirectory(),
+                segmentCommitInfo,
+                timestampFieldMappedType
+            );
+            if (segmentValues != null) {
+                timestampExists = true;
+                minTimestampValue = Math.min(minTimestampValue, segmentValues.minValue());
+                maxTimestampValue = Math.max(maxTimestampValue, segmentValues.maxValue());
             }
         }
-        if (found) {
-            if (timestampFieldMappedType.resolution() == DateFieldMapper.Resolution.MILLISECONDS) {
-                return new StatelessCompoundCommit.TimestampFieldValueRange(minTimestampValue, maxTimestampValue);
+        // found already means min <= max today. The extra check keeps a future bug from failing the commit.
+        final TimestampFieldValueRange timestampFieldValueRange = timestampExists && minTimestampValue <= maxTimestampValue
+            ? toTimestampFieldValueRange(minTimestampValue, maxTimestampValue, timestampFieldMappedType)
+            : null;
+        return new LuceneSegmentsMetadata(timestampFieldValueRange, mergedSegmentSizesInBytes);
+    }
+
+    /**
+     * The smallest and the largest values of a date field in a segment, as they are stored in the segment: in the resolution of the field.
+     */
+    public record SegmentTimestampFieldValues(long minValue, long maxValue) {}
+
+    /**
+     * Reads the range of the values of a date field in a single segment, from the segment files and not from a commit, so that it can be
+     * computed for a segment that no commit references yet (a segment that was just merged for instance).
+     * Note that soft deletes, which are persisted in generational files, are not considered.
+     *
+     * @param directory                 the directory that holds the files of the segment
+     * @param segmentCommitInfo         the segment
+     * @param timestampFieldMappedType  the mapping type of the date field
+     * @return the range of the values of the field in the segment, or {@code null} if the segment does not contribute any value: it has no
+     * such field, or only a ghost field without values
+     */
+    public static @Nullable SegmentTimestampFieldValues readTimestampFieldValuesOfSegment(
+        Directory directory,
+        SegmentCommitInfo segmentCommitInfo,
+        DateFieldMapper.DateFieldType timestampFieldMappedType
+    ) throws IOException {
+        var codec = segmentCommitInfo.info.getCodec();
+        Directory cfsIndexDirectory = null;
+        try {
+            if (segmentCommitInfo.info.getUseCompoundFile()) {
+                cfsIndexDirectory = codec.compoundFormat().getCompoundReader(directory, segmentCommitInfo.info);
             } else {
-                // Resolution#roundDownToMillis doesn't handle negative values
-                assert timestampFieldMappedType.resolution() == DateFieldMapper.Resolution.NANOSECONDS;
-                return new StatelessCompoundCommit.TimestampFieldValueRange(
-                    Math.floorDiv(minTimestampValue, 1_000_000L),
-                    Math.ceilDiv(maxTimestampValue, 1_000_000L)
-                );
+                cfsIndexDirectory = directory;
             }
+            var fieldsInfo = codec.fieldInfosFormat().read(cfsIndexDirectory, segmentCommitInfo.info, "", IOContext.DEFAULT);
+            var timestampFieldInfo = fieldsInfo.fieldInfo(timestampFieldMappedType.name());
+            if (timestampFieldInfo == null) {
+                return null;
+            }
+            var segmentReadState = new SegmentReadState(cfsIndexDirectory, segmentCommitInfo.info, fieldsInfo, IOContext.DEFAULT);
+            final long segmentMinValue;
+            final long segmentMaxValue;
+            // logsdb and time_series index mode store the @timestamp field values as "doc values" (with a doc values skip index)
+            if (timestampFieldInfo.docValuesSkipIndexType() == DocValuesSkipIndexType.RANGE) {
+                assert timestampFieldMappedType.indexType().hasDocValuesSkipper();
+                try (var fieldsProducer = codec.docValuesFormat().fieldsProducer(segmentReadState)) {
+                    var docValuesSkipper = fieldsProducer.getSkipper(timestampFieldInfo);
+                    if (docValuesSkipper == null || docValuesSkipper.docCount() == 0) {
+                        return null;
+                    }
+                    segmentMinValue = docValuesSkipper.minValue();
+                    segmentMaxValue = docValuesSkipper.maxValue();
+                }
+            } else if (timestampFieldInfo.getPointDimensionCount() == 1) {
+                // standard index mode stores the @timestamp field values as uni-dimensional points data
+                assert timestampFieldMappedType.indexType().hasPoints();
+                try (var fieldsReader = codec.pointsFormat().fieldsReader(segmentReadState)) {
+                    var pointsReader = fieldsReader.getValues(timestampFieldMappedType.name());
+                    // Sometimes it's possible to get ghost points, since we're using a low level API
+                    // so we should skip those. This can happen when all the docs containing points
+                    // are deleted and the segments get merged.
+                    // See https://github.com/apache/lucene/issues/11393 for more details.
+                    if (pointsReader == null) {
+                        return null;
+                    }
+                    segmentMinValue = LongPoint.decodeDimension(pointsReader.getMinPackedValue(), 0);
+                    segmentMaxValue = LongPoint.decodeDimension(pointsReader.getMaxPackedValue(), 0);
+                }
+            } else {
+                assert false : "Could not parse field value for [" + timestampFieldMappedType.name() + "] field";
+                return null;
+            }
+            assert segmentMinValue <= segmentMaxValue
+                : "Invalid timestamp values interval for commit ["
+                    + segmentCommitInfo
+                    + "], ["
+                    + segmentMinValue
+                    + ", "
+                    + segmentMaxValue
+                    + "]";
+            return new SegmentTimestampFieldValues(segmentMinValue, segmentMaxValue);
+        } finally {
+            if (cfsIndexDirectory != null && segmentCommitInfo.info.getUseCompoundFile()) {
+                assert cfsIndexDirectory != directory;
+                cfsIndexDirectory.close();
+            }
+        }
+    }
+
+    /**
+     * Converts values of a date field, in the resolution of the field, to the range in milliseconds that is stored in compound commits.
+     */
+    public static TimestampFieldValueRange toTimestampFieldValueRange(
+        long minValue,
+        long maxValue,
+        DateFieldMapper.DateFieldType timestampFieldMappedType
+    ) {
+        if (timestampFieldMappedType.resolution() == DateFieldMapper.Resolution.MILLISECONDS) {
+            return new TimestampFieldValueRange(minValue, maxValue);
         } else {
-            return null;
+            // Resolution#roundDownToMillis doesn't handle negative values
+            assert timestampFieldMappedType.resolution() == DateFieldMapper.Resolution.NANOSECONDS;
+            return new TimestampFieldValueRange(Math.floorDiv(minValue, 1_000_000L), Math.ceilDiv(maxValue, 1_000_000L));
         }
     }
 
@@ -576,12 +667,16 @@ public class IndexEngine extends InternalEngine {
     }
 
     @Override
+    public void onBatchParsingCompleted(BatchMappingContext context) {
+        documentParsingReporter.onBatchParsingCompleted(context.docCount(), context::normalizedSize, context::addColumn);
+    }
+
+    @Override
     public List<IndexResult> indexBatch(EngineBatch engineBatch) throws IOException {
         checkNoNewOperationsWhileHollow();
+        // parsing was reported for the whole chunk in onBatchParsingCompleted; indexing is still reported per row
+        // TODO: make onIndexingCompleted batch aware and avoid materializeIndexOps here
         List<Index> operations = engineBatch.batch().materializeIndexOps();
-        for (Index operation : operations) {
-            documentParsingReporter.onParsingCompleted(operation.parsedDoc());
-        }
         List<IndexResult> results = super.indexBatch(engineBatch);
         for (int i = 0; i < results.size(); i++) {
             if (results.get(i).getResultType() == Result.Type.SUCCESS) {
@@ -641,7 +736,11 @@ public class IndexEngine extends InternalEngine {
     }
 
     public static boolean isLastCommitHollow(SegmentInfos segmentInfos) {
-        String translogRecoveryStartFile = segmentInfos.getUserData().get(StatelessCompoundCommit.TRANSLOG_RECOVERY_START_FILE);
+        return isLastCommitHollow(segmentInfos.getUserData());
+    }
+
+    public static boolean isLastCommitHollow(Map<String, String> commitUserData) {
+        String translogRecoveryStartFile = commitUserData.get(StatelessCompoundCommit.TRANSLOG_RECOVERY_START_FILE);
         return translogRecoveryStartFile != null ? Long.parseLong(translogRecoveryStartFile) == HOLLOW_TRANSLOG_RECOVERY_START_FILE : false;
     }
 
@@ -1076,7 +1175,18 @@ public class IndexEngine extends InternalEngine {
     }
 
     @Override
+    protected IndexWriter createWriter(Directory directory, IndexWriterConfig iwc) throws IOException {
+        if (iwc.getMergedSegmentWarmer() != null && iwc.getMaxFullFlushMergeWaitMillis() > 0) {
+            // the index writer wraps the merges on full flush in merges that do not forward their abort, which the warmer would not see
+            throw new IllegalStateException("merged segment warmer requires merges on full flush to be disabled");
+        }
+        return super.createWriter(directory, iwc);
+    }
+
+    @Override
     protected MergePolicy wrapMergePolicy(MergePolicy mergePolicy) {
+        // called while the engine is being constructed, before the fields of the engine are set
+        final var warmer = engineConfig.getMergedSegmentWarmer() instanceof MergedSegmentWarmer w ? w : null;
         return new OneMergeWrappingMergePolicy(mergePolicy, oneMerge -> new SizeTrackingOneMerge(oneMerge) {
             private volatile boolean isComplete = false;
 
@@ -1102,7 +1212,27 @@ public class IndexEngine extends InternalEngine {
             @Override
             public void mergeFinished(boolean success, boolean segmentDropped) throws IOException {
                 isComplete = true;
-                super.mergeFinished(success, segmentDropped);
+                try {
+                    final var mergeInfo = getMergeInfo();
+                    if (warmer != null && mergeInfo != null) {
+                        warmer.onMergeFinished(mergeInfo, this);
+                    }
+                } finally {
+                    super.mergeFinished(success, segmentDropped);
+                }
+            }
+
+            // the index writer sets the merged segment before it warms it, during mergeMiddle, so we hook in here to detect newly
+            // started merges
+            @Override
+            public void setMergeInfo(SegmentCommitInfo info) {
+                // the index writer sets the merge info more than once, but the warmer tracks the merge by the id of its segment
+                assert getMergeInfo() == null || Arrays.equals(getMergeInfo().info.getId(), info.info.getId())
+                    : "the segment of a merge changed from " + getMergeInfo().info + " to " + info.info;
+                super.setMergeInfo(info);
+                if (warmer != null) {
+                    warmer.onMergeStarted(info, this);
+                }
             }
         });
     }

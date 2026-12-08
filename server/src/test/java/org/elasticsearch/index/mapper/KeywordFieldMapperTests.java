@@ -539,6 +539,26 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         assertTimeSeriesIndexing();
     }
 
+    /**
+     * Between these two versions a dimension uses a doc values skipper instead of postings. A dimension inherited from a
+     * passthrough parent has only ever been resolved after the {@code index} default was, so it keeps its postings.
+     */
+    public void testInheritedDimensionKeepsPostingsWhereDimensionsUseSkippers() throws IOException {
+        Settings settings = Settings.builder()
+            .put(IndexSettings.USE_DOC_VALUES_SKIPPER.getKey(), true)
+            .put(IndexSettings.MODE.getKey(), IndexMode.TIME_SERIES.getName())
+            .put(IndexMetadata.INDEX_ROUTING_PATH.getKey(), "labels.*")
+            .build();
+        MapperService mapperService = createMapperService(IndexVersions.TIME_SERIES_DIMENSIONS_USE_SKIPPERS, settings, mapping(b -> {
+            b.startObject("labels").field("type", "passthrough").field("time_series_dimension", true).field("priority", 0);
+            b.startObject("properties").startObject("dim").field("type", "keyword").endObject().endObject();
+            b.endObject();
+        }));
+        MappedFieldType ft = mapperService.fieldType("labels.dim");
+        assertTrue(((KeywordFieldMapper.KeywordFieldType) ft).isDimension());
+        assertThat(ft.indexType(), equalTo(IndexType.terms(true, true)));
+    }
+
     public void testDimensionAndIgnoreAbove() throws IOException {
         DocumentMapper documentMapper = createDocumentMapper(fieldMapping(b -> {
             minimalMapping(b);
@@ -684,7 +704,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
 
         String expected = """
             {"field":{"type":"keyword","normalizer":"lowercase","normalizer_skip_store_original_value":false}}""";
-        assertThat(keywordMapper.toString(), equalTo(expected));
+        assertThat(fieldMappingToString(mapper, "field"), equalTo(expected));
     }
 
     public void testNormalizerSyntheticSourceSkipStoreOriginalValue() throws IOException {
@@ -703,7 +723,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         // (See default serializerCheck in Parameter.java)
         String expected = """
             {"field":{"type":"keyword","normalizer":"lowercase"}}""";
-        assertThat(keywordMapper.toString(), equalTo(expected));
+        assertThat(fieldMappingToString(mapper, "field"), equalTo(expected));
     }
 
     public void testSkipStoreOriginalValueForLowercaseNormalizer() throws IOException {
@@ -718,7 +738,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         assertEquals("{\"field\":\"abc\"}", syntheticSource(mapper.documentMapper(), b -> b.field("field", "AbC")));
         String expected = """
             {"field":{"type":"keyword","normalizer":"lowercase"}}""";
-        assertThat(keywordMapper.toString(), equalTo(expected));
+        assertThat(fieldMappingToString(mapper, "field"), equalTo(expected));
     }
 
     public void testSkipStoreOriginalValueForCustomNormalizer() throws IOException {
@@ -733,7 +753,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         assertEquals("{\"field\":\"AbC\"}", syntheticSource(mapper.documentMapper(), b -> b.field("field", "AbC")));
         String expected = """
             {"field":{"type":"keyword","normalizer":"other_lowercase"}}""";
-        assertThat(keywordMapper.toString(), equalTo(expected));
+        assertThat(fieldMappingToString(mapper, "field"), equalTo(expected));
     }
 
     public void testSkipStoreOriginalValueForCustomNormalizerOverwriteSkipStoreOriginalValue() throws IOException {
@@ -750,7 +770,7 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         assertEquals("{\"field\":\"abc\"}", syntheticSource(mapper.documentMapper(), b -> b.field("field", "AbC")));
         String expected = """
             {"field":{"type":"keyword","normalizer":"other_lowercase","normalizer_skip_store_original_value":true}}""";
-        assertThat(keywordMapper.toString(), equalTo(expected));
+        assertThat(fieldMappingToString(mapper, "field"), equalTo(expected));
     }
 
     /**
@@ -1034,20 +1054,28 @@ public class KeywordFieldMapperTests extends MapperTestCase {
 
     /**
      * In strictly columnar mode, an array with values within {@link IndexWriter#MAX_TERM_LENGTH}
-     * must round-trip with array positions (including nulls) preserved.
+     * must round-trip with array positions preserved. A null is dropped, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, which keeps its position.
      */
     public void testColumnarArrayOrderWithPositionsPreserved_keyword() throws IOException {
-        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        DocumentMapper mapper = createMapperService(settings, mapping(b -> b.startObject("field").field("type", "keyword").endObject()))
-            .documentMapper();
-
         String shortValue = randomAlphanumericOfLength(4);
         // Use a value well within the limit to verify array-order preservation without hitting the ceiling.
         String longValue = randomAlphanumericOfLength(500);
-        assertThat(
-            syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
-            containsString("\"field\":[\"" + longValue + "\",null,\"" + shortValue + "\"]")
+        // Whether the null keeps its place: the newest version before the change keeps it, the current one drops it.
+        Map<IndexVersion, Boolean> nullKeptByVersion = Map.of(
+            IndexVersion.current(),
+            false,
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            true
         );
+        for (Map.Entry<IndexVersion, Boolean> nullKept : nullKeptByVersion.entrySet()) {
+            DocumentMapper mapper = columnarKeywordMapper(nullKept.getKey(), "field");
+            String nullElement = nullKept.getValue() ? "null," : "";
+            assertThat(
+                syntheticSource(mapper, b -> b.array("field", longValue, null, shortValue)),
+                containsString("\"field\":[\"" + longValue + "\"," + nullElement + "\"" + shortValue + "\"]")
+            );
+        }
     }
 
     /**
@@ -2047,12 +2075,30 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * A single-element null array must round-trip as {@code [null]}. This test is a complement to
-     * {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc values are empty for nulls, meaning we have nothing to
-     * reconstruct the source from. This is why offsets are important - they tell us that a null element was present.
+     * A single-element null array is dropped, so the field is absent.
      */
-    public void testColumnarSingleElementArrayNullRoundTrip() throws IOException {
+    public void testColumnarSingleElementArrayNullIsAbsent() throws IOException {
         DocumentMapper mapper = columnarKeywordMapper("field");
+
+        String result = syntheticSource(mapper, b -> {
+            b.startArray("field");
+            b.nullValue();
+            b.endArray();
+        });
+        assertEquals("{}", result);
+    }
+
+    /**
+     * An index created before {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS} must round-trip a single-element null
+     * array as {@code [null]}. This test is a complement to {@link #testColumnarKeywordSingleElementArrayIsReshapedToScalar}. The doc
+     * values are empty for nulls, meaning we have nothing to reconstruct the source from. This is why offsets are important - they tell
+     * us that a null element was present.
+     */
+    public void testLegacyColumnarSingleElementArrayNullRoundTrip() throws IOException {
+        DocumentMapper mapper = columnarKeywordMapper(
+            IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS),
+            "field"
+        );
 
         String result = syntheticSource(mapper, b -> {
             b.startArray("field");
@@ -2063,8 +2109,13 @@ public class KeywordFieldMapperTests extends MapperTestCase {
     }
 
     private DocumentMapper columnarKeywordMapper(String fieldName) throws IOException {
+        return columnarKeywordMapper(IndexVersion.current(), fieldName);
+    }
+
+    private DocumentMapper columnarKeywordMapper(IndexVersion version, String fieldName) throws IOException {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build();
-        return createMapperService(settings, mapping(b -> b.startObject(fieldName).field("type", "keyword").endObject())).documentMapper();
+        return createMapperService(version, settings, mapping(b -> b.startObject(fieldName).field("type", "keyword").endObject()))
+            .documentMapper();
     }
 
     /**
@@ -2204,4 +2255,9 @@ public class KeywordFieldMapperTests extends MapperTestCase {
         );
         assertThat(e.getMessage(), containsString("final"));
     }
+
+    public void testScriptedFieldIsNotStaticallySingleValued() throws IOException {
+        assertScriptedFieldIsNotStaticallySingleValued("non-empty");
+    }
+
 }

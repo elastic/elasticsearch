@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.plugin;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.node.DiscoveryNodeUtils;
 import org.elasticsearch.cluster.node.DiscoveryNodes;
 import org.elasticsearch.common.settings.Settings;
@@ -239,6 +240,54 @@ public class ExternalDistributionTests extends ESTestCase {
         QueryPragmas pragmas = new QueryPragmas(settings);
         ExternalDistributionStrategy strategy = ComputeService.resolveExternalDistributionStrategy(pragmas);
         assertTrue(strategy instanceof RoundRobinStrategy);
+    }
+
+    public void testRequestPagedListingAdaptiveLimitOnly() {
+        PhysicalPlan limitPlan = new LimitExec(SRC, createExternalSourceExec(), new Literal(SRC, 10, DataType.INTEGER), null);
+        assertTrue(ComputeService.requestPagedListing(limitPlan, QueryPragmas.EMPTY));
+        assertFalse(ComputeService.requestPagedListing(createExternalSourceExec(), QueryPragmas.EMPTY));
+    }
+
+    public void testRequestPagedListingRoundRobinStaysEager() {
+        PhysicalPlan limitPlan = new LimitExec(SRC, createExternalSourceExec(), new Literal(SRC, 10, DataType.INTEGER), null);
+        QueryPragmas roundRobin = new QueryPragmas(Settings.builder().put("external_distribution", "round_robin").build());
+        assertFalse(ComputeService.requestPagedListing(limitPlan, roundRobin));
+        QueryPragmas pinned = new QueryPragmas(Settings.builder().put("external_distribution", "coordinator_only").build());
+        assertTrue(ComputeService.requestPagedListing(limitPlan, pinned));
+        assertFalse(ComputeService.requestPagedListing(createExternalSourceExec(), pinned));
+        PhysicalPlan pinnedStats = new AggregateExec(
+            SRC,
+            createExternalSourceExec(),
+            List.of(),
+            List.of(),
+            AggregatorMode.SINGLE,
+            List.of(),
+            null
+        );
+        assertFalse(ComputeService.requestPagedListing(pinnedStats, pinned));
+    }
+
+    public void testRequestPagedListingStatsIsEager() {
+        PhysicalPlan agg = new AggregateExec(SRC, createExternalSourceExec(), List.of(), List.of(), AggregatorMode.SINGLE, List.of(), null);
+        assertFalse(ComputeService.requestPagedListing(agg, QueryPragmas.EMPTY));
+        PhysicalPlan limitThenStats = new LimitExec(SRC, agg, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertFalse(ComputeService.requestPagedListing(limitThenStats, QueryPragmas.EMPTY));
+    }
+
+    public void testRequestPagedListingFilterThenLimitPages() {
+        FieldAttribute field = new FieldAttribute(
+            SRC,
+            "x",
+            new EsField("x", DataType.INTEGER, Map.of(), false, EsField.TimeSeriesFieldType.NONE)
+        );
+        PhysicalPlan filter = new FilterExec(
+            SRC,
+            createExternalSourceExec(),
+            new GreaterThan(SRC, field, new Literal(SRC, 0, DataType.INTEGER))
+        );
+        assertFalse(ComputeService.requestPagedListing(filter, QueryPragmas.EMPTY));
+        PhysicalPlan filterThenLimit = new LimitExec(SRC, filter, new Literal(SRC, 10, DataType.INTEGER), null);
+        assertTrue(ComputeService.requestPagedListing(filterThenLimit, QueryPragmas.EMPTY));
     }
 
     // --- Exchange collapsing tests (safety net for PR5) ---
@@ -679,6 +728,28 @@ public class ExternalDistributionTests extends ESTestCase {
         assertTrue(ComputeService.hasNonEmptyExternalSplits(new ComputeService.ExternalDistributionResult(source, null, splits)));
         ExternalDistributionPlan distributed = new ExternalDistributionPlan(Map.of("search-1", splits), true);
         assertTrue(ComputeService.hasNonEmptyExternalSplits(new ComputeService.ExternalDistributionResult(source, distributed, List.of())));
+    }
+
+    public void testDatasetLoadKeysPhysicalSourceName() {
+        ExternalSourceExec source = createExternalSourceExec().withDatasetName("csv_load");
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, source);
+        assertEquals(ProjectId.DEFAULT, load.projectId());
+        assertEquals(Set.of("csv_load"), load.datasets());
+        load.charge(10, 3, 1);
+        assertEquals("charge is a no-op until datasets have stats", Set.of("csv_load"), load.datasets());
+    }
+
+    public void testDatasetLoadKeysFragmentRelationName() {
+        ExternalRelation relation = createExternalRelationWithDatasetName("logs");
+        FragmentExec fragment = new FragmentExec(relation);
+        ExchangeSinkExec sink = new ExchangeSinkExec(SRC, relation.output(), false, fragment);
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, sink);
+        assertEquals(Set.of("logs"), load.datasets());
+    }
+
+    public void testDatasetLoadSkipsUnnamedSources() {
+        ComputeService.DatasetLoad load = ComputeService.datasetLoad(ProjectId.DEFAULT, createExternalSourceExec());
+        assertEquals(Set.of(), load.datasets());
     }
 
     public void testRunsExternalScanLocally() {

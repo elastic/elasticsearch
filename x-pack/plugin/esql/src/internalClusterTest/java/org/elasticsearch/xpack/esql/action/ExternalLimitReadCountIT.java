@@ -7,20 +7,48 @@
 
 package org.elasticsearch.xpack.esql.action;
 
+import org.elasticsearch.ExceptionsHelper;
+import org.elasticsearch.action.ActionFuture;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.admin.cluster.node.tasks.cancel.CancelTasksRequest;
+import org.elasticsearch.action.admin.cluster.node.tasks.cancel.TransportCancelTasksAction;
+import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.tasks.CancellableTask;
+import org.elasticsearch.tasks.TaskCancelledException;
+import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.transport.TransportService;
+import org.elasticsearch.xpack.core.async.AsyncStopRequest;
+import org.elasticsearch.xpack.esql.datasource.csv.CsvDataSourcePlugin;
 import org.elasticsearch.xpack.esql.datasource.parquet.ParquetDataSourcePlugin;
+import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.IntPredicate;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
+import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.deleteAsyncId;
+import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.startAsyncQueryWithPragmas;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
+import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
+import static org.hamcrest.Matchers.notNullValue;
 
 /**
  * Which files a bounded query opens, and how that scales.
@@ -54,7 +82,7 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
 
     @Override
     protected Collection<Class<? extends Plugin>> formatPlugins() {
-        return List.of(ParquetDataSourcePlugin.class);
+        return List.of(ParquetDataSourcePlugin.class, CsvDataSourcePlugin.class);
     }
 
     /**
@@ -127,6 +155,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         }
 
         assertThat(
+            "parquet LIMIT must not page-list; listing pages=" + CountingStorageProvider.listingPages(),
+            CountingStorageProvider.listingPages(),
+            equalTo(0L)
+        );
+        assertThat(
             "a limit the first file covers must not read the rest of the dataset, but read " + CountingStorageProvider.pathsRead(),
             CountingStorageProvider.pathsRead().size(),
             equalTo(1)
@@ -155,8 +188,470 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         );
     }
 
+    /**
+     * After schema is warm, a coordinator LIMIT the first page covers issues one LIST page.
+     * NOAA LIMIT 10 is the same gate against a large glob; this fixture is the in-tree pin.
+     */
+    public void testLimitTenListsOnePage() throws Exception {
+        String dataset = registerCsvDataset("limit10_page", 12, 50);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 10")) {
+            assertThat(getValuesList(response).size(), equalTo(10));
+        }
+        assertThat("LIMIT 10 must issue one LIST page after a warm schema", CountingStorageProvider.listingPages(), equalTo(1L));
+    }
+
+    public void testLimitBeyondDatasetListsEachPageOnce() throws Exception {
+        int fileCount = 6;
+        String dataset = registerCsvDataset("limit_all_pages", fileCount, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        int expectedRows = fileCount * 2;
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT " + (expectedRows + 1))) {
+            assertThat(getValuesList(response).size(), equalTo(expectedRows));
+        }
+        assertThat("each listing page is fetched once", CountingStorageProvider.listingPages(), equalTo(3L));
+    }
+
+    /**
+     * A star glob over {@code year=} folders is a hive layout without {@code key=} in the glob.
+     * LIMIT 10 pages; partition values stay non-null; LIST = 1. vpcfmt text LIMIT 10 is the same shape.
+     */
+    public void testHiveStarGlobLimitTenListsOnePage() throws Exception {
+        String dataset = registerHiveStarCsv("hive_star_page", 2, 3, 10);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | KEEP year | LIMIT 10")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(10));
+            for (List<Object> row : rows) {
+                assertThat(row.get(0), equalTo(2024));
+            }
+        }
+        assertThat("hive star glob LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("hive star glob must not walk year folders", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * Hive {@code year=*} folder glob LIMIT 10 pages with non-null years and one LIST.
+     */
+    public void testHiveYearStarLimitTenListsOnePage() throws Exception {
+        String dataset = registerHiveYearStarCsv("hive_year_star", 2, 3, 10);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | KEEP year | LIMIT 10")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(10));
+            for (List<Object> row : rows) {
+                assertThat(row.get(0), equalTo(2024));
+            }
+        }
+        assertThat("hive year=* LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("hive year=* must not walk year folders", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * vpcfmt_csv {@code WHERE action == "REJECT" | KEEP … | LIMIT 10} analog: a hive csv with
+     * REJECT on the first listing page lists one page.
+     */
+    public void testHiveWhereRejectKeepLimitTenListsOnePage() throws Exception {
+        String dataset = registerHiveActionCsv("hive_reject_limit", 4, 10, f -> f < 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (
+            EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | KEEP action | LIMIT 10")
+        ) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(10));
+            for (List<Object> row : rows) {
+                assertThat(row.get(0), equalTo("REJECT"));
+            }
+        }
+        assertThat("hive WHERE REJECT LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("hive WHERE REJECT must not walk year folders", CountingStorageProvider.childListings(), equalTo(0L));
+    }
+
+    /**
+     * OONI-shaped prefix globstar LIMIT 10 is one recursive LIST, not a walk.
+     */
+    public void testGlobstarPrefixLimitTenListsOnePage() throws Exception {
+        String dataset = registerGlobstarCsv("ooni_globstar", 6, 10);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 10")) {
+            assertThat(getValuesList(response).size(), equalTo(10));
+        }
+        assertThat("globstar prefix LIMIT 10 must list one page", CountingStorageProvider.listingPages(), equalTo(1L));
+        assertThat("globstar prefix must not walk children", CountingStorageProvider.childListings(), equalTo(0L));
+        assertThat(CountingStorageProvider.pathsRead().isEmpty(), equalTo(false));
+        for (String path : CountingStorageProvider.pathsRead()) {
+            assertThat(path, containsString("/nested/"));
+        }
+    }
+
+    /**
+     * A skippable parse error on a later LIST page must still reach the response Warning headers.
+     * This is the reader skip path, not listing-discovery {@code SplitDiscoveryResult.warnings}.
+     */
+    public void testLaterPageSkipWarningReachesTheClient() throws Exception {
+        String dataset = registerCsvWithShortLaterFile("page2_skip", 4, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        List<String> warnings = warningsOf(coordinator, "FROM " + dataset + " | LIMIT 100", 6);
+        assertThat(CountingStorageProvider.listingPages(), equalTo(2L));
+        assertThat(warnings, hasItem(containsString("missing trailing fields")));
+        assertThat(warnings, hasItem(containsString("cannot be read; skipping them")));
+    }
+
+    public void testLimitStatsHasNoPagedListing() throws Exception {
+        String dataset = registerCsvDataset("limit_stats", 6, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 10 | STATS c = COUNT(*)")) {
+            assertThat(getValuesList(response).size(), equalTo(1));
+        }
+        assertThat("LIMIT | STATS is not limit-only, so listing stays eager", CountingStorageProvider.listingPages(), equalTo(0L));
+    }
+
+    /**
+     * Files 0–1 have no match (page 1 is empty of REJECTs); files 2–3 hold the matches that cover
+     * {@code LIMIT 10}. Later files also match, so a full glob would list more pages. Paging must
+     * stop at page 2. This is also the empty-first-page ramp: extra drivers park while the producer
+     * refills after a filtered-out page.
+     */
+    public void testWhereLimitDenseAfterPage1ListsExactPages() throws Exception {
+        String dataset = registerCsvActionDataset("where_dense", 8, 10, f -> f >= 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchemaAndPageListings(coordinator, dataset);
+
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(10));
+            for (List<Object> row : rows) {
+                assertThat(row.get(1), equalTo("REJECT"));
+            }
+        }
+        assertThat(
+            "WHERE | LIMIT 10 must list only through the page that holds the 10th match, pages=" + CountingStorageProvider.listingPages(),
+            CountingStorageProvider.listingPages(),
+            equalTo(2L)
+        );
+    }
+
+    /**
+     * Only the last file matches. Every listing page is required once; none twice.
+     */
+    public void testWhereLimitSparseLastPageListsEachPageOnce() throws Exception {
+        int fileCount = 6;
+        String dataset = registerCsvActionDataset("where_sparse", fileCount, 2, f -> f == fileCount - 1);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchemaAndPageListings(coordinator, dataset);
+
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(2));
+            for (List<Object> row : rows) {
+                assertThat(row.get(1), equalTo("REJECT"));
+            }
+        }
+        assertThat("sparse last-page match lists each page once", CountingStorageProvider.listingPages(), equalTo(3L));
+    }
+
+    /**
+     * {@code TO_LOWER} cannot be pushed and still pages. Equality is pinned by
+     * {@link #testWhereLimitDenseAfterPage1ListsExactPages}. {@code WHERE | STATS} stays eager.
+     */
+    public void testWhereLimitPushedAndUnpushedPredicatesPage() throws Exception {
+        String dataset = registerCsvActionDataset("where_push_unpush", 8, 10, f -> f >= 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchemaAndPageListings(coordinator, dataset);
+
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE TO_LOWER(action) == \"reject\" | LIMIT 10")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(10));
+            for (List<Object> row : rows) {
+                assertThat(row.get(1), equalTo("REJECT"));
+            }
+        }
+        assertThat("unpushed WHERE | LIMIT pages through the matching page", CountingStorageProvider.listingPages(), equalTo(2L));
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | STATS c = COUNT(*)")) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(1));
+            assertThat(rows.get(0).get(0), equalTo(60L));
+        }
+        assertThat("WHERE | STATS is not limit-only, so listing stays eager", CountingStorageProvider.listingPages(), equalTo(0L));
+        assertThat("WHERE | STATS must still scan every file", CountingStorageProvider.pathsRead().size(), equalTo(8));
+    }
+
+    /**
+     * No file matches. The query must complete with 0 rows and list every page once, not hang
+     * on a caught-up wait after the last producer finishes.
+     */
+    public void testWhereLimitZeroMatchesListsEveryPage() throws Exception {
+        int fileCount = 8;
+        String dataset = registerCsvActionDataset("where_zero", fileCount, 10, f -> false);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchemaAndPageListings(coordinator, dataset);
+
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10")) {
+            assertThat(getValuesList(response).size(), equalTo(0));
+        }
+        assertThat("zero matches still list each page once", CountingStorageProvider.listingPages(), equalTo(4L));
+    }
+
+    /**
+     * First match on listing page 4, with {@code task_concurrency} 4 so the filtered-LIMIT ramp
+     * starts extra drivers. Pages are 3 files; 12 files is 4 pages. Completing at {@code listingPages
+     * == 4} is the hang that a stuck {@code outstandingEmitted} after an early-finished driver would miss.
+     */
+    public void testWhereLimitFirstMatchOnPage4WithMultipleDrivers() throws Exception {
+        int fileCount = 12;
+        String dataset = registerCsvActionDataset("where_page4", fileCount, 10, f -> f >= 9);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(3);
+
+        QueryPragmas pragmas = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 4).build());
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10", pragmas)) {
+            List<List<Object>> rows = getValuesList(response);
+            assertThat(rows.size(), equalTo(10));
+            for (List<Object> row : rows) {
+                assertThat(row.get(1), equalTo("REJECT"));
+            }
+        }
+        assertThat("first match on page 4 lists four pages, not the glob", CountingStorageProvider.listingPages(), equalTo(4L));
+    }
+
+    public void testInvalidTokenOnPageTwoFailsCleanly() throws Exception {
+        String dataset = registerCsvDataset("bad_token", 6, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        CountingStorageProvider.failOnResume();
+        Exception e = expectThrows(Exception.class, () -> query(coordinator, "FROM " + dataset + " | LIMIT 100").close());
+        assertThat(ExceptionsHelper.stackTrace(e), containsString("invalid listing token"));
+    }
+
+    /**
+     * Cancel while the producer is parked on a refill LIST after page 1 produced no matches.
+     */
+    public void testCancelWhileParkedOnFilteredRefill() throws Exception {
+        String dataset = registerCsvActionDataset("cancel_filtered_refill", 6, 2, f -> f >= 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchemaAndPageListings(coordinator, dataset);
+
+        CountingStorageProvider.holdOnResume();
+        String marker = "paged_filtered_refill_cancel_" + System.nanoTime();
+        String q = "// " + marker + "\nFROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 100";
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(q));
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            cancelThenReleaseHold(coordinator, marker);
+            Exception thrown = expectThrows(Exception.class, () -> {
+                try (var ignored = future.actionGet(60, TimeUnit.SECONDS)) {
+                    fail("cancel must fail the filtered query parked on refill");
+                }
+            });
+            assertThat(ExceptionsHelper.unwrap(thrown, TaskCancelledException.class), notNullValue());
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+        }
+    }
+
+    public void testStopWhileParkedOnFilteredRefill() throws Exception {
+        String dataset = registerCsvActionDataset("stop_filtered_refill", 6, 2, f -> f >= 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        warmSchemaAndPageListings(coordinator, dataset);
+
+        CountingStorageProvider.holdOnResume();
+        String marker = "paged_filtered_refill_stop_" + System.nanoTime();
+        String asyncId = startAsyncQueryWithPragmas(
+            client(coordinator),
+            "// " + marker + "\nFROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 100",
+            null,
+            Map.of()
+        );
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            ActionFuture<EsqlQueryResponse> stopFuture = stopThenReleaseHold(coordinator, asyncId);
+            try (EsqlQueryResponse response = stopFuture.actionGet(60, TimeUnit.SECONDS)) {
+                assertThat(response.isRunning(), is(false));
+                assertThat(response.isPartial(), is(true));
+            }
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+            try {
+                deleteAsyncId(client(), asyncId);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    /**
+     * Cancel while the producer is parked on a refill LIST. NOAA LIMIT 10 is the same park
+     * on a large glob; this fixture uses page size 2 so the second LIST is the hold.
+     */
+    public void testCancelWhileParkedOnRefill() throws Exception {
+        String dataset = registerCsvDataset("cancel_refill", 6, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        CountingStorageProvider.holdOnResume();
+        String marker = "paged_refill_cancel_" + System.nanoTime();
+        String q = "// " + marker + "\nFROM " + dataset + " | LIMIT 100";
+        ActionFuture<EsqlQueryResponse> future = client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(q));
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            cancelThenReleaseHold(coordinator, marker);
+            Exception thrown = expectThrows(Exception.class, () -> {
+                try (var ignored = future.actionGet(60, TimeUnit.SECONDS)) {
+                    fail("cancel must fail the query parked on refill");
+                }
+            });
+            assertThat(ExceptionsHelper.unwrap(thrown, TaskCancelledException.class), notNullValue());
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+        }
+    }
+
+    public void testStopWhileParkedOnRefill() throws Exception {
+        String dataset = registerCsvDataset("stop_refill", 6, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        CountingStorageProvider.holdOnResume();
+        String marker = "paged_refill_stop_" + System.nanoTime();
+        String asyncId = startAsyncQueryWithPragmas(
+            client(coordinator),
+            "// " + marker + "\nFROM " + dataset + " | LIMIT 100",
+            null,
+            Map.of()
+        );
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            ActionFuture<EsqlQueryResponse> stopFuture = stopThenReleaseHold(coordinator, asyncId);
+            try (EsqlQueryResponse response = stopFuture.actionGet(60, TimeUnit.SECONDS)) {
+                assertThat(response.isRunning(), is(false));
+                assertThat(response.isPartial(), is(true));
+            }
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+            try {
+                deleteAsyncId(client(), asyncId);
+            } catch (Exception ignored) {}
+        }
+    }
+
     private EsqlQueryResponse query(String coordinator, String query) {
-        return client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query)).actionGet();
+        return query(coordinator, query, null);
+    }
+
+    private EsqlQueryResponse query(String coordinator, String query, @Nullable QueryPragmas pragmas) {
+        EsqlQueryRequest request = syncEsqlQueryRequest(query);
+        if (pragmas != null) {
+            request.pragmas(pragmas).acceptedPragmaRisks(true);
+        }
+        return client(coordinator).execute(EsqlQueryAction.INSTANCE, request).actionGet();
+    }
+
+    private void warmSchemaAndPageListings(String coordinator, String dataset) {
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+    }
+
+    private CancellableTask cancellableTask(String coordinator, String marker) {
+        return internalCluster().getInstance(TransportService.class, coordinator)
+            .getTaskManager()
+            .getCancellableTasks()
+            .values()
+            .stream()
+            .filter(t -> t.getDescription() != null && t.getDescription().contains(marker))
+            .findFirst()
+            .orElse(null);
+    }
+
+    private EsqlQueryTask storedEsqlQueryTask(String coordinator) {
+        return internalCluster().getInstance(TransportService.class, coordinator)
+            .getTaskManager()
+            .getCancellableTasks()
+            .values()
+            .stream()
+            .filter(EsqlQueryTask.class::isInstance)
+            .map(EsqlQueryTask.class::cast)
+            .findFirst()
+            .orElse(null);
+    }
+
+    /** Cancel on the coordinator, wait until the task sees it, then release the LIST hold. */
+    private void cancelThenReleaseHold(String coordinator, String marker) throws Exception {
+        CancellableTask task = cancellableTask(coordinator, marker);
+        assertThat(task, notNullValue());
+        TaskId taskId = new TaskId(internalCluster().getInstance(TransportService.class, coordinator).getLocalNode().getId(), task.getId());
+        CancelTasksRequest cancel = new CancelTasksRequest().setTargetTaskId(taskId).setReason("test cancel");
+        cancel.setWaitForCompletion(false);
+        client(coordinator).admin().cluster().execute(TransportCancelTasksAction.TYPE, cancel).actionGet(30, TimeUnit.SECONDS);
+        assertBusy(() -> assertTrue(task.isCancelled()));
+        CountingStorageProvider.resumeRelease().countDown();
+    }
+
+    /** STOP on the coordinator, wait until the stored query is marked stopped, then release the LIST hold. */
+    private ActionFuture<EsqlQueryResponse> stopThenReleaseHold(String coordinator, String asyncId) throws Exception {
+        EsqlQueryTask task = storedEsqlQueryTask(coordinator);
+        assertThat(task, notNullValue());
+        ActionFuture<EsqlQueryResponse> stopFuture = client(coordinator).execute(
+            EsqlAsyncStopAction.INSTANCE,
+            new AsyncStopRequest(asyncId)
+        );
+        assertBusy(() -> {
+            EsqlExecutionInfo info = task.executionInfo();
+            assertThat(info, notNullValue());
+            assertTrue(info.isStopped());
+        });
+        CountingStorageProvider.resumeRelease().countDown();
+        return stopFuture;
     }
 
     private static List<String> columnsOf(EsqlQueryResponse response) {
@@ -179,5 +674,154 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         }
         String glob = CountingStorageProvider.location(dir) + "/*.parquet";
         return registerDataset(name, glob, Map.of("format", "parquet", "schema_resolution", "first_file_wins"));
+    }
+
+    private String registerCsvDataset(String name, int fileCount, int rowsPerFile) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            StringBuilder sb = new StringBuilder("id,name\n");
+            for (int r = 0; r < rowsPerFile; r++) {
+                int id = f * rowsPerFile + r;
+                sb.append(id).append(",row_").append(id).append('\n');
+            }
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+    }
+
+    /**
+     * CSV files named so they list in order. Matching files hold {@code action=REJECT} rows;
+     * the rest hold {@code action=ACCEPT}. Page size 2 therefore makes files 0–1 page 1.
+     */
+    private String registerCsvActionDataset(String name, int fileCount, int rowsPerFile, IntPredicate matchingFile) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            boolean reject = matchingFile.test(f);
+            StringBuilder sb = new StringBuilder("id,action\n");
+            for (int r = 0; r < rowsPerFile; r++) {
+                int id = f * rowsPerFile + r;
+                sb.append(id).append(',').append(reject ? "REJECT" : "ACCEPT").append('\n');
+            }
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+    }
+
+    private String registerHiveStarCsv(String name, int years, int filesPerYear, int rowsPerFile) throws IOException {
+        return registerHiveCsv(name, years, filesPerYear, rowsPerFile, "/*/*.csv", false);
+    }
+
+    private String registerHiveYearStarCsv(String name, int years, int filesPerYear, int rowsPerFile) throws IOException {
+        return registerHiveCsv(name, years, filesPerYear, rowsPerFile, "/year=*/*.csv", false);
+    }
+
+    private String registerHiveActionCsv(String name, int years, int filesPerYear, IntPredicate matchingFile) throws IOException {
+        return registerHiveCsv(name, years, filesPerYear, 10, "/*/*.csv", true, matchingFile);
+    }
+
+    private String registerHiveCsv(String name, int years, int filesPerYear, int rowsPerFile, String globSuffix, boolean actionColumn)
+        throws IOException {
+        return registerHiveCsv(name, years, filesPerYear, rowsPerFile, globSuffix, actionColumn, f -> true);
+    }
+
+    private String registerHiveCsv(
+        String name,
+        int years,
+        int filesPerYear,
+        int rowsPerFile,
+        String globSuffix,
+        boolean actionColumn,
+        IntPredicate matchingFile
+    ) throws IOException {
+        Path dir = createTempDir();
+        int fileIndex = 0;
+        for (int y = 0; y < years; y++) {
+            int year = 2024 + y;
+            Path folder = dir.resolve("year=" + year);
+            Files.createDirectories(folder);
+            for (int f = 0; f < filesPerYear; f++) {
+                StringBuilder sb = new StringBuilder(actionColumn ? "id,action\n" : "id,name\n");
+                boolean reject = matchingFile.test(fileIndex);
+                for (int r = 0; r < rowsPerFile; r++) {
+                    int id = fileIndex * rowsPerFile + r;
+                    if (actionColumn) {
+                        sb.append(id).append(',').append(reject ? "REJECT" : "ACCEPT").append('\n');
+                    } else {
+                        sb.append(id).append(",row_").append(id).append('\n');
+                    }
+                }
+                Files.writeString(folder.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+                fileIndex++;
+            }
+        }
+        String glob = CountingStorageProvider.location(dir) + globSuffix;
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+    }
+
+    private String registerGlobstarCsv(String name, int fileCount, int rowsPerFile) throws IOException {
+        Path dir = createTempDir();
+        Path nested = dir.resolve("nested");
+        Files.createDirectories(nested);
+        for (int f = 0; f < fileCount; f++) {
+            StringBuilder sb = new StringBuilder("id,name\n");
+            for (int r = 0; r < rowsPerFile; r++) {
+                int id = f * rowsPerFile + r;
+                sb.append(id).append(",row_").append(id).append('\n');
+            }
+            Files.writeString(nested.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/" + "**/*.csv";
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+    }
+
+    private String registerCsvWithShortLaterFile(String name, int fileCount, int rowsPerFile) throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            StringBuilder sb = new StringBuilder("id,name\n");
+            if (f == 2) {
+                sb.append("10\n");
+            } else {
+                for (int r = 0; r < rowsPerFile; r++) {
+                    int id = f * rowsPerFile + r;
+                    sb.append(id).append(",row_").append(id).append('\n');
+                }
+            }
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        return registerDataset(
+            name,
+            glob,
+            Map.of("format", "csv", "schema_resolution", "first_file_wins", "error_mode", "skip_row", "max_errors", 10)
+        );
+    }
+
+    private List<String> warningsOf(String coordinator, String query, int expectedRows) throws Exception {
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        AtomicReference<Integer> rows = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch latch = new CountDownLatch(1);
+        client(coordinator).execute(EsqlQueryAction.INSTANCE, syncEsqlQueryRequest(query), ActionListener.wrap(response -> {
+            try {
+                rows.set(getValuesList(response).size());
+                ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator)
+                    .getThreadPool()
+                    .getThreadContext();
+                warnings.addAll(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+            } finally {
+                latch.countDown();
+            }
+        }, e -> {
+            failure.set(e);
+            latch.countDown();
+        }));
+        assertTrue("query did not complete within timeout", latch.await(30, TimeUnit.SECONDS));
+        if (failure.get() != null) {
+            throw new AssertionError("the query must succeed so its warnings can reach the client", failure.get());
+        }
+        assertThat("rows returned", rows.get(), equalTo(expectedRows));
+        return warnings;
     }
 }

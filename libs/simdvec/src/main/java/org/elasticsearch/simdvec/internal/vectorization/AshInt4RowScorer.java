@@ -39,6 +39,7 @@ public final class AshInt4RowScorer implements AshBlockScorer {
         int sum = 0;
         for (int chunk = 0; chunk < paddedDims; chunk += AshInt4Row.CHUNK_DIMS) {
             int half = AshInt4Row.chunkHalf(paddedDims, chunk);
+            // the low nibble of byte i of the chunk is dimension chunk + i, the high nibble chunk + half + i
             for (int i = 0; i < half; i++) {
                 int b = rows[offset + chunk / 2 + i] & 0xFF;
                 sum += q[chunk + i] * (b & 0x0F) + q[chunk + half + i] * (b >>> 4);

@@ -737,3 +737,8 @@ tests:
   - :server:internalClusterTest
   method: testDocumentWithoutRoomInBreakerFailsAlone
   issue: https://github.com/elastic/elasticsearch/issues/169026
+- class: org.elasticsearch.datastreams.TSDBSyntheticIdsIT
+  tasks:
+  - :modules:data-streams:internalClusterTest
+  method: testSyntheticId
+  issue: https://github.com/elastic/elasticsearch/issues/169184

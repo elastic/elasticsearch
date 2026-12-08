@@ -56,6 +56,8 @@ import org.hamcrest.CoreMatchers;
 import org.junit.Before;
 
 import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -475,24 +477,22 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
             expectThrows(CircuitBreakingException.class, () -> TermsQueryBuilder.readLookupValues(source, termsPath, values));
             assertThat(values.list().size(), lessThan(lookupValues.size()));
             // it stopped within two chunks past the breaker's limit
-            assertThat(TermsQueryBuilder.BinaryValues.ramBytesUsed(values.list()), lessThan(limit + 2 * chunk));
+            List<Object> read = values.list();
+            assertThat(
+                TermsQueryBuilder.BinaryValues.ramBytesUsed(read) + TermsQueryBuilder.BinaryValues.serializedBytes(read),
+                lessThan(limit + 2 * chunk)
+            );
         }
         assertThat(breaker.getUsed(), equalTo(0L));
     }
 
     /**
      * A lookup is charged for its values a chunk at a time while it reads them, and for the rest once it has read them all, which adds
-     * up to what the values take.
+     * up to what the values and their serialized copy take.
      */
     public void testLookupValuesAreChargedWhatTheyTake() throws IOException {
         long chunk = TermsQueryBuilder.LookupValues.CHARGE_CHUNK_BYTES;
-        List<Object> fewValues = randomList(0, 100, () -> switch (between(0, 3)) {
-            case 0 -> randomInt();
-            case 1 -> randomDouble();
-            case 2 -> randomBoolean();
-            case 3 -> randomAlphaOfLengthBetween(0, 100);
-            default -> throw new AssertionError();
-        });
+        List<Object> fewValues = randomList(0, 100, TermsQueryBuilderTests::randomLookupValue);
         // a value takes at least a byte per character, so these take at least three chunks
         int manyValuesCount = Math.toIntExact(3 * chunk / 1000);
         List<Object> manyValues = randomList(manyValuesCount, manyValuesCount, () -> randomAlphaOfLength(between(1000, 2000)));
@@ -505,12 +505,52 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
                 assertEquals(lookupValues.size(), TermsQueryBuilder.readLookupValues(source, termsPath, values));
                 long chargedWhileRead = breaker.getUsed();
                 values.chargeRest();
-                assertThat(breaker.getUsed(), equalTo(TermsQueryBuilder.BinaryValues.ramBytesUsed(values.list())));
+                List<Object> read = values.list();
+                assertThat(
+                    breaker.getUsed(),
+                    equalTo(TermsQueryBuilder.BinaryValues.ramBytesUsed(read) + TermsQueryBuilder.BinaryValues.serializedBytes(read))
+                );
                 // less than a chunk of the values is left to charge once they are all read, besides the list that holds them
                 assertThat(breaker.getUsed() - chargedWhileRead, lessThan(2 * chunk));
             }
             assertThat(breaker.getUsed(), equalTo(0L));
         }
+    }
+
+    /**
+     * What a lookup charges for the serialized copy of its values is what serializing them writes.
+     */
+    public void testSerializedBytesAreWhatSerializingTheValuesWrites() throws IOException {
+        List<Object> values = randomList(0, 200, TermsQueryBuilderTests::randomLookupValue);
+        assertEquals(
+            TermsQueryBuilder.BinaryValues.serialize(values, true).length(),
+            TermsQueryBuilder.BinaryValues.serializedBytes(values)
+        );
+
+        // a BigDecimal cannot be serialized, so it has no part in the copy
+        assertEquals(
+            TermsQueryBuilder.BinaryValues.serializedBytes(List.of()),
+            TermsQueryBuilder.BinaryValues.serializedBytes(List.<Object>of(BigDecimal.valueOf(randomDouble())))
+        );
+    }
+
+    /**
+     * A string is charged for the bytes that Java keeps its characters in: one a character when they are all Latin-1, and two
+     * otherwise.
+     */
+    public void testStringValuesAreChargedForHowJavaKeepsThem() {
+        int length = between(1, 200);
+        String latin1 = randomAlphaOfLength(length - 1) + (char) between(0x80, 0xFF);
+        String utf16 = randomAlphaOfLength(length - 1) + (char) between(0x100, 0xD7FF);
+        long stringSize = RamUsageEstimator.shallowSizeOfInstance(String.class);
+        assertEquals(
+            stringSize + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + length),
+            TermsQueryBuilder.BinaryValues.valueRamBytesUsed(latin1)
+        );
+        assertEquals(
+            stringSize + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + 2L * length),
+            TermsQueryBuilder.BinaryValues.valueRamBytesUsed(utf16)
+        );
     }
 
     /**
@@ -644,6 +684,26 @@ public class TermsQueryBuilderTests extends AbstractQueryTestCase<TermsQueryBuil
         try (XContentBuilder builder = XContentFactory.jsonBuilder()) {
             return BytesReference.bytes(builder.startObject().array(termsPath, values.toArray()).endObject());
         }
+    }
+
+    /**
+     * A value of one of the types that a lookup reads from a document, with strings of every width.
+     */
+    private static Object randomLookupValue() {
+        return switch (between(0, 10)) {
+            case 0 -> randomAlphaOfLengthBetween(0, 200);
+            case 1 -> randomRealisticUnicodeOfLengthBetween(0, 200);
+            case 2 -> String.valueOf((char) between(0x4E00, 0x9FFF)).repeat(between(1, 60));
+            case 3 -> new String(Character.toChars(0x1F600 + between(0, 0x3F))).repeat(between(1, 30));
+            case 4 -> randomInt();
+            case 5 -> randomLong();
+            case 6 -> randomFloat();
+            case 7 -> randomDouble();
+            case 8 -> randomBoolean();
+            case 9 -> randomByteArrayOfLength(between(0, 200));
+            case 10 -> BigInteger.valueOf(randomLong()).multiply(BigInteger.TEN.pow(between(1, 20)));
+            default -> throw new AssertionError();
+        };
     }
 
     /**

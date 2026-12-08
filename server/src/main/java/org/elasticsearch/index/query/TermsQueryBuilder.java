@@ -32,6 +32,7 @@ import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.collect.Iterators;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.io.stream.CountingStreamOutput;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
 import org.elasticsearch.common.io.stream.Writeable;
@@ -53,6 +54,7 @@ import org.elasticsearch.xcontent.XContentParser;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.math.BigDecimal;
 import java.nio.CharBuffer;
 import java.util.AbstractCollection;
 import java.util.ArrayList;
@@ -564,6 +566,9 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
      * document can hold more values than the breaker has room for, so the breaker is checked as they are read, and the lookup stops at
      * the chunk that goes over the breaker's limit. The breaker is checked once per {@link #CHARGE_CHUNK_BYTES} of values, since a check
      * of the request breaker also checks the parent breaker, which can read the heap usage of the JVM.
+     * <p>
+     * Each value is also charged for its part of the serialized copy of the values, which the query keeps once it is sent to another
+     * node. That copy is charged with the values, while the breaker can still refuse it.
      */
     // Package-private for testing.
     static final class LookupValues {
@@ -573,7 +578,8 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
         private final int limit;
         @Nullable
         private final LookupReservation reservation;
-        /** What the values take, besides the list that holds them. */
+        private final CountingStreamOutput counter = new CountingStreamOutput();
+        /** What the values and their serialized copy take, besides the list that holds them and its header. */
         private long valueBytes;
         private long chargedBytes;
 
@@ -595,23 +601,24 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
          *
          * @throws CircuitBreakingException if the breaker has no room for the chunk
          */
-        void add(Object value) {
+        void add(Object value) throws IOException {
             assert isFull() == false;
             values.add(value);
-            valueBytes += BinaryValues.valueRamBytesUsed(value);
+            valueBytes += BinaryValues.valueRamBytesUsed(value) + BinaryValues.valueSerializedBytes(value, counter);
             if (valueBytes - chargedBytes >= CHARGE_CHUNK_BYTES) {
                 charge(valueBytes - chargedBytes);
             }
         }
 
         /**
-         * Charges what {@link #add} has not: the list, and the values kept since the last charge. The values are then charged
-         * {@link BinaryValues#ramBytesUsed(List)} in total.
+         * Charges what {@link #add} has not: the list and its serialized header, and the values kept since the last charge. The values
+         * are then charged {@link BinaryValues#ramBytesUsed(List)} and {@link BinaryValues#serializedBytes(List)} in total.
          *
          * @throws CircuitBreakingException if the breaker has no room for it
          */
         void chargeRest() {
-            charge(BinaryValues.shallowRamBytesUsed(values.size()) + valueBytes - chargedBytes);
+            int size = values.size();
+            charge(BinaryValues.shallowRamBytesUsed(size) + BinaryValues.shallowSerializedBytes(size, counter) + valueBytes - chargedBytes);
         }
 
         private void charge(long bytes) {
@@ -762,6 +769,7 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
     public static final class BinaryValues extends AbstractCollection implements Writeable {
 
         private static final long BYTES_REF_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(BytesRef.class);
+        private static final long STRING_SHALLOW_SIZE = RamUsageEstimator.shallowSizeOfInstance(String.class);
 
         @Nullable
         private BytesReference valueRef;
@@ -827,11 +835,71 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
             );
         }
 
-        private static long valueRamBytesUsed(Object value) {
+        // Package-private for testing.
+        static long valueRamBytesUsed(Object value) {
             if (value instanceof BytesRef bytesRef) {
                 return BYTES_REF_SHALLOW_SIZE + RamUsageEstimator.sizeOf(bytesRef.bytes);
             }
+            if (value instanceof String string) {
+                // A String keeps a byte a character when they are all Latin-1 and two otherwise, while RamUsageEstimator#sizeOf(String)
+                // always counts two.
+                long characterBytes = isLatin1(string) ? string.length() : 2L * string.length();
+                return STRING_SHALLOW_SIZE + RamUsageEstimator.alignObjectSize(RamUsageEstimator.NUM_BYTES_ARRAY_HEADER + characterBytes);
+            }
             return RamUsageEstimator.sizeOfObject(value, 0);
+        }
+
+        private static boolean isLatin1(String string) {
+            for (int i = 0; i < string.length(); i++) {
+                if (string.charAt(i) > 0xFF) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * What the serialized copy of {@code values} takes, which {@link #writeTo} keeps alongside them once it has written them, such as
+         * when a query is sent to another node.
+         */
+        // Package-private for testing.
+        static long serializedBytes(List<Object> values) throws IOException {
+            CountingStreamOutput counter = new CountingStreamOutput();
+            long bytes = shallowSerializedBytes(values.size(), counter);
+            for (Object value : values) {
+                bytes += valueSerializedBytes(value, counter);
+            }
+            return bytes;
+        }
+
+        /**
+         * What {@link #serialize} writes for a list of {@code size} values, besides the values.
+         */
+        private static long shallowSerializedBytes(int size, CountingStreamOutput counter) {
+            counter.reset();
+            counter.writeByte(StreamOutput.GENERIC_LIST_HEADER);
+            counter.writeVInt(size);
+            return counter.position();
+        }
+
+        /**
+         * What {@link #serialize} writes for {@code value}, which it converts first.
+         */
+        private static long valueSerializedBytes(Object value, CountingStreamOutput counter) throws IOException {
+            if (value instanceof String string) {
+                // written as an exact-sized BytesRef of its UTF-8 bytes: a type byte, their length, and the bytes
+                int utf8Length = UnicodeUtil.calcUTF16toUTF8Length(string, 0, string.length());
+                counter.reset();
+                counter.writeVInt(utf8Length);
+                return 1 + counter.position() + utf8Length;
+            }
+            if (value instanceof BigDecimal) {
+                // StreamOutput cannot write a BigDecimal, so no copy of one is made
+                return 0;
+            }
+            counter.reset();
+            counter.writeGenericValue(AbstractQueryBuilder.maybeConvertToBytesRef(value));
+            return counter.position();
         }
 
         /**
@@ -872,7 +940,8 @@ public class TermsQueryBuilder extends LeafQueryBuilder<TermsQueryBuilder> {
             return decodedBytesOverWire;
         }
 
-        private static BytesReference serialize(Collection<?> values, boolean convert) {
+        // Package-private for testing.
+        static BytesReference serialize(Collection<?> values, boolean convert) {
             try (BytesStreamOutput output = new BytesStreamOutput()) {
                 output.writeByte(StreamOutput.GENERIC_LIST_HEADER);
                 output.writeVInt(values.size());

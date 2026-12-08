@@ -2813,7 +2813,7 @@ public class AsyncBulkByPaginatedSearchActionTests extends ESTestCase {
             int totalSlices,
             int activeSlices
         ) {
-            // The constructor resets the source to its defaults, which drops the slice
+            // Building the request with defaults resets its search source, so the slice is copied back on.
             SliceBuilder sliceBuilder = slice.source().slice();
             DummyAbstractBulkByPaginatedSearchRequest sliced = new DummyAbstractBulkByPaginatedSearchRequest(slice);
             sliced.getSearchRequest().source().slice(sliceBuilder);

@@ -690,7 +690,7 @@ public class ReindexSettingsTests extends ESTestCase {
                     "bulk size capped",
                     ReindexSettings.class.getCanonicalName(),
                     Level.DEBUG,
-                    "[cluster.reindex.bulk_max_size] of [" + configured + "] bytes is capped at [" + ceiling + "] bytes"
+                    "bulk size of [" + configured + "] bytes is capped at [" + ceiling + "] bytes"
                 )
             );
             assertThat(requestBudgetInBytes(reindexSettings, requested), equalTo(ceiling));

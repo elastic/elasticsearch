@@ -48,7 +48,7 @@ public class IntoMappingCheckTests extends ESTestCase {
             {"properties": {"a.x": {"type": "long"}}, "prefix_properties": {"a": {"dynamic": "strict"}}}""");
         assertThat(
             failures(strictPrefix, column("a.y", LONG)),
-            contains("INTO cannot write column [a.y]: [dest] does not map it and its mapping is [dynamic: strict]")
+            contains("INTO cannot write column [a.y]: [dest] does not map it and its object [a] is [dynamic: strict]")
         );
     }
 
@@ -113,7 +113,7 @@ public class IntoMappingCheckTests extends ESTestCase {
             failures(mapping, column("o", KEYWORD), column("o.anything", LONG)),
             containsInAnyOrder(
                 "INTO cannot write column [o] of type [keyword] to object field [o] in [dest]",
-                "INTO cannot write column [o.anything]: [dest] does not map it and its mapping is [dynamic: strict]"
+                "INTO cannot write column [o.anything]: [dest] does not map it and its root object is [dynamic: strict]"
             )
         );
     }
@@ -122,7 +122,7 @@ public class IntoMappingCheckTests extends ESTestCase {
         IntoDestinationMapping mapping = mapping("{\"dynamic\": \"strict\", \"properties\": {}}");
         assertThat(
             failures(mapping, column("top", LONG)),
-            contains("INTO cannot write column [top]: [dest] does not map it and its mapping is [dynamic: strict]")
+            contains("INTO cannot write column [top]: [dest] does not map it and its root object is [dynamic: strict]")
         );
     }
 
@@ -131,7 +131,10 @@ public class IntoMappingCheckTests extends ESTestCase {
             {"dynamic": false, "properties": {"loose": {"properties": {"strict_again": {"dynamic": "strict", "properties": {}}}}}}""");
         assertThat(
             failures(mapping, column("loose.strict_again.x", LONG)),
-            contains("INTO cannot write column [loose.strict_again.x]: [dest] does not map it and its mapping is [dynamic: strict]")
+            contains(
+                "INTO cannot write column [loose.strict_again.x]: [dest] does not map it "
+                    + "and its object [loose.strict_again] is [dynamic: strict]"
+            )
         );
     }
 
@@ -194,7 +197,7 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(
             failures(dataStream, column("unknown", LONG)),
             containsInAnyOrder(
-                "INTO cannot write column [unknown]: [dest] does not map it and its mapping is [dynamic: strict]",
+                "INTO cannot write column [unknown]: [dest] does not map it and its root object is [dynamic: strict]",
                 "INTO destination [dest] is a data stream and needs a [@timestamp] column"
             )
         );

@@ -7,7 +7,6 @@
 
 package org.elasticsearch.xpack.esql.into;
 
-import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.MappingMetadata;
@@ -15,9 +14,6 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.Index;
 
-import java.util.Comparator;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -28,20 +24,21 @@ import java.util.Set;
  * It reads only the coordinator's {@link ProjectMetadata}, with no transport calls, so it can run inside the analyzer's
  * verifier.
  * <p>
- * An index, alias or data stream resolves to the mapping of its write index. A data stream that is due to roll over on its
- * next write does not resolve, as its first write goes to a new backing index created from the current template.
+ * An index, alias or data stream resolves to the mapping of its write index. The parsed mapping is searched for the few paths
+ * a query writes, instead of being flattened up front, as a destination may map thousands of fields.
  * <p>
  * Information disclosure: resolving and checking a destination tells the caller whether it exists, whether it is a data
  * stream, its field names and its {@code dynamic} settings. Callers must therefore run this only after the caller's
  * write access to the destination has been authorized.
  */
 public final class IntoDestinationMapping {
-    /** The root object's path in {@link #objectPaths}. */
+    /** The root object's path. */
     private static final String ROOT = "";
     private static final String PROPERTIES = "properties";
     private static final String RUNTIME = "runtime";
     private static final String PREFIX_PROPERTIES = "prefix_properties";
     private static final String TYPE = "type";
+    private static final String DYNAMIC = "dynamic";
     private static final Set<String> OBJECT_TYPES = Set.of("object", "nested", "passthrough");
 
     public enum Dynamic {
@@ -56,26 +53,29 @@ public final class IntoDestinationMapping {
         }
     }
 
-    /** The {@code dynamic} an object path applies to a field it does not map, already combined with its enclosing objects. */
-    private record ObjectInfo(Dynamic dynamic) {}
+    /**
+     * The {@code dynamic} that applies to an unmapped field, and the object that sets it.
+     *
+     * @param object the full path of the object, or {@code ""} for the root object
+     */
+    public record DynamicScope(String object, Dynamic dynamic) {}
 
-    /** The full dotted paths of the leaf fields and the runtime fields, which take their multi-fields and sub-fields below them. */
-    private final Set<String> leaves;
-    private final Map<String, ObjectInfo> objectPaths;
-    /** The paths in {@link #objectPaths} that only carry settings: a leaf of the same name may sit next to their sub-fields. */
-    private final Set<String> prefixPaths;
+    private final Map<?, ?> root;
+    /** A strict columnar index keeps the settings of its objects here, keyed by the path of the object, and not in {@code properties}. */
+    private final Map<?, ?> prefixes;
+    private final Map<?, ?> runtime;
     private final boolean dataStream;
 
-    private IntoDestinationMapping(Set<String> leaves, Map<String, ObjectInfo> objectPaths, Set<String> prefixPaths, boolean dataStream) {
-        this.leaves = Set.copyOf(leaves);
-        this.objectPaths = Map.copyOf(objectPaths);
-        this.prefixPaths = Set.copyOf(prefixPaths);
+    private IntoDestinationMapping(Map<String, Object> root, boolean dataStream) {
+        this.root = root;
+        this.prefixes = root.get(PREFIX_PROPERTIES) instanceof Map<?, ?> map ? map : Map.of();
+        this.runtime = root.get(RUNTIME) instanceof Map<?, ?> map ? map : Map.of();
         this.dataStream = dataStream;
     }
 
     /**
      * Resolves the mapping {@code destinationExpression} writes against, or {@code null} when it cannot be known in advance:
-     * a name that does not exist, an alias without a write index or a data stream that is due to roll over.
+     * a name that does not exist or an alias without a write index.
      */
     @Nullable
     public static IntoDestinationMapping resolve(ProjectMetadata project, String destinationExpression) {
@@ -83,17 +83,9 @@ public final class IntoDestinationMapping {
         return destination == null ? null : fromExisting(project, destination);
     }
 
-    /** Builds the mapping of a parsed mapping source, which has no {@code _doc} wrapper. */
+    /** Wraps a parsed mapping source, which has no {@code _doc} wrapper. */
     static IntoDestinationMapping fromMapping(Map<String, Object> root, boolean dataStream) {
-        Walk walk = new Walk();
-        walk.object(ROOT, root, new ObjectInfo(Dynamic.TRUE));
-        if (root.get(PREFIX_PROPERTIES) instanceof Map<?, ?> prefixes) {
-            walk.prefixes(prefixes);
-        }
-        if (root.get(RUNTIME) instanceof Map<?, ?> runtime) {
-            runtime.keySet().forEach(name -> walk.leaves.add(name.toString()));
-        }
-        return new IntoDestinationMapping(walk.leaves, walk.objects, walk.prefixPaths, dataStream);
+        return new IntoDestinationMapping(root, dataStream);
     }
 
     /**
@@ -102,11 +94,11 @@ public final class IntoDestinationMapping {
      * the destination.
      */
     public boolean isMapped(String path) {
-        if (leaves.contains(path) || objectPaths.containsKey(path)) {
+        if (prefixes.get(path) instanceof Map<?, ?> || field(path) instanceof Map<?, ?> object && parsesAsObject(object)) {
             return true;
         }
-        for (String parent = parentOf(path); parent != null && parent.isEmpty() == false; parent = parentOf(parent)) {
-            if (leaves.contains(parent)) {
+        for (String p = path; p != null && p.isEmpty() == false; p = parentOf(p)) {
+            if (runtime.containsKey(p) || field(p) instanceof Map<?, ?> leaf && parsesAsObject(leaf) == false) {
                 return true;
             }
         }
@@ -115,7 +107,8 @@ public final class IntoDestinationMapping {
 
     /** Whether {@code path} is an object, which takes an object and nothing else. */
     public boolean isObject(String path) {
-        return objectPaths.containsKey(path) && prefixPaths.contains(path) == false;
+        // A prefix only carries settings: a leaf of the same name may sit next to its sub-fields.
+        return prefixes.get(path) instanceof Map<?, ?> == false && field(path) instanceof Map<?, ?> object && parsesAsObject(object);
     }
 
     /** Whether the destination is a data stream, or the alias of one. */
@@ -124,21 +117,61 @@ public final class IntoDestinationMapping {
     }
 
     /**
-     * The {@code dynamic} that applies to an unmapped field at {@code path}: that of its nearest mapped parent object.
+     * The {@code dynamic} that applies to an unmapped field at {@code path}: that of its nearest enclosing object that sets one.
      * A missing intermediate object would itself be created dynamically under that same setting.
      */
-    public Dynamic dynamicFor(String path) {
-        return enclosingObject(objectPaths, path).dynamic();
-    }
-
-    private static ObjectInfo enclosingObject(Map<String, ObjectInfo> objects, String path) {
+    public DynamicScope dynamicFor(String path) {
         for (String parent = parentOf(path); parent != null; parent = parentOf(parent)) {
-            ObjectInfo info = objects.get(parent);
-            if (info != null) {
-                return info;
+            Map<?, ?> settings = settingsOf(parent);
+            if (settings != null && settings.get(DYNAMIC) != null) {
+                return new DynamicScope(parent, Dynamic.parse(settings.get(DYNAMIC)));
             }
         }
-        throw new IllegalStateException("the root object is always mapped");
+        return new DynamicScope(ROOT, Dynamic.TRUE);
+    }
+
+    /** The settings of the object at {@code path}, or {@code null} when there is none. */
+    @Nullable
+    private Map<?, ?> settingsOf(String path) {
+        if (path.isEmpty()) {
+            return root;
+        }
+        if (prefixes.get(path) instanceof Map<?, ?> prefix) {
+            return prefix;
+        }
+        return field(path) instanceof Map<?, ?> object && parsesAsObject(object) ? object : null;
+    }
+
+    private static boolean parsesAsObject(Map<?, ?> field) {
+        Object type = field.get(TYPE);
+        return type == null || OBJECT_TYPES.contains(type.toString());
+    }
+
+    /** The mapping of the field whose full dotted path is {@code path}, or {@code null} when {@code properties} has none. */
+    @Nullable
+    private Map<?, ?> field(String path) {
+        return field(root, path);
+    }
+
+    /**
+     * Property names may hold dots, as with {@code subobjects: false}, so each prefix of {@code remaining} that ends before a dot, and
+     * all of it, is tried as the name of a property.
+     */
+    @Nullable
+    private static Map<?, ?> field(Map<?, ?> object, String remaining) {
+        if (object.get(PROPERTIES) instanceof Map<?, ?> properties == false) {
+            return null;
+        }
+        Map<?, ?> properties = (Map<?, ?>) object.get(PROPERTIES);
+        for (int dot = remaining.indexOf('.'); dot >= 0; dot = remaining.indexOf('.', dot + 1)) {
+            if (properties.get(remaining.substring(0, dot)) instanceof Map<?, ?> child) {
+                Map<?, ?> deeper = field(child, remaining.substring(dot + 1));
+                if (deeper != null) {
+                    return deeper;
+                }
+            }
+        }
+        return properties.get(remaining) instanceof Map<?, ?> child ? child : null;
     }
 
     /** The parent path of {@code path}: {@code ""} for a top-level path and {@code null} for the root. */
@@ -157,68 +190,9 @@ public final class IntoDestinationMapping {
         if (writeIndex == null) {
             return null;
         }
-        IndexAbstraction written = project.getIndicesLookup().get(writeIndex.getName());
-        // The data stream is the destination itself, or the one that an alias of it writes to. A backing index written directly
-        // does not trigger the rollover of its data stream.
-        DataStream stream = abstraction instanceof DataStream self ? self
-            : abstraction.getType() == IndexAbstraction.Type.ALIAS && written != null ? written.getParentDataStream()
-            : null;
-        if (stream != null && stream.rolloverOnWrite()) {
-            // A lazy rollover is pending, for example after a template change: the first write creates a new backing index from the
-            // current template, so the mapping of the current write index may not be the one the write meets. The mapping of that
-            // new index is not worth re-deriving here: the destination refuses what it cannot take at runtime.
-            return null;
-        }
         IndexMetadata index = project.index(writeIndex);
         MappingMetadata mapping = index == null ? null : index.mapping();
         Map<String, Object> source = mapping == null ? Map.of() : mapping.sourceAsMap();
         return fromMapping(source, abstraction.isDataStreamRelated() || abstraction.getParentDataStream() != null);
-    }
-
-    /** Flattens a mapping into the collections of an {@link IntoDestinationMapping}. */
-    private static final class Walk {
-        final Set<String> leaves = new HashSet<>();
-        final Map<String, ObjectInfo> objects = new HashMap<>();
-        final Set<String> prefixPaths = new HashSet<>();
-
-        /**
-         * A strict columnar index keeps the {@code dynamic} of its objects in {@code prefix_properties}, keyed by
-         * the path of the object, instead of in {@code properties}. Each prefix inherits from the one that encloses it.
-         */
-        void prefixes(Map<?, ?> prefixes) {
-            prefixes.entrySet().stream().sorted(Comparator.comparingInt(entry -> entry.getKey().toString().length())).forEach(entry -> {
-                if (entry.getValue() instanceof Map<?, ?> facets) {
-                    String prefix = entry.getKey().toString();
-                    prefixPaths.add(prefix);
-                    objects.put(prefix, objectInfo(facets, enclosingObject(objects, prefix)));
-                }
-            });
-        }
-
-        @SuppressWarnings("unchecked")
-        void object(String path, Map<String, Object> object, ObjectInfo enclosing) {
-            ObjectInfo info = objectInfo(object, enclosing);
-            objects.put(path, info);
-            if (object.get(PROPERTIES) instanceof Map<?, ?> properties) {
-                for (Map.Entry<String, Object> entry : ((Map<String, Object>) properties).entrySet()) {
-                    String childPath = path.isEmpty() ? entry.getKey() : path + "." + entry.getKey();
-                    field(childPath, (Map<String, Object>) entry.getValue(), info);
-                }
-            }
-        }
-
-        void field(String path, Map<String, Object> field, ObjectInfo enclosing) {
-            Object type = field.get(TYPE);
-            if (type == null || OBJECT_TYPES.contains(type.toString())) {
-                object(path, field, enclosing);
-            } else {
-                leaves.add(path);
-            }
-        }
-
-        private static ObjectInfo objectInfo(Map<?, ?> settings, ObjectInfo enclosing) {
-            Object dynamic = settings.get("dynamic");
-            return new ObjectInfo(dynamic == null ? enclosing.dynamic() : Dynamic.parse(dynamic));
-        }
     }
 }

@@ -8,7 +8,6 @@
 package org.elasticsearch.xpack.esql.into;
 
 import org.elasticsearch.cluster.metadata.AliasMetadata;
-import org.elasticsearch.cluster.metadata.DataStream;
 import org.elasticsearch.cluster.metadata.DataStreamTestHelper;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -16,6 +15,7 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.Dynamic;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.DynamicScope;
 
 import java.util.List;
 
@@ -36,7 +36,7 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(mapping.isMapped("l"), equalTo(true));
         assertThat(mapping.isMapped("missing"), equalTo(false));
         assertThat(mapping.dataStream(), equalTo(false));
-        assertThat(mapping.dynamicFor("missing"), equalTo(Dynamic.TRUE));
+        assertThat(mapping.dynamicFor("missing"), equalTo(new DynamicScope("", Dynamic.TRUE)));
     }
 
     public void testAliasResolvesToItsWriteIndex() {
@@ -74,50 +74,6 @@ public class IntoDestinationMappingTests extends ESTestCase {
         assertThat(mapping.dataStream(), equalTo(true));
         assertThat(mapping.isMapped("@timestamp"), equalTo(true));
         assertThat(mapping.isMapped("msg"), equalTo(true));
-    }
-
-    public void testDataStreamDueToRollOverDoesNotResolve() {
-        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
-        IndexMetadata backing = index(BACKING_INDEX, "{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}").build();
-        builder.put(backing, false);
-        builder.put(
-            DataStream.builder(
-                "logs-ds",
-                DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
-            ).build()
-        );
-
-        assertThat(IntoDestinationMapping.resolve(builder.build(), "logs-ds"), nullValue());
-    }
-
-    public void testAliasOfADataStreamDueToRollOverDoesNotResolve() {
-        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
-        IndexMetadata backing = index(BACKING_INDEX, "{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}").build();
-        builder.put(backing, false);
-        builder.put(
-            DataStream.builder(
-                "logs-ds",
-                DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
-            ).build()
-        );
-        builder.put("logs-alias", "logs-ds", true, null);
-
-        assertThat(IntoDestinationMapping.resolve(builder.build(), "logs-alias"), nullValue());
-    }
-
-    // Writing to a backing index does not trigger the lazy rollover of its data stream
-    public void testBackingIndexOfADataStreamDueToRollOverResolves() {
-        ProjectMetadata.Builder builder = ProjectMetadata.builder(randomProjectIdOrDefault());
-        IndexMetadata backing = index(BACKING_INDEX, "{\"properties\": {\"@timestamp\": {\"type\": \"date\"}}}").build();
-        builder.put(backing, false);
-        builder.put(
-            DataStream.builder(
-                "logs-ds",
-                DataStream.DataStreamIndices.backingIndicesBuilder(List.of(backing.getIndex())).setRolloverOnWrite(true).build()
-            ).build()
-        );
-
-        assertThat(IntoDestinationMapping.resolve(builder.build(), BACKING_INDEX).isMapped("@timestamp"), equalTo(true));
     }
 
     public void testNoMatchDoesNotResolve() {

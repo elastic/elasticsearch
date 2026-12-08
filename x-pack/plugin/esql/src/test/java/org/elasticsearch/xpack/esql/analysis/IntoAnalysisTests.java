@@ -196,7 +196,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
 
     public void testUnknownColumnIsRejectedUnderStrictDynamic() {
         TestAnalyzer analyzer = analyzer().projectMetadata(projectWithDestinations());
-        String error = "INTO cannot write column [nope]: [strict] does not map it and its mapping is [dynamic: strict]";
+        String error = "INTO cannot write column [nope]: [strict] does not map it and its root object is [dynamic: strict]";
         analyzer.error("ROW k = \"a\", nope = 1 | INTO strict", containsString(error));
     }
 

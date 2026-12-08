@@ -16,7 +16,7 @@ import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
-import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.Dynamic;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping.DynamicScope;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 
 import java.util.ArrayList;
@@ -34,9 +34,9 @@ import static org.elasticsearch.xpack.esql.common.Failure.fail;
  * could never be written fails before it writes anything. Planning errors are not row refusals, so {@code keep_going} does
  * not apply to them.
  * <p>
- * Only what is certain without knowing how a mapper parses its values is checked: a column that a {@code dynamic: strict}
- * mapping does not map, a column that is not an object written to an object, and the timestamp of a data stream. Whether a
- * value fits its field is left to the destination.
+ * Only what is certain without knowing how a mapper parses its values is checked: a column that an object with
+ * {@code dynamic: strict} (the root included) does not map, a column that is not an object written to an object, and the
+ * timestamp of a data stream. Whether a value fits its field is left to the destination.
  */
 public final class IntoMappingCheck {
     private IntoMappingCheck() {}
@@ -96,8 +96,8 @@ public final class IntoMappingCheck {
     }
 
     /**
-     * Adds to {@code failures} the column that a {@code dynamic: strict} {@code mapping} does not map, or to {@code unindexed}
-     * the name of one that a {@code dynamic: false} mapping does not map and will not index.
+     * Adds to {@code failures} the column that an object with {@code dynamic: strict} does not map, or to {@code unindexed}
+     * the name of one that an object with {@code dynamic: false} does not map and will not index.
      */
     private static void checkColumn(
         Into into,
@@ -119,12 +119,16 @@ public final class IntoMappingCheck {
         if (mapping.isMapped(name)) {
             return;
         }
-        Dynamic dynamic = mapping.dynamicFor(name);
-        switch (dynamic) {
+        DynamicScope scope = mapping.dynamicFor(name);
+        switch (scope.dynamic()) {
             case STRICT -> {
                 // Failures are deduplicated by node, so a column's failure is attached to a copy located at the INTO command.
                 Attribute at = column.withLocation(into.source());
-                failures.add(fail(at, STRICT_UNMAPPED, name, into.destination()));
+                failures.add(
+                    scope.object().isEmpty()
+                        ? fail(at, STRICT_UNMAPPED_IN_ROOT, name, into.destination())
+                        : fail(at, STRICT_UNMAPPED_IN_OBJECT, name, into.destination(), scope.object())
+                );
             }
             case FALSE -> unindexed.add(name);
             case TRUE, RUNTIME, FLATTENED -> {
@@ -134,8 +138,10 @@ public final class IntoMappingCheck {
     }
 
     private static final String CANNOT_WRITE_TO_OBJECT = "INTO cannot write column [{}] of type [{}] to object field [{}] in [{}]";
-    private static final String STRICT_UNMAPPED =
-        "INTO cannot write column [{}]: [{}] does not map it and its mapping is [dynamic: strict]";
+    private static final String STRICT_UNMAPPED_IN_ROOT =
+        "INTO cannot write column [{}]: [{}] does not map it and its root object is [dynamic: strict]";
+    private static final String STRICT_UNMAPPED_IN_OBJECT =
+        "INTO cannot write column [{}]: [{}] does not map it and its object [{}] is [dynamic: strict]";
     private static final String TIMESTAMP_IS_MISSING = "INTO destination [{}] is a data stream and needs a [{}] column";
     private static final String TIMESTAMP_IS_NULL = TIMESTAMP_IS_MISSING + " that is not null";
 }

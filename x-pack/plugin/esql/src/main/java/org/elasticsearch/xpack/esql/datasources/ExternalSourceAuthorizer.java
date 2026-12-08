@@ -16,7 +16,11 @@ import org.elasticsearch.xpack.core.security.authc.Authentication;
 
 /**
  * The refusals a node applies to a received plan that reads external data. The plan's read is executed as the
- * coordinator planned it; what a node refuses is who sent it and in what shape:
+ * coordinator planned it, without re-checking the dataset against this node's registry or the user's privileges: the
+ * sender is trusted. A request on the transport port carries an identity its sending node writes and this node does not
+ * verify, so a peer that can send one can already act as any user here. That holds for a node of this cluster and for
+ * a remote cluster connected with certificates, which is trusted the same way. What a node refuses is who sent the plan
+ * and in what shape:
  * <ul>
  *   <li>any external node under a cross-cluster-access authentication ({@link #isCrossClusterAccess}): datasets are
  *       local to the cluster that registered them, a remote cluster's plan is built from indices only, and a direct

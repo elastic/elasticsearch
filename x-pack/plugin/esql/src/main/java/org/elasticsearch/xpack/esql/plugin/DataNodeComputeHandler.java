@@ -1759,9 +1759,11 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
 
     /**
      * A plan with an external read is executed as the coordinator planned it: the dataset was
-     * authorized and resolved where the query was planned, and this node looks nothing up. Two refusals stay: a plan
-     * with an external node but neither shards nor splits has no legitimate sender, and any external node under a
-     * cross-cluster-access authentication is refused, since datasets are local to the cluster that registered them.
+     * authorized and resolved where the query was planned, and this node looks nothing up. The sender is trusted: a node
+     * of this cluster, or a remote cluster connected with certificates, can already act as any user here (see
+     * {@link ExternalSourceAuthorizer}). Two refusals stay: a plan with an external node but neither shards nor splits has
+     * no legitimate sender, and any external node under a cross-cluster API key authentication is refused, since datasets
+     * are local to the cluster that registered them.
      * A plan without an external node, the common case, pays nothing.
      * <p>
      * An external-only request (splits, no shards) first waits for this node's first applied cluster state

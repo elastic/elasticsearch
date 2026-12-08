@@ -928,7 +928,8 @@ public final class SimdJsonDirectWalker {
         int digitCount = digitCountEnd - digitStart;
         double val = doubleParser.parse(buffer, idx, negative, digitStart, digitCount, digits, exponent);
         float fval = (float) val;
-        handler.arrayElemDouble(val, (double) fval == val);
+        // Pass the buffer, idx and the length (pos-idx) along to retrieve the text in case of canonical mismatch
+        handler.arrayElemDouble(val, (double) fval == val, buffer, idx, pos - idx);
     }
 
     /**

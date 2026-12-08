@@ -35,31 +35,43 @@ public final class SourceBatchEncodeHelper {
     /**
      * The inline array bytes and their {@code FIXED_ARRAY} / {@code UNION_ARRAY} kind, as produced
      * by {@link #packArray} and used when storing array-valued fields in a batch column.
+     *
+     * <p>{@code lexicalForms} are the stored spellings of the elements of a fixed array of doubles, one entry per element
+     * and {@code null} for an element spelled canonically; {@code null} when no element has one, or the array is not one
+     * of doubles. The packed bytes do not hold them: an inline element has nowhere to keep a spelling, so a union array
+     * drops its elements' spellings, and a column builder keeps those of a fixed array in its DOUBLE child's sidecar.
      */
-    public record PackedArray(byte arrayType, byte[] packed) {}
+    public record PackedArray(byte arrayType, byte[] packed, @Nullable XContentString.UTF8Bytes[] lexicalForms) {
+        public PackedArray(byte arrayType, byte[] packed) {
+            this(arrayType, packed, null);
+        }
+    }
 
     /**
      * Packs the array the parser is positioned at (just after {@code START_ARRAY}) into inline
      * array bytes. Returns a {@link PackedArray} describing the wire type and packed bytes.
      */
     public static PackedArray packArray(XContentParser parser) throws IOException {
-        return parseArray(parser, new ArrayScratch(), false, false); // rejectOversizedNumbers false never rejects
+        // rejectOversizedNumbers false never rejects; no buffer, so the elements keep no spellings (see parseArray)
+        return parseArray(parser, new ArrayScratch(), false, false, null);
     }
 
     /**
      * Like {@link #packArray(XContentParser)}, accumulating the elements in {@code scratch}, which an encoder reuses across arrays
-     * so that each array does not grow fresh buffers. With {@code floatElements}, every number element is parsed straight to a
+     * so that each array does not grow fresh buffers, and rendering the floating-point elements into {@code doubleBuffer} (see
+     * {@link #lexicalForm}). With {@code floatElements}, every number element is parsed straight to a
      * {@link SourceValueType#FLOAT}, as the row path parses the elements of a {@code float} vector, instead of being typed by
      * {@link XContentParser#numberType}: this rounds the value once, to the float the row path indexes, and parses it once,
      * where typing it first and reading it as a double would parse it twice. Non-number elements are packed as without it.
      */
-    public static PackedArray packArray(XContentParser parser, ArrayScratch scratch, boolean floatElements) throws IOException {
-        return parseArray(parser, scratch, floatElements, false);
+    public static PackedArray packArray(XContentParser parser, ArrayScratch scratch, boolean floatElements, StringBuilder doubleBuffer)
+        throws IOException {
+        return parseArray(parser, scratch, floatElements, false, doubleBuffer);
     }
 
     /**
-     * Reusable element buffers for {@link #packArray(XContentParser, ArrayScratch, boolean)}. Not thread-safe; nested arrays use
-     * their own buffers, so one scratch serves one top-level array at a time.
+     * Reusable element buffers for {@link #packArray(XContentParser, ArrayScratch, boolean, StringBuilder)}. Not thread-safe;
+     * nested arrays use their own buffers, so one scratch serves one top-level array at a time.
      */
     public static final class ArrayScratch {
         private static final int INITIAL_CAPACITY = 16;
@@ -111,11 +123,19 @@ public final class SourceBatchEncodeHelper {
         if (forceUnion == false && count > 0) {
             sharedType = elemTypes[0];
             useFixed = true;
+            boolean floatingPointOnly = isFloatingPoint(sharedType);
             for (int i = 1; i < count; i++) {
                 if (elemTypes[i] != sharedType) {
                     useFixed = false;
-                    break;
                 }
+                floatingPointOnly &= isFloatingPoint(elemTypes[i]);
+            }
+            if (useFixed == false && floatingPointOnly) {
+                // The column builder would widen floats to doubles later in the process
+                // Doing it here saves this column from being promoted to a union array
+                widenFloatsToDoubles(elemTypes, elemNumeric, count);
+                sharedType = SourceValueType.DOUBLE;
+                useFixed = true;
             }
             if (useFixed && SourceValueType.elemDataSize(sharedType) == 0) {
                 useFixed = false;
@@ -124,14 +144,48 @@ public final class SourceBatchEncodeHelper {
 
         byte[] packed;
         byte arrayType;
+        XContentString.UTF8Bytes[] lexicalForms = null;
         if (useFixed) {
+            // elemVar is used only for non-numeric types
             packed = packFixedArray(sharedType, elemNumeric, elemVar, count);
             arrayType = SourceValueType.FIXED_ARRAY;
+            if (sharedType == SourceValueType.FLOAT || sharedType == SourceValueType.DOUBLE) {
+                lexicalForms = lexicalFormsOf(elemVar, count);
+            }
         } else {
             packed = packUnionArray(elemTypes, elemNumeric, elemVar, count);
             arrayType = SourceValueType.UNION_ARRAY;
         }
-        return new PackedArray(arrayType, packed);
+        return new PackedArray(arrayType, packed, lexicalForms);
+    }
+
+    private static boolean isFloatingPoint(byte type) {
+        return type == SourceValueType.FLOAT || type == SourceValueType.DOUBLE;
+    }
+
+    /** Retypes the FLOAT elements among the first {@code count} as DOUBLE, widening their raw bits in place. */
+    private static void widenFloatsToDoubles(byte[] elemTypes, long[] elemNumeric, int count) {
+        for (int i = 0; i < count; i++) {
+            if (elemTypes[i] == SourceValueType.FLOAT) {
+                elemTypes[i] = SourceValueType.DOUBLE;
+                elemNumeric[i] = Double.doubleToRawLongBits(Float.intBitsToFloat((int) elemNumeric[i]));
+            }
+        }
+    }
+
+    /** The spellings in the var slots of {@code count} number elements, or {@code null} when no element has one. */
+    @Nullable
+    private static XContentString.UTF8Bytes[] lexicalFormsOf(Object[] elemVar, int count) {
+        XContentString.UTF8Bytes[] lexicalForms = null;
+        for (int i = 0; i < count; i++) {
+            if (elemVar[i] != null) {
+                if (lexicalForms == null) {
+                    lexicalForms = new XContentString.UTF8Bytes[count];
+                }
+                lexicalForms[i] = (XContentString.UTF8Bytes) elemVar[i];
+            }
+        }
+        return lexicalForms;
     }
 
     /**
@@ -187,6 +241,8 @@ public final class SourceBatchEncodeHelper {
      */
     @Nullable
     public static byte[] serializeKeyValue(XContentParser parser, boolean rejectOversizedNumbers) throws IOException {
+        // TODO: a double inside an object, scalar or in an array, does not keep its spelling yet. Pass a rendering buffer
+        // down and store the text with the value once an inline value can carry it.
         KeyValueWriter writer = KeyValueWriter.forObjectPayload();
         XContentParser.Token token;
         while ((token = parser.nextToken()) != XContentParser.Token.END_OBJECT) {
@@ -202,12 +258,18 @@ public final class SourceBatchEncodeHelper {
         return writer.toBytes();
     }
 
+    /**
+     * {@code doubleBuffer} is where a floating-point element is rendered to find out whether its spelling has to be kept
+     * (see {@link #lexicalForm}); {@code null} for an array that stays inline, nested in another array or inside an object,
+     * where an element has nowhere to keep a spelling, so none is looked for.
+     */
     @Nullable
     private static PackedArray parseArray(
         XContentParser parser,
         ArrayScratch scratch,
         boolean floatElements,
-        boolean rejectOversizedNumbers
+        boolean rejectOversizedNumbers,
+        @Nullable StringBuilder doubleBuffer
     ) throws IOException {
         int count = 0;
         try {
@@ -225,7 +287,8 @@ public final class SourceBatchEncodeHelper {
                     scratch.vars,
                     count,
                     floatElements,
-                    rejectOversizedNumbers
+                    rejectOversizedNumbers,
+                    doubleBuffer
                 ) == false) {
                     return null;
                 }
@@ -252,7 +315,8 @@ public final class SourceBatchEncodeHelper {
         Object[] elemVar,
         int i,
         boolean floatElements,
-        boolean rejectOversizedNumbers
+        boolean rejectOversizedNumbers,
+        @Nullable StringBuilder doubleBuffer
     ) throws IOException {
         switch (token) {
             case START_OBJECT -> {
@@ -264,7 +328,7 @@ public final class SourceBatchEncodeHelper {
                 elemVar[i] = nested;
             }
             case START_ARRAY -> {
-                PackedArray nested = parseArray(parser, new ArrayScratch(), false, rejectOversizedNumbers);
+                PackedArray nested = parseArray(parser, new ArrayScratch(), false, rejectOversizedNumbers, null);
                 if (nested == null) {
                     return false;
                 }
@@ -280,7 +344,7 @@ public final class SourceBatchEncodeHelper {
                     elemTypes[i] = SourceValueType.FLOAT;
                     elemNumeric[i] = Float.floatToRawIntBits(parser.floatValue());
                 } else {
-                    return readNumber(parser, elemTypes, elemNumeric, elemVar, i, rejectOversizedNumbers);
+                    return readNumber(parser, elemTypes, elemNumeric, elemVar, i, rejectOversizedNumbers, doubleBuffer);
                 }
             }
             case VALUE_BOOLEAN -> elemTypes[i] = parser.booleanValue() ? SourceValueType.TRUE : SourceValueType.FALSE;
@@ -336,7 +400,7 @@ public final class SourceBatchEncodeHelper {
                 writer.endObjectField();
             }
             case START_ARRAY -> {
-                PackedArray array = parseArray(parser, new ArrayScratch(), false, rejectOversizedNumbers);
+                PackedArray array = parseArray(parser, new ArrayScratch(), false, rejectOversizedNumbers, null);
                 if (array == null) {
                     return false;
                 }
@@ -353,9 +417,11 @@ public final class SourceBatchEncodeHelper {
         long[] elemNumeric,
         Object[] elemVar,
         int count,
-        boolean rejectOversizedNumbers
+        boolean rejectOversizedNumbers,
+        @Nullable StringBuilder doubleBuffer
     ) throws IOException {
-        switch (parser.numberType()) {
+        XContentParser.NumberType numType = parser.numberType();
+        switch (numType) {
             case INT -> {
                 elemTypes[count] = SourceValueType.INT;
                 elemNumeric[count] = parser.intValue();
@@ -364,13 +430,19 @@ public final class SourceBatchEncodeHelper {
                 elemTypes[count] = SourceValueType.LONG;
                 elemNumeric[count] = parser.longValue();
             }
-            case FLOAT -> {
-                elemTypes[count] = SourceValueType.FLOAT;
-                elemNumeric[count] = Float.floatToRawIntBits(parser.floatValue());
-            }
-            case DOUBLE -> {
-                elemTypes[count] = SourceValueType.DOUBLE;
-                elemNumeric[count] = Double.doubleToRawLongBits(parser.doubleValue());
+            case FLOAT, DOUBLE -> {
+                // Text before value: Jackson's CBOR parser renders a float32 token from the widened double once that was read.
+                String text = doubleBuffer == null ? null : parser.text();
+                double val = parser.doubleValue();
+                if (numType == XContentParser.NumberType.FLOAT) {
+                    elemTypes[count] = SourceValueType.FLOAT;
+                    elemNumeric[count] = Float.floatToRawIntBits(parser.floatValue());
+                } else {
+                    elemTypes[count] = SourceValueType.DOUBLE;
+                    elemNumeric[count] = Double.doubleToRawLongBits(val);
+                }
+                // The spelling rides in the var slot
+                elemVar[count] = doubleBuffer == null ? null : lexicalForm(text, val, doubleBuffer);
             }
             case BIG_INTEGER, BIG_DECIMAL -> {
                 if (rejectOversizedNumbers) {
@@ -379,7 +451,7 @@ public final class SourceBatchEncodeHelper {
                 elemTypes[count] = SourceValueType.STRING;
                 elemVar[count] = parser.optimizedText().bytes();
             }
-            default -> throw new IllegalStateException("unexpected number type [" + parser.numberType() + "]");
+            default -> throw new IllegalStateException("unexpected number type [" + numType + "]");
         }
         return true;
     }

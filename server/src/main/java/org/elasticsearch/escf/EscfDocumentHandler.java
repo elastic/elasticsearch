@@ -412,7 +412,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
     }
 
     @Override
-    public void arrayElemDouble(double value, boolean fitsFloat) {
+    public void arrayElemDouble(double value, boolean fitsFloat, byte[] srcBuf, int srcOff, int srcLen) {
         ensureArrayCapacity();
         if (inFloatElementsArray()) {
             if (FloatNarrowing.isFloatMidpoint(value)) {
@@ -432,6 +432,8 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
             elemTypes[elemCount] = SourceValueType.DOUBLE;
             elemNumeric[elemCount] = Double.doubleToRawLongBits(value);
         }
+        // Park the spelling overrides in elemVar.
+        elemVar[elemCount] = lexicalForm(value, srcBuf, srcOff, srcLen);
         elemCount++;
     }
 
@@ -596,7 +598,7 @@ final class EscfDocumentHandler implements JsonDocumentHandler {
         } else {
             int colIdx = floatElements && floatArrayColumns
                 ? row.floatArrayField(arrayFieldName, packed.arrayType(), packed.packed())
-                : row.arrayField(arrayFieldName, packed.arrayType(), packed.packed());
+                : row.arrayField(arrayFieldName, packed.arrayType(), packed.packed(), packed.lexicalForms());
             floatElements = false;
             if (firePathSink) {
                 sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));

@@ -1089,8 +1089,8 @@ public class EscfColumnBuilderTests extends ESTestCase {
         assertEquals(List.of(1L, 2L, 3L), unionArrayLongs(col, 1));
     }
 
-    // A double's stored spelling (#163555) lives in the dense DOUBLE column's sidecar. Part 1 keeps it only there:
-    // a column that is promoted to a union drops its spellings, pinned below until part 2 carries them in union rows.
+    // A double's stored spelling lives in the sidecar of a dense DOUBLE column, or of an ARRAY column's DOUBLE child. A
+    // column that is promoted to a union drops its spellings, pinned below until union rows carry them.
 
     public void testPromotionToUnionDropsTheSpelling() {
         EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
@@ -1165,6 +1165,34 @@ public class EscfColumnBuilderTests extends ESTestCase {
             assertEquals("row " + r, "2.5", col.getStringValue(r).string());
             assertEquals("row " + r, 2.5, col.getDoubleValue(r), 0.0);
         }
+    }
+
+    public void testPackedArrayWithSpellingsBecomesColumnarChildWithSidecar() {
+        long[] bits = { Double.doubleToRawLongBits(12.4), Double.doubleToRawLongBits(1.9) };
+        byte[] spelled = SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, bits, new Object[2], 2);
+        long[] plainBits = { Double.doubleToRawLongBits(2.5) };
+        byte[] plain = SourceBatchEncodeHelper.packFixedArray(SourceValueType.DOUBLE, plainBits, new Object[1], 1);
+        EscfColumnBuilder b = new EscfColumnBuilder(CollisionPolicy.SPLIT);
+        b.addArray(SourceValueType.FIXED_ARRAY, spelled, new XContentString.UTF8Bytes[] { utf8("12.40"), null });
+        b.addArray(SourceValueType.FIXED_ARRAY, plain);
+        EscfColumnData data = b.finish(2);
+        assertEquals(EscfColumnKind.ARRAY, data.kind());
+        assertEquals(EscfColumnKind.DOUBLE, data.child().kind());
+        assertNotNull(data.child().lexicalForms());
+        EscfColumn col = EscfColumn.from(data);
+        ArrayReader row0 = col.getArrayValue(0);
+        assertTrue(row0.next());
+        assertEquals(SourceValueType.DOUBLE, row0.type());
+        assertEquals("12.40", row0.textValue().string());
+        assertEquals(12.4, row0.doubleValue(), 0.0);
+        assertTrue(row0.next());
+        assertEquals("1.9", row0.textValue().string());
+        assertFalse(row0.next());
+        ArrayReader row1 = col.getArrayValue(1);
+        assertTrue(row1.next());
+        assertEquals("2.5", row1.textValue().string());
+        assertEquals(2.5, row1.doubleValue(), 0.0);
+        assertFalse(row1.next());
     }
 
     public void testRepeatLastRowLong() {

@@ -30,9 +30,11 @@ import org.elasticsearch.sourcebatch.KeyValueReader;
 import org.elasticsearch.sourcebatch.LeafSink;
 import org.elasticsearch.sourcebatch.SourceBatchEncodeHelper;
 import org.elasticsearch.sourcebatch.SourceRowToXContent;
+import org.elasticsearch.sourcebatch.SourceRowXContentParser;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.transport.BytesRefRecycler;
 import org.elasticsearch.xcontent.XContentBuilder;
+import org.elasticsearch.xcontent.XContentParser;
 import org.elasticsearch.xcontent.XContentString;
 import org.elasticsearch.xcontent.XContentType;
 import org.elasticsearch.xcontent.json.JsonXContent;
@@ -906,25 +908,49 @@ public class EscfEncoderSimdJsonTests extends ESTestCase {
     }
 
     /**
-     * Both encoders keep the same spellings for scalar floating-point numbers that are not spelled canonically
-     * (#163555), as a keyword consumer sees them through the utf8 cursor.
+     * Both encoders keep the same spellings for floating-point numbers that are not spelled canonically, as scalars
+     * and as array elements; the row parser renders every number the way a text consumer sees it, so its token texts
+     * are compared. A value exact as a float next to a spelled one is still an array of doubles on both walks.
      */
     public void testFloatingPointSpellingsMatchJackson() throws IOException {
         String doc = """
-            {"d":-1.90,"c":3.14,"e":1e3,"f":123.41999816894531}""";
+            {"d":-1.90,"c":3.14,"e":1e3,"f":123.41999816894531,"arr":[12.40,1.90],"mixed":[12.4,14.25],"widths":[1.5,12.40]}""";
         Recycler<BytesRef> recycler = newRecycler();
         try (var simdEncoder = new EscfEncoder(recycler, true); var jacksonEncoder = new EscfEncoder(recycler, false)) {
             simdEncoder.addDocument(new BytesArray(doc), XContentType.JSON, 0);
             jacksonEncoder.addDocument(new BytesArray(doc), XContentType.JSON, 0);
             try (EscfBatch simdBatch = simdEncoder.buildPartition(0); EscfBatch jacksonBatch = jacksonEncoder.buildPartition(0)) {
-                for (String path : List.of("d", "c", "e", "f")) {
-                    assertEquals(path, spelling(jacksonBatch, path), spelling(simdBatch, path));
-                }
-                assertEquals("-1.90", spelling(simdBatch, "d"));
-                assertEquals("1e3", spelling(simdBatch, "e"));
+                List<String> expected = List.of(
+                    "-1.90",
+                    "3.14",
+                    "1e3",
+                    "123.41999816894531",
+                    "12.40",
+                    "1.90",
+                    "12.4",
+                    "14.25",
+                    "1.5",
+                    "12.40"
+                );
+                assertEquals(expected, numberTexts(jacksonBatch));
+                assertEquals(expected, numberTexts(simdBatch));
                 assertEquals(reconstruct(jacksonBatch, 0), reconstruct(simdBatch, 0));
             }
         }
+    }
+
+    private static List<String> numberTexts(EscfBatch batch) throws IOException {
+        List<String> texts = new ArrayList<>();
+        SourceRowXContentParser.SchemaNode tree = SourceRowXContentParser.buildSchemaTree(batch.schema());
+        try (SourceRowXContentParser parser = new SourceRowXContentParser(tree, batch.row(0))) {
+            XContentParser.Token token;
+            while ((token = parser.nextToken()) != null) {
+                if (token == XContentParser.Token.VALUE_NUMBER) {
+                    texts.add(parser.text());
+                }
+            }
+        }
+        return texts;
     }
 
     /** The utf8 rendering of row 0 of the column at {@code path}. */

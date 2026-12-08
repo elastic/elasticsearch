@@ -104,8 +104,8 @@ public final class EscfEncoder implements SourceBatchEncoder {
 
     /**
      * The full paths of the fields whose array elements are parsed straight to float (see
-     * {@link SourceBatchEncodeHelper#packArray(XContentParser, SourceBatchEncodeHelper.ArrayScratch, boolean)}); empty when the
-     * caller knows none, in which case paths are not tracked at all.
+     * {@link SourceBatchEncodeHelper#packArray(XContentParser, SourceBatchEncodeHelper.ArrayScratch, boolean, StringBuilder)});
+     * empty when the caller knows none, in which case paths are not tracked at all.
      */
     private final Set<String> floatElementPaths;
 
@@ -421,10 +421,15 @@ public final class EscfEncoder implements SourceBatchEncoder {
             switch (token) {
                 case START_ARRAY -> {
                     final boolean floatElements = path != null && floatElementPaths.contains(childPath(path, fieldName));
-                    SourceBatchEncodeHelper.PackedArray arr = SourceBatchEncodeHelper.packArray(parser, arrayScratch, floatElements);
+                    SourceBatchEncodeHelper.PackedArray arr = SourceBatchEncodeHelper.packArray(
+                        parser,
+                        arrayScratch,
+                        floatElements,
+                        doubleBuffer
+                    );
                     int colIdx = floatElements && floatArrayColumns
                         ? row.floatArrayField(fieldName, arr.arrayType(), arr.packed())
-                        : row.arrayField(fieldName, arr.arrayType(), arr.packed());
+                        : row.arrayField(fieldName, arr.arrayType(), arr.packed(), arr.lexicalForms());
                     if (firePathSink) {
                         sink.onArrayLeaf(colIdx, backend.columnPath(colIdx));
                     }

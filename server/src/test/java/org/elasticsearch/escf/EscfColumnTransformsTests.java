@@ -282,13 +282,25 @@ public class EscfColumnTransformsTests extends ESTestCase {
         }
     }
 
-    public void testSpellingsAreNotKeptOutsideDenseDoubleColumns() throws IOException {
-        // a columnar array: a DOUBLE child without a sidecar
-        try (EscfBatch batch = encode("{\"f\":[12.40,1.90]}", "{\"f\":[2.5]}")) {
+    public void testDoubleArrayColumn_keepsLexicalForms() throws IOException {
+        // Every row is an array of doubles, so the column is a columnar ARRAY whose DOUBLE child carries the spellings; a
+        // value exact as a float next to a spelled one does not change that.
+        try (EscfBatch batch = encode("{\"f\":[12.40,1.90]}", "{\"f\":[2.5,3.5]}", "{\"f\":[1.5,7.50]}")) {
             EscfColumn col = columnByPath(batch, "f");
             assertEquals(EscfColumnKind.ARRAY, col.kind());
-            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "12.4"), tuple(0, "1.9"), tuple(1, "2.5"));
+            assertTuples(
+                EscfColumnTransforms.utf8Cursor(col, randomBoolean()),
+                tuple(0, "12.40"),
+                tuple(0, "1.90"),
+                tuple(1, "2.5"),
+                tuple(1, "3.5"),
+                tuple(2, "1.5"),
+                tuple(2, "7.50")
+            );
         }
+    }
+
+    public void testSpellingsAreNotKeptInUnionRows() throws IOException {
         // a dense column promoted to a union loses its sidecar
         try (EscfBatch batch = encode("{\"f\":-1.90}", "{\"f\":null}")) {
             EscfColumn col = columnByPath(batch, "f");
@@ -300,6 +312,12 @@ public class EscfColumnTransformsTests extends ESTestCase {
             EscfColumn col = columnByPath(batch, "f");
             assertEquals(EscfColumnKind.UNION, col.kind());
             assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), nullTuple(0), tuple(1, "-1.9"));
+        }
+        // an array that goes inline on a union has no sidecar either
+        try (EscfBatch batch = encode("{\"f\":[12.40,\"x\"]}")) {
+            EscfColumn col = columnByPath(batch, "f");
+            assertEquals(EscfColumnKind.UNION, col.kind());
+            assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "12.4"), tuple(0, "x"));
         }
     }
 
@@ -320,6 +338,23 @@ public class EscfColumnTransformsTests extends ESTestCase {
                         EscfColumn col = columnByPath(batch, "f");
                         assertEquals(type.toString(), EscfColumnKind.DOUBLE, col.kind());
                         assertTuples(EscfColumnTransforms.utf8Cursor(col, randomBoolean()), tuple(0, "1.1"), tuple(1, "123.42"));
+                    }
+                }
+            }
+            // the elements of a float32 array keep their spellings in the DOUBLE child's sidecar the same way
+            try (XContentBuilder array = binary(type, b -> b.array("f", 1.1f, 2.5f, 123.42f))) {
+                Recycler<BytesRef> recycler = new BytesRefRecycler(new MockPageCacheRecycler(Settings.EMPTY));
+                try (EscfEncoder encoder = new EscfEncoder(recycler)) {
+                    encoder.addDocument(BytesReference.bytes(array), type, 0);
+                    try (EscfBatch batch = encoder.buildPartition(0)) {
+                        EscfColumn col = columnByPath(batch, "f");
+                        assertEquals(type.toString(), EscfColumnKind.ARRAY, col.kind());
+                        assertTuples(
+                            EscfColumnTransforms.utf8Cursor(col, randomBoolean()),
+                            tuple(0, "1.1"),
+                            tuple(0, "2.5"),
+                            tuple(0, "123.42")
+                        );
                     }
                 }
             }

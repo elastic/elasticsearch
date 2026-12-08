@@ -125,7 +125,15 @@ public final class SourceRowToXContent {
             case SourceValueType.INT -> builder.value(array.intValue());
             case SourceValueType.FLOAT -> builder.value((double) array.floatValue());
             case SourceValueType.LONG -> builder.value(array.longValue());
-            case SourceValueType.DOUBLE -> builder.value(array.doubleValue());
+            case SourceValueType.DOUBLE -> {
+                if (builder.contentType() == XContentType.JSON) {
+                    // The element's stored spelling when it has one, else its canonical rendering: either is a JSON number
+                    // token, and only the JSON generator writes a raw token (see writeLeafValue).
+                    builder.rawValue(array.textValue().string());
+                } else {
+                    builder.value(array.doubleValue());
+                }
+            }
             case SourceValueType.STRING -> {
                 XContentString.UTF8Bytes bytes = array.textValue().bytes();
                 builder.utf8Value(bytes.bytes(), bytes.offset(), bytes.length());

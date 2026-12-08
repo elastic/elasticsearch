@@ -219,6 +219,23 @@ public class SourceRowToXContentTests extends ESTestCase {
         }
     }
 
+    public void testArraySpellingsAreKeptInJsonOnly() throws IOException {
+        // every element spelled, and a value exact as a float next to a spelled double
+        BytesReference source = new BytesArray("{\"a\":[12.40,1e3,-1.90],\"m\":[1.5,12.40]}");
+        try (EscfBatch batch = EscfEncoder.encode(List.of(source), XContentType.JSON)) {
+            assertEquals("{\"a\":[12.40,1e3,-1.90],\"m\":[1.5,12.40]}", writeRowToJson(batch, 0).utf8ToString());
+            for (XContentType binary : new XContentType[] { XContentType.CBOR, XContentType.SMILE }) {
+                BytesReference rebuilt;
+                try (XContentBuilder xcb = XContentBuilder.builder(binary.xContent())) {
+                    SourceRowToXContent.writeRow(batch.row(0), batch.schema(), xcb);
+                    rebuilt = BytesReference.bytes(xcb);
+                }
+                Map<String, Object> values = XContentHelper.convertToMap(rebuilt, false, binary).v2();
+                assertEquals(binary.toString(), Map.of("a", List.of(12.4, 1000.0, -1.9), "m", List.of(1.5, 12.4)), values);
+            }
+        }
+    }
+
     public void testNullValueInArray() throws IOException {
         BytesReference source = new BytesArray("""
             {"vals": [1, null, 3]}""");

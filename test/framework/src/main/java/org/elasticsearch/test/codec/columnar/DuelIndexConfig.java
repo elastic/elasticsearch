@@ -63,11 +63,35 @@ public final class DuelIndexConfig {
         );
     }
 
-    public static DuelIndexConfig columnar(final String indexName, final IndexMode mode) {
+    /**
+     * A strict columnar index whose doc values the ColumNAR codec writes, created at the current version. It drops the null elements of
+     * an array, which the {@link #es819} baseline keeps, so it only takes part in a duel whose documents have none.
+     */
+    public static DuelIndexConfig columnarAtCurrentVersion(final String indexName, final IndexMode mode) {
         return new DuelIndexConfig(
             indexName,
             "columnar/" + mode.getName(),
             baseSettings(mode).put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), true).build(),
+            "ColumNAR",
+            true
+        );
+    }
+
+    /**
+     * A strict columnar index whose doc values the ColumNAR codec writes, created just before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}. It keeps the null elements of an array like the {@link #es819}
+     * baseline, so the two layouts differ only in the codec, which is what a duel compares.
+     */
+    public static DuelIndexConfig columnar(final String indexName, final IndexMode mode) {
+        return new DuelIndexConfig(
+            indexName,
+            "columnar/" + mode.getName(),
+            baseSettings(mode).put(IndexSettings.USE_TIME_SERIES_DOC_VALUES_FORMAT_SETTING.getKey(), true)
+                .put(
+                    IndexMetadata.SETTING_VERSION_CREATED,
+                    IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS)
+                )
+                .build(),
             "ColumNAR",
             true
         );

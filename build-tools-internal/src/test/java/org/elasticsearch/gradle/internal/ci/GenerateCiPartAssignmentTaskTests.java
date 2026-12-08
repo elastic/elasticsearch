@@ -17,6 +17,8 @@ import org.junit.rules.TemporaryFolder;
 
 import java.io.File;
 import java.nio.file.Files;
+import java.util.Set;
+import java.util.TreeSet;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
@@ -54,5 +56,46 @@ public class GenerateCiPartAssignmentTaskTests {
         assertThat(assignment.homePart(":server"), not(equalTo(assignment.homePart(":x"))));
         assertThat(assignment.places(":a"), equalTo(true));
         assertThat(Files.readString(output.toPath()).contains(CiPartAssignment.COMMENT), equalTo(true));
+    }
+
+    @Test
+    public void testLeavesOutProjectsThatAreNotInTheBuild() throws Exception {
+        File dir = temp.newFolder();
+        File config = new File(dir, "config.json");
+        File durations = new File(dir, "durations.json");
+        File output = new File(dir, "assignment.json");
+        Files.writeString(config.toPath(), """
+            { "parts": 2, "workers": 4 }
+            """);
+        Files.writeString(durations.toPath(), """
+            { "source": "ignored", "tests": { ":server:test": 600, ":gone:test": 590, ":renamed:qa:javaRestTest": 30 },
+              "projects": { ":": 5, ":server": 120, ":gone": 10 } }
+            """);
+        Project project = ProjectBuilder.builder().withProjectDir(dir).build();
+        GenerateCiPartAssignmentTask task = project.getTasks().register("gen", GenerateCiPartAssignmentTask.class, t -> {
+            t.getConfigFile().set(config);
+            t.getDurationsFile().set(durations);
+            t.getAssignmentFile().set(output);
+            t.getProjectPaths().set(Set.of(":", ":server", ":renamed"));
+        }).get();
+
+        task.generate();
+
+        CiPartAssignment assignment = CiPartAssignment.parse(Files.readString(output.toPath()));
+        assertThat(assignment.places(":server"), equalTo(true));
+        assertThat(assignment.places(":gone"), equalTo(false));
+        assertThat(assignment.places(":renamed:qa"), equalTo(false));
+    }
+
+    @Test
+    public void testFiltersEveryMapByProject() {
+        Set<String> gone = new TreeSet<>();
+        String json = GenerateCiPartAssignmentTask.withoutOtherProjects("""
+            { "source": "s", "tests": { ":a:test": 1, ":b:v{V}#bwcTest": 2 }, "projects": { ":": 1, ":b": 2 },
+              "items": { ":b:test": { "by": "class", "seconds": { "x": 1 } } } }
+            """, Set.of(":", ":a"), gone);
+        assertThat(json, equalTo("""
+            {"source":"s","tests":{":a:test":1},"projects":{":":1},"items":{}}"""));
+        assertThat(gone, equalTo(Set.of(":b")));
     }
 }

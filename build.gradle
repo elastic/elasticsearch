@@ -597,6 +597,11 @@ tasks.register("validateBuildGradleScripts", ValidateBuildGradleScriptsTask).con
   ])
 }
 
+// Generators leave out the durations of projects that are no longer in the build; settings.gradle lists the projects
+tasks.withType(GenerateCiPartAssignmentTask).configureEach {
+  projectPaths = project.ext.ciPartsProjectPaths
+}
+
 tasks.register("generateCiPartAssignment", GenerateCiPartAssignmentTask) {
   group = 'build'
   description = 'Regenerates .ci/test-parts/assignment.json from config.json and durations.json.'

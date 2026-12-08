@@ -613,15 +613,6 @@ public final class MappingLookup {
         return sourceParent != null && fieldMappers.containsKey(sourceParent);
     }
 
-    /**
-     * Whether {@code field} is a field type this mapping resolves from its {@code runtime} section, including one that shadows a
-     * mapped field. A runtime field is defined at the root of the mapping, whatever its name suggests about the objects it sits
-     * under. A composite runtime field resolves only its subfields, so its own name is not one.
-     */
-    public boolean isRuntimeField(String field) {
-        return indexTimeLookup.getDefined(field) != fieldTypeLookup.getDefined(field);
-    }
-
     public boolean isObjectField(String field) {
         return objectMappers.containsKey(field);
     }

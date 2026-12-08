@@ -20,9 +20,8 @@ import org.elasticsearch.xpack.esql.VerificationException;
  * <p>
  * An older data node raises the same refusal when it starts its part of a query after the close: an
  * {@link ElasticsearchStatusException} with status 400 marked by {@link #DATA_NODE_REFUSAL_METADATA_KEY}. A class does not
- * survive the trip back to the
- * coordinator, so a metadata entry marks it, and {@link #isClosedRefusal} recognizes both while such nodes remain in the
- * cluster. A current data node executes the read it was given and does not check closed state.
+ * survive the trip back to the coordinator, so a metadata entry marks it, and {@link #isClosedRefusal} recognizes both
+ * while such nodes remain in the cluster. A current data node executes the read it was given and does not check closed state.
  */
 public final class DatasetClosedException extends VerificationException {
 

@@ -1763,7 +1763,10 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
     /**
      * A plan that reads external data is refused when it comes in through the remote-cluster port ({@link #viaRemoteClusterPort}) or in a
      * shape no coordinator sends; see {@link ReceivedExternalPlans} for why any other sender is trusted. A plan without an
-     * external node, the common case, pays nothing for it.
+     * external node, the common case, skips both checks.
+     * <p>
+     * Every request, external or not, removes and fails its exchange sink as well as failing its listener if starting it
+     * throws ({@link #start}), rather than leaving the sink for the inactive-sink reaper.
      * <p>
      * An external-only request (splits, no shards) then waits for this node's first applied cluster state
      * ({@link #awaitFirstClusterState}): unlike a shard, routed only once its node reported it started, external splits are

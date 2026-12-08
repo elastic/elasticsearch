@@ -1,6 +1,0 @@
-area: ES|QL
-issues:
- - 169113
-pr: 169129
-summary: Allow INTO after FORK and subqueries
-type: enhancement

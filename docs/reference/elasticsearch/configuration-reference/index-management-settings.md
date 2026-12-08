@@ -121,6 +121,11 @@ $$$cluster-reindex-pit-keep-alive$$$
 `cluster.reindex.pit.keep_alive` {applies_to}`stack: ga 9.5+`
 :   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) How long {{es}} keeps [point-in-time (PIT)](https://www.elastic.co/docs/api/doc/elasticsearch/operation/operation-open-point-in-time) search contexts open when a reindex uses PIT-based pagination (including when opening a PIT on a compatible remote cluster). If reindex falls back to the scroll API, the scroll timeout is taken from the reindex request’s `scroll` parameter instead of this setting. Defaults to `15m`. Minimum `1ms`. Use a value long enough for your batching and network latency, but avoid unnecessarily large values because they retain resources on data nodes until the PIT expires or is closed.
 
+$$$cluster-reindex-bulk-max-size$$$
+
+`cluster.reindex.bulk_max_size` {applies_to}`stack: ga 9.7+`
+:   ([Dynamic](docs-content://deploy-manage/stack-settings.md#dynamic-cluster-setting)) Roughly the most bytes each reindex, update by query or delete by query worker puts into a single bulk request. A page of search results that would build a larger bulk is split into several bulks. A bulk can pass the value by the per entry overhead of its last request, or by however much a script grows a document. The limit applies to each worker, so a request with slices runs that many workers, each with its own bulk. The value is capped at half of the coordinating indexing pressure limit, which keeps each bulk well within what the coordinating node accepts. A single document larger than this is still sent in a bulk of its own. Defaults to `-1`, which turns the splitting off so each page is sent as one bulk, as in earlier versions. With `-1` a page can build a bulk that the coordinating node can never admit, which fails the request and can run a node out of memory, so set a value if pages can be large. Must be `-1` or at least `1b`, so `0` is rejected. When the {{operator-feature}} is enabled, this setting can be updated only by operator users. In {{serverless-full}} it can also be set for each project, and a project value takes precedence over the cluster-wide one.
+
 $$$reindex-ssl$$$
 
 `reindex.ssl.certificate` ![logo cloud](https://doc-icons.s3.us-east-2.amazonaws.com/logo_cloud.svg "Supported on Elastic Cloud Hosted")

@@ -132,7 +132,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
     /**
      * Set to {@code true} at the start of {@link #finishHim(Exception, List, List, boolean)} so {@link #prepareBulkRequest} can still
      * release unconsumed hits when {@link #currentPaginatedSearchResponse} is temporarily {@code null} after prepare's CAS
-     * (before the ref is restored when {@code maxDocs} leaves a partial batch).
+     * (before the ref is restored when the rest of the page is left for a later bulk).
      */
     private final AtomicBoolean requestFinishing = new AtomicBoolean(false);
     /**
@@ -168,6 +168,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
     private static final Version REMOTE_SHARD_DOC_SUPPORTED = Version.V_7_12_0;
 
     protected final ReindexSettings reindexSettings;
+    private final ReindexSettings.BulkBudget bulkBudget;
     private final CircuitBreaker circuitBreaker;
     private final String bulkBreakerLabel;
     private final String searchHitsBreakerLabel;
@@ -271,6 +272,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         this.bulkBreakerLabel = Objects.requireNonNull(bulkBreakerLabel);
         this.searchHitsBreakerLabel = Objects.requireNonNull(searchHitsBreakerLabel);
         this.reindexSettings = Objects.requireNonNull(reindexSettings);
+        this.bulkBudget = reindexSettings.bulkBudgetForCurrentProject();
         paginatedHitSource = buildPaginatedSearchResultSource(
             backoffPolicy,
             prepareSearchRequest(
@@ -423,18 +425,40 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
     }
 
     /**
+     * The bulk built from the front of a page and how many hits it took, including hits that added no entry because they were
+     * rejected by {@link #accept} or turned into a noop by the script.
+     */
+    private record BuiltBulk(BulkRequest request, int hitsTaken) {}
+
+    /**
+     * Builds a bulk from the front of {@code docs}, stopping at about {@code budgetInBytes}. A doc is left for the next bulk when its
+     * source would take the bulk past the budget, except when it would be the bulk's only entry, so every bulk makes progress and a
+     * doc over the budget goes in a bulk of its own. The check runs before the script, using the source size of the request the
+     * script starts from, and leaves out the per-entry overhead. The bulk stops once it reaches the budget, so it can pass it by that
+     * overhead, or by however much a script grows a doc.
+     *
      * @param bulkReservedBytes bytes reserved on the breaker for the bulk being built, added to as the bulk grows. The caller
      *                          releases them once the bulk completes or is abandoned.
      * @param pageReserved whether the page the docs come from is reserved. If so, source bytes that a request shares with its doc
      *                    (no script or conversion copied them) are already reserved, and are left out here.
      */
-    protected BulkRequest buildBulk(Iterable<? extends PaginatedHitSource.Hit> docs, AtomicLong bulkReservedBytes, boolean pageReserved) {
+    private BuiltBulk buildBulk(
+        List<? extends PaginatedHitSource.Hit> docs,
+        long budgetInBytes,
+        AtomicLong bulkReservedBytes,
+        boolean pageReserved
+    ) {
         BulkRequest bulkRequest = new BulkRequest();
         // Source bytes the requests reuse from a reserved page, which the page's reservation already covers
         long sharedBytes = 0;
+        int hitsTaken = 0;
         for (PaginatedHitSource.Hit doc : docs) {
             if (accept(doc)) {
-                RequestWrapper<?> request = scriptApplier.apply(copyMetadata(buildRequest(doc), doc), doc);
+                RequestWrapper<?> built = copyMetadata(buildRequest(doc), doc);
+                if (bulkRequest.requests().isEmpty() == false && bulkRequest.estimatedSizeInBytes() + sourceBytes(built) > budgetInBytes) {
+                    break;
+                }
+                RequestWrapper<?> request = scriptApplier.apply(built, doc);
                 if (request != null) {
                     bulkRequest.add(request.self());
                     if (pageReserved && request.self() instanceof IndexRequest index && index.source() == doc.getSource()) {
@@ -447,6 +471,10 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                     }
                 }
             }
+            hitsTaken++;
+            if (bulkRequest.estimatedSizeInBytes() >= budgetInBytes) {
+                break;
+            }
         }
         // Reserve any bytes not yet covered by threshold checks above
         long remaining = bulkRequest.estimatedSizeInBytes() - sharedBytes - bulkReservedBytes.get();
@@ -454,7 +482,14 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             circuitBreaker.addEstimateBytesAndMaybeBreak(remaining, bulkBreakerLabel);
             bulkReservedBytes.addAndGet(remaining);
         }
-        return bulkRequest;
+        return new BuiltBulk(bulkRequest, hitsTaken);
+    }
+
+    /**
+     * The source bytes {@code request} adds to a bulk, which is zero for a request that carries no source, such as a delete.
+     */
+    private static long sourceBytes(RequestWrapper<?> request) {
+        return request.self() instanceof IndexRequest index ? index.indexSource().byteLength() : 0;
     }
 
     protected PaginatedHitSource buildPaginatedSearchResultSource(BackoffPolicy backoffPolicy, SearchRequest searchRequest) {
@@ -620,54 +655,70 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }
-        worker.countBatch();
-        final List<? extends PaginatedHitSource.Hit> hits;
+        // Only the first bulk cut from a page counts as a batch.
+        if (asyncResponse.remainingHits() == asyncResponse.response().getHits().size()) {
+            worker.countBatch();
+        }
 
+        int hitsAvailable = asyncResponse.remainingHits();
         if (mainRequest.getMaxDocs() != MAX_DOCS_ALL_MATCHES) {
-            // Truncate the hits if we have more than the request max docs
+            // Leave out the hits beyond the request max docs
             long remainingDocsToProcess = max(0, mainRequest.getMaxDocs() - worker.getSuccessfullyProcessed());
-            hits = remainingDocsToProcess < asyncResponse.remainingHits()
-                ? asyncResponse.consumeHits((int) remainingDocsToProcess)
-                : asyncResponse.consumeRemainingHits();
-        } else {
-            hits = asyncResponse.consumeRemainingHits();
-        }
-
-        // If there are unconsumed hits (e.g. maxDocs truncated the batch), restore the reference so finishHim can release them
-        // if the operation ends before the next prepareBulkRequest runs (e.g. bulk failure, maxDocs reached in onBulkResponse).
-        if (asyncResponse.hasRemainingHits()) {
-            currentPaginatedSearchResponse.set(asyncResponse);
-        }
-
-        if (requestFinishing.get()) {
-            releaseHits(hits);
-            asyncResponse.releaseRemainingHits();
-            return;
+            hitsAvailable = (int) min(hitsAvailable, remainingDocsToProcess);
         }
 
         // Reserve heap budget against the REQUEST breaker incrementally as docs are added in buildBulk,
         // so oversized batches are rejected before all their source bytes land in memory. The reservation
         // is released (via cleanup) when the bulk listener completes or if we return early for any reason.
         final AtomicLong bulkReservedBytes = new AtomicLong(0);
+        final Releasable releaseBulkBytes = () -> {
+            long reserved = bulkReservedBytes.getAndSet(0);
+            if (reserved > 0) circuitBreaker.addWithoutBreaking(-reserved);
+        };
+        final BuiltBulk built;
+        try {
+            built = buildBulk(
+                asyncResponse.peekHits(hitsAvailable),
+                bulkBudget.inBytes(),
+                bulkReservedBytes,
+                asyncResponse.response().hasReservation()
+            );
+        } catch (CircuitBreakingException e) {
+            releaseBulkBytes.close();
+            asyncResponse.releaseRemainingHits();
+            finishHim(e);
+            return;
+        } catch (RuntimeException e) {
+            releaseBulkBytes.close();
+            asyncResponse.releaseRemainingHits();
+            throw e;
+        }
+        final BulkRequest request = built.request();
+        final List<? extends PaginatedHitSource.Hit> hits = asyncResponse.consumeHits(built.hitsTaken());
+
+        // If there are unconsumed hits (the rest of the page, or hits past the request max docs), restore the reference so finishHim
+        // can release them if the operation ends before the next prepareBulkRequest runs.
+        if (asyncResponse.hasRemainingHits()) {
+            currentPaginatedSearchResponse.set(asyncResponse);
+        }
+
         final Releasable releaseBatchHits = Releasables.releaseOnce(() -> releaseHits(hits));
-        final Releasable cleanup = Releasables.wrap(releaseBatchHits, () -> {
-            long r = bulkReservedBytes.getAndSet(0);
-            if (r > 0) circuitBreaker.addWithoutBreaking(-r);
-            asyncResponse.releaseChargeIfConsumed();
-        });
+        final Releasable cleanup = Releasables.wrap(releaseBatchHits, releaseBulkBytes, asyncResponse::releaseChargeIfConsumed);
         boolean cleanupHandedOff = false;
         try {
-            final BulkRequest request;
-            try {
-                request = buildBulk(hits, bulkReservedBytes, asyncResponse.response().hasReservation());
-            } catch (CircuitBreakingException e) {
-                finishHim(e);
+            if (requestFinishing.get()) {
+                cleanup.close();
+                cleanupHandedOff = true;
+                asyncResponse.releaseRemainingHits();
                 return;
             }
             if (request.requests().isEmpty()) {
                 /*
                  * If we noop-ed the entire batch then just skip to the next batch or the BulkRequest would fail validation.
+                 * The slice's hits are released first so the job can't finish while this slice still holds them.
                  */
+                cleanup.close();
+                cleanupHandedOff = true;
                 notifyDone(thisBatchStartTimeNS, asyncResponse, 0);
                 return;
             }
@@ -763,12 +814,6 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
                 return;
             }
 
-            if (paginatedHitSource.hasMoreBatches() == false) {
-                // Index contains fewer matching docs than max_docs (found < max_docs <= batch size)
-                refreshAndFinish(emptyList(), emptyList(), false);
-                return;
-            }
-
             onSuccess.run();
         } catch (Exception t) {
             finishHim(t);
@@ -781,12 +826,16 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             finishHim(null);
             return;
         }
-        this.lastBatchSize = batchSize;
         this.totalBatchSizeInSinglePaginatedSearchResponse.addAndGet(batchSize);
 
         if (asyncResponse.hasRemainingHits()) {
             // NB this means the next bulk task will be traced as a child of the current one, but it should really be a sibling
-            onPaginatedSearchResponse(asyncResponse);
+            onPaginatedSearchResponse(System.nanoTime(), 0, asyncResponse);
+            return;
+        }
+        if (paginatedHitSource.hasMoreBatches() == false) {
+            // The source has no further pages and this one is used up, so there is nothing left to fetch or relocate.
+            refreshAndFinish(emptyList(), emptyList(), false);
             return;
         }
         if (task.isRelocationRequested()) {
@@ -854,6 +903,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         }
 
         int totalBatchSize = totalBatchSizeInSinglePaginatedSearchResponse.getAndSet(0);
+        this.lastBatchSize = totalBatchSize;
         asyncResponse.done(worker.throttleWaitTime(thisBatchStartTimeNS, System.nanoTime(), totalBatchSize));
     }
 
@@ -984,7 +1034,7 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         requestFinishing.set(true);
         // Atomically claim the current response. If prepareBulkRequest already claimed it (null), this is a no-op.
         // If we win the CAS, we release any hits that were not yet consumed (i.e. from consumedOffset to end).
-        // This covers: prepareBulkRequest hasn't run yet (consumedOffset == 0) and the maxDocs partial-batch case.
+        // This covers prepareBulkRequest not having run yet (consumedOffset == 0) and the rest of a page left for a later bulk.
         PaginatedSearchConsumableHitsResponse toRelease = currentPaginatedSearchResponse.getAndSet(null);
         if (toRelease != null) {
             toRelease.releaseRemainingHits();
@@ -1387,8 +1437,11 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
             return asyncResponse.response();
         }
 
-        List<? extends PaginatedHitSource.Hit> consumeRemainingHits() {
-            return consumeHits(remainingHits());
+        /**
+         * The next {@code max} unconsumed hits, or fewer if the page has fewer left, without consuming them.
+         */
+        List<? extends PaginatedHitSource.Hit> peekHits(int max) {
+            return hits.subList(consumedOffset, consumedOffset + Math.min(max, remainingHits()));
         }
 
         List<? extends PaginatedHitSource.Hit> consumeHits(int numberOfHits) {
@@ -1426,8 +1479,9 @@ public abstract class AbstractAsyncBulkByPaginatedSearchAction<
         }
 
         /**
-         * Releases the breaker charge for the page once all its hits have been consumed. Hits left for a later batch ({@code maxDocs})
-         * keep it charged; that batch, or {@link #releaseRemainingHits()}, releases it.
+         * Releases the breaker charge for the page once all its hits have been consumed. Hits left for a later bulk, because the page
+         * was split by the bulk size or cut short by {@code maxDocs}, keep it charged. That bulk, or {@link #releaseRemainingHits()},
+         * releases it.
          */
         void releaseChargeIfConsumed() {
             if (hasRemainingHits() == false) {

@@ -5386,17 +5386,10 @@ public class StreamingParallelParsingCoordinatorTests extends ESTestCase {
     }
 
     /**
-     * Which schema the coordinator resolves a first chunk through, in each of the three states the planner's pin
-     * can arrive in. The width that resolve is held to is read off the schema the reader carries, so this is the
-     * decision a gzipped {@code first_file_wins} glob turns on, pinned here without a cluster.
-     * <p>
-     * A reader's own schema is the query's <em>projection</em> and must never reach the resolve. It is empty under
-     * {@code COUNT(*)} with a pin settled, and non-empty on a read with no pin at all, so a resolve left to read it
-     * bounded the file by what the query asked for - refusing a file under {@code COUNT(*)} that it read under a
-     * {@code KEEP}, and admitting one to the ceiling where {@code schema_max_fields} should have held it.
-     * Resolving through the reader's own schema, or dropping the settled one, turns this
-     * red; passing an empty pin straight through is width-equivalent and passes, which is what the unsettled arms
-     * assert rather than asserting which of {@code null} or empty carried the absence.
+     * Which schema the coordinator resolves a first chunk through, in each of the three states the planner's pin can
+     * arrive in. The reader carries the query's projection, which must never reach the resolve: a settled pin must,
+     * and with no pin (null or empty) the resolve must carry nothing, so {@code schema_max_fields} bounds it. Passing an
+     * empty pin straight through is width-equivalent, so the unsettled arms do not assert which form the absence took.
      */
     public void testTheFirstChunkResolveSeesThePinAndNotTheProjection() throws Exception {
         List<Attribute> projection = List.of(pinAttribute("line"));

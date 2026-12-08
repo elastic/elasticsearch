@@ -1451,24 +1451,10 @@ public final class StreamingParallelParsingCoordinator {
          * returned by {@link FormatReader#withSchema(List)}, so parser threads skip per-chunk inference.
          * Same approach as ClickHouse / DuckDB / Spark.
          * <p>
-         * Which width this resolve is held to turns on whether the planner settled a schema for this split,
-         * and {@link #readSchema} is the only place that answer is: a settled schema puts the reader on the
-         * ceiling {@code schema_max_fields} may be raised to, since the resolve is then only locating that
-         * schema's columns, and no settled schema leaves it on {@code schema_max_fields} itself.
-         * <p>
-         * The reader as the factory configured it carries the query's <em>projection</em> of the settled schema
-         * ({@code FileSourceFactory} binds {@code context.attributes()}), which neither says a schema is settled
-         * nor says one is not: it is empty when the optimizer pruned
-         * every column ({@code COUNT(*)}) even though the planner settled one, and non-empty on a read with no
-         * pin at all, where the file's own schema is what this inference resolves. A reader left to read its own
-         * {@code resolvedSchema} would cap the file by what the query asked for - refusing a file under
-         * {@code COUNT(*)} that it reads under a {@code KEEP}, and admitting one up to the ceiling where the cap
-         * should hold it.
-         * <p>
-         * So the width is taken off {@link #readSchema} in both directions: the settled schema when there is
-         * one, and nothing when there is not, which leaves the reader on {@code schema_max_fields} - correct,
-         * because then this inference is resolving the schema the read uses. The pin is all that is read, never
-         * where it came from and never what the query projected out of it.
+         * The resolve runs on a reader carrying {@link #readSchema} when the planner settled one, which bounds it by
+         * the ceiling since it only locates that schema's columns, and on a reader carrying no schema otherwise,
+         * which bounds it by {@code schema_max_fields}. The reader as configured carries the query's projection,
+         * which says nothing about whether a schema is settled, so it is never what the resolve runs on.
          */
         private void bindInferredSchema(byte[] buffer, int length) throws IOException {
             ByteArrayStorageObject firstChunkObj = chunkStorageObject(0, buffer, 0, length);
@@ -1484,10 +1470,8 @@ public final class StreamingParallelParsingCoordinator {
                 return;
             }
             if (bound instanceof SegmentableFormatReader segBound) {
-                // A settled schema lifted the width above schema_max_fields, so what was bound can be as wide as
-                // the file. Charge it. Same condition as the width choice above, read off the same field, so the charge
-                // cannot be skipped on a read the cap did not bound: without a settled schema the resolve runs on
-                // schema_max_fields and the cap bounds what is bound here already.
+                // A settled schema lifts the width to the ceiling, so charge what was bound; without one the cap
+                // already bounds it.
                 if (settled) {
                     long bytes = 0;
                     for (Attribute attribute : schema) {

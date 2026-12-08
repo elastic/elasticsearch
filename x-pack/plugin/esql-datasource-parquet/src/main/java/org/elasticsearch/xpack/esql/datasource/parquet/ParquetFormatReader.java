@@ -2932,9 +2932,9 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
                 fileMetaData = reader.getFileMetaData();
                 parquetSchema = fileMetaData.getSchema();
             }
-            // Ordered before the schema flatten below, not after it: this path needs no attribute list, and
-            // flattening one would hold a read that materialises nothing to the column cap - so a dataset whose
-            // declared types the strict probe checked against a wide footer resolved and then failed to scan.
+            // Ordered before the schema flatten below: this path needs no attribute list, so a read with no planner
+            // schema that materialises nothing is not held to the column cap by a footer it never decodes. A pinned
+            // read never flattens the footer at all.
             // Count-only fast path: when the planner asks for zero data columns (e.g. a query
             // that only references {@code _file.*} virtual columns or a bare {@code COUNT(*)}
             // atop the source) and no pushdown is active on this file, walk the row group

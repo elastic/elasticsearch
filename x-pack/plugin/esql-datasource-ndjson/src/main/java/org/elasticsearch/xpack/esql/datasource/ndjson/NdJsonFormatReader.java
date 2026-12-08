@@ -104,9 +104,9 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     static final String CONFIG_SCHEMA_MAX_FIELDS = "schema_max_fields";
 
     /**
-     * The most fields a sample is read for when the read's schema is already settled, so the sample is locating that
-     * schema's fields in the file rather than deciding what the schema is. The ceiling {@code schema_max_fields} itself
-     * accepts, since no schema wider than that can be read. Mirrors {@code CsvFormatReader.MAX_HEADER_SPLIT_COLUMNS}.
+     * The most fields a sample is read for when the read's schema is already settled, so the sample is not resolving
+     * the read's schema. The ceiling {@code schema_max_fields} itself accepts, since no schema wider than that can be
+     * read. Mirrors {@code CsvFormatReader.MAX_HEADER_SPLIT_COLUMNS}.
      */
     static final int MAX_SETTLED_SCHEMA_FIELDS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
 
@@ -575,12 +575,10 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * The width a schema sample in this reader is held to. {@code schema_max_fields} bounds the schema a read resolves,
-     * so it applies while this reader has none of its own. Once a schema is settled, a sample is locating that schema's
-     * fields in the file rather than deciding what the schema is, so {@link #MAX_SETTLED_SCHEMA_FIELDS} bounds it
-     * instead and the file's own width does not decide whether a narrower schema can be read. What it reads is the pin,
-     * never where the pin came from: a declared schema and an anchor file's inferred schema arrive through the same
-     * field and are bounded alike.
+     * The width a schema sample in this reader is held to. Without a settled schema the sample resolves the read's
+     * schema, so {@code schema_max_fields} bounds it. Under a pin, chunk 0's schema is still inferred whole but is not
+     * the read's schema, so it is held to {@link #MAX_SETTLED_SCHEMA_FIELDS}. A declared schema and an anchor file's
+     * inferred one arrive through the same field and are bounded alike.
      */
     private int widthBound() {
         return resolvedSchema != null && resolvedSchema.isEmpty() == false ? MAX_SETTLED_SCHEMA_FIELDS : schemaMaxFields;

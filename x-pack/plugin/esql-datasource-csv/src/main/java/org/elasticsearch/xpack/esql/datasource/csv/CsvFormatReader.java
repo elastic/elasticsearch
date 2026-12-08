@@ -3585,19 +3585,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
     }
 
     /**
-     * The width a split in this reader is held to. {@code schema_max_fields} bounds the schema a read resolves, so it
-     * applies while this reader has none of its own: the file's columns become the dataset's schema and the cap is what
-     * bounds them. Once a schema is settled, a split is locating that schema's columns in the file rather than deciding
-     * what the schema is, so {@link #MAX_HEADER_SPLIT_COLUMNS} bounds it instead and the file's own width does not
-     * decide whether a narrower schema can be read.
-     * <p>
-     * The pin is what this reads, never where the pin came from: the planner pins a declared schema and an anchor
-     * file's inferred schema through the same field, so a {@code first_file_wins} glob's wide later file and a
-     * {@code dynamic: false} dataset's wide file are bounded alike. A streaming read asks this
-     * reader for its first chunk's metadata after the pin, which is why the width cap has to follow the pin rather than the
-     * call site; the two sites that can only ever be locating names take {@link #MAX_HEADER_SPLIT_COLUMNS} directly.
-     * This answers for {@code metadata()} and {@code schema()}. On a read the reader's schema is the query's output,
-     * not a pin; a read resolves its schema only when the read context carries none, so {@code schema_max_fields} bounds it.
+     * The width a split in this reader is held to for {@code metadata()} and {@code schema()}. Without a settled
+     * schema the file's columns become the dataset's schema, so {@code schema_max_fields} bounds them. With one, the
+     * split only locates that schema's columns, so {@link #MAX_HEADER_SPLIT_COLUMNS} bounds it, whether the pin was
+     * declared or inferred from an anchor file. A read resolves its schema only when the read context carries none, and
+     * then uses {@code schema_max_fields} directly.
      */
     private int widthBound() {
         return resolvedSchema != null && resolvedSchema.isEmpty() == false ? MAX_HEADER_SPLIT_COLUMNS : schemaMaxFields;

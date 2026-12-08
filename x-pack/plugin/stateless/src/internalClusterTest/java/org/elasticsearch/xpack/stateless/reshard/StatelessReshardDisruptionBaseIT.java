@@ -57,25 +57,28 @@ public class StatelessReshardDisruptionBaseIT extends AbstractStatelessPluginInt
                 var disruption = new NetworkDisruption(new TwoPartitions(isolatedSide, otherSide), NetworkDisruption.DISCONNECT);
                 disruption.applyToCluster(internalCluster());
                 disruption.startDisrupting();
-                // Wait to observe the isolation.
-                awaitClusterState(
-                    masterNode,
-                    cs -> cs.nodes().getNodes().values().stream().noneMatch(n -> n.getName().equals(isolatedNode))
-                );
-                // Wait for a bit more to exercise retries and other effects of the isolation.
-                Thread.sleep(randomIntBetween(100, 1000));
-                disruption.stopDisrupting();
-                NetworkDisruption.ensureFullyConnectedCluster(internalCluster());
-                ensureStableCluster(clusterSize);
+                try {
+                    // Wait to observe the isolation.
+                    awaitClusterState(
+                        masterNode,
+                        cs -> cs.nodes().getNodes().values().stream().noneMatch(n -> n.getName().equals(isolatedNode))
+                    );
+                    // Wait for a bit more to exercise retries and other effects of the isolation.
+                    Thread.sleep(randomIntBetween(100, 1000));
+                } finally {
+                    disruption.stopDisrupting();
+                    NetworkDisruption.ensureFullyConnectedCluster(internalCluster());
+                    ensureStableCluster(clusterSize);
 
-                // Isolated node is behind the cluster state which can cause trouble if we go into test teardown logic
-                // right after this.
-                // Make sure it gets fresh cluster state.
-                long requiredVersion = bumpClusterStateVersionAndGet();
-                awaitClusterState(isolatedNode, state -> state.version() == requiredVersion);
+                    // Isolated node is behind the cluster state which can cause trouble if we go into test teardown logic
+                    // right after this.
+                    // Make sure it gets fresh cluster state.
+                    long requiredVersion = bumpClusterStateVersionAndGet();
+                    awaitClusterState(isolatedNode, state -> state.version() >= requiredVersion);
 
-                // We have custom logic to keep the index green during resharding to this should work.
-                ensureGreen(index.getName());
+                    // We have custom logic to keep the index green during resharding to this should work.
+                    ensureGreen(index.getName());
+                }
             }
             case LOCAL_FAIL_SHARD -> {
                 int shardIdToFail = randomIntBetween(0, indexMetadata.getNumberOfShards() - 1);

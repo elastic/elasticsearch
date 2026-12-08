@@ -673,6 +673,9 @@ public class FileSplitProvider implements SplitProvider {
      * {@link NodeWarningThrottle} window, not on every query that reads the dataset.
      */
     private List<String> warnIfPartitionValuesDoNotFit(SplitDiscoveryContext handed, FileList listed, SplitDiscoveryContext rebound) {
+        if (listed.fileCount() == 0) {
+            return List.of();
+        }
         PartitionMetadata conformed = rebound.partitionInfo();
         if (conformed == null || conformed.isEmpty()) {
             return List.of();
@@ -1035,7 +1038,8 @@ public class FileSplitProvider implements SplitProvider {
 
     /**
      * Listing-shape gates for paged discovery. Distribution (LOCAL / LIMIT-only) is decided outside this
-     * class. A DEBUG line names the rule that declined.
+     * class. Hive, template, and globstar-with-literal-prefix layouts page; listing hints, a closed
+     * folder range, partition walks, and brace fan-out stay eager. A DEBUG line names the rule that declined.
      */
     boolean listingShapeAllowsPaging(SplitDiscoveryContext context) {
         Map<String, Object> config = context.config();
@@ -1064,21 +1068,7 @@ public class FileSplitProvider implements SplitProvider {
             return false;
         }
         String glob = storagePath.globPart();
-        if (GlobExpander.needsHivePartitionListing(glob)) {
-            LOGGER.debug("paged listing declined: hive-style glob");
-            return false;
-        }
-        PartitionMetadata partitionInfo = context.partitionInfo();
-        if (partitionInfo != null && partitionInfo.isEmpty() == false) {
-            LOGGER.debug("paged listing declined: partition metadata is present");
-            return false;
-        }
         PartitionConfig partitionConfig = PartitionConfig.fromConfig(config);
-        if (partitionConfig.strategy() == PartitionConfig.Strategy.TEMPLATE
-            || partitionConfig.strategy() == PartitionConfig.Strategy.HIVE) {
-            LOGGER.debug("paged listing declined: partition strategy [{}]", partitionConfig.strategy());
-            return false;
-        }
         List<PartitionFilterHintExtractor.PartitionFilterHint> hints = listingHintsForQuery(
             context.filterHints(),
             context.metadataColumnNames(),
@@ -1089,7 +1079,12 @@ public class FileSplitProvider implements SplitProvider {
             LOGGER.debug("paged listing declined: listing hints");
             return false;
         }
-        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, null, partitionConfig)) {
+        FolderRangePredicate folderRange = folderRangePredicateForQuery(context.filterHints(), PartitionSpec.fromConfig(config));
+        if (folderRange != null) {
+            LOGGER.debug("paged listing declined: folder range");
+            return false;
+        }
+        if (GlobExpander.wouldWalkOrFanOut(storagePath.patternPrefix(), glob, hints, partitionConfig, folderRange)) {
             LOGGER.debug("paged listing declined: would walk or fan out");
             return false;
         }
@@ -1198,9 +1193,13 @@ public class FileSplitProvider implements SplitProvider {
                 listedSoFar,
                 keptSoFar
             );
-            FileList pageFiles = filtered.nextToken() == null
-                ? GlobExpander.fileListOf(filtered.kept(), pattern)
-                : GlobExpander.truncatedFileListOf(filtered.kept(), pattern);
+            FileList pageFiles = GlobExpander.pageFileListOf(
+                filtered.kept(),
+                pattern,
+                handedContext.partitionInfo(),
+                partitionConfig,
+                filtered.nextToken() != null
+            );
             SplitDiscoveryContext pageContext = handedContext.withScanFileSet(pageFiles).withPagedListing(true);
             rejectConflictingFormatsPastTheSchemasListing(handedContext, pageFiles);
             scanMemory(handedContext).reserve(
@@ -1211,13 +1210,7 @@ public class FileSplitProvider implements SplitProvider {
                     pageFiles.fileCount()
                 )
             );
-            // Page FileLists from fileListOf/truncatedFileListOf carry no partitionMetadata. Calling
-            // warnIfPartitionValuesDoNotFit would treat that absence as "listing agrees with none".
-            // Paging is already declined when schema partitionInfo is present, so this is unreachable
-            // unless a later change pages a hive layout. Keep the call for that day; skip null metadata.
-            if (pageFiles.partitionMetadata() != null && pageFiles.partitionMetadata().isEmpty() == false) {
-                discoveryWarnings.set(warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext));
-            }
+            discoveryWarnings.set(warnIfPartitionValuesDoNotFit(handedContext, pageFiles, pageContext));
             Attempt attempt = discoverSplitsOver(pageContext, ListingExtents.UNBOUNDED, false);
             SplitDiscoveryResult result = attempt.result();
             if (filtered.nextToken() != null) {

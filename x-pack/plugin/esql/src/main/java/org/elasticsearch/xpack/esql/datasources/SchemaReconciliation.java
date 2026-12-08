@@ -543,12 +543,13 @@ public final class SchemaReconciliation {
 
     /**
      * Same as {@link #reconcileUnionByName(Map, Consumer, SchemaInterner)}, refusing once the merged schema has more
-     * than {@code maxFields} columns. Each file is already held to the schema cap by its reader, but files whose
-     * columns diverge merge into a schema that is the sum of their distinct names, so the per-file cap does not bound
-     * it. The check runs as columns are added, so a merge that is too wide stops before the rest of it is built. It
-     * also bounds the merge scratch below, which has one entry per merged column.
+     * than {@code maxFields} columns and element fields. Each file is already held to the schema cap by its reader, but
+     * files whose columns diverge merge into a schema that is the sum of their distinct names, so the per-file cap does
+     * not bound it. Columns are checked as they are added, so a merge that is too wide stops before the rest of it is
+     * built, and that also bounds the merge scratch below, which has one entry per merged column. The fields of the
+     * merged elements are counted once every file is merged.
      *
-     * @param maxFields the most columns the merged schema may have
+     * @param maxFields the most columns and element fields the merged schema may have
      * @throws ExternalClientException (400) when the merged schema exceeds {@code maxFields}
      */
     public static Result reconcileUnionByName(

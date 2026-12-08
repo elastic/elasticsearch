@@ -904,17 +904,17 @@ public class AuthorizationService {
         final TransportRequest request = requestInfo.getRequest();
         final Set<Alias> requestAliases;
         final List<String> createNames;
-        // the index that the body aliases are attached to: the rollover alias, or the resize destination index
+        // the name that the body aliases are authorized and compared against: the rollover target or the resize target index
         final String aliasTarget;
         if (request instanceof RolloverRequest rolloverRequest) {
             requestAliases = rolloverRequest.getCreateIndexRequest().aliases();
             final String newIndexName = rolloverRequest.getNewIndexName();
             createNames = newIndexName == null ? List.of() : List.of(IndexNameExpressionResolver.resolveDateMathExpression(newIndexName));
-            aliasTarget = IndexNameExpressionResolver.resolveDateMathExpression(rolloverRequest.getRolloverTarget());
+            aliasTarget = rolloverRequest.getRolloverTarget();
         } else if (request instanceof ResizeRequest resizeRequest) {
             requestAliases = resizeRequest.getTargetIndexRequest().aliases();
             createNames = List.of();
-            aliasTarget = IndexNameExpressionResolver.resolveDateMathExpression(resizeRequest.getTargetIndexRequest().index());
+            aliasTarget = resizeRequest.getTargetIndexRequest().index();
         } else {
             throw new IllegalStateException(
                 "unexpected request type [" + request.getClass() + "] for action [" + requestInfo.getAction() + "]"
@@ -923,7 +923,9 @@ public class AuthorizationService {
 
         final List<String> aliasNames = new ArrayList<>();
         if (requestAliases.isEmpty() == false) {
-            aliasNames.add(aliasTarget);
+            aliasNames.add(
+                IndexNameExpressionResolver.resolveDateMathExpression(IndexNameExpressionResolver.splitSelectorExpression(aliasTarget).v1())
+            );
             aliasNames.addAll(createNames);
             requestAliases.forEach(alias -> aliasNames.add(IndexNameExpressionResolver.resolveDateMathExpression(alias.name())));
         }
@@ -974,8 +976,8 @@ public class AuthorizationService {
             passListener.onResponse(null);
             return;
         }
-        final AuthorizationInfo authzInfo = authzContext.getAuthorizationInfo();
         final SecondaryAuthorizationRequest request = SecondaryAuthorizationRequest.forRolloverOrResize(requestInfo.getRequest(), names);
+        final AuthorizationInfo authzInfo = authzContext.getAuthorizationInfo();
         final RequestInfo additionalRequestInfo = new RequestInfo(requestInfo.getAuthentication(), request, action.name(), authzContext);
         authzEngine.authorizeIndexAction(
             additionalRequestInfo,
@@ -1581,9 +1583,11 @@ public class AuthorizationService {
          */
         static SecondaryAuthorizationRequest forRolloverOrResize(TransportRequest request, List<String> names) {
             final String[] namesArray = names.toArray(String[]::new);
-            return request instanceof RolloverRequest
-                ? new RolloverAuthorizationRequest(namesArray)
-                : new ResizeAuthorizationRequest(namesArray);
+            if (request instanceof RolloverRequest) {
+                return new RolloverAuthorizationRequest(namesArray);
+            }
+            assert request instanceof ResizeRequest : "unexpected request type [" + request.getClass() + "]";
+            return new ResizeAuthorizationRequest(namesArray);
         }
 
         @Override
@@ -1606,7 +1610,7 @@ public class AuthorizationService {
      * Thin wrapper so that authorization denial messages reference data stream names
      * instead of the indices being added or removed returned by {@link ModifyDataStreamsAction.Request#indices()}.
      */
-    private static class DataStreamAuthorizationRequest extends SecondaryAuthorizationRequest {
+    private static final class DataStreamAuthorizationRequest extends SecondaryAuthorizationRequest {
 
         DataStreamAuthorizationRequest(ModifyDataStreamsAction.Request delegate, String[] dataStreamNames) {
             super(dataStreamNames, delegate.indicesOptions());
@@ -1616,7 +1620,7 @@ public class AuthorizationService {
     /**
      * Identifies an additional rollover authorization pass in the audit trail.
      */
-    private static class RolloverAuthorizationRequest extends SecondaryAuthorizationRequest {
+    private static final class RolloverAuthorizationRequest extends SecondaryAuthorizationRequest {
 
         RolloverAuthorizationRequest(String[] names) {
             super(names);
@@ -1626,7 +1630,7 @@ public class AuthorizationService {
     /**
      * Identifies an additional resize authorization pass in the audit trail.
      */
-    private static class ResizeAuthorizationRequest extends SecondaryAuthorizationRequest {
+    private static final class ResizeAuthorizationRequest extends SecondaryAuthorizationRequest {
 
         ResizeAuthorizationRequest(String[] names) {
             super(names);

@@ -61,6 +61,7 @@ import org.elasticsearch.action.bulk.SimulateBulkAction;
 import org.elasticsearch.action.bulk.SimulateBulkRequest;
 import org.elasticsearch.action.bulk.TransportBulkAction;
 import org.elasticsearch.action.bulk.TransportShardBulkAction;
+import org.elasticsearch.action.datastreams.ModifyDataStreamsAction;
 import org.elasticsearch.action.delete.DeleteRequest;
 import org.elasticsearch.action.delete.TransportDeleteAction;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesRequest;
@@ -102,6 +103,7 @@ import org.elasticsearch.action.update.UpdateHelper;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.cluster.ClusterState;
 import org.elasticsearch.cluster.metadata.AliasMetadata;
+import org.elasticsearch.cluster.metadata.DataStreamAction;
 import org.elasticsearch.cluster.metadata.IndexAbstraction;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.IndexNameExpressionResolver;
@@ -1950,6 +1952,87 @@ public class AuthorizationServiceTests extends ESTestCase {
         verify(state, times(1)).metadata();
     }
 
+    public void testModifyDataStreamsAuthorizesTheDataStreamInASecondPass() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", true, "manage");
+    }
+
+    public void testModifyDataStreamsDeniesWhenOnlyTheBackingIndexIsAuthorized() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", false);
+    }
+
+    public void testModifyDataStreamsAuthorizesAFailureStoreActionUnderTheFailuresSelector() {
+        assertModifyDataStreamsAuthorization(
+            DataStreamAction.addFailureStoreIndex("ds", "my-index"),
+            "ds::failures",
+            true,
+            "manage_failure_store"
+        );
+    }
+
+    public void testModifyDataStreamsDeniesADataActionWhenOnlyTheFailureStoreIsAuthorized() {
+        assertModifyDataStreamsAuthorization(DataStreamAction.addBackingIndex("ds", "my-index"), "ds", false, "manage_failure_store");
+    }
+
+    private void assertModifyDataStreamsAuthorization(
+        DataStreamAction action,
+        String expectedDataStreamName,
+        boolean granted,
+        String... dataStreamPrivileges
+    ) {
+        mockMetadataWithIndex("my-index");
+        final List<IndicesPrivileges> privileges = new ArrayList<>();
+        privileges.add(IndicesPrivileges.builder().indices("my-index").privileges("manage").build());
+        if (dataStreamPrivileges.length > 0) {
+            privileges.add(IndicesPrivileges.builder().indices(action.getDataStream()).privileges(dataStreamPrivileges).build());
+        }
+        final RoleDescriptor role = new RoleDescriptor("modify_ds", null, privileges.toArray(IndicesPrivileges[]::new), null);
+        roleMap.put(role.getName(), role);
+        final Authentication authentication = createAuthentication(new User("test user", role.getName()));
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+        final ModifyDataStreamsAction.Request request = new ModifyDataStreamsAction.Request(
+            TEST_REQUEST_TIMEOUT,
+            TEST_REQUEST_TIMEOUT,
+            List.of(action)
+        );
+
+        if (granted) {
+            authorize(authentication, ModifyDataStreamsAction.NAME, request);
+        } else {
+            final ElasticsearchSecurityException e = expectThrows(
+                ElasticsearchSecurityException.class,
+                () -> authorize(authentication, ModifyDataStreamsAction.NAME, request)
+            );
+            assertThat(e, throwableWithMessage(containsString("on indices [" + expectedDataStreamName + "]")));
+        }
+
+        final String[] roles = { role.getName() };
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(ModifyDataStreamsAction.NAME),
+            eq(request),
+            authzInfoRoles(roles)
+        );
+        if (granted) {
+            verify(auditTrail).accessGranted(
+                eq(requestId),
+                eq(authentication),
+                eq(ModifyDataStreamsAction.NAME),
+                requestNamedWithIndices("DataStreamAuthorizationRequest", expectedDataStreamName),
+                authzInfoRoles(roles)
+            );
+        } else {
+            verify(auditTrail).accessDenied(
+                eq(requestId),
+                eq(authentication),
+                eq(ModifyDataStreamsAction.NAME),
+                requestNamedWithIndices("DataStreamAuthorizationRequest", expectedDataStreamName),
+                authzInfoRoles(roles)
+            );
+        }
+        verifyNoMoreInteractions(auditTrail);
+    }
+
     public void testRolloverWithAliasWithoutPermissions() {
         RolloverRequest request = new RolloverRequest("a", null);
         request.getCreateIndexRequest().alias(new Alias("a2"));
@@ -2016,6 +2099,40 @@ public class AuthorizationServiceTests extends ESTestCase {
             eq(authentication),
             eq("indices:admin/aliases"),
             requestWithIndices("a", "a2"),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        verifyNoMoreInteractions(auditTrail);
+    }
+
+    public void testRolloverWithSelectorOnTheTargetAuthorizesTheAliasesPassWithoutTheSelector() {
+        RolloverRequest request = new RolloverRequest("a::data", null);
+        request.getCreateIndexRequest().alias(new Alias("a2"));
+        mockMetadataWithIndex("a");
+        RoleDescriptor role = new RoleDescriptor(
+            "a_all",
+            null,
+            new IndicesPrivileges[] { IndicesPrivileges.builder().indices("a", "a2").privileges("all").build() },
+            null
+        );
+        final Authentication authentication = createAuthentication(new User("test user", "a_all"));
+        roleMap.put("a_all", role);
+        final String requestId = AuditUtil.getOrGenerateRequestId(threadContext);
+
+        authorize(authentication, RolloverAction.NAME, request);
+
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(RolloverAction.NAME),
+            eq(request),
+            authzInfoRoles(new String[] { role.getName() })
+        );
+        // the selector is stripped from the target, as the request interceptor does, so a role that grants "a" is enough
+        verify(auditTrail).accessGranted(
+            eq(requestId),
+            eq(authentication),
+            eq(TransportIndicesAliasesAction.NAME),
+            requestNamedWithIndices("RolloverAuthorizationRequest", "a", "a2"),
             authzInfoRoles(new String[] { role.getName() })
         );
         verifyNoMoreInteractions(auditTrail);

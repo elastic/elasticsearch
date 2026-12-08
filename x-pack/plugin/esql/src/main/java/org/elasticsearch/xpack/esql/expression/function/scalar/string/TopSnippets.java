@@ -20,9 +20,11 @@ import org.apache.lucene.search.uhighlight.CustomSeparatorBreakIterator;
 import org.apache.lucene.search.uhighlight.PassageFormatter;
 import org.apache.lucene.search.uhighlight.UnifiedHighlighter;
 import org.apache.lucene.util.BytesRef;
+import org.elasticsearch.Build;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.io.stream.StreamInput;
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.compute.ann.Evaluator;
 import org.elasticsearch.compute.ann.Fixed;
@@ -98,6 +100,8 @@ public class TopSnippets extends EsqlScalarFunction
     );
     public static final FunctionDefinition DEFINITION = FunctionDefinition.def(TopSnippets.class)
         .ternary(TopSnippets::new)
+        // The type option is snapshot-only until released.
+        .snapshotCapabilities("semantic_chunks")
         .name("top_snippets");
 
     static final int DEFAULT_NUM_SNIPPETS = 5;
@@ -122,11 +126,48 @@ public class TopSnippets extends EsqlScalarFunction
     private static final String DOC_ORDER = "none";
     private static final String SCORE_ORDER = "score";
     private static final String ANALYZER = "analyzer";
+    private static final String TYPE = "type";
 
     static final String DEFAULT_PRE_TAG = "<em>";
     static final String DEFAULT_POST_TAG = "</em>";
     static final String DEFAULT_ENCODER = "default";
 
+    /**
+     * How snippets are picked from a {@code semantic_text} field: {@code lexical} scores pieces of the text by words (the original
+     * behavior), {@code semantic} returns the chunks stored at index time ranked by the field's embeddings, and {@code auto} picks
+     * chunks when it can. Every other field is always lexical. Nothing consumes the choice yet: {@code semantic} fails verification.
+     */
+    public enum Type {
+        AUTO("auto"),
+        SEMANTIC("semantic"),
+        LEXICAL("lexical");
+
+        private final String optionValue;
+
+        Type(String optionValue) {
+            this.optionValue = optionValue;
+        }
+
+        private static Type fromOptionValue(String value) {
+            for (Type type : values()) {
+                if (type.optionValue.equals(value)) {
+                    return type;
+                }
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Whether the {@code type} option exists. Every piece of work added for it checks this first, so release builds do none of it.
+     * Releasing the option removes the flag.
+     */
+    private static final boolean TYPE_OPTION_ENABLED = Build.current().isSnapshot();
+
+    /** Release builds cannot set the option, so their default is pinned to {@code lexical}. Releasing the option flips this. */
+    static final Type DEFAULT_TYPE = TYPE_OPTION_ENABLED ? Type.AUTO : Type.LEXICAL;
+
+    /** Keep free of snapshot-only keys: its key set appears in the unknown-option error, which must not change on release. */
     public static final Map<String, DataType> ALLOWED_OPTIONS = Map.ofEntries(
         entry(NUM_SNIPPETS, DataType.INTEGER),
         entry(NUM_WORDS, DataType.INTEGER),
@@ -137,6 +178,22 @@ public class TopSnippets extends EsqlScalarFunction
         entry(ORDER, DataType.KEYWORD),
         entry(ANALYZER, DataType.KEYWORD)
     );
+
+    /**
+     * {@link #ALLOWED_OPTIONS} plus the snapshot-only keys. {@code type} has no {@code @MapParam.MapParamEntry} on purpose: the
+     * generated docs and Kibana definition would list an option that release builds reject. Add the entry when releasing it.
+     */
+    private static final Map<String, DataType> SNAPSHOT_ALLOWED_OPTIONS = withSnapshotOptions(ALLOWED_OPTIONS);
+
+    private static Map<String, DataType> withSnapshotOptions(Map<String, DataType> releaseOptions) {
+        Map<String, DataType> options = new HashMap<>(releaseOptions);
+        options.put(TYPE, DataType.KEYWORD);
+        return Map.copyOf(options);
+    }
+
+    private static Map<String, DataType> allowedOptions() {
+        return TYPE_OPTION_ENABLED ? SNAPSHOT_ALLOWED_OPTIONS : ALLOWED_OPTIONS;
+    }
 
     @FunctionInfo(
         appliesTo = { @FunctionAppliesTo(lifeCycle = FunctionAppliesToLifecycle.PREVIEW, version = "9.3.0") },
@@ -266,7 +323,7 @@ public class TopSnippets extends EsqlScalarFunction
         source().writeTo(out);
         out.writeNamedWriteable(field);
         out.writeNamedWriteable(query);
-        out.writeOptionalNamedWriteable(options);
+        out.writeOptionalNamedWriteable(TYPE_OPTION_ENABLED ? withoutType(options) : options);
     }
 
     @Override
@@ -301,7 +358,7 @@ public class TopSnippets extends EsqlScalarFunction
             topSnippetsOptions = TopSnippetsOptions.DEFAULT;
             return TypeResolution.TYPE_RESOLVED;
         }
-        return resolve(options(), source(), THIRD, ALLOWED_OPTIONS, opts -> {
+        return resolve(options(), source(), THIRD, allowedOptions(), opts -> {
             validateOptions(opts);
             topSnippetsOptions = topSnippetsOptions(opts);
         });
@@ -329,12 +386,15 @@ public class TopSnippets extends EsqlScalarFunction
 
     @Override
     public void postAnalysisVerification(Failures failures) {
-        // Per-expression analysis-time checks are handled by the AnalysisRegistry overload below;
-        // the constant-query check lives in postOptimizationVerification, which runs after folding.
+        // The constant-query check lives in postOptimizationVerification, which runs after folding.
+        if (TYPE_OPTION_ENABLED && topSnippetsOptions().type() == Type.SEMANTIC) {
+            failures.add(fail(this, "'{}' option value '{}' of [{}] is not available yet", TYPE, Type.SEMANTIC.optionValue, sourceText()));
+        }
     }
 
     @Override
     public void postAnalysisVerification(AnalysisRegistry analysisRegistry, Failures failures) {
+        postAnalysisVerification(failures);
         try {
             PlannerUtils.resolveAnalyzer(topSnippetsOptions().analyzerName(), analysisRegistry);
         } catch (InvalidArgumentException e) {
@@ -342,9 +402,15 @@ public class TopSnippets extends EsqlScalarFunction
         }
     }
 
+    /**
+     * {@code numWordsSet} tells an absent {@code num_words} (whole chunks) from an explicit {@link #DEFAULT_WORD_SIZE}. A null value
+     * counts as absent, as it does for lexical snippets.
+     */
     private record TopSnippetsOptions(
+        Type type,
         int numSnippets,
         int numWords,
+        boolean numWordsSet,
         boolean docOrder,
         boolean highlight,
         String preTag,
@@ -353,8 +419,10 @@ public class TopSnippets extends EsqlScalarFunction
         String analyzerName
     ) {
         private static final TopSnippetsOptions DEFAULT = new TopSnippetsOptions(
+            DEFAULT_TYPE,
             DEFAULT_NUM_SNIPPETS,
             DEFAULT_WORD_SIZE,
+            false,
             false,
             false,
             DEFAULT_PRE_TAG,
@@ -378,7 +446,7 @@ public class TopSnippets extends EsqlScalarFunction
             return TopSnippetsOptions.DEFAULT;
         }
         Map<String, Object> opts = new HashMap<>();
-        Options.populateMap((MapExpression) options, opts, source(), THIRD, ALLOWED_OPTIONS);
+        Options.populateMap((MapExpression) options, opts, source(), THIRD, allowedOptions());
         validateOptions(opts);
         return topSnippetsOptions(opts);
     }
@@ -386,8 +454,10 @@ public class TopSnippets extends EsqlScalarFunction
     private static TopSnippetsOptions topSnippetsOptions(Map<String, Object> options) {
         boolean highlight = Boolean.TRUE.equals(options.get(HIGHLIGHT));
         return new TopSnippetsOptions(
+            TYPE_OPTION_ENABLED && options.containsKey(TYPE) ? Type.fromOptionValue((String) options.get(TYPE)) : DEFAULT_TYPE,
             extractIntegerOption(options, NUM_SNIPPETS, DEFAULT_NUM_SNIPPETS),
             extractIntegerOption(options, NUM_WORDS, DEFAULT_WORD_SIZE),
+            options.get(NUM_WORDS) != null,
             DOC_ORDER.equals(options.get(ORDER)),
             highlight,
             (String) options.getOrDefault(PRE_TAG, DEFAULT_PRE_TAG),
@@ -404,6 +474,23 @@ public class TopSnippets extends EsqlScalarFunction
         validateOrder(options);
         validateAnalyzer(options);
         validateHighlightOnlyOptions(options);
+        if (TYPE_OPTION_ENABLED) {
+            validateType(options);
+        }
+    }
+
+    private static void validateType(Map<String, Object> options) {
+        if (options.containsKey(TYPE) && Type.fromOptionValue((String) options.get(TYPE)) == null) {
+            Object value = options.get(TYPE);
+            throw new InvalidArgumentException(
+                "'{}' option must be '{}', '{}', or '{}', found [{}]",
+                TYPE,
+                Type.AUTO.optionValue,
+                Type.SEMANTIC.optionValue,
+                Type.LEXICAL.optionValue,
+                value
+            );
+        }
     }
 
     private static void validateOrder(Map<String, Object> options) {
@@ -512,6 +599,48 @@ public class TopSnippets extends EsqlScalarFunction
     }
 
     Expression options() {
+        return options;
+    }
+
+    /** Requires a resolved function: type resolution is what validates the options. */
+    public Type type() {
+        return topSnippetsOptions().type();
+    }
+
+    /**
+     * Chunk mode options, mapped from {@code num_snippets}, {@code order} and {@code num_words}.
+     *
+     * @param numWords leading words kept from each chunk; {@code 0} keeps whole chunks and is what an absent {@code num_words}
+     *                 means, unlike for lexical snippets where it means {@link #DEFAULT_WORD_SIZE}
+     */
+    public record ChunkOptions(int numChunks, boolean scoreOrder, int numWords) {}
+
+    /** Requires a resolved function: type resolution is what validates the options. */
+    public ChunkOptions chunkOptions() {
+        TopSnippetsOptions opts = topSnippetsOptions();
+        return new ChunkOptions(opts.numSnippets(), opts.docOrder() == false, opts.numWordsSet() ? opts.numWords() : 0);
+    }
+
+    /** Whether {@code highlight} or {@code analyzer} is set; the tag and encoder options require {@code highlight}. */
+    public boolean hasLexicalOnlyOptions() {
+        TopSnippetsOptions opts = topSnippetsOptions();
+        return opts.highlight() || opts.analyzerName() != null;
+    }
+
+    /** Older nodes reject {@code type}, and the method is settled before a plan is serialized, so it is not sent. */
+    private static Expression withoutType(Expression options) {
+        if (options instanceof MapExpression map && map.containsKey(TYPE)) {
+            List<Expression> kept = new ArrayList<>();
+            List<Expression> entries = map.children();
+            for (int i = 0; i < entries.size(); i += 2) {
+                if (entries.get(i) instanceof Literal key && TYPE.equals(BytesRefs.toString(key.value()))) {
+                    continue;
+                }
+                kept.add(entries.get(i));
+                kept.add(entries.get(i + 1));
+            }
+            return kept.isEmpty() ? null : new MapExpression(map.source(), kept);
+        }
         return options;
     }
 

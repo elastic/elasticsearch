@@ -46,6 +46,7 @@ public final class AshFastScanScorer implements AshBlockScorer {
         in.readBytes(codes, 0, blockSize * pairs);
         for (int i = 0; i < blockSize; i++) {
             int sum = 0;
+            // vector i's byte of pair p is at p * blockSize + i; each of its nibbles looks up its group's table
             for (int p = 0; p < pairs; p++) {
                 int b = codes[p * blockSize + i] & 0xFF;
                 int lo = b & (AshFastScan.TABLE_ENTRIES - 1);

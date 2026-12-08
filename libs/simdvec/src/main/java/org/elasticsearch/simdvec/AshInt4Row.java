@@ -76,6 +76,7 @@ public final class AshInt4Row {
         int padded = paddedDims(nDims);
         for (int chunk = 0; chunk < padded; chunk += CHUNK_DIMS) {
             int half = chunkHalf(padded, chunk);
+            // byte i of the chunk: dimension chunk + i in the low nibble, chunk + half + i in the high nibble
             for (int i = 0; i < half; i++) {
                 int lo = level(levels, offset, nDims, chunk + i);
                 int hi = level(levels, offset, nDims, chunk + half + i);
@@ -101,11 +102,13 @@ public final class AshInt4Row {
             maxAbs = Math.max(maxAbs, Math.abs(q[j]));
             sum += q[j];
         }
+        // symmetric quantization: the largest magnitude maps to MAX_QUERY_VALUE, so zero stays zero
         float scale = maxAbs > 0 ? maxAbs / MAX_QUERY_VALUE : 1f;
         byte[] q8 = new byte[paddedDims(nDims)];
         for (int j = 0; j < nDims; j++) {
             q8[j] = (byte) Math.clamp(Math.round(q[j] / scale), -MAX_QUERY_VALUE, MAX_QUERY_VALUE);
         }
+        // the kernels multiply unsigned levels; subtracting CENTER * sum(q) once centers them for every document
         return new AshPreparedQuery(new ScoringQuery(q8), scale, (float) (-CENTER * sum));
     }
 }

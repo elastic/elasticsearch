@@ -72,8 +72,18 @@ public final class AshFastScan {
     }
 
     /**
-     * Packs a block of {@code count} vectors, given as unsigned levels in {@code [0, 2^bitsPerDim)} ({@code count * nDims} of
-     * them, vector after vector), into {@code out[0 .. count * pairs)}.
+     * Packs the codes of a block of vectors into {@code out}, in the layout of the class documentation.
+     * <p>
+     * As in the BBQ packing of {@link ESVectorUtil#pack1BitValues} and {@link ESVectorUtil#pack2BitValues}, several levels
+     * share a byte. Here a byte holds two 4-bit groups of one vector, and the bytes of the block's vectors are interleaved
+     * pair by pair, so that a kernel reads the same pair of groups of every vector of the block at once.
+     *
+     * @param levels the unsigned levels of the vectors, each in {@code [0, 2^bitsPerDim)}: one byte per dimension,
+     *               {@code nDims} per vector, vector after vector
+     * @param count the number of vectors in the block, at most {@link #BLOCK_SIZE}
+     * @param nDims the number of dimensions of each vector
+     * @param bitsPerDim the bits of each level, 1 or 2
+     * @param out receives the {@code count * pairs(nDims, bitsPerDim)} bytes of the block
      */
     public static void packBlock(byte[] levels, int count, int nDims, int bitsPerDim, byte[] out) {
         checkBits(bitsPerDim);
@@ -85,6 +95,8 @@ public final class AshFastScan {
         for (int i = 0; i < count; i++) {
             final int base = i * nDims;
             for (int p = 0; p < pairs; p++) {
+                // pair p holds groups 2p (low nibble) and 2p + 1 (high nibble); its bytes for the block's vectors are
+                // stored together, vector i at p * count + i
                 int lo = group(levels, base, nDims, 2 * p * dimsPerGroup, dimsPerGroup, bitsPerDim);
                 int hi = group(levels, base, nDims, (2 * p + 1) * dimsPerGroup, dimsPerGroup, bitsPerDim);
                 out[p * count + i] = (byte) (lo | (hi << GROUP_BITS));
@@ -92,8 +104,13 @@ public final class AshFastScan {
         }
     }
 
+    /**
+     * The 4-bit value of the group starting at dimension {@code firstDim}, with dimension {@code s} of the group in bits
+     * {@code s * bitsPerDim}.
+     */
     private static int group(byte[] levels, int base, int nDims, int firstDim, int dimsPerGroup, int bitsPerDim) {
         int v = 0;
+        // dimensions past nDims (padding of the last group) are left at 0
         for (int s = 0; s < dimsPerGroup && firstDim + s < nDims; s++) {
             int level = levels[base + firstDim + s] & 0xFF;
             assert level < 1 << bitsPerDim : "level " + level + " does not fit in " + bitsPerDim + " bits";
@@ -115,6 +132,8 @@ public final class AshFastScan {
         final float[] tables = new float[groups * TABLE_ENTRIES];
         final float[] mins = new float[groups];
         float maxSpan = 0;
+        // first the exact tables: entry e of group m is the group's contribution to <q, code - center> when the group's
+        // 4-bit value is e, the sum over its dimensions s of q times the centered level that e holds in bits s * bitsPerDim
         for (int m = 0; m < groups; m++) {
             float min = Float.POSITIVE_INFINITY;
             float max = Float.NEGATIVE_INFINITY;
@@ -123,7 +142,7 @@ public final class AshFastScan {
                 for (int s = 0; s < dimsPerGroup; s++) {
                     int dim = m * dimsPerGroup + s;
                     if (dim < nDims) {
-                        value += q[dim] * (((e >>> (s * bitsPerDim)) & mask) - center);
+                        value = Math.fma(q[dim], ((e >>> (s * bitsPerDim)) & mask) - center, value);
                     }
                 }
                 tables[m * TABLE_ENTRIES + e] = value;
@@ -133,6 +152,8 @@ public final class AshFastScan {
             mins[m] = min;
             maxSpan = Math.max(maxSpan, max - min);
         }
+        // then quantize every table relative to its own minimum, with one scale for all of them so that entries of different
+        // groups add up; the minimums, which every code adds once per group, add up to the bias
         final float tableScale = maxSpan > 0 ? MAX_ENTRY / maxSpan : 1f;
         final byte[] quantized = new byte[groups * TABLE_ENTRIES];
         double bias = 0;

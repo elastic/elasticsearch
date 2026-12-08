@@ -69,6 +69,7 @@ public final class ScalarConversionFunction extends PromqlFunctionCall {
         // The result has no labels, so the child's label set is irrelevant: it exposes none.
         IntermediateResult child = context.withRequired(TranslationSchema.EMPTY).translate(child());
         if (readsOnlyTheStep(child, context)) {
+            // A constant vector has no element where a filter comparison fails, and scalar() of no element is NaN.
             Literal nan = new Literal(source(), Double.NaN, DataType.DOUBLE);
             Expression value = new Coalesce(source(), new ToDouble(source(), child.value()), List.of(nan));
             return new IntermediateResult(child.plan(), TranslationSchema.EMPTY, value, child.step(), child.pendingFilter());

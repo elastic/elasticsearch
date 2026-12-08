@@ -17,6 +17,9 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
@@ -150,10 +153,19 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
     }
 
     /**
-     * A bare null is the field being absent, while a null inside the field's own array keeps its slot. Mixing the shapes in one batch, in
-     * random order, checks that the columnar path tells them apart per document the way the row path does.
+     * A bare null is the field being absent, and so is a null inside the field's own array, unless the index was created before
+     * {@link IndexVersions#COLUMNAR_DROPS_NULL_ELEMENTS}, where it keeps its slot. Mixing the shapes in one batch, in random
+     * order, checks that the columnar path tells them apart per document the way the row path does.
      */
     public void testBareNullsAndNullArraysInOneBatch() throws IOException {
+        assertBareNullsAndNullArraysInOneBatch(IndexVersion.current());
+    }
+
+    public void testBareNullsAndNullArraysInOneBatchOnLegacyIndex() throws IOException {
+        assertBareNullsAndNullArraysInOneBatch(IndexVersionUtils.getPreviousVersion(IndexVersions.COLUMNAR_DROPS_NULL_ELEMENTS));
+    }
+
+    private void assertBareNullsAndNullArraysInOneBatch(IndexVersion version) throws IOException {
         List<String> sources = new ArrayList<>(
             List.of(
                 "{\"f\":null}",
@@ -171,6 +183,7 @@ public class IpFieldMapperColumnarCompatibilityTests extends AbstractColumnarMap
             docs[i] = doc("d" + i, i + 1, sources.get(i));
         }
         assertColumnarMatchesXContent(
+            version,
             mapping(b -> b.startObject(FIELD).field("type", "ip").endObject()),
             columnarSettings(),
             batch("bare nulls and null arrays", 1L, docs)

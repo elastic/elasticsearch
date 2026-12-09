@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.action;
 
 import org.elasticsearch.ResourceNotFoundException;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xpack.esql.streaming.DeleteStreamResultRequest;
@@ -33,7 +34,8 @@ public class EsqlStreamActionsIT extends AbstractEsqlIntegTestCase {
     }
 
     private static GetStreamResultRequest get(String id) {
-        return new GetStreamResultRequest(id, 0, GetStreamResultRequest.NO_LIMIT, GetStreamResultRequest.NO_LIMIT, null);
+        return new GetStreamResultRequest(id, 0, GetStreamResultRequest.NO_LIMIT, GetStreamResultRequest.NO_LIMIT, null)
+            .withResultStreamListener(ActionListener.noop());
     }
 
     public void testGetIsNotFound() {

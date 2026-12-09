@@ -53,6 +53,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Neg
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping;
+import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -69,6 +71,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
@@ -234,6 +237,8 @@ public class Verifier {
             checkBucketIncludeEmptyBucketsNotInInlineStats(p, failures);
         });
 
+        checkIntoMapping(plan, context, failures, warnings);
+
         if (failures.hasFailures() == false) {
             licenseCheck(plan, failures);
         }
@@ -244,6 +249,23 @@ public class Verifier {
         }
 
         return failures.failures();
+    }
+
+    /**
+     * Checks the columns {@code INTO} writes against the destination's mapping in the coordinator's cluster metadata, so that a
+     * query the destination could never take fails before writing anything. A destination whose mapping cannot be known yet,
+     * such as a missing index that no template matches, is left to the destination.
+     */
+    private static void checkIntoMapping(LogicalPlan plan, AnalyzerContext context, Failures failures, Consumer<String> warnings) {
+        if (context.projectMetadata() == null) {
+            return;
+        }
+        plan.forEachDown(Into.class, into -> {
+            IntoDestinationMapping mapping = IntoDestinationMapping.resolve(context.projectMetadata(), into.destination());
+            if (mapping != null) {
+                IntoMappingCheck.check(into, mapping, failures, warnings);
+            }
+        });
     }
 
     /**

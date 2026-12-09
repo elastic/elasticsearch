@@ -164,6 +164,7 @@ import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.inference.ResolvedInference;
 import org.elasticsearch.xpack.esql.into.IntoDestinations;
+import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.ApplyWindowFilter;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.SubstituteSurrogateExpressions;
@@ -385,6 +386,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 ReplaceAnyParams.lastResort(),
                 new HideNestedScopeFields(),
                 new RejectCollisionsPolicyIntoDataStream(),
+                new DropMetadataColumnsFromInto(),
                 new ResolveDescribe(),
                 new DetermineUnmappedFieldsToKeep(),
                 new ResolveImplicitTimeSeriesIdentityGrouping(),
@@ -597,6 +599,41 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 throw new VerificationException(List.of(Failure.fail(into, MSG, collisions.optionValue(), into.destination())));
             }
             return into;
+        }
+    }
+
+    /**
+     * Drops the metadata columns, such as {@code _source}, {@code _index} or {@code _score}, from what {@code INTO} writes, other than
+     * {@code _id}, which names the document. They are not fields of the document: the destination would reject some and
+     * store others as misleading fields. A warning says which columns were dropped.
+     */
+    private static class DropMetadataColumnsFromInto extends ParameterizedAnalyzerRule<Into, AnalyzerContext> {
+
+        @Override
+        protected boolean skipResolved() {
+            return false;
+        }
+
+        @Override
+        protected LogicalPlan rule(Into into, AnalyzerContext context) {
+            if (into.child().resolved() == false) {
+                return into;
+            }
+            List<Attribute> kept = new ArrayList<>();
+            List<String> dropped = new ArrayList<>();
+            for (Attribute column : into.child().output()) {
+                if (IntoMappingCheck.isMetadataColumn(column.name())) {
+                    dropped.add(column.name());
+                } else {
+                    kept.add(column);
+                }
+            }
+            if (dropped.isEmpty()) {
+                return into;
+            }
+            String subject = dropped.size() == 1 ? "metadata column " : "metadata columns ";
+            context.deferredHeaderWarnings().add("INTO dropped " + subject + dropped + " from the rows it writes");
+            return into.replaceChild(new Project(into.source(), into.child(), kept));
         }
     }
 

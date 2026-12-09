@@ -578,9 +578,23 @@ public class EndpointMetadataParserTests extends ESTestCase {
         assertThat(EndpointMetadataParser.rerankCapabilityFromMap(new HashMap<>(), ROOT), nullValue());
     }
 
-    public void testRerankCapabilityFromMap_UnknownScoring_ReturnsNull() {
+    /**
+     * A scoring from a newer upstream service is kept as {@code unknown}, not dropped, so callers can tell it apart from a missing
+     * block and avoid assuming scores are comparable across requests.
+     */
+    public void testRerankCapabilityFromMap_UnrecognizedScoring_IsUnknown() {
         var map = new HashMap<String, Object>();
-        map.put(SCORING_FIELD_NAME, "unknown_future_scoring");
+        map.put(SCORING_FIELD_NAME, "unrecognized_future_scoring");
+
+        assertThat(
+            EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT),
+            equalTo(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.UNKNOWN))
+        );
+    }
+
+    public void testRerankCapabilityFromMap_MissingScoring_ReturnsNull() {
+        var map = new HashMap<String, Object>();
+        map.put("some_other_field", "value");
 
         assertThat(EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT), nullValue());
     }

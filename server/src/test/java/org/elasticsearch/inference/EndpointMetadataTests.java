@@ -531,16 +531,16 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
     }
 
     /**
-     * The upstream service may add scoring values this node does not know about. They are dropped rather than failing the whole
-     * authorization response, matching how unknown template policies are handled.
+     * The upstream service may add scoring values this node does not know about. They are kept as {@code unknown} instead of being
+     * dropped, so callers can tell them apart from an endpoint that advertises nothing.
      */
-    public void testCapabilitiesParse_RerankWithUnknownScoring_IsDropped() throws IOException {
+    public void testCapabilitiesParse_RerankWithUnrecognizedScoring_IsUnknown() throws IOException {
         var json = """
             { "rerank": { "scoring": "setwise" }, "context_window": { "max_input_tokens": 10 } }
             """;
         try (var parser = createParser(JsonXContent.jsonXContent, json)) {
             var capabilities = EndpointMetadata.Capabilities.parse(parser);
-            assertNull(capabilities.rerank());
+            assertThat(capabilities.rerank(), is(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.UNKNOWN)));
             assertThat(capabilities.contextWindow(), is(new EndpointMetadata.ContextWindow(10, null)));
         }
     }
@@ -560,7 +560,9 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
         assertThat(EndpointMetadata.RerankScoring.fromString(" POINTWISE "), is(EndpointMetadata.RerankScoring.POINTWISE));
         assertThat(EndpointMetadata.RerankScoring.LISTWISE.toString(), is("listwise"));
         assertThat(EndpointMetadata.RerankScoring.POINTWISE.toString(), is("pointwise"));
-        expectThrows(IllegalArgumentException.class, () -> EndpointMetadata.RerankScoring.fromString("setwise"));
+        assertThat(EndpointMetadata.RerankScoring.fromString("unknown"), is(EndpointMetadata.RerankScoring.UNKNOWN));
+        assertThat(EndpointMetadata.RerankScoring.fromString("setwise"), is(EndpointMetadata.RerankScoring.UNKNOWN));
+        assertThat(EndpointMetadata.RerankScoring.UNKNOWN.toString(), is("unknown"));
     }
 
     public void testTemplatePolicy_FromString() {

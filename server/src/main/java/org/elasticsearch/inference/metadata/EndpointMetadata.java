@@ -771,14 +771,26 @@ public record EndpointMetadata(
      *     <li>{@link #POINTWISE}: each document is scored independently, so scores are comparable across requests.</li>
      *     <li>{@link #LISTWISE}: the documents of a request are scored jointly, so a score depends on the other documents in the
      *     same request and is not comparable across requests.</li>
+     *     <li>{@link #UNKNOWN}: the upstream service advertised a scoring this node does not know about. Callers must not assume
+     *     scores are comparable across requests, so they should treat it like {@link #LISTWISE} and avoid splitting the input.</li>
      * </ul>
+     * The values are serialized by ordinal: append new values at the end and gate them on a new transport version.
      */
     public enum RerankScoring {
         POINTWISE,
-        LISTWISE;
+        LISTWISE,
+        UNKNOWN;
 
+        /**
+         * @return the matching scoring, or {@link #UNKNOWN} when the name is not a scoring this node knows about, so a newer
+         * upstream service can add values without breaking older nodes
+         */
         public static RerankScoring fromString(String name) {
-            return valueOf(name.trim().toUpperCase(Locale.ROOT));
+            try {
+                return valueOf(name.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException e) {
+                return UNKNOWN;
+            }
         }
 
         @Override
@@ -791,7 +803,8 @@ public record EndpointMetadata(
      * Rerank capability advertised by the upstream service. Elasticsearch stores and displays it so callers can decide how to shape
      * their requests; it never enforces anything, because the upstream service may be ahead of the stored copy.
      *
-     * @param scoring how the model scores documents, never {@code null}; an unknown scoring value drops the whole block on parse
+     * @param scoring how the model scores documents, never {@code null}; a scoring this node does not know about is
+     *                {@link RerankScoring#UNKNOWN}
      */
     public record RerankCapability(RerankScoring scoring) implements ToXContentObject, Writeable {
 
@@ -800,16 +813,7 @@ public record EndpointMetadata(
         private static final ConstructingObjectParser<RerankCapability, Void> PARSER = new ConstructingObjectParser<>(
             "endpoint_metadata_rerank_capability",
             true,
-            args -> {
-                if (args[0] instanceof String scoringString) {
-                    try {
-                        return new RerankCapability(RerankScoring.fromString(scoringString));
-                    } catch (Exception ignored) {
-                        // An unknown scoring from a newer upstream service is ignored rather than failing the whole response
-                    }
-                }
-                return null;
-            }
+            args -> args[0] instanceof String scoringString ? new RerankCapability(RerankScoring.fromString(scoringString)) : null
         );
 
         static {
@@ -821,7 +825,7 @@ public record EndpointMetadata(
         }
 
         /**
-         * @return the parsed capability, or {@code null} when the scoring is missing or unknown to this node
+         * @return the parsed capability, or {@code null} when the scoring is missing
          */
         @Nullable
         public static RerankCapability parse(XContentParser parser) throws IOException {

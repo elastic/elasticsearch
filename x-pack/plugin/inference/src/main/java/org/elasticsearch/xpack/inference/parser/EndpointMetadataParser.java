@@ -246,8 +246,8 @@ public final class EndpointMetadataParser {
 
     /**
      * Parse {@link EndpointMetadata.RerankCapability} from the rerank sub-map.
-     * Returns {@code null} if the map is null or empty, or if the scoring is missing or unknown to this node, matching the lenient
-     * handling of unknown template policies.
+     * Returns {@code null} if the map is null or empty or the scoring is missing. A scoring this node does not know about is kept
+     * as {@link EndpointMetadata.RerankScoring#UNKNOWN} so callers can tell it apart from no information.
      */
     @Nullable
     static EndpointMetadata.RerankCapability rerankCapabilityFromMap(@Nullable Map<String, Object> map, String root) {
@@ -258,11 +258,7 @@ public final class EndpointMetadataParser {
         if (scoringString == null) {
             return null;
         }
-        try {
-            return new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.fromString(scoringString));
-        } catch (IllegalArgumentException ignored) {
-            return null;
-        }
+        return new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.fromString(scoringString));
     }
 
     /**

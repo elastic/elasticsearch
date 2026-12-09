@@ -95,6 +95,12 @@ public final class FetchedHits {
         }
     }
 
+    public static void releaseRowsFrom(List<List<SearchHit>> rows, int row, int column) {
+        List<SearchHit> first = rows.get(row);
+        release(first.subList(column, first.size()));
+        releaseRows(rows.subList(row + 1, rows.size()));
+    }
+
     private static boolean missingHit(List<SearchHit> row) {
         for (SearchHit hit : row) {
             if (hit == null) {

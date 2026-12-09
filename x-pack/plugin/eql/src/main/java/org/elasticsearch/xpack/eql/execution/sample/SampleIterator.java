@@ -326,7 +326,8 @@ public class SampleIterator implements Executable {
             false,
             timeTook(),
             failures,
-            EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards())
+            EqlClusterShards.withSearchFailures(client.clusterShards(), failures, client.pitUnavailableShards()),
+            client.usesExternalPointInTime()
         );
     }
 

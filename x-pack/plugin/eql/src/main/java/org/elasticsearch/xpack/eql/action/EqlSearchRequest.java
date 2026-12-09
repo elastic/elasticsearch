@@ -24,6 +24,7 @@ import org.elasticsearch.search.crossproject.TargetProjects;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskId;
+import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.ObjectParser;
 import org.elasticsearch.xcontent.ObjectParser.ValueType;
 import org.elasticsearch.xcontent.ParseField;
@@ -79,6 +80,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     // because a proxied cross-cluster request must re-resolve on the executing cluster — a caller's resolution describes
     // the caller's view of the mapping.
     private transient FieldCapabilitiesResponse preResolvedFieldCaps;
+    private transient ExternalPointInTime externalPointInTime;
 
     // Async settings
     private TimeValue waitForCompletionTimeout = null;
@@ -215,6 +217,32 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
 
         if (maxSamplesPerKey < 1) {
             validationException = addValidationError("max_samples_per_key must be greater than 0", validationException);
+        }
+
+        if (externalPointInTime != null) {
+            if (waitForCompletionTimeout != null) {
+                validationException = addValidationError(
+                    "[wait_for_completion_timeout] is not supported with an external point in time",
+                    validationException
+                );
+            }
+            if (projectRouting != null || (indicesOptions != null && indicesOptions.resolveCrossProjectIndexExpression())) {
+                validationException = addValidationError(
+                    "cross-project search is not supported with an external point in time",
+                    validationException
+                );
+            }
+            if (indices != null) {
+                for (String index : indices) {
+                    if (index != null && RemoteClusterAware.isRemoteIndexName(index)) {
+                        validationException = addValidationError(
+                            "remote index [" + index + "] is not supported with an external point in time",
+                            validationException
+                        );
+                        break;
+                    }
+                }
+            }
         }
 
         return validationException;
@@ -364,6 +392,15 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
         FieldCapabilitiesResponse caps = preResolvedFieldCaps;
         preResolvedFieldCaps = null;
         return caps;
+    }
+
+    public EqlSearchRequest externalPointInTime(ExternalPointInTime externalPointInTime) {
+        this.externalPointInTime = externalPointInTime;
+        return this;
+    }
+
+    public ExternalPointInTime externalPointInTime() {
+        return externalPointInTime;
     }
 
     public QueryBuilder filter() {
@@ -539,6 +576,7 @@ public class EqlSearchRequest extends UntypedActionRequest implements IndicesReq
     @Override
     public void writeTo(StreamOutput out) throws IOException {
         assert preResolvedFieldCaps == null : "pre-resolved field caps are coordinator-local and must never be serialized";
+        assert externalPointInTime == null : "an external point in time is coordinator-local and must never be serialized";
         super.writeTo(out);
         out.writeStringArrayNullable(indices);
         indicesOptions.writeIndicesOptions(out);

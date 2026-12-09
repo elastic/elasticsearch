@@ -40,6 +40,10 @@ public interface QueryClient {
 
     default void close(ActionListener<Boolean> closed) {}
 
+    default boolean usesExternalPointInTime() {
+        return false;
+    }
+
     void fetchHits(Iterable<List<HitReference>> refs, ActionListener<List<List<SearchHit>>> listener);
 
     default void multiQuery(List<SearchRequest> searches, ActionListener<MultiSearchResponse> listener) {}

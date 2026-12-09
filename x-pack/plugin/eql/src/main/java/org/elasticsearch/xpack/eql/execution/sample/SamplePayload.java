@@ -13,6 +13,7 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse.Event;
 import org.elasticsearch.xpack.eql.execution.payload.AbstractPayload;
+import org.elasticsearch.xpack.eql.execution.search.FetchedHits;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -27,7 +28,8 @@ class SamplePayload extends AbstractPayload {
         boolean timedOut,
         TimeValue timeTook,
         List<ShardSearchFailure> shardFailures,
-        List<EqlClusterShards> clusterShards
+        List<EqlClusterShards> clusterShards,
+        boolean withDocReferences
     ) {
         super(timedOut, timeTook, shardFailures, clusterShards);
         values = new ArrayList<>(samples.size());
@@ -36,10 +38,14 @@ class SamplePayload extends AbstractPayload {
             Sample s = samples.get(i);
             List<SearchHit> hits = docs.get(i);
             List<Event> events = new ArrayList<>(hits.size());
-            for (SearchHit hit : hits) {
+            for (int j = 0; j < hits.size(); j++) {
+                SearchHit hit = hits.get(j);
                 try {
                     // Event(SearchHit) owns _source and fetch fields; then release the hit.
-                    events.add(new Event(hit));
+                    events.add(new Event(hit, withDocReferences));
+                } catch (RuntimeException e) {
+                    FetchedHits.releaseRowsFrom(docs, i, j + 1);
+                    throw e;
                 } finally {
                     hit.decRef();
                 }

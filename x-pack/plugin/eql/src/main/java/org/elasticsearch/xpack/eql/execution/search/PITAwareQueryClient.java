@@ -30,6 +30,7 @@ import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
+import org.elasticsearch.xpack.eql.action.ExternalPointInTime;
 import org.elasticsearch.xpack.eql.session.EqlSession;
 import org.elasticsearch.xpack.eql.util.SearchHitUtils;
 import org.elasticsearch.xpack.ql.index.IndexResolver;
@@ -59,6 +60,7 @@ public class PITAwareQueryClient extends BasicQueryClient {
     private List<ShardSearchFailure> pitFailures = List.of();
     private final TimeValue keepAlive;
     private final QueryBuilder filter;
+    private final ExternalPointInTime externalPit;
     private List<EqlClusterShards> clusterShards = List.of();
     private Map<String, Set<String>> pitUnavailableShards = Map.of();
 
@@ -66,6 +68,11 @@ public class PITAwareQueryClient extends BasicQueryClient {
         super(eqlSession);
         this.keepAlive = eqlSession.configuration().requestTimeout();
         this.filter = eqlSession.configuration().filter();
+        this.externalPit = eqlSession.configuration().externalPointInTime();
+        if (externalPit != null) {
+            pitId = externalPit.id();
+            clusterShards = externalPit.clusterShards();
+        }
     }
 
     @Override
@@ -135,6 +142,9 @@ public class PITAwareQueryClient extends BasicQueryClient {
         return wrap(r -> {
             // get pid
             pitId = pitIdExtractor.apply(r);
+            if (externalPit != null) {
+                externalPit.idConsumer().accept(pitId);
+            }
             listener.onResponse(r);
         },
             // always close PIT in case of exceptions
@@ -197,6 +207,10 @@ public class PITAwareQueryClient extends BasicQueryClient {
 
     @Override
     public void close(ActionListener<Boolean> listener) {
+        if (externalPit != null) {
+            listener.onResponse(false);
+            return;
+        }
         // the pitId could be null as a consequence of a failure on openPIT
         if (pitId != null) {
             client.execute(
@@ -211,6 +225,11 @@ public class PITAwareQueryClient extends BasicQueryClient {
     @Override
     protected boolean usingPit() {
         return true;
+    }
+
+    @Override
+    public boolean usesExternalPointInTime() {
+        return externalPit != null;
     }
 
     @Override

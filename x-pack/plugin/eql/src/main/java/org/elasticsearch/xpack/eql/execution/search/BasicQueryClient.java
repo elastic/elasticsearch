@@ -25,6 +25,7 @@ import org.elasticsearch.search.builder.SearchSourceBuilder;
 import org.elasticsearch.search.crossproject.CrossProjectIndexResolutionValidator;
 import org.elasticsearch.search.fetch.subphase.FetchSourceContext;
 import org.elasticsearch.search.fetch.subphase.FieldAndFormat;
+import org.elasticsearch.search.sort.SortBuilders;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.eql.EqlIllegalArgumentException;
 import org.elasticsearch.xpack.eql.session.EqlConfiguration;
@@ -171,20 +172,25 @@ public class BasicQueryClient implements QueryClient {
         final List<List<SearchHit>> seq = Arrays.asList(hits);
 
         // create a multi-search
+        boolean externalPit = usesExternalPointInTime();
         MultiSearchRequestBuilder multiSearchBuilder = client.prepareMultiSearch();
         for (Map.Entry<String, IdsQueryBuilder> entry : queries.entrySet()) {
             IdsQueryBuilder idQuery = entry.getValue();
             SearchSourceBuilder builder = SearchSourceBuilder.searchSource()
-                // make sure to fetch the whole source
-                .fetchSource(FetchSourceContext.FETCH_SOURCE)
                 .trackTotalHits(false)
                 .trackScores(false)
                 .query(idQuery)
                 // the default size is 10 so be sure to change it
                 // NB:this is different from mget
                 .size(idQuery.ids().size());
-            if (fetchFields != null) {
-                fetchFields.forEach(builder::fetchField);
+            if (externalPit) {
+                builder.fetchSource(false).sort(SortBuilders.pitTiebreaker());
+            } else {
+                // make sure to fetch the whole source
+                builder.fetchSource(FetchSourceContext.FETCH_SOURCE);
+                if (fetchFields != null) {
+                    fetchFields.forEach(builder::fetchField);
+                }
             }
             if (cfg.runtimeMappings() != null) {
                 builder.runtimeMappings(cfg.runtimeMappings());

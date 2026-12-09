@@ -10,17 +10,23 @@ import org.elasticsearch.action.search.ShardSearchFailure;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchShardTarget;
+import org.elasticsearch.search.SearchSortValues;
+import org.elasticsearch.search.sort.ShardDocSortField;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
+import org.elasticsearch.xpack.eql.action.EventDocReference;
 import org.elasticsearch.xpack.eql.execution.search.FetchStepQueryClient;
 import org.elasticsearch.xpack.eql.execution.sequence.SequenceKey;
 import org.elasticsearch.xpack.eql.session.Payload;
 
 import java.util.Arrays;
 import java.util.List;
+
+import static org.elasticsearch.search.DocValueFormat.RAW;
 
 public class SampleIteratorFetchTests extends ESTestCase {
 
@@ -59,6 +65,57 @@ public class SampleIteratorFetchTests extends ESTestCase {
         assertEquals(1, payload.values().size());
         assertEquals(2, payload.shardFailures().size());
         assertEquals(List.of(new EqlClusterShards("remote1", 2, 1, 0, 1)), payload.clusterShards());
+    }
+
+    public void testSampleEventsOnAnExternalPointInTimeCarryDocReferences() {
+        SampleIterator iterator = externalPointInTimeIterator();
+        SearchHit first = sortedByShardDoc(hitIn("a", null), 7);
+        SearchHit second = sortedByShardDoc(hitIn("b", null), 8);
+
+        Payload payload = iterator.samplesFromFetch(List.of(sample("keep", null)), List.of(List.of(first, second)));
+
+        List<EqlSearchResponse.Event> events = ((EqlSearchResponse.Sequence) payload.values().get(0)).events();
+        ShardId shardId = new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
+        assertEquals(new EventDocReference(shardId, 7), events.get(0).docReference());
+        assertEquals(new EventDocReference(shardId, 8), events.get(1).docReference());
+        assertFalse(first.hasReferences());
+        assertFalse(second.hasReferences());
+    }
+
+    public void testAHitWithoutADocReferenceReleasesEveryHit() {
+        SampleIterator iterator = externalPointInTimeIterator();
+        SearchHit first = sortedByShardDoc(hitIn("a", null), 7);
+        SearchHit unsorted = hitIn("b", null);
+        SearchHit next = sortedByShardDoc(hitIn("c", null), 9);
+        SearchHit last = sortedByShardDoc(hitIn("d", null), 10);
+
+        expectThrows(
+            IllegalStateException.class,
+            () -> iterator.samplesFromFetch(
+                List.of(sample("first", null), sample("second", null)),
+                List.of(List.of(first, unsorted, next), List.of(last))
+            )
+        );
+
+        for (SearchHit hit : List.of(first, unsorted, next, last)) {
+            assertFalse(hit.hasReferences());
+        }
+    }
+
+    private static SampleIterator externalPointInTimeIterator() {
+        FetchStepQueryClient client = new FetchStepQueryClient() {
+            @Override
+            public boolean usesExternalPointInTime() {
+                return true;
+            }
+        };
+        return new SampleIterator(client, List.of(), 10, null, NoopCircuitBreaker.INSTANCE, 1, true);
+    }
+
+    private static SearchHit sortedByShardDoc(SearchHit hit, int doc) {
+        long shardDoc = ShardDocSortField.encodeShardAndDoc(randomIntBetween(0, 10), doc);
+        hit.sortValues(new SearchSortValues(new Object[] { randomLong(), shardDoc }, new DocValueFormat[] { RAW, RAW }));
+        return hit;
     }
 
     private static Sample sample(String key, String secondHitCluster) {

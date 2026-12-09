@@ -807,7 +807,15 @@ public class TumblingWindow implements Executable {
             FetchedHits.releaseRows(keptHits);
             return new EmptyPayload(Type.SEQUENCE, timeTook(), failures, clusterShards);
         }
-        return new SequencePayload(kept, addMissingEventPlaceholders(keptHits), false, timeTook(), failures, clusterShards);
+        return new SequencePayload(
+            kept,
+            addMissingEventPlaceholders(keptHits),
+            false,
+            timeTook(),
+            failures,
+            clusterShards,
+            client.usesExternalPointInTime()
+        );
     }
 
     private List<List<SearchHit>> addMissingEventPlaceholders(List<List<SearchHit>> hitLists) {

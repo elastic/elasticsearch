@@ -11,12 +11,16 @@ import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.breaker.NoopCircuitBreaker;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.search.DocValueFormat;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.SearchShardTarget;
+import org.elasticsearch.search.SearchSortValues;
 import org.elasticsearch.search.builder.SearchSourceBuilder;
+import org.elasticsearch.search.sort.ShardDocSortField;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.eql.action.EqlClusterShards;
 import org.elasticsearch.xpack.eql.action.EqlSearchResponse;
+import org.elasticsearch.xpack.eql.action.EventDocReference;
 import org.elasticsearch.xpack.eql.execution.assembler.BoxedQueryRequest;
 import org.elasticsearch.xpack.eql.execution.assembler.SequenceCriterion;
 import org.elasticsearch.xpack.eql.execution.search.FetchStepQueryClient;
@@ -32,8 +36,11 @@ import java.util.List;
 import java.util.Set;
 
 import static org.elasticsearch.index.query.QueryBuilders.matchAllQuery;
+import static org.elasticsearch.search.DocValueFormat.RAW;
 
 public class TumblingWindowFetchTests extends ESTestCase {
+
+    private static final ShardId SHARD = new ShardId("logs", IndexMetadata.INDEX_UUID_NA_VALUE, 0);
 
     public void testAMissingEventStageIsKeptWhenEveryPositiveHitWasFetched() {
         Payload payload = window(new boolean[] { false, true, false }, false, true).sequencesFromFetch(
@@ -132,6 +139,60 @@ public class TumblingWindowFetchTests extends ESTestCase {
         assertEquals(1, payload.shardFailures().size());
         assertEquals(List.of(new EqlClusterShards("remote1", 2, 1, 0, 1)), payload.clusterShards());
         assertFalse(kept.hasReferences());
+    }
+
+    public void testSequenceEventsOnAnExternalPointInTimeCarryDocReferences() {
+        SearchHit first = hit("e0", 7);
+        SearchHit last = hit("e2", 9);
+        Payload payload = window(externalPointInTimeClient(), new boolean[] { false, true, false }, false, true).sequencesFromFetch(
+            completed(sequence("k", "1", "3")),
+            List.of(List.of(first, last))
+        );
+
+        List<EqlSearchResponse.Event> events = ((EqlSearchResponse.Sequence) payload.values().get(0)).events();
+        assertEquals(new EventDocReference(SHARD, 7), events.get(0).docReference());
+        assertNull(events.get(1).docReference());
+        assertEquals(new EventDocReference(SHARD, 9), events.get(2).docReference());
+        assertFalse(first.hasReferences());
+        assertFalse(last.hasReferences());
+    }
+
+    public void testAHitWithoutADocReferenceReleasesEveryHit() {
+        SearchHit first = hit("kept", 7);
+        SearchHit unsorted = new SearchHit(2, "kept-2");
+        unsorted.shard(new SearchShardTarget("n1", SHARD, null));
+        SearchHit next = hit("other", 9);
+        SearchHit last = hit("other-2", 10);
+        TumblingWindow window = window(externalPointInTimeClient(), new boolean[] { false, false }, false, true);
+
+        expectThrows(
+            IllegalStateException.class,
+            () -> window.sequencesFromFetch(
+                completed(sequence("kept", "1", "2"), sequence("other", "3", "4")),
+                List.of(List.of(first, unsorted), List.of(next, last))
+            )
+        );
+
+        for (SearchHit hit : List.of(first, unsorted, next, last)) {
+            assertFalse(hit.hasReferences());
+        }
+    }
+
+    private static QueryClient externalPointInTimeClient() {
+        return new FetchStepQueryClient() {
+            @Override
+            public boolean usesExternalPointInTime() {
+                return true;
+            }
+        };
+    }
+
+    private static SearchHit hit(String id, int doc) {
+        SearchHit hit = new SearchHit(doc, id);
+        hit.shard(new SearchShardTarget("n1", SHARD, null));
+        long shardDoc = ShardDocSortField.encodeShardAndDoc(randomIntBetween(0, 10), doc);
+        hit.sortValues(new SearchSortValues(new Object[] { randomLong(), shardDoc }, new DocValueFormat[] { RAW, RAW }));
+        return hit;
     }
 
     private static List<EqlClusterShards> remoteCounts() {

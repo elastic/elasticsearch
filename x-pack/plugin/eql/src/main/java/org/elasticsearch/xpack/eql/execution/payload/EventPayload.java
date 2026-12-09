@@ -22,6 +22,10 @@ public class EventPayload extends AbstractPayload {
     private final List<Event> values;
 
     public EventPayload(SearchResponse response, List<ShardSearchFailure> failures) {
+        this(response, failures, false);
+    }
+
+    public EventPayload(SearchResponse response, List<ShardSearchFailure> failures, boolean withDocReferences) {
         super(response.isTimedOut(), response.getTook(), failures, EqlClusterShards.from(response));
 
         SearchHits hits = response.getHits();
@@ -29,7 +33,7 @@ public class EventPayload extends AbstractPayload {
         for (SearchHit hit : hits) {
             // Event takes refcount ownership of _source via Event(SearchHit) (retain on pooled bytes, wrap otherwise).
             // SearchResponse is still valid here; later EqlSearchResponse / Event release paths drop refs after use.
-            values.add(new Event(hit));
+            values.add(new Event(hit, withDocReferences));
         }
     }
 

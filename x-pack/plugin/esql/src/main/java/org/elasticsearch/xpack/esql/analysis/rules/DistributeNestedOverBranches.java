@@ -24,10 +24,13 @@ import org.elasticsearch.xpack.esql.plan.logical.Subquery;
 import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.rule.Rule;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * {@code NESTED_EXPAND} and {@code NESTED_ANY} read the nested documents of the rows of an index. The rows a {@code FORK} or a
@@ -70,6 +73,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         LogicalPlan result = distributeOverBranches(extraction.rest().replaceChild(moved));
         List<NamedExpression> helperNames = extraction.helpers()
             .stream()
+            .filter(helper -> extraction.suppliers().contains(helper.name()) == false)
             .map(helper -> (NamedExpression) new UnresolvedAttribute(unary.source(), helper.name()))
             .toList();
         return new Drop(unary.source(), result, helperNames);
@@ -81,39 +85,114 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
      * that another field of the same {@code EVAL} reads or redefines, which would then be moved into the branches too, one that
      * defines a name an {@code EVAL} between the command and the merge defines too, which would override it from above the merge, and
      * one that defines a name a command between the command and the merge reads, which would read the new value. Each call becomes
-     * a helper column computed in the branches, and {@code rest} reads the helper where the call was.
+     * a helper column computed in the branches, and {@code rest} reads the helper where the call was. The earlier fields of the
+     * {@code EVAL} that the call reads, which define the aliases of the collections, are computed in the branches before the helper,
+     * and stay where they were as well; {@code suppliers} are their names, which are not helpers to drop.
      */
-    private record Extraction(List<Alias> helpers, UnaryPlan rest) {}
+    private record Extraction(List<Alias> helpers, Set<String> suppliers, UnaryPlan rest) {}
 
     private static Extraction extract(UnaryPlan unary, Set<String> definedBetween, Set<String> readBetween) {
         List<Alias> helpers = new ArrayList<>();
+        Set<String> suppliers = new HashSet<>();
         if (unary instanceof Filter filter) {
             List<Expression> conjuncts = new ArrayList<>();
             for (Expression conjunct : Predicates.splitAnd(filter.condition())) {
                 conjuncts.add(callsNestedAny(conjunct) && readsOutsideNestedAny(conjunct) ? withHelpers(conjunct, helpers) : conjunct);
             }
             return helpers.isEmpty()
-                ? new Extraction(helpers, unary)
-                : new Extraction(helpers, new Filter(filter.source(), filter.child(), Predicates.combineAnd(conjuncts)));
+                ? new Extraction(helpers, suppliers, unary)
+                : new Extraction(helpers, suppliers, new Filter(filter.source(), filter.child(), Predicates.combineAnd(conjuncts)));
         }
         if (unary instanceof Eval eval) {
-            List<Alias> nested = eval.fields().stream().filter(f -> callsNestedAny(f.child())).toList();
-            List<Alias> others = eval.fields().stream().filter(f -> callsNestedAny(f.child()) == false).toList();
-            boolean dependent = others.isEmpty() == false && independent(nested, others) == false;
+            List<Alias> original = eval.fields();
+            Set<Integer> supplierIndices = supplierIndices(original);
+            List<Alias> moved = new ArrayList<>();
+            List<Alias> rest = new ArrayList<>();
+            for (int i = 0; i < original.size(); i++) {
+                (callsNestedAny(original.get(i).child()) || supplierIndices.contains(i) ? moved : rest).add(original.get(i));
+            }
+            boolean dependent = rest.isEmpty() == false && independent(moved, rest) == false;
             List<Alias> fields = new ArrayList<>();
-            for (Alias field : eval.fields()) {
+            for (int i = 0; i < original.size(); i++) {
+                Alias field = original.get(i);
                 boolean extract = callsNestedAny(field.child())
                     && (dependent
                         || readsOutsideNestedAny(field.child())
                         || definedBetween.contains(field.name())
                         || readBetween.contains(field.name()));
+                if (extract) {
+                    for (int supplier : supplierIndices(original, i)) {
+                        if (suppliers.add(original.get(supplier).name())) {
+                            helpers.add(original.get(supplier));
+                        }
+                    }
+                }
                 fields.add(extract ? field.replaceChild(withHelpers(field.child(), helpers)) : field);
             }
             return helpers.isEmpty()
-                ? new Extraction(helpers, unary)
-                : new Extraction(helpers, new Eval(eval.source(), eval.child(), fields));
+                ? new Extraction(helpers, suppliers, unary)
+                : new Extraction(helpers, suppliers, new Eval(eval.source(), eval.child(), fields));
         }
-        return new Extraction(helpers, unary);
+        return new Extraction(helpers, suppliers, unary);
+    }
+
+    /**
+     * The fields of an {@code EVAL} that a {@code NESTED_ANY} of the same {@code EVAL} reads, directly or through each other. Fields
+     * are assigned from left to right, so a field is read from the latest earlier field that defines the name it reads, the name
+     * itself before a field that defines a column it is under.
+     */
+    private static Set<Integer> supplierIndices(List<Alias> fields) {
+        Set<Integer> all = new TreeSet<>();
+        for (int i = 0; i < fields.size(); i++) {
+            if (callsNestedAny(fields.get(i).child())) {
+                all.addAll(supplierIndices(fields, i));
+            }
+        }
+        return all;
+    }
+
+    private record Read(String name, int before) {}
+
+    private static Set<Integer> supplierIndices(List<Alias> fields, int index) {
+        Set<Integer> chosen = new TreeSet<>();
+        Deque<Read> queue = new ArrayDeque<>();
+        reads(List.of(fields.get(index))).forEach(name -> queue.add(new Read(name, index)));
+        while (queue.isEmpty() == false) {
+            Read read = queue.poll();
+            int definer = definerBefore(fields, read.name(), read.before());
+            if (definer >= 0 && chosen.add(definer)) {
+                reads(List.of(fields.get(definer))).forEach(name -> queue.add(new Read(name, definer)));
+            }
+        }
+        return chosen;
+    }
+
+    /** The latest field before {@code before} that defines {@code name} or a column {@code name} is under, or -1 for none. */
+    private static int definerBefore(List<Alias> fields, String name, int before) {
+        for (int j = before - 1; j >= 0; j--) {
+            if (fields.get(j).name().equals(name)) {
+                return callsNestedAny(fields.get(j).child()) ? -1 : j;
+            }
+        }
+        for (int j = before - 1; j >= 0; j--) {
+            if (name.startsWith(fields.get(j).name() + ".")) {
+                return callsNestedAny(fields.get(j).child()) ? -1 : j;
+            }
+        }
+        return -1;
+    }
+
+    /** The names the fields read that no earlier field of the same list defines. */
+    private static Set<String> externalReads(List<Alias> fields) {
+        Set<String> reads = new HashSet<>();
+        for (int i = 0; i < fields.size(); i++) {
+            for (String read : reads(List.of(fields.get(i)))) {
+                if (definerBefore(fields, read, i) < 0) {
+                    reads.add(read);
+                }
+            }
+        }
+        return reads;
     }
 
     private static Expression withHelpers(Expression expression, List<Alias> helpers) {
@@ -162,7 +241,11 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
         Split split = split(unary);
         Set<String> defined = definedBy(between);
         Set<String> reads = new HashSet<>();
-        split.moved().expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
+        if (split.moved() instanceof Eval movedEval) {
+            reads.addAll(externalReads(movedEval.fields()));
+        } else {
+            split.moved().expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> reads.add(a.name())));
+        }
         if (reads.stream().anyMatch(read -> defined.stream().anyMatch(name -> read.equals(name) || read.startsWith(name + ".")))) {
             return unary;
         }
@@ -200,10 +283,15 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
             return new Split(moved, rest.isEmpty() ? null : new Filter(filter.source(), filter.child(), Predicates.combineAnd(rest)));
         }
         if (unary instanceof Eval eval) {
-            List<Alias> nested = eval.fields().stream().filter(f -> callsNestedAny(f.child())).toList();
-            List<Alias> rest = eval.fields().stream().filter(f -> callsNestedAny(f.child()) == false).toList();
-            if (rest.isEmpty() == false && independent(nested, rest)) {
-                return new Split(new Eval(eval.source(), eval.child(), nested), new Eval(eval.source(), eval.child(), rest));
+            Set<Integer> supplierIndices = supplierIndices(eval.fields());
+            List<Alias> moved = new ArrayList<>();
+            List<Alias> rest = new ArrayList<>();
+            for (int i = 0; i < eval.fields().size(); i++) {
+                Alias field = eval.fields().get(i);
+                (callsNestedAny(field.child()) || supplierIndices.contains(i) ? moved : rest).add(field);
+            }
+            if (rest.isEmpty() == false && independent(moved, rest)) {
+                return new Split(new Eval(eval.source(), eval.child(), moved), new Eval(eval.source(), eval.child(), rest));
             }
         }
         return new Split(unary, null);
@@ -213,9 +301,14 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
     private static boolean independent(List<Alias> first, List<Alias> second) {
         Set<String> firstNames = names(first);
         Set<String> secondNames = names(second);
-        return reads(first).stream().noneMatch(secondNames::contains)
-            && reads(second).stream().noneMatch(firstNames::contains)
+        return readsAnyOf(reads(first), secondNames) == false
+            && readsAnyOf(reads(second), firstNames) == false
             && firstNames.stream().noneMatch(secondNames::contains);
+    }
+
+    /** Whether a name read is a defined name or under one. */
+    private static boolean readsAnyOf(Set<String> reads, Set<String> defined) {
+        return reads.stream().anyMatch(read -> defined.stream().anyMatch(name -> read.equals(name) || read.startsWith(name + ".")));
     }
 
     private static Set<String> names(List<Alias> fields) {

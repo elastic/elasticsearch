@@ -40,7 +40,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.UnaryOperator;
 
 /**
  * Binds {@code NESTED_ANY} to the private nested schema and lowers it to a {@link NestedPredicate}. Name resolution ignores
@@ -56,12 +55,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             return plan;
         }
         LogicalPlan input = plan.children().size() == 1 ? plan.children().getFirst() : null;
-        Names names = new Names(
-            childrenOutput,
-            NestedReference.dereferencer(input),
-            input == null ? Map.of() : NestedReference.references(input),
-            input
-        );
+        Names names = new Names(childrenOutput, input == null ? Map.of() : NestedReference.references(input), input);
         if (plan instanceof Eval eval) {
             return scopeEval(eval, names);
         }
@@ -72,12 +66,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
      * The columns the names of a {@code NESTED_ANY} resolve against, the nested collection columns among them, and the plan that
      * produces them, or {@code null} when the command has several children.
      */
-    private record Names(
-        List<Attribute> output,
-        UnaryOperator<UnresolvedAttribute> dereferencer,
-        Map<NameId, String> references,
-        @Nullable LogicalPlan input
-    ) {
+    private record Names(List<Attribute> output, Map<NameId, String> references, @Nullable LogicalPlan input) {
         /** The path of the collection that the column of the input called {@code name} is, or {@code null} if it is none. */
         @Nullable
         String collectionColumn(String name) {
@@ -141,6 +130,11 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         });
     }
 
+    /**
+     * Replaces the leading collection column of a name by the collection it stands for, trying the whole name first and then shorter
+     * prefixes. At each length a column that an earlier assignment of the same {@code EVAL} made is looked at before the columns of
+     * the input, which an assignment of the same name has replaced.
+     */
     private static UnresolvedAttribute dereference(
         UnresolvedAttribute attribute,
         Names names,
@@ -148,12 +142,17 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Map<String, String> aliases
     ) {
         String name = attribute.name();
-        for (Map.Entry<String, String> alias : aliases.entrySet()) {
-            if (name.equals(alias.getKey()) || name.startsWith(alias.getKey() + ".")) {
-                return new UnresolvedAttribute(attribute.source(), alias.getValue() + name.substring(alias.getKey().length()));
+        for (int end = name.length(); end > 0; end = name.lastIndexOf('.', end - 1)) {
+            String prefix = name.substring(0, end);
+            String path = aliases.get(prefix);
+            if (path == null && assigned.contains(prefix) == false) {
+                path = names.collectionColumn(prefix);
+            }
+            if (path != null) {
+                return path.equals(prefix) ? attribute : new UnresolvedAttribute(attribute.source(), path + name.substring(end));
             }
         }
-        return assignedAgain(name, assigned) ? attribute : names.dereferencer().apply(attribute);
+        return attribute;
     }
 
     /** Whether an earlier assignment of the same {@code EVAL} defines {@code name} or a column it is the parent of. */

@@ -14,7 +14,6 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
-import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnsupportedAttribute;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
@@ -28,7 +27,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.UnaryOperator;
 
 /**
  * The parent of a nested object is a column of the rows it belongs to, of the nested type. {@code EVAL o = items} gives it another
@@ -163,32 +161,6 @@ public final class NestedReference {
             }
         }
         return result;
-    }
-
-    /**
-     * Replaces a leading collection column of {@code input} in an attribute's name by the collection it stands for, and returns the
-     * attribute itself when its name does not start with one. A column of {@code input} that is no collection and has the name of a
-     * prefix does not stop the search: inside {@code NESTED_ANY} the members of a collection are read through the collection column,
-     * whatever other columns are called.
-     */
-    public static UnaryOperator<UnresolvedAttribute> dereferencer(@Nullable LogicalPlan input) {
-        Map<NameId, String> references = input == null ? Map.of() : references(input);
-        if (references.isEmpty()) {
-            return attribute -> attribute;
-        }
-        return attribute -> {
-            String name = attribute.name();
-            for (int end = name.length(); end > 0; end = name.lastIndexOf('.', end - 1)) {
-                String prefix = name.substring(0, end);
-                for (Attribute column : input.output()) {
-                    String path = column.name().equals(prefix) ? references.get(column.id()) : null;
-                    if (path != null) {
-                        return path.equals(prefix) ? attribute : new UnresolvedAttribute(attribute.source(), path + name.substring(end));
-                    }
-                }
-            }
-            return attribute;
-        };
     }
 
     /** The collection a column of {@code input} called {@code name} stands for, or {@code null}. */

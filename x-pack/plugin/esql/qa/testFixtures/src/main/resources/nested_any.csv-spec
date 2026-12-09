@@ -417,3 +417,54 @@ id:keyword | a:boolean | b:boolean
 2          | false     | false
 3          | false     | false
 ;
+
+anyReadsTheAliasAnEarlierFieldOfTheSameEvalDefinesAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items, hit = NESTED_ANY(o, o.qty > 1)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | true
+3          | true
+;
+
+anyReadsTheAliasOfTheSameEvalNotAnEarlierAliasOfTheNameAfterFork
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| EVAL o = events
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items, hit = NESTED_ANY(o, o.qty > 4)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | false
+3          | true
+;
+
+anyReadsTheExactAliasOfTheSameEvalNotTheOneThatIsAPrefixOfIt
+required_capability: fn_nested_any
+required_capability: nested_collection_column
+
+FROM nested_orders
+| EVAL a = items, a.b = events, hit = NESTED_ANY(a.b, true)
+| KEEP id, hit
+| SORT id
+;
+
+id:keyword | hit:boolean
+1          | true
+2          | false
+3          | true
+;

@@ -164,6 +164,25 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         }
     }
 
+    public void testAnyReadsTheAliasAnEarlierFieldOfTheSameEvalDefinesAfterAMerge() {
+        for (String query : List.of(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL o = items, hit = NESTED_ANY(o, o.qty > 1) | KEEP id, hit",
+            "FROM ne | EVAL o = events | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL o = items, hit = NESTED_ANY(o, o.qty > 1) | KEEP id, hit"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().statement(query);
+            assertThat(query, predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
+            assertThat(query, names(plan.output()), contains("id", "hit"));
+        }
+    }
+
+    public void testAnyAfterAMergeKeepsTheAliasItReadsAndTheFieldsThatReadTheAnswer() {
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
+            "FROM (FROM ne_x), (FROM ne) | EVAL o = items, hit = NESTED_ANY(o, o.qty > 1), y = hit AND x > 0, z = x + 1 | KEEP id, hit, y, z"
+        );
+        assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
+        assertThat(names(plan.output()), contains("id", "hit", "y", "z"));
+    }
+
     public void testFilterWithOnlyNestedConjunctsMovesCompletely() {
         LogicalPlan plan = withColumnOnlyInOneBranch().statement(
             "FROM (FROM ne_x), (FROM ne) | WHERE NESTED_ANY(items.qty > 1) AND NESTED_ANY(items.qty < 9) | KEEP id"

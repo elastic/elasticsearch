@@ -205,6 +205,19 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
+    public void testAnExactAliasOfTheSameEvalWinsOverAnAliasThatIsAPrefixOfIt() {
+        for (String order : List.of(
+            "EVAL a = items, a.b = events, hit = NESTED_ANY(a.b, true)",
+            "EVAL a.b = events, a = items, hit = NESTED_ANY(a.b, true)"
+        )) {
+            LogicalPlan plan = nestedAnalyzer().statement("FROM ne | " + order + " | KEEP id, hit");
+            List<NestedPredicate> found = new ArrayList<>();
+            plan.forEachExpressionDown(NestedPredicate.class, found::add);
+            assertThat(order, found, hasSize(1));
+            assertThat(order, found.getFirst().path(), equalTo("events"));
+        }
+    }
+
     public void testAnyDoesNotReadACollectionAliasThatALaterAssignmentOfTheSameEvalReplaced() {
         nestedAnalyzer().error(
             "FROM ne | EVAL o = items, o = 1, hit = NESTED_ANY(o, true)",

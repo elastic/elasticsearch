@@ -9,7 +9,11 @@ package org.elasticsearch.xpack.downsample;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ResourceAlreadyExistsException;
+import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionRequestValidationException;
+import org.elasticsearch.action.ActionResponse;
+import org.elasticsearch.action.ActionType;
 import org.elasticsearch.action.DocWriteRequest;
 import org.elasticsearch.action.admin.cluster.stats.MappingVisitor;
 import org.elasticsearch.action.admin.indices.get.GetIndexResponse;
@@ -20,6 +24,7 @@ import org.elasticsearch.action.admin.indices.rollover.RolloverResponse;
 import org.elasticsearch.action.admin.indices.settings.put.UpdateSettingsRequest;
 import org.elasticsearch.action.admin.indices.template.put.TransportPutComposableIndexTemplateAction;
 import org.elasticsearch.action.bulk.BulkItemResponse;
+import org.elasticsearch.action.bulk.BulkRequest;
 import org.elasticsearch.action.bulk.BulkRequestBuilder;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.datastreams.CreateDataStreamAction;
@@ -29,6 +34,8 @@ import org.elasticsearch.action.downsample.DownsampleConfig;
 import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.search.SearchResponse;
 import org.elasticsearch.action.support.WriteRequest;
+import org.elasticsearch.client.internal.Client;
+import org.elasticsearch.client.internal.FilterClient;
 import org.elasticsearch.cluster.metadata.ComposableIndexTemplate;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.Metadata;
@@ -106,13 +113,17 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static java.util.Collections.emptyMap;
@@ -122,7 +133,9 @@ import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertHitC
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
+import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.mockito.Mockito.mock;
 
 public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
@@ -1059,6 +1072,109 @@ public class DownsampleActionSingleNodeTests extends ESSingleNodeTestCase {
         assertTrue(indexService.getIndexSettings().getTimestampBounds().endTime() >= task.getLastIndexingTimestamp());
         assertTrue(indexService.getIndexSettings().getTimestampBounds().endTime() >= task.getLastSourceTimestamp());
         assertTrue(indexService.getIndexSettings().getTimestampBounds().endTime() >= task.getLastTargetTimestamp());
+    }
+
+    /**
+     * Downsamples two time series with two cumulative counters that reset at different points in time, so that a bucket can
+     * produce reset documents for both counters at different timestamps. For each time series, the downsampled documents,
+     * including the reset documents, must be sent to the downsample index from the newest to the oldest timestamp.
+     */
+    public void testDownsampledDocumentsAreSentInDescendingTimestampOrder() throws IOException {
+        DownsampleConfig config = new DownsampleConfig(DateHistogramInterval.HOUR, DownsampleConfig.SamplingMethod.AGGREGATE);
+        long bucketMillis = TimeValue.timeValueHours(1).millis();
+        long firstBucket = (startTime / bucketMillis + 1) * bucketMillis;
+        long stepMillis = TimeValue.timeValueMinutes(5).millis();
+        int numBuckets = 3;
+        int docsPerTimeSeries = numBuckets * (int) (bucketMillis / stepMillis);
+        List<String> timeSeries = List.of("dim1", "dim2");
+        AtomicInteger docIndex = new AtomicInteger();
+        SourceSupplier sourceSupplier = () -> {
+            int i = docIndex.getAndIncrement();
+            int step = i % docsPerTimeSeries;
+            // Both counters increase with time, but they reset every 5 and every 7 data points respectively
+            return XContentFactory.jsonBuilder()
+                .startObject()
+                .field(FIELD_TIMESTAMP, DATE_FORMATTER.formatMillis(firstBucket + step * stepMillis))
+                .field(FIELD_DIMENSION_1, timeSeries.get(i / docsPerTimeSeries))
+                .field(FIELD_NUMERIC_2, (step % 5 + 1) * 10.0)
+                .field(FIELD_METRIC_LABEL_DOUBLE, (step % 7 + 1) * 10.0)
+                .endObject();
+        };
+        bulkIndex(sourceIndex, sourceSupplier, docsPerTimeSeries * timeSeries.size());
+        prepareSourceIndex(sourceIndex, true);
+
+        IndicesService indexServices = getInstanceFromNode(IndicesService.class);
+        IndexService indexService = indexServices.indexServiceSafe(resolveIndex(sourceIndex));
+        IndexShard shard = indexService.getShard(randomIntBetween(0, numOfShards - 1));
+        DownsampleShardTask task = new DownsampleShardTask(
+            randomLong(),
+            "rollup",
+            "action",
+            TaskId.EMPTY_TASK_ID,
+            downsampleIndex,
+            indexService.getIndexSettings().getTimestampBounds().startTime(),
+            indexService.getIndexSettings().getTimestampBounds().endTime(),
+            config,
+            emptyMap(),
+            shard.shardId()
+        );
+        task.testInit(mock(PersistentTasksService.class), mock(TaskManager.class), randomAlphaOfLength(5), randomIntBetween(1, 5));
+
+        // Records the documents in the order they are sent to the downsample index
+        List<IndexRequest> sentRequests = Collections.synchronizedList(new ArrayList<>());
+        Client recordingClient = new FilterClient(client()) {
+            @Override
+            protected <Request extends ActionRequest, Response extends ActionResponse> void doExecute(
+                ActionType<Response> action,
+                Request request,
+                ActionListener<Response> listener
+            ) {
+                if (request instanceof BulkRequest bulkRequest) {
+                    for (DocWriteRequest<?> docWriteRequest : bulkRequest.requests()) {
+                        sentRequests.add((IndexRequest) docWriteRequest);
+                    }
+                }
+                super.doExecute(action, request, listener);
+            }
+        };
+
+        DownsampleShardIndexer indexer = new DownsampleShardIndexer(
+            task,
+            recordingClient,
+            indexService,
+            getInstanceFromNode(DownsampleMetrics.class),
+            shard.shardId(),
+            downsampleIndex,
+            config,
+            new String[] { FIELD_NUMERIC_2, FIELD_METRIC_LABEL_DOUBLE },
+            new String[] {},
+            new String[] { FIELD_DIMENSION_1 },
+            Map.of(),
+            new DownsampleShardPersistentTaskState(DownsampleShardIndexerStatus.INITIALIZED, null)
+        );
+        indexer.execute();
+
+        // All the documents fit in a single bulk request, so the recorded order is the order in which the indexer sent them
+        assertThat(task.getDownsampleBulkInfo().totalBulkCount(), equalTo(1L));
+        // Make sure that reset documents were produced, otherwise this test does not check anything beyond the normal buckets
+        assertThat(sentRequests.size(), greaterThan(numBuckets * timeSeries.size()));
+
+        Set<String> visitedTimeSeries = new HashSet<>();
+        String currentTimeSeries = null;
+        long previousTimestamp = Long.MAX_VALUE;
+        for (IndexRequest request : sentRequests) {
+            Map<String, Object> source = request.sourceAsMap();
+            String dimension = (String) source.get(FIELD_DIMENSION_1);
+            long timestamp = DateFieldMapper.DEFAULT_DATE_TIME_FORMATTER.parseMillis((String) source.get(FIELD_TIMESTAMP));
+            if (dimension.equals(currentTimeSeries) == false) {
+                assertTrue("the documents of time series [" + dimension + "] are not sent together", visitedTimeSeries.add(dimension));
+                currentTimeSeries = dimension;
+                previousTimestamp = Long.MAX_VALUE;
+            }
+            assertThat("documents of time series [" + dimension + "] are not sorted", timestamp, lessThanOrEqualTo(previousTimestamp));
+            previousTimestamp = timestamp;
+        }
+        assertThat(visitedTimeSeries, equalTo(Set.copyOf(timeSeries)));
     }
 
     private DateHistogramInterval randomInterval() {

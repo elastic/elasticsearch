@@ -14,8 +14,10 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xcontent.XContentBuilder;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Stores field values at reset boundaries during downsampling. These data points are needed to
@@ -30,7 +32,9 @@ class ResetDataPoints {
 
     private static final Logger logger = LogManager.getLogger(ResetDataPoints.class);
 
-    private final Map<Long, Map<String, ResetValue>> dataPoints = new HashMap<>();
+    // Sorted from the newest to the oldest timestamp, so that the reset documents respect the same descending timestamp order
+    // as the downsampled buckets. The map is only populated with the reset points of a single bucket, so it is expected to be small.
+    private final Map<Long, Map<String, ResetValue>> dataPoints = new TreeMap<>(Collections.reverseOrder());
 
     void addDataPoint(String fieldName, ResetPoint resetPoint) {
         var values = dataPoints.computeIfAbsent(resetPoint.timestamp(), k -> new HashMap<>());
@@ -44,12 +48,19 @@ class ResetDataPoints {
         return dataPoints.isEmpty();
     }
 
+    /**
+     * Removes all the tracked data points, so that the same instance can be reused for the next bucket.
+     */
+    void clear() {
+        dataPoints.clear();
+    }
+
     public int countResetDocuments() {
         return dataPoints.size();
     }
 
     /**
-     * Apply the processor on each tracked measurement.
+     * Apply the processor on each tracked measurement, from the newest timestamp to the oldest.
      */
     public void processDataPoints(ResetPointProcessor processor) throws IOException {
         for (var entry : dataPoints.entrySet()) {

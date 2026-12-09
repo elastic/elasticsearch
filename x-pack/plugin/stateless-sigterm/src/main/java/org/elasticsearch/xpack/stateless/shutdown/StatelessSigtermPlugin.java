@@ -49,8 +49,8 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
     );
 
     /**
-     * How long a node may keep running after its shard migration completed before it logs a warning. A node that has handed over all its
-     * shards should stop soon, so each such warning needs investigating.
+     * How long a node may keep running after its shard migration completed before it logs a warning. Once the shard migration is
+     * complete we would expect the node to shutdown soon, so each such warning needs investigating.
      */
     public static final Setting<TimeValue> LINGERING_NODE_WARN_THRESHOLD_SETTING = Setting.positiveTimeSetting(
         "stateless.sigterm.lingering_node_warn_threshold",

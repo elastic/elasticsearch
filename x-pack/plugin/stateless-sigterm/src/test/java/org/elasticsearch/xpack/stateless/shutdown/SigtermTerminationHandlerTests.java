@@ -415,6 +415,9 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
 
         // Migration is complete on both polls and the handler finishes on the second, so the warning is scheduled once, by the first poll.
         final var polls = new AtomicInteger();
+        // The handler thread queues the warning and then the next poll, and the task queue is not thread safe. Wait for both before
+        // driving the queue from this thread.
+        final var firstPollHandled = new CountDownLatch(1);
 
         final var client = mock(Client.class);
         when(client.threadPool()).thenReturn(deterministicThreadPool);
@@ -446,6 +449,7 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
                     )
                 )
             );
+            firstPollHandled.countDown();
             return null;
         }).when(client).execute(eq(GetShutdownStatusAction.INSTANCE), any(), any());
 
@@ -481,7 +485,8 @@ public class SigtermTerminationHandlerTests extends ESTestCase {
             final var outcome = new AtomicReference<TerminationHandler.Outcome>();
             final var handlerThread = new Thread(() -> outcome.set(handler.handleTermination()), "sigterm-handler");
             handlerThread.start();
-            assertBusy(() -> assertTrue("first poll should have scheduled the next poll", taskQueue.hasDeferredTasks()));
+            safeAwait(firstPollHandled);
+            assertTrue("first poll should have scheduled the next poll", taskQueue.hasDeferredTasks());
             taskQueue.advanceTime();
             taskQueue.runAllRunnableTasks();
             safeJoin(handlerThread);

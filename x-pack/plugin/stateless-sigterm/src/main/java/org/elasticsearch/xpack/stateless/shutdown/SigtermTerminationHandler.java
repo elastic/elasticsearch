@@ -473,7 +473,7 @@ public class SigtermTerminationHandler implements TerminationHandler {
     }
 
     /**
-     * Once the shard migration is complete the node has nothing left to hand over, so it should stop soon. If it is still running after
+     * Once the shard migration is complete we would expect the node to shutdown soon. If it is still running after
      * {@link #lingeringNodeWarnThreshold}, something is holding it up and each such case needs investigating. The task is not
      * cancelled when the handler returns, since the hang may be in the rest of the shutdown. It cannot delay the node stopping: queued,
      * the scheduler drops it on shutdown; running, it only samples threads for a bounded time.

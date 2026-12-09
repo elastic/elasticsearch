@@ -255,9 +255,6 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         reason = "assert the monitor's reroute log"
     )
     public void testMasterReroutesAfterMissedDropBelowHighWatermark() throws Exception {
-        // Higher than the 95% default: on a 512MB test heap, a narrower gap between the watermarks leaves the second
-        // index node room for the queued shards with fewer indices.
-        final double lowWatermarkPercent = 98.0;
         final double highWatermarkPercent = 100.0;
         // Indices whose shards start on the first index node and push it just over the high watermark.
         final int fillingIndexCount = 30;
@@ -275,10 +272,6 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
             Settings.builder()
                 // Adaptive per-shard estimate, as configured in serverless.
                 .put(StatelessMemoryMetricsService.FIXED_SHARD_MEMORY_OVERHEAD_SETTING.getKey(), "-1b")
-                .put(
-                    EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK.getKey(),
-                    lowWatermarkPercent + "%"
-                )
                 .put(
                     EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK.getKey(),
                     highWatermarkPercent + "%"
@@ -336,15 +329,30 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         final long workloadOverhead = smallWorkloadOverhead + targetBaseline - baselineWithSmallOverhead;
         setWorkloadMemoryOverheadEverywhere(workloadOverhead);
 
+        // Set the low watermark a fixed number of shards below the high watermark, so the scenario plays out the same
+        // whatever the test JVM's heap size. The gap leaves node B room for the shards that the join reroute and the final
+        // reroute move to it, while node A still accepts every other filling and queued shard at the placeholder price.
+        final long placeholdersBytes = (fillingIndexCount - 1 + queuedIndexCount) * placeholderBytes;
+        final long lowWatermarkBytes = (long) (heapMax * highWatermarkPercent / 100) - 10 * realShardBytes;
+        final double lowWatermarkPercent = 100.0 * lowWatermarkBytes / heapMax;
+        updateClusterSettings(
+            Settings.builder()
+                .put(
+                    EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_LOW_WATERMARK.getKey(),
+                    lowWatermarkPercent + "%"
+                )
+        );
+
         final ClusterInfo calibrated = refreshClusterInfo();
         logger.info(
-            "--> heap max [{}], started shard [{}] bytes, placeholder [{}] bytes, node A with one filling shard [{}%]",
+            "--> heap max [{}], started shard [{}] bytes, placeholder [{}] bytes, low watermark [{}%], node A with one filling shard [{}%]",
             heapMax,
             realShardBytes,
             placeholderBytes,
+            lowWatermarkPercent,
             percent(calibrated, nodeAId)
         );
-        assertThat(percent(calibrated, nodeAId), lessThan(lowWatermarkPercent - 1));
+        assertThat(heapUsage(calibrated, nodeAId) + placeholdersBytes, lessThan(lowWatermarkBytes));
 
         // Allocate the remaining filling indices.
         updateIndexSettings(Settings.builder().putNull(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name"), "filling-*");

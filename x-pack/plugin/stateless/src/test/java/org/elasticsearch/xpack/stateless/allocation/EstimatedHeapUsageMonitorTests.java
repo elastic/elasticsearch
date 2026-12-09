@@ -107,7 +107,7 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         final int highWatermarkPercentage = between(2, 97);
         final int lowWatermarkPercentage = between(1, highWatermarkPercentage - 1);
         final var nodeIds = randNodeIds(between(1, 3));
-        final ClusterState clusterState = clusterStateWithNodes(nodeIds);
+        final var clusterState = clusterStateWithNodes(nodeIds);
         final EstimatedHeapUsageMonitor monitor = createMonitor(
             true,
             lowWatermarkPercentage,

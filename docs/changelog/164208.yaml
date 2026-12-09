@@ -1,4 +1,4 @@
-area: "Mapping, Security"
+area: "Security"
 issues: []
 pr: 164208
 summary: Hide flattened storage from roles that grant only some keys

@@ -15,6 +15,7 @@ import org.elasticsearch.action.ActionRequest;
 import org.elasticsearch.action.ActionResponse;
 import org.elasticsearch.action.bulk.BatchIndexingEnabled;
 import org.elasticsearch.action.bulk.EscfBulkService;
+import org.elasticsearch.action.get.GetRequest;
 import org.elasticsearch.action.index.IndexRequestBuilder;
 import org.elasticsearch.action.support.ActionFilter;
 import org.elasticsearch.action.support.ActionFilterChain;
@@ -347,6 +348,53 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             assertThat("one page in a batch of one row", PageReads.count.get(), equalTo(pages));
         } finally {
             updateClusterSettings(Settings.builder().putNull(rowsKey).putNull(bytesKey));
+        }
+    }
+
+    public void testASettingChangeDuringTheLookupDoesNotApplyToThatGet() throws Exception {
+        int pages = 6;
+        Writer writer = createStream("lookup");
+        for (int i = 0; i < pages; i++) {
+            writer.append(10);
+        }
+        writer.complete();
+        awaitStored();
+        String rowsKey = TransportEsqlStreamGetResultsAction.STREAM_MAX_BATCH_ROWS_SETTING.getKey();
+        updateClusterSettings(Settings.builder().put(rowsKey, 20));
+        try {
+            PageReads.count.set(0);
+            PageReads.holdLookup = true;
+            PlainActionFuture<Response> response = new PlainActionFuture<>();
+            restClient(httpNode).performRequestAsync(new Request("GET", "/_query/stream/" + id("lookup")), new ResponseListener() {
+                @Override
+                public void onSuccess(Response r) {
+                    response.onResponse(r);
+                }
+
+                @Override
+                public void onFailure(Exception e) {
+                    response.onFailure(e);
+                }
+            });
+            assertBusy(() -> assertNotNull("the lookup of the stream is under way", PageReads.heldLookup.get()));
+
+            // enough for the whole result in one batch, if the GET that is looking its stream up took it
+            updateClusterSettings(Settings.builder().put(rowsKey, pages * 10));
+            // only the lookup is held, not the metadata the GET reads again at the end
+            PageReads.holdLookup = false;
+            PageReads.heldLookup.getAndSet(null).run();
+
+            Read read = read(response.get(30, TimeUnit.SECONDS));
+            assertThat(read.values(), equalTo(range(0, pages * 10)));
+            assertThat("every batch has the 20 rows of the setting the GET started with", PageReads.count.get(), equalTo(pages / 2));
+        } finally {
+            // a failure before the release must not leave the lookup held, or the setting changed, for the tests that follow
+            PageReads.holdLookup = false;
+            Runnable held = PageReads.heldLookup.getAndSet(null);
+            if (held != null) {
+                held.run();
+            }
+            updateClusterSettings(Settings.builder().putNull(rowsKey));
         }
     }
 
@@ -829,6 +877,9 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         /** While set, a read of pages is not sent: it waits in {@link #held} until the test runs it. */
         static volatile boolean hold;
         static final AtomicReference<Runnable> held = new AtomicReference<>();
+        /** While set, a get of a document of the stream index is not sent: it waits in {@link #heldLookup} until the test runs it. */
+        static volatile boolean holdLookup;
+        static final AtomicReference<Runnable> heldLookup = new AtomicReference<>();
 
         @Override
         public Collection<ActionFilter> getActionFilters() {
@@ -853,6 +904,10 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
                             held.set(proceed);
                             return;
                         }
+                    }
+                    if (holdLookup && request instanceof GetRequest get && INDEX.equals(get.index())) {
+                        heldLookup.set(proceed);
+                        return;
                     }
                     proceed.run();
                 }

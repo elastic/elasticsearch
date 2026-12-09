@@ -276,7 +276,7 @@ FROM speedtest_fixed
 
 ::::
 
-{applies_to}`stack: preview =9.6, experimental =9.5` Query the dataset with `FROM speedtest_fixed | LIMIT 1`. The `columns` array in the response lists each column's name and type.
+{applies_to}`stack: preview =9.6, experimental =9.5` Query the dataset with `FROM speedtest_fixed | LIMIT 0`. The `columns` array in the response lists each column's name and type.
 
 The dataset has the following columns:
 

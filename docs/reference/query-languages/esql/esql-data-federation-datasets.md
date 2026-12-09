@@ -40,7 +40,7 @@ FROM my_dataset
 | DESCRIBE
 ```
 
-{applies_to}`stack: preview =9.6, experimental =9.5` To see a dataset's columns and their types, query it with a [`LIMIT`](commands/limit.md) of `1`, as shown in [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
+{applies_to}`stack: preview =9.6, experimental =9.5` To see a dataset's columns and their types, query it with a [`LIMIT`](commands/limit.md) of `0`, as shown in [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
 
 ## Query a dataset
 

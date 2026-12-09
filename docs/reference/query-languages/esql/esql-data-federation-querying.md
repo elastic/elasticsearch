@@ -227,7 +227,7 @@ The following search functions are available for datasets:
 
 ## Work with values in CSV and TSV files [csv-tsv-values]
 
-CSV and TSV files store every value as text, and {{es}} infers each column's type from a sample of rows. This affects how you aggregate numbers and how you find missing values.
+CSV and TSV files store every value as text. Unless you [declare the schema](esql-data-federation-schema.md#declare-a-schema-explicitly), {{es}} infers each column's type from a sample of rows. This affects how you aggregate numbers and how you find missing values.
 
 ### Convert numeric columns before you aggregate
 

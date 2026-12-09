@@ -467,9 +467,10 @@ public class SearchShardCacheTimestampBackfillIT extends AbstractStatelessPlugin
         // which holds the BCC header that the recovery read, so the reads cache data regions again.
         var searchShard = findSearchShard(shardId.getIndex(), shardId.id());
         assertThat(cacheService.forceEvict(shardId, (key, region) -> region > 0), greaterThan(0));
-        var capturedCounts = new HashMap<FileCacheKey, Integer>();
+        // The captured timestamps of a blob only grow, so the ones after its current count are those of the reads below
+        var currentCapturedCounts = new HashMap<FileCacheKey, Integer>();
         for (var cacheKey : blobKeys) {
-            capturedCounts.put(cacheKey, cacheService.capturedTimestamps(cacheKey).size());
+            currentCapturedCounts.put(cacheKey, cacheService.capturedTimestamps(cacheKey).size());
         }
         var store = searchShard.store();
         store.incRef();
@@ -487,26 +488,17 @@ public class SearchShardCacheTimestampBackfillIT extends AbstractStatelessPlugin
         var dataReadTimestamps = new ArrayList<Long>();
         for (var cacheKey : blobKeys) {
             var captured = cacheService.capturedTimestamps(cacheKey);
-            dataReadTimestamps.addAll(captured.subList(capturedCounts.get(cacheKey), captured.size()));
+            dataReadTimestamps.addAll(captured.subList(currentCapturedCounts.get(cacheKey), captured.size()));
         }
         assertThat("reading the files must cache data regions again", dataReadTimestamps, not(empty()));
         assertThat("data reads stamp the timestamp of the file's compound commit", dataReadTimestamps, everyItem(in(knownMidpoints)));
-        assertNoUnknownLiveRegions(cacheService, readBlobKeys);
+        assertMetadataReadRegionsBackfilled(cacheService, blobsByKey, readBlobKeys);
 
         // The reopened index recovers its search shard with a MapperService, and the existing regions are not stamped again.
         // Backfill finishes with recovery, but retry in case a region is still on the transient sentinel when the shard goes green.
         assertAcked(indicesAdmin().prepareOpen(indexName));
         ensureGreen(indexName);
-        assertBusy(() -> assertNoUnknownLiveRegions(cacheService, readBlobKeys));
-    }
-
-    private static void assertNoUnknownLiveRegions(CapturingCacheService cacheService, Set<FileCacheKey> cacheKeys) {
-        for (var cacheKey : cacheKeys) {
-            var live = cacheService.liveTimestamps(cacheKey);
-            assertThat("the first region of blob " + cacheKey + " must stay cached", live, not(empty()));
-            assertThat(live, not(hasItem(SharedBlobCacheService.UNKNOWN_TIMESTAMP)));
-            assertThat(live, not(hasItem(SharedBlobCacheService.BACKFILL_IN_PROGRESS_TIMESTAMP)));
-        }
+        assertBusy(() -> assertMetadataReadRegionsBackfilled(cacheService, blobsByKey, readBlobKeys));
     }
 
     /// With the search shard already recovered, indexes several flushes (each its own multi-region BCC blob) and verifies that each new

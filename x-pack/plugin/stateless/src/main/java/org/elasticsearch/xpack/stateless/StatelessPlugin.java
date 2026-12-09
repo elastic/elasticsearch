@@ -13,6 +13,7 @@ import org.apache.lucene.index.SegmentInfos;
 import org.apache.lucene.search.ReferenceManager;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.ElasticsearchException;
+import org.elasticsearch.ElasticsearchParseException;
 import org.elasticsearch.action.admin.indices.create.AutoCreateAction;
 import org.elasticsearch.action.termvectors.EnsureDocsSearchableAction;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
@@ -2070,8 +2071,15 @@ public class StatelessPlugin extends Plugin
         if (mapping == null) {
             return false;
         }
-        return mapping.sourceAsMap().get("properties") instanceof Map<?, ?> properties
-            && properties.containsKey(DataStream.TIMESTAMP_FIELD_NAME);
+        final Map<String, Object> source;
+        try {
+            source = mapping.sourceAsMap();
+        } catch (ElasticsearchParseException e) {
+            // The stored mapping was validated when it was put, so it is expected to parse
+            assert false : e;
+            return false;
+        }
+        return source.get("properties") instanceof Map<?, ?> properties && properties.containsKey(DataStream.TIMESTAMP_FIELD_NAME);
     }
 
     protected IndexBlobStoreCacheDirectory createIndexBlobStoreCacheDirectory(

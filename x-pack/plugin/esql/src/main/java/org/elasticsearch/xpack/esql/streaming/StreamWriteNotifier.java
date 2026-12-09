@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
@@ -55,11 +56,15 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
      * elapses first. It fails if the shard closes. A write that happened before this call is not reported.
      */
     public void awaitWrite(ShardId shardId, String streamId, TimeValue timeout, ActionListener<Boolean> listener) {
-        waiterCount.incrementAndGet();
-        Waiter waiter = new Waiter(shardId, streamId, listener);
+        Waiter waiter = new Waiter(
+            shardId,
+            streamId,
+            ContextPreservingActionListener.wrapPreservingContext(listener, threadPool.getThreadContext())
+        );
         waiters.compute(streamId, (id, list) -> {
             List<Waiter> updated = list == null ? new ArrayList<>() : list;
             updated.add(waiter);
+            waiterCount.incrementAndGet();
             return updated;
         });
         // scheduled after the registration, so that a timeout always finds the waiter to remove
@@ -74,6 +79,11 @@ public final class StreamWriteNotifier implements IndexingOperationListener, Ind
     }
 
     // the columnar writer indexes through batches, which would otherwise be materialized into one operation per page
+    @Override
+    public IndexOperationBatch preIndexBatch(ShardId shardId, IndexOperationBatch batch) {
+        return batch;
+    }
+
     @Override
     public void postIndexBatch(ShardId shardId, IndexOperationBatch batch, List<Engine.IndexResult> results) {
         for (int i = 0; i < results.size(); i++) {

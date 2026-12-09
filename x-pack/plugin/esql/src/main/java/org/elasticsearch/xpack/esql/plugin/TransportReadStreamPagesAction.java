@@ -68,6 +68,7 @@ import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.LeakTracker;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor;
+import org.elasticsearch.xpack.esql.streaming.GetStreamResultRequest;
 import org.elasticsearch.xpack.esql.streaming.ShardRefresher;
 import org.elasticsearch.xpack.esql.streaming.StreamMetadata;
 import org.elasticsearch.xpack.esql.streaming.StreamWriteNotifier;
@@ -570,7 +571,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
         /**
          * A wait is not cancelled when the client disconnects, so it is bounded.
          */
-        public static final TimeValue MAX_WAIT_TIMEOUT = TimeValue.timeValueMinutes(5);
+        public static final TimeValue MAX_WAIT_TIMEOUT = GetStreamResultRequest.MAX_WAIT_TIMEOUT;
 
         private final String streamId;
         private final int fromSeq;

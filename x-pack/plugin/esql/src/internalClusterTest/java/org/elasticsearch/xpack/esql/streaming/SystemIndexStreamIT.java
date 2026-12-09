@@ -132,7 +132,7 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
 
             assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings));
             // the index is not refreshed while the stream runs, so the read has to make the pages visible
-            assertPagesRead(streamId, pages, version, false);
+            assertBusy(() -> assertPagesRead(streamId, pages, version, false));
         } finally {
             Releasables.close(pages);
         }

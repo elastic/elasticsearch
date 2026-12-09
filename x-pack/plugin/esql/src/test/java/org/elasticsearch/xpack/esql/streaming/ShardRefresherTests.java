@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
@@ -18,6 +19,7 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -91,6 +93,61 @@ public class ShardRefresherTests extends ESTestCase {
 
         release.countDown();
         blocked.actionGet();
+    }
+
+    public void testReopenedShardDoesNotWaitForRefreshOfClosedShard() throws Exception {
+        ShardId shardId = new ShardId("index", "uuid", 0);
+        AtomicInteger refreshes = new AtomicInteger();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ShardRefresher refresher = new ShardRefresher(threadPool, id -> {
+            if (refreshes.incrementAndGet() == 1) {
+                started.countDown();
+                safeAwait(release);
+            }
+        });
+        PlainActionFuture<Void> closed = new PlainActionFuture<>();
+        refresher.refresh(shardId, closed);
+        safeAwait(started);
+
+        refresher.afterIndexShardClosed(shardId, null, Settings.EMPTY);
+        PlainActionFuture<Void> reopened = new PlainActionFuture<>();
+        refresher.refresh(shardId, reopened);
+        reopened.actionGet();
+        assertFalse(closed.isDone());
+
+        release.countDown();
+        closed.actionGet();
+    }
+
+    public void testClosingOneShardKeepsSharingRefreshesOfOthers() throws Exception {
+        ShardId running = new ShardId("index", "uuid", 1);
+        AtomicInteger refreshes = new AtomicInteger();
+        AtomicBoolean released = new AtomicBoolean();
+        AtomicBoolean secondStartedAfterRelease = new AtomicBoolean();
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ShardRefresher refresher = new ShardRefresher(threadPool, id -> {
+            if (refreshes.incrementAndGet() == 1) {
+                started.countDown();
+                safeAwait(release);
+            } else {
+                secondStartedAfterRelease.set(released.get());
+            }
+        });
+        PlainActionFuture<Void> first = new PlainActionFuture<>();
+        refresher.refresh(running, first);
+        safeAwait(started);
+
+        refresher.afterIndexShardClosed(new ShardId("index", "uuid", 0), null, Settings.EMPTY);
+        PlainActionFuture<Void> second = new PlainActionFuture<>();
+        refresher.refresh(running, second);
+        released.set(true);
+        release.countDown();
+
+        first.actionGet();
+        second.actionGet();
+        assertTrue(secondStartedAfterRelease.get());
     }
 
     public void testFailureIsReported() {

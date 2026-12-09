@@ -86,6 +86,11 @@ public class TestPlannerOptimizer {
         return optimizedPlan(plan, stats);
     }
 
+    public PhysicalPlan plan(LogicalPlan logical, SearchStats stats) {
+        Versioned<LogicalPlan> optimized = new Versioned<>(logicalOptimizer.optimize(logical), analyzer.context().minimumVersion());
+        return optimizedPlan(mapper.map(optimized), stats);
+    }
+
     public PhysicalPlan plan(String query, SearchStats stats, EsqlFlags esqlFlags) {
         return optimizedPlan(physicalPlan(query, analyzer), stats, esqlFlags);
     }

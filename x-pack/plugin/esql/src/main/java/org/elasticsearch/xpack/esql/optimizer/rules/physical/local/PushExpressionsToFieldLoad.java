@@ -15,6 +15,7 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.blockloader.BlockLoaderExpression;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.RoundTo;
@@ -187,6 +188,10 @@ public class PushExpressionsToFieldLoad extends ParameterizedRule<PhysicalPlan, 
                 return e;
             }
             if (fuse.field().field() instanceof UnionTypeEsField) {
+                return e;
+            }
+            if (fuse.field().field() instanceof SemanticChunksEsField) {
+                // The chunk column holds chunks of the field, not the field's values, so the expression cannot be fused into its loader
                 return e;
             }
             if (primaries.canPush(nodeWithExpression) == false) {

@@ -46,6 +46,7 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
 import org.elasticsearch.xpack.esql.core.util.Queries;
 import org.elasticsearch.xpack.esql.datasources.FormatReaderRegistry;
+import org.elasticsearch.xpack.esql.datasources.ListingContinuation;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.dsltranslate.ViewRequestFilterRewriter;
 import org.elasticsearch.xpack.esql.expression.predicate.Predicates;
@@ -59,6 +60,7 @@ import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdow
 import org.elasticsearch.xpack.esql.plan.PlanJsonLog;
 import org.elasticsearch.xpack.esql.plan.QueryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.ExternalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -626,14 +628,25 @@ public class PlannerUtils {
                 );
             }
 
-            if (externalSplits.isEmpty() == false) {
-                @SuppressWarnings("unchecked")
-                List<ExternalSplit> typedSplits = (List<ExternalSplit>) externalSplits;
-                // Always the node-assigned list. Filling only empty execs would keep a coordinator
-                // listing copied onto every worker, and INITIAL COUNT(*) would fold the full set
-                // on each data node (#161409).
-                physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, exec -> exec.withSplits(typedSplits));
-            }
+            ListingContinuation fragmentContinuation = listingContinuationFrom(f.fragment());
+            // Split inject stays gated on a non-empty assignment. Continuation inject is independent:
+            // an empty first page must not strip the resume {@code ExternalRelation.toPhysicalExec} copied,
+            // and if mapping dropped it this restamps the one continuation the fragment still holds.
+            physicalFragment = physicalFragment.transformUp(ExternalSourceExec.class, exec -> {
+                ExternalSourceExec next = exec;
+                if (externalSplits.isEmpty() == false) {
+                    @SuppressWarnings("unchecked")
+                    List<ExternalSplit> typedSplits = (List<ExternalSplit>) externalSplits;
+                    // Always the node-assigned list. Filling only empty execs would keep a coordinator
+                    // listing copied onto every worker, and INITIAL COUNT(*) would fold the full set
+                    // on each data node (#161409).
+                    next = next.withSplits(typedSplits);
+                }
+                if (next.listingContinuation() == null && fragmentContinuation != null) {
+                    next = next.withListingContinuation(fragmentContinuation);
+                }
+                return next;
+            });
 
             // Physical optimization
             long physicalStartNanos = profilingEnabled ? System.nanoTime() : 0;
@@ -647,6 +660,24 @@ public class PlannerUtils {
 
         PhysicalPlan resultPlan = isCoordPlan.get() ? plan : localPhysicalPlan;
         return resultPlan;
+    }
+
+    /**
+     * The listing resume a fragment still holds, if there is exactly one. Two continuations in one
+     * fragment cannot be stamped onto every exec; each {@link ExternalRelation#toPhysicalExec()}
+     * already copies its own.
+     */
+    @Nullable
+    private static ListingContinuation listingContinuationFrom(LogicalPlan fragment) {
+        ListingContinuation[] found = { null };
+        int[] count = { 0 };
+        fragment.forEachDown(ExternalRelation.class, relation -> {
+            if (relation.listingContinuation() != null) {
+                found[0] = relation.listingContinuation();
+                count[0]++;
+            }
+        });
+        return count[0] == 1 ? found[0] : null;
     }
 
     /**

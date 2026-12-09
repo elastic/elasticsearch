@@ -190,7 +190,7 @@ describe("renderMarkdown / severity with non-blocking failures", () => {
     totals: { iterations: 0, realFailures, exemptedFailures, suiteTimeoutMarkers, tempDirExhaustedMarkers: 0, successfulCases: 0 },
   });
 
-  test("a report without exempted failures renders exactly as before", () => {
+  test("a report with only real failures renders the full expected layout", () => {
     expect(renderMarkdown({ ...report([row("y", 1)], 1, 0), totals: { ...report([], 1, 0).totals, iterations: 2, successfulCases: 1 } })).toBe(
       [
         "## Flakiness summary",
@@ -261,6 +261,44 @@ describe("renderMarkdown / severity with non-blocking failures", () => {
   test("a reason with a pipe or a line break stays in its own cell of a single row", () => {
     const md = renderMarkdown(report([row("exempt", 1, "Leaks state | see the issue\nand the\r\nfollow-up.")], 0, 1));
     expect(md).toContain("| X | exempt | 1 | 1 | Leaks state \\| see the issue and the follow-up. |\n");
+  });
+
+  test("the contact note and the real failures table are absent when the only failures are exempted", () => {
+    const md = renderMarkdown(report([row("exempt", 2, "Leaves an index behind.")], 0, 2));
+    expect(md).not.toContain(CONTACT_NOTE);
+    expect(md).not.toContain("### Failures by test");
+    expect(renderMarkdown(report([row("real", 1), row("exempt", 2, "Leaves an index behind.")], 1, 2))).toContain(CONTACT_NOTE);
+  });
+
+  test("a listed test that only passed is not in the non-blocking table, and the report is a success", () => {
+    const passedOnly = report([row("exempt", 0, "Leaves an index behind.")], 0, 0);
+    const md = renderMarkdown(passedOnly);
+    expect(md).not.toContain("### Non-blocking failures");
+    expect(md).not.toContain("Exempted failures");
+    expect(md).toContain("_No real failures recorded._");
+    expect(severity(passedOnly)).toBe("success");
+  });
+
+  test("the non-blocking table lists the most failures first", () => {
+    const reason = "Leaves an index behind.";
+    const md = renderMarkdown(report([row("a", 1, reason), row("c", 3, reason), row("b", 2, reason)], 0, 6));
+    expect(md).toContain(
+      ["| X | c | 1 | 3 | Leaves an index behind. |", "| X | b | 1 | 2 | Leaves an index behind. |", "| X | a | 1 | 1 | Leaves an index behind. |"].join("\n")
+    );
+  });
+
+  test("example messages list real failures before exempted ones, even when the listed test fails more", () => {
+    const md = renderMarkdown(report([row("exempt", 9, "Leaves an index behind."), row("real", 1)], 1, 9));
+    expect(md).toContain(["### Example failure messages", "- `X.real {seed=[A:B]}`: real boom", "- `X.exempt {seed=[A:B]}`: exempt boom"].join("\n"));
+  });
+
+  test("real examples fill the message cap before any exempted one is shown", () => {
+    const real = Array.from({ length: 30 }, (_, i) => row(`real${i}`, 1));
+    const md = renderMarkdown(report([row("exempt", 9, "Leaves an index behind."), ...real], 30, 9));
+    expect(md).toContain("- `X.real24 {seed=[A:B]}`: real24 boom");
+    expect(md).not.toContain("- `X.real25 {seed=[A:B]}`");
+    expect(md).not.toContain("exempt boom");
+    expect(md).toContain("_6 further example message(s) omitted; see job logs._");
   });
 });
 

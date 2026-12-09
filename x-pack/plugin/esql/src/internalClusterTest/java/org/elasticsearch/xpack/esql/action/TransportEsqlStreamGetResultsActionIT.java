@@ -519,7 +519,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
             }
             Page page = new Page(pageFactory.newLongArrayVector(values, pageRows).asBlock());
             try {
-                writer.appendPage(pages, rows, page);
+                writer.appendPage(rows, page);
             } finally {
                 page.releaseBlocks();
             }
@@ -529,7 +529,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         }
 
         Writer complete() {
-            writer.markComplete(false, 5, pages, rows);
+            writer.markComplete(false, 5, rows);
             status = StreamMetadata.Status.COMPLETE;
             return this;
         }

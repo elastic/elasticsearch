@@ -218,7 +218,7 @@ public class OsStats implements Writeable, ToXContentFragment {
             this.total = in.readLong();
             assert this.total >= 0 : "expected total swap to be positive, got: " + total;
             this.free = in.readLong();
-            assert this.free >= 0 : "expected free swap to be positive, got: " + total;
+            assert this.free >= 0 : "expected free swap to be positive, got: " + free;
         }
 
         @Override

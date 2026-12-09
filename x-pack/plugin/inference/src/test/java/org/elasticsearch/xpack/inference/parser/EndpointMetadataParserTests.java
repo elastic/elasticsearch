@@ -50,7 +50,7 @@ import static org.elasticsearch.inference.metadata.EndpointMetadata.ModelIdentit
 import static org.elasticsearch.inference.metadata.EndpointMetadata.REGIONS_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ReasoningCapability.DEFAULT_EFFORT_LEVEL_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ReasoningCapability.SUPPORTED_EFFORT_LEVELS_FIELD_NAME;
-import static org.elasticsearch.inference.metadata.EndpointMetadata.RerankCapability.REQUIRES_SINGLE_REQUEST_FIELD_NAME;
+import static org.elasticsearch.inference.metadata.EndpointMetadata.RerankCapability.SCORING_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.TemplatesCapability.POLICY_FIELD_NAME;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
@@ -550,7 +550,7 @@ public class EndpointMetadataParserTests extends ESTestCase {
 
     public void testCapabilitiesFromMap_RerankOnly_IsNotCollapsedToEmpty() {
         var rerankMap = new HashMap<String, Object>();
-        rerankMap.put(REQUIRES_SINGLE_REQUEST_FIELD_NAME, true);
+        rerankMap.put(SCORING_FIELD_NAME, "listwise");
 
         var map = new HashMap<String, Object>();
         map.put(RERANK_FIELD_NAME, rerankMap);
@@ -560,8 +560,17 @@ public class EndpointMetadataParserTests extends ESTestCase {
         assertThat(result.reasoning(), nullValue());
         assertThat(result.contextWindow(), nullValue());
         assertThat(result.templates(), nullValue());
-        assertThat(result.rerank(), equalTo(new EndpointMetadata.RerankCapability(true)));
+        assertThat(result.rerank(), equalTo(new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.LISTWISE)));
         assertFalse(result.isEmpty());
+    }
+
+    public void testRerankCapabilityFromMap_ParsesEachScoring() {
+        for (var scoring : EndpointMetadata.RerankScoring.values()) {
+            var map = new HashMap<String, Object>();
+            map.put(SCORING_FIELD_NAME, scoring.toString());
+
+            assertThat(EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT), equalTo(new EndpointMetadata.RerankCapability(scoring)));
+        }
     }
 
     public void testRerankCapabilityFromMap_ReturnsNull_WhenMapIsNullOrEmpty() {
@@ -569,22 +578,19 @@ public class EndpointMetadataParserTests extends ESTestCase {
         assertThat(EndpointMetadataParser.rerankCapabilityFromMap(new HashMap<>(), ROOT), nullValue());
     }
 
-    /**
-     * The block is present only for endpoints with a constraint, so an explicit {@code false} carries no information and is dropped.
-     */
-    public void testRerankCapabilityFromMap_ReturnsNull_WhenNotRequired() {
+    public void testRerankCapabilityFromMap_UnknownScoring_ReturnsNull() {
         var map = new HashMap<String, Object>();
-        map.put(REQUIRES_SINGLE_REQUEST_FIELD_NAME, false);
+        map.put(SCORING_FIELD_NAME, "unknown_future_scoring");
 
         assertThat(EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT), nullValue());
     }
 
-    public void testRerankCapabilityFromMap_Throws_WhenRequiresSingleRequestWrongType() {
+    public void testRerankCapabilityFromMap_Throws_WhenScoringWrongType() {
         var map = new HashMap<String, Object>();
-        map.put(REQUIRES_SINGLE_REQUEST_FIELD_NAME, "yes");
+        map.put(SCORING_FIELD_NAME, 42);
 
         var e = expectThrows(IllegalArgumentException.class, () -> EndpointMetadataParser.rerankCapabilityFromMap(map, ROOT));
-        assertThat(e.getMessage(), containsString(REQUIRES_SINGLE_REQUEST_FIELD_NAME));
+        assertThat(e.getMessage(), containsString(SCORING_FIELD_NAME));
     }
 
     public void testCapabilitiesFromMap_Throws_WhenTemplatesWrongType() {

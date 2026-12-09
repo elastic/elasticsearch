@@ -450,7 +450,7 @@ public record EndpointMetadata(
      * @param reasoning     reasoning effort capability; {@code null} when the endpoint does not support reasoning effort control
      * @param contextWindow context window limits; {@code null} when not advertised by the upstream service
      * @param templates     template policy; {@code null} when the endpoint accepts either messages or a template
-     * @param rerank        rerank request constraints; {@code null} when the endpoint has none (the default for pointwise rerankers)
+     * @param rerank        rerank scoring capability; {@code null} when the endpoint does not advertise one
      */
     public record Capabilities(
         @Nullable ReasoningCapability reasoning,
@@ -765,47 +765,84 @@ public record EndpointMetadata(
     }
 
     /**
-     * Constraints on how rerank requests must be shaped for an endpoint. Pointwise rerankers score each document independently, so
-     * callers may split a large input into batches and merge the scores. Listwise rerankers score all documents of a request
-     * jointly, so scores from different requests are not comparable and splitting the input produces a wrong ranking. The block is
-     * present only for endpoints with such a constraint. Elasticsearch stores and displays it so callers can shape their requests;
-     * it never enforces it, because the upstream service may be ahead of the stored copy.
-     *
-     * @param requiresSingleRequest {@code true} when all documents to rerank must be sent in a single inference request
+     * How a rerank model scores the documents of a request. This describes the model, not how callers should use it: a caller that
+     * splits a large input into several requests must know whether scores from different requests are comparable.
+     * <ul>
+     *     <li>{@link #POINTWISE}: each document is scored independently, so scores are comparable across requests.</li>
+     *     <li>{@link #LISTWISE}: the documents of a request are scored jointly, so a score depends on the other documents in the
+     *     same request and is not comparable across requests.</li>
+     * </ul>
      */
-    public record RerankCapability(boolean requiresSingleRequest) implements ToXContentObject, Writeable {
+    public enum RerankScoring {
+        POINTWISE,
+        LISTWISE;
 
-        public static final String REQUIRES_SINGLE_REQUEST_FIELD_NAME = "requires_single_request";
+        public static RerankScoring fromString(String name) {
+            return valueOf(name.trim().toUpperCase(Locale.ROOT));
+        }
+
+        @Override
+        public String toString() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    /**
+     * Rerank capability advertised by the upstream service. Elasticsearch stores and displays it so callers can decide how to shape
+     * their requests; it never enforces anything, because the upstream service may be ahead of the stored copy.
+     *
+     * @param scoring how the model scores documents, never {@code null}; an unknown scoring value drops the whole block on parse
+     */
+    public record RerankCapability(RerankScoring scoring) implements ToXContentObject, Writeable {
+
+        public static final String SCORING_FIELD_NAME = "scoring";
 
         private static final ConstructingObjectParser<RerankCapability, Void> PARSER = new ConstructingObjectParser<>(
             "endpoint_metadata_rerank_capability",
             true,
-            args -> new RerankCapability(args[0] != null && (Boolean) args[0])
+            args -> {
+                if (args[0] instanceof String scoringString) {
+                    try {
+                        return new RerankCapability(RerankScoring.fromString(scoringString));
+                    } catch (Exception ignored) {
+                        // An unknown scoring from a newer upstream service is ignored rather than failing the whole response
+                    }
+                }
+                return null;
+            }
         );
 
         static {
-            PARSER.declareBoolean(ConstructingObjectParser.optionalConstructorArg(), new ParseField(REQUIRES_SINGLE_REQUEST_FIELD_NAME));
+            PARSER.declareString(ConstructingObjectParser.optionalConstructorArg(), new ParseField(SCORING_FIELD_NAME));
         }
 
+        public RerankCapability {
+            Objects.requireNonNull(scoring);
+        }
+
+        /**
+         * @return the parsed capability, or {@code null} when the scoring is missing or unknown to this node
+         */
+        @Nullable
         public static RerankCapability parse(XContentParser parser) throws IOException {
             return PARSER.apply(parser, null);
         }
 
         public RerankCapability(StreamInput in) throws IOException {
-            this(in.readBoolean());
+            this(in.readEnum(RerankScoring.class));
         }
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject();
-            builder.field(REQUIRES_SINGLE_REQUEST_FIELD_NAME, requiresSingleRequest);
+            builder.field(SCORING_FIELD_NAME, scoring.toString());
             builder.endObject();
             return builder;
         }
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
-            out.writeBoolean(requiresSingleRequest);
+            out.writeEnum(scoring);
         }
     }
 

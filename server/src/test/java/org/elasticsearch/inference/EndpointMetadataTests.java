@@ -44,7 +44,7 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
             new EndpointMetadata.ReasoningCapability(List.of(ReasoningEffort.HIGH, ReasoningEffort.LOW), ReasoningEffort.HIGH),
             new EndpointMetadata.ContextWindow(100000, 8192),
             new EndpointMetadata.TemplatesCapability(EndpointMetadata.TemplatePolicy.REQUIRED),
-            new EndpointMetadata.RerankCapability(true)
+            new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.LISTWISE)
         )
     );
 
@@ -84,7 +84,7 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
               "policy": "required"
             },
             "rerank": {
-              "requires_single_request": true
+              "scoring": "listwise"
             }
           }
         }
@@ -122,7 +122,7 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
               "policy": "required"
             },
             "rerank": {
-              "requires_single_request": true
+              "scoring": "listwise"
             }
           }
         }
@@ -179,7 +179,7 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
     }
 
     public static EndpointMetadata.RerankCapability randomRerankCapability() {
-        return new EndpointMetadata.RerankCapability(randomBoolean());
+        return new EndpointMetadata.RerankCapability(randomFrom(EndpointMetadata.RerankScoring.values()));
     }
 
     public static EndpointMetadata.TemplatesCapability randomTemplatesCapability() {
@@ -528,6 +528,39 @@ public class EndpointMetadataTests extends AbstractBWCSerializationTestCase<Endp
             var capabilities = EndpointMetadata.Capabilities.parse(parser);
             assertThat(capabilities, is(EndpointMetadata.Capabilities.EMPTY_INSTANCE));
         }
+    }
+
+    /**
+     * The upstream service may add scoring values this node does not know about. They are dropped rather than failing the whole
+     * authorization response, matching how unknown template policies are handled.
+     */
+    public void testCapabilitiesParse_RerankWithUnknownScoring_IsDropped() throws IOException {
+        var json = """
+            { "rerank": { "scoring": "setwise" }, "context_window": { "max_input_tokens": 10 } }
+            """;
+        try (var parser = createParser(JsonXContent.jsonXContent, json)) {
+            var capabilities = EndpointMetadata.Capabilities.parse(parser);
+            assertNull(capabilities.rerank());
+            assertThat(capabilities.contextWindow(), is(new EndpointMetadata.ContextWindow(10, null)));
+        }
+    }
+
+    public void testCapabilitiesParse_RerankWithoutScoring_IsDropped() throws IOException {
+        var json = """
+            { "rerank": {} }
+            """;
+        try (var parser = createParser(JsonXContent.jsonXContent, json)) {
+            var capabilities = EndpointMetadata.Capabilities.parse(parser);
+            assertThat(capabilities, is(EndpointMetadata.Capabilities.EMPTY_INSTANCE));
+        }
+    }
+
+    public void testRerankScoring_FromString() {
+        assertThat(EndpointMetadata.RerankScoring.fromString("listwise"), is(EndpointMetadata.RerankScoring.LISTWISE));
+        assertThat(EndpointMetadata.RerankScoring.fromString(" POINTWISE "), is(EndpointMetadata.RerankScoring.POINTWISE));
+        assertThat(EndpointMetadata.RerankScoring.LISTWISE.toString(), is("listwise"));
+        assertThat(EndpointMetadata.RerankScoring.POINTWISE.toString(), is("pointwise"));
+        expectThrows(IllegalArgumentException.class, () -> EndpointMetadata.RerankScoring.fromString("setwise"));
     }
 
     public void testTemplatePolicy_FromString() {

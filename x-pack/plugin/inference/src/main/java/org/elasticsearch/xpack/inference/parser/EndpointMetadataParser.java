@@ -53,7 +53,7 @@ import static org.elasticsearch.inference.metadata.EndpointMetadata.ModelIdentit
 import static org.elasticsearch.inference.metadata.EndpointMetadata.REGIONS_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ReasoningCapability.DEFAULT_EFFORT_LEVEL_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.ReasoningCapability.SUPPORTED_EFFORT_LEVELS_FIELD_NAME;
-import static org.elasticsearch.inference.metadata.EndpointMetadata.RerankCapability.REQUIRES_SINGLE_REQUEST_FIELD_NAME;
+import static org.elasticsearch.inference.metadata.EndpointMetadata.RerankCapability.SCORING_FIELD_NAME;
 import static org.elasticsearch.inference.metadata.EndpointMetadata.TemplatesCapability.POLICY_FIELD_NAME;
 import static org.elasticsearch.xpack.inference.common.parser.EnumParser.extractEnum;
 import static org.elasticsearch.xpack.inference.common.parser.NumberParser.extractInteger;
@@ -246,19 +246,23 @@ public final class EndpointMetadataParser {
 
     /**
      * Parse {@link EndpointMetadata.RerankCapability} from the rerank sub-map.
-     * Returns {@code null} if the map is null or empty. A missing {@code requires_single_request} field means the endpoint has no
-     * constraint, so it also yields {@code null}, keeping the block present only when it carries information.
+     * Returns {@code null} if the map is null or empty, or if the scoring is missing or unknown to this node, matching the lenient
+     * handling of unknown template policies.
      */
     @Nullable
     static EndpointMetadata.RerankCapability rerankCapabilityFromMap(@Nullable Map<String, Object> map, String root) {
         if (isMapNullOrEmpty(map)) {
             return null;
         }
-        var requiresSingleRequest = ObjectParserUtils.removeAsType(map, REQUIRES_SINGLE_REQUEST_FIELD_NAME, root, Boolean.class);
-        if (requiresSingleRequest == null || requiresSingleRequest == false) {
+        var scoringString = ObjectParserUtils.removeAsType(map, SCORING_FIELD_NAME, root, String.class);
+        if (scoringString == null) {
             return null;
         }
-        return new EndpointMetadata.RerankCapability(true);
+        try {
+            return new EndpointMetadata.RerankCapability(EndpointMetadata.RerankScoring.fromString(scoringString));
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
     }
 
     /**

@@ -544,8 +544,9 @@ ${cases}
       ["breaks the pattern in a later file", ["P F F", "F F"], false],
       ["has skipped cases and markers, also as its first cases", ["T D S P S F T D F"], true],
       ["has skipped cases and markers but only one failure", ["P F S T D"], false],
-      ["fails first with an error", ["E P F F"], false],
-      ["fails first with a failure without a type", ["O P F F"], false],
+      ["fails first with an error", ["E F F"], false],
+      ["fails first with a failure without a type", ["O F F"], false],
+      ["fails with an error and a failure without a type after the first pass", ["P E O"], true],
       ["has one case per file, as REST and YAML re-runs do", ["P", "F", "F"], false],
       ["has no failures", ["P"], false],
     ])("a row that %s", async (_, files, expected) => {
@@ -586,6 +587,27 @@ ${cases}
         ["testListed", "Leaks.", true],
         ["testFailsFirst", "Leaks.", false],
       ]);
+    });
+
+    test("a flagged real failure keeps its counts, its error severity and its flaky_detected outcome", async () => {
+      const { severity } = await import("./render.ts");
+      const { payloadFromSummary, summarizeJobReport } = await import("../entrypoints/analyze.ts");
+      const report = await analyze([cases("testLeaks", "P F F")]);
+      expect(report.perTest.map((t) => t.iterationDependent)).toEqual([true]);
+      expect(report.totals).toEqual({
+        iterations: 3,
+        realFailures: 2,
+        exemptedFailures: 0,
+        suiteTimeoutMarkers: 0,
+        tempDirExhaustedMarkers: 0,
+        successfulCases: 1,
+      });
+      expect(report.batches.map(({ reportPath: _, ...counts }) => counts)).toEqual([
+        { totalCases: 3, failed: 2, suiteTimeoutMarkers: 0, tempDirExhaustedMarkers: 0 },
+      ]);
+      expect(severity(report)).toBe("error");
+      const status = { jobId: "job-1", stepKey: "flakiness-test-1", kind: "test", rc: 1, durationSec: 60, oomDetected: false, taskSkipped: false };
+      expect(payloadFromSummary(status, summarizeJobReport(report)).outcome).toBe("flaky_detected");
     });
   });
 });

@@ -7,9 +7,12 @@
 
 package org.elasticsearch.xpack.stateless.cache;
 
+import org.apache.logging.log4j.Level;
+import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
+import org.elasticsearch.blobcache.BlobCacheUtils;
 import org.elasticsearch.blobcache.common.ByteRange;
 import org.elasticsearch.blobcache.shared.DefaultEvictionPolicy;
 import org.elasticsearch.blobcache.shared.SharedBlobCacheService;
@@ -19,6 +22,8 @@ import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.set.Sets;
+import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.env.TestEnvironment;
 import org.elasticsearch.index.shard.ShardId;
@@ -26,6 +31,8 @@ import org.elasticsearch.index.store.ThreadLocalDirectoryMetricHolder;
 import org.elasticsearch.telemetry.InstrumentType;
 import org.elasticsearch.telemetry.RecordingMeterRegistry;
 import org.elasticsearch.test.ESTestCase;
+import org.elasticsearch.test.MockLog;
+import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher.FileTimestampResolver;
 import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
@@ -33,6 +40,7 @@ import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
 import org.elasticsearch.xpack.stateless.commits.InternalFilesReplicatedRanges;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.engine.NewCommitNotification;
@@ -40,18 +48,29 @@ import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.BlobStoreCacheDirectoryMetrics;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
 
+import java.io.ByteArrayInputStream;
+import java.io.Closeable;
+import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.elasticsearch.blobcache.BlobCacheUtils.toPageAlignedSize;
 import static org.elasticsearch.blobcache.shared.SharedBlobCacheService.UNKNOWN_TIMESTAMP;
 import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
 import static org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher.getPendingRangesToPrefetch;
 import static org.elasticsearch.xpack.stateless.commits.StatelessCommitService.NOTIFICATION_UPLOADED_ATTRIBUTE_KEY;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
@@ -59,6 +78,7 @@ import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class SearchCommitPrefetcherTests extends ESTestCase {
     public void testInitialGetPendingRangesToPrefetch() {
@@ -293,24 +313,7 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
         final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
         final ThreadPool threadPool = taskQueue.getThreadPool();
 
-        final ClusterSettings clusterSettings = new ClusterSettings(
-            settings,
-            Sets.addToCopy(
-                ClusterSettings.BUILT_IN_CLUSTER_SETTINGS,
-                SearchCommitPrefetcherDynamicSettings.PREFETCH_COMMITS_UPON_NOTIFICATIONS_ENABLED_SETTING,
-                SearchCommitPrefetcher.PREFETCH_NON_UPLOADED_COMMITS_SETTING,
-                SearchCommitPrefetcherDynamicSettings.PREFETCH_SEARCH_IDLE_TIME_SETTING,
-                SearchCommitPrefetcherDynamicSettings.PREFETCH_METRICS_ENABLED_SETTING,
-                SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
-                SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
-                SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
-                SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
-                StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING,
-                StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_INDEXING_ENABLED_SETTING,
-                StatelessSharedBlobCacheService.STATELESS_CACHE_DEMOTE_CLOSED_SHARD_REGIONS_ENABLED_SETTING,
-                StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_DELETED_INDEX_REGIONS_ENABLED_SETTING
-            )
-        );
+        final ClusterSettings clusterSettings = prefetcherClusterSettings(settings);
 
         try (
             NodeEnvironment environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
@@ -410,6 +413,436 @@ public class SearchCommitPrefetcherTests extends ESTestCase {
                 everyItem(equalTo(expectedTimestamp))
             );
         }
+    }
+
+    @TestLogging(value = "org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcher:DEBUG", reason = "asserts the prefetched log")
+    public void testPrefetchMergeBlobCachesWholeBlob() throws Exception {
+        final byte[] blob = randomByteArrayOfLength(between(1, 3 * MERGE_BLOB_REGION_SIZE));
+        try (var harness = new MergeBlobPrefetchHarness(blob, rawMillis -> rawMillis)) {
+            try (var mockLog = MockLog.capture(SearchCommitPrefetcher.class)) {
+                mockLog.addExpectation(
+                    new MockLog.SeenEventExpectation(
+                        "prefetched",
+                        SearchCommitPrefetcher.class.getCanonicalName(),
+                        Level.DEBUG,
+                        "*prefetched merge blob [" + harness.mergeBlob + "] of length [" + blob.length + "]*"
+                    )
+                );
+                final var future = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+                assertFalse("prefetching must fork off the calling thread", future.isDone());
+                harness.taskQueue.runAllRunnableTasks();
+                safeGet(future);
+                mockLog.assertAllExpectationsMatched();
+            }
+
+            // the region size is page aligned, so the cache only pads the write of the last region to a whole page
+            assertThat(harness.prefetcher.getTotalPrefetchedMergeBlobBytes(), equalTo(toPageAlignedSize(blob.length)));
+            assertThat(harness.reader.servedRanges, containsInAnyOrder(harness.expectedServedRanges().toArray(ByteRange[]::new)));
+            assertThat("merge blobs are read from the object store only", harness.readerRequests, equalTo(List.of(harness.mergeBlob)));
+            assertThat(harness.cachedRegionStartOffsets(), equalTo(harness.expectedRegionStartOffsets()));
+            assertArrayEquals(blob, harness.readCachedBlob());
+            // commit prefetching uses these to skip what it already fetched, so a merge blob prefetch must not move them
+            assertThat(harness.prefetcher.getTotalPrefetchedBytes(), equalTo(0L));
+            assertThat(harness.prefetcher.getMaxPrefetchedOffset(), equalTo(SearchCommitPrefetcher.BCCPreFetchedOffset.ZERO));
+
+            harness.assertSecondPrefetchFetchesNothing(blob.length);
+        }
+    }
+
+    public void testPrefetchMergeBlobEvictsWhenCacheIsFull() throws Exception {
+        // a single region, so that every filler blob below takes exactly one region
+        final byte[] blob = randomByteArrayOfLength(between(1, MERGE_BLOB_REGION_SIZE));
+        try (var harness = new MergeBlobPrefetchHarness(blob, rawMillis -> rawMillis)) {
+            // fill every region with other merge blobs, which a non-forced fetch cannot evict
+            final int numberOfRegions = harness.cacheService.getStats().numberOfRegions();
+            for (int i = 0; i < numberOfRegions; i++) {
+                final var otherMergeBlob = new MergeBlob(
+                    MergeBlob.blobName(randomByteArrayOfLength(StringHelper.ID_LENGTH)),
+                    harness.mergeBlob.primaryTerm()
+                );
+                final var future = new PlainActionFuture<Void>();
+                harness.prefetcher.prefetchMergeBlob(otherMergeBlob, blob.length, randomTimestampFieldValueRangeOrNull(), future);
+                harness.taskQueue.runAllRunnableTasks();
+                safeGet(future);
+            }
+            assertThat(harness.cacheService.getStats().evictCount(), equalTo(0L));
+            final long prefetchedBytesBefore = harness.prefetcher.getTotalPrefetchedMergeBlobBytes();
+
+            final var future = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+            harness.taskQueue.runAllRunnableTasks();
+            safeGet(future);
+
+            assertThat(harness.cacheService.getStats().evictCount(), equalTo(1L));
+            assertThat(harness.cachedRegionStartOffsets(), equalTo(Set.of(0L)));
+            assertThat(
+                harness.prefetcher.getTotalPrefetchedMergeBlobBytes() - prefetchedBytesBefore,
+                equalTo(toPageAlignedSize(blob.length))
+            );
+            assertArrayEquals(blob, harness.readCachedBlob());
+        }
+    }
+
+    public void testPrefetchMergeBlobStampsRegionWithResolvedMidpointOfTimestampRange() throws Exception {
+        final byte[] blob = randomByteArrayOfLength(between(1, 3 * MERGE_BLOB_REGION_SIZE));
+        final TimestampFieldValueRange timestampFieldValueRange = randomTimestampFieldValueRangeOrNull();
+        final long resolvedTimestamp = randomNonNegativeLong();
+        final List<Long> resolverInputs = new CopyOnWriteArrayList<>();
+        try (var harness = new MergeBlobPrefetchHarness(blob, rawMillis -> {
+            resolverInputs.add(rawMillis);
+            return resolvedTimestamp;
+        })) {
+            final var future = harness.prefetch(blob.length, timestampFieldValueRange);
+            harness.taskQueue.runAllRunnableTasks();
+            safeGet(future);
+
+            assertThat(
+                resolverInputs,
+                equalTo(List.of(timestampFieldValueRange == null ? UNKNOWN_TIMESTAMP : timestampFieldValueRange.midpointMillis()))
+            );
+            final Map<Long, Long> expectedTimestamps = new HashMap<>();
+            harness.expectedRegionStartOffsets().forEach(offset -> expectedTimestamps.put(offset, resolvedTimestamp));
+            assertThat(harness.timestampByCachedRegionStartOffset(), equalTo(expectedTimestamps));
+        }
+    }
+
+    public void testFailedMergeBlobPrefetchFailsListenerAndLeavesCacheUsable() throws Exception {
+        final byte[] blob = randomByteArrayOfLength(between(1, 3 * MERGE_BLOB_REGION_SIZE));
+        final var failure = new IOException(randomAlphaOfLength(10));
+        try (var harness = new MergeBlobPrefetchHarness(blob, rawMillis -> rawMillis)) {
+            harness.reader.failure.set(failure);
+            try (var mockLog = MockLog.capture(SearchCommitPrefetcher.class)) {
+                mockLog.addExpectation(
+                    new MockLog.ExceptionSeenEventExpectation(
+                        "failed to prefetch",
+                        SearchCommitPrefetcher.class.getCanonicalName(),
+                        Level.INFO,
+                        "*failed to prefetch merge blob [" + harness.mergeBlob + "] of length [" + blob.length + "]*",
+                        IOException.class,
+                        failure.getMessage()
+                    )
+                );
+                final var future = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+                harness.taskQueue.runAllRunnableTasks();
+                assertTrue(future.isDone());
+                assertThat(expectThrows(ExecutionException.class, future::get).getCause(), sameInstance(failure));
+                mockLog.assertAllExpectationsMatched();
+            }
+            assertThat(harness.prefetcher.getTotalPrefetchedMergeBlobBytes(), equalTo(0L));
+            assertThat(harness.reader.servedRanges, empty());
+
+            harness.reader.failure.set(null);
+            final var retry = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+            harness.taskQueue.runAllRunnableTasks();
+            safeGet(retry);
+            assertThat(harness.prefetcher.getTotalPrefetchedMergeBlobBytes(), equalTo(toPageAlignedSize(blob.length)));
+            assertThat(harness.reader.servedRanges, containsInAnyOrder(harness.expectedServedRanges().toArray(ByteRange[]::new)));
+            assertArrayEquals(blob, harness.readCachedBlob());
+        }
+    }
+
+    /// A region that fails to fetch must not stop the other regions from being fetched, and the listener must only fail once they are
+    /// all done, so that when the prefetch completes as much of the merge blob as possible is cached.
+    public void testFailedRegionOfMergeBlobPrefetchWaitsForAndCachesOtherRegions() throws Exception {
+        final int numberOfRegions = between(2, 3);
+        final byte[] blob = randomByteArrayOfLength(
+            between((numberOfRegions - 1) * MERGE_BLOB_REGION_SIZE + 1, numberOfRegions * MERGE_BLOB_REGION_SIZE)
+        );
+        final var failure = new IOException(randomAlphaOfLength(10));
+        try (var harness = new MergeBlobPrefetchHarness(blob, rawMillis -> rawMillis)) {
+            final Set<Long> regionStartOffsets = harness.expectedRegionStartOffsets();
+            assertThat(regionStartOffsets, hasSize(numberOfRegions));
+            final long failedOffset = randomFrom(regionStartOffsets);
+            final long heldOffset = randomValueOtherThan(failedOffset, () -> randomFrom(regionStartOffsets));
+            harness.reader.failuresByPosition.put(failedOffset, failure);
+            harness.reader.positionsToHold.add(heldOffset);
+            final long expectedPrefetchedBytes = regionStartOffsets.stream()
+                .filter(offset -> offset != failedOffset)
+                .mapToLong(offset -> toPageAlignedSize(harness.regionLength(offset)))
+                .sum();
+
+            try (var mockLog = MockLog.capture(SearchCommitPrefetcher.class)) {
+                mockLog.addExpectation(
+                    new MockLog.ExceptionSeenEventExpectation(
+                        "failed to prefetch",
+                        SearchCommitPrefetcher.class.getCanonicalName(),
+                        Level.INFO,
+                        "*failed to prefetch merge blob ["
+                            + harness.mergeBlob
+                            + "] of length ["
+                            + blob.length
+                            + "], took [*] and fetched ["
+                            + ByteSizeValue.ofBytes(expectedPrefetchedBytes)
+                            + "]",
+                        IOException.class,
+                        failure.getMessage()
+                    )
+                );
+                final var future = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+                harness.taskQueue.runAllRunnableTasks();
+                assertFalse("the failed region must not complete the listener while another region is being fetched", future.isDone());
+
+                harness.reader.releaseHeldGet(heldOffset);
+                harness.taskQueue.runAllRunnableTasks();
+                assertTrue(future.isDone());
+                assertThat(expectThrows(ExecutionException.class, future::get).getCause(), sameInstance(failure));
+                mockLog.assertAllExpectationsMatched();
+            }
+            assertThat(harness.prefetcher.getTotalPrefetchedMergeBlobBytes(), equalTo(expectedPrefetchedBytes));
+            for (long offset : regionStartOffsets) {
+                final byte[] cachedRegion = harness.readCachedRegion(offset);
+                if (offset == failedOffset) {
+                    assertNull("the failed region should not be cached", cachedRegion);
+                } else {
+                    final int start = Math.toIntExact(offset);
+                    assertArrayEquals(Arrays.copyOfRange(blob, start, start + Math.toIntExact(harness.regionLength(offset))), cachedRegion);
+                }
+            }
+
+            final int servedRangesBeforeRetry = harness.reader.servedRanges.size();
+            final var retry = harness.prefetch(blob.length, randomTimestampFieldValueRangeOrNull());
+            harness.taskQueue.runAllRunnableTasks();
+            safeGet(retry);
+            assertThat(
+                "the retry only fetches the failed region",
+                harness.reader.servedRanges.subList(servedRangesBeforeRetry, harness.reader.servedRanges.size()),
+                equalTo(List.of(ByteRange.of(failedOffset, failedOffset + harness.regionLength(failedOffset))))
+            );
+            assertThat(harness.prefetcher.getTotalPrefetchedMergeBlobBytes(), equalTo(toPageAlignedSize(blob.length)));
+            assertArrayEquals(blob, harness.readCachedBlob());
+        }
+    }
+
+    private static final int MERGE_BLOB_REGION_SIZE = ByteSizeValue.ofMb(1).bytesAsInt();
+
+    /// A [SearchCommitPrefetcher] on a [DeterministicTaskQueue], backed by a real cache with small regions, prefetching a merge blob
+    /// served from memory.
+    private final class MergeBlobPrefetchHarness implements Closeable {
+        private final DeterministicTaskQueue taskQueue = new DeterministicTaskQueue();
+        private final MergeBlob mergeBlob = new MergeBlob(
+            MergeBlob.blobName(randomByteArrayOfLength(StringHelper.ID_LENGTH)),
+            randomLongBetween(1L, 100L)
+        );
+        private final ShardId shardId = new ShardId(randomIdentifier(), randomUUID(), between(0, 10));
+        private final FileCacheKey cacheKey = new FileCacheKey(shardId, mergeBlob);
+        private final long blobLength;
+        private final InMemoryCacheBlobReader reader;
+        /// The blobs the prefetcher asked readers for, all of which must be uploaded
+        private final List<Blob> readerRequests = new CopyOnWriteArrayList<>();
+        private final NodeEnvironment environment;
+        private final StatelessSharedBlobCacheService cacheService;
+        private final SearchCommitPrefetcher prefetcher;
+
+        MergeBlobPrefetchHarness(byte[] blob, SearchCommitPrefetcher.RegionTimestampResolver regionTimestampResolver) throws IOException {
+            final Settings settings = Settings.builder()
+                .put(NODE_NAME_SETTING.getKey(), "node")
+                .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofMb(16))
+                .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(MERGE_BLOB_REGION_SIZE))
+                .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(MERGE_BLOB_REGION_SIZE))
+                // no decay while the cache fills, so cached regions keep a frequency only a forced fetch can evict
+                .put(SharedBlobCacheService.SHARED_CACHE_INITIAL_DECAYS_SETTING.getKey(), 0)
+                .put("path.home", createTempDir())
+                .build();
+            final ClusterSettings clusterSettings = prefetcherClusterSettings(settings);
+            this.blobLength = blob.length;
+            this.environment = new NodeEnvironment(settings, TestEnvironment.newEnvironment(settings));
+            this.cacheService = new StatelessSharedBlobCacheService(
+                environment,
+                settings,
+                clusterSettings,
+                taskQueue.getThreadPool(),
+                BlobCacheMetrics.NOOP,
+                new DefaultEvictionPolicy<>(),
+                System::nanoTime,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                new ThreadLocalDirectoryMetricHolder<>(BlobStoreCacheDirectoryMetrics::new)
+            );
+            this.reader = new InMemoryCacheBlobReader(blob, cacheService.getRangeSize());
+            this.prefetcher = new SearchCommitPrefetcher(shardId, cacheService, (requestedBlob, isUploaded) -> {
+                assertTrue("merge blobs are always uploaded", isUploaded);
+                readerRequests.add(requestedBlob);
+                return reader;
+            },
+                fileName -> { throw new AssertionError("merge blob prefetching must not resolve file timestamps"); },
+                regionTimestampResolver,
+                taskQueue.getThreadPool(),
+                // fetch in the forked thread, so only the fork keeps the listener from completing on the calling thread
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                clusterSettings,
+                new SearchCommitPrefetcherDynamicSettings(clusterSettings),
+                SearchCommitPrefetcherMetrics.NOOP
+            );
+        }
+
+        PlainActionFuture<Void> prefetch(long mergeBlobLengthBytes, @Nullable TimestampFieldValueRange timestampFieldValueRange) {
+            final var future = new PlainActionFuture<Void>();
+            prefetcher.prefetchMergeBlob(mergeBlob, mergeBlobLengthBytes, timestampFieldValueRange, future);
+            return future;
+        }
+
+        void assertSecondPrefetchFetchesNothing(long mergeBlobLengthBytes) {
+            final long prefetchedBytes = prefetcher.getTotalPrefetchedMergeBlobBytes();
+            final var servedRanges = List.copyOf(reader.servedRanges);
+            final var future = prefetch(mergeBlobLengthBytes, randomTimestampFieldValueRangeOrNull());
+            taskQueue.runAllRunnableTasks();
+            safeGet(future);
+            assertThat(prefetcher.getTotalPrefetchedMergeBlobBytes(), equalTo(prefetchedBytes));
+            assertThat(reader.servedRanges, equalTo(servedRanges));
+        }
+
+        /// The offsets in the merge blob at which its cached regions start, so `Set.of(0L)` means only the first region is cached.
+        Set<Long> cachedRegionStartOffsets() {
+            return timestampByCachedRegionStartOffset().keySet();
+        }
+
+        /// The offsets in the merge blob at which each of its regions starts.
+        Set<Long> expectedRegionStartOffsets() {
+            final Set<Long> offsets = new HashSet<>();
+            for (long offset = 0L; offset < blobLength; offset += MERGE_BLOB_REGION_SIZE) {
+                offsets.add(offset);
+            }
+            return offsets;
+        }
+
+        /// The ranges of the merge blob that fetching it whole reads, one per region.
+        List<ByteRange> expectedServedRanges() {
+            return expectedRegionStartOffsets().stream()
+                .map(offset -> ByteRange.of(offset, Math.min(offset + MERGE_BLOB_REGION_SIZE, blobLength)))
+                .toList();
+        }
+
+        /// The timestamp of every cached region of the merge blob, keyed by the offset in the blob at which the region starts.
+        Map<Long, Long> timestampByCachedRegionStartOffset() {
+            final Map<Long, Long> timestamps = new HashMap<>();
+            cacheService.iterateCachedRegions((region, frequency) -> {
+                if (region.key().equals(cacheKey)) {
+                    timestamps.put(region.startOffset(), region.timestampMillis());
+                }
+            });
+            return timestamps;
+        }
+
+        /// The length of the region of the merge blob that starts at the given offset, which is shorter than a region for the last one.
+        long regionLength(long regionStartOffset) {
+            return Math.min(MERGE_BLOB_REGION_SIZE, blobLength - regionStartOffset);
+        }
+
+        /// Reads the whole merge blob from the cache, one region at a time, because a cached read cannot span regions.
+        byte[] readCachedBlob() throws IOException {
+            final byte[] bytes = new byte[Math.toIntExact(blobLength)];
+            for (long offset = 0L; offset < blobLength; offset += MERGE_BLOB_REGION_SIZE) {
+                final byte[] region = readCachedRegion(offset);
+                assertNotNull("region at [" + offset + "] should be cached", region);
+                System.arraycopy(region, 0, bytes, Math.toIntExact(offset), region.length);
+            }
+            return bytes;
+        }
+
+        /// Reads the region of the merge blob that starts at the given offset from the cache, or returns `null` if it is not all cached.
+        @Nullable
+        byte[] readCachedRegion(long regionStartOffset) throws IOException {
+            final var cacheFile = cacheService.getCacheFile(
+                cacheKey,
+                blobLength,
+                SharedBlobCacheService.CacheMissHandler.NOOP,
+                UNKNOWN_TIMESTAMP
+            );
+            final byte[] bytes = new byte[Math.toIntExact(regionLength(regionStartOffset))];
+            return cacheFile.tryRead(ByteBuffer.wrap(bytes), regionStartOffset) ? bytes : null;
+        }
+
+        @Override
+        public void close() throws IOException {
+            IOUtils.close(cacheService, environment);
+        }
+    }
+
+    /// Serves a blob from memory the way [org.elasticsearch.xpack.stateless.cache.reader.ObjectStoreCacheBlobReader] serves it from the
+    /// object store: ranges are aligned to the cache range size, and a GET past the end of the blob returns fewer bytes. Records the
+    /// range of the blob each successful GET returned.
+    private static final class InMemoryCacheBlobReader implements CacheBlobReader {
+        private final byte[] blob;
+        private final long rangeSize;
+        private final List<ByteRange> servedRanges = new CopyOnWriteArrayList<>();
+        /// Fails every GET while set
+        private final AtomicReference<Exception> failure = new AtomicReference<>();
+        /// Fails the next GET at each of these blob positions, once
+        private final Map<Long, Exception> failuresByPosition = new ConcurrentHashMap<>();
+        /// Holds back the response to the next GET at each of these blob positions, until [#releaseHeldGet] is called
+        private final Set<Long> positionsToHold = ConcurrentHashMap.newKeySet();
+        private final Map<Long, Runnable> heldGets = new ConcurrentHashMap<>();
+
+        InMemoryCacheBlobReader(byte[] blob, long rangeSize) {
+            this.blob = blob;
+            this.rangeSize = rangeSize;
+        }
+
+        @Override
+        public ByteRange getRange(long position, int length, long remainingFileLength) {
+            return BlobCacheUtils.computeRange(rangeSize, position, length);
+        }
+
+        @Override
+        public void getRangeInputStream(long position, int length, ActionListener<InputStream> listener) {
+            final Exception currentFailure = failure.get();
+            if (currentFailure != null) {
+                listener.onFailure(currentFailure);
+                return;
+            }
+            final Exception failureAtPosition = failuresByPosition.remove(position);
+            if (failureAtPosition != null) {
+                listener.onFailure(failureAtPosition);
+                return;
+            }
+            if (positionsToHold.remove(position)) {
+                assertNull(heldGets.put(position, () -> serve(position, length, listener)));
+                return;
+            }
+            serve(position, length, listener);
+        }
+
+        void releaseHeldGet(long position) {
+            final Runnable heldGet = heldGets.remove(position);
+            assertNotNull("no GET held at [" + position + "]", heldGet);
+            heldGet.run();
+        }
+
+        private void serve(long position, int length, ActionListener<InputStream> listener) {
+            final int start = Math.toIntExact(Math.min(position, blob.length));
+            final int end = Math.toIntExact(Math.min(position + length, blob.length));
+            servedRanges.add(ByteRange.of(start, end));
+            listener.onResponse(new ByteArrayInputStream(blob, start, end - start));
+        }
+    }
+
+    @Nullable
+    private static TimestampFieldValueRange randomTimestampFieldValueRangeOrNull() {
+        if (randomBoolean()) {
+            return null;
+        }
+        // any non-negative epoch millis would do, the cap (around the year 2096) only keeps the values realistic
+        final long minMillis = randomLongBetween(0L, 4_000_000_000_000L);
+        return new TimestampFieldValueRange(minMillis, randomLongBetween(minMillis, 4_000_000_000_000L));
+    }
+
+    private static ClusterSettings prefetcherClusterSettings(Settings settings) {
+        return new ClusterSettings(
+            settings,
+            Sets.addToCopy(
+                ClusterSettings.BUILT_IN_CLUSTER_SETTINGS,
+                SearchCommitPrefetcherDynamicSettings.PREFETCH_COMMITS_UPON_NOTIFICATIONS_ENABLED_SETTING,
+                SearchCommitPrefetcher.PREFETCH_NON_UPLOADED_COMMITS_SETTING,
+                SearchCommitPrefetcherDynamicSettings.PREFETCH_SEARCH_IDLE_TIME_SETTING,
+                SearchCommitPrefetcherDynamicSettings.PREFETCH_METRICS_ENABLED_SETTING,
+                SearchCommitPrefetcher.BACKGROUND_PREFETCH_ENABLED_SETTING,
+                SearchCommitPrefetcher.PREFETCH_REQUEST_SIZE_LIMIT_INDEX_NODE_SETTING,
+                SearchCommitPrefetcher.FORCE_PREFETCH_SETTING,
+                SearchCommitPrefetcherDynamicSettings.STATELESS_SEARCH_USE_INTERNAL_FILES_REPLICATED_CONTENT,
+                StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_ENABLED_SETTING,
+                StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_OBSOLETE_REGIONS_INDEXING_ENABLED_SETTING,
+                StatelessSharedBlobCacheService.STATELESS_CACHE_DEMOTE_CLOSED_SHARD_REGIONS_ENABLED_SETTING,
+                StatelessSharedBlobCacheService.STATELESS_CACHE_EVICT_DELETED_INDEX_REGIONS_ENABLED_SETTING
+            )
+        );
     }
 
     private Map<BccBlob, ByteRange> computeRangesToPrefetch(

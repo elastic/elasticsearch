@@ -61,7 +61,7 @@ public class TimeSeriesAggregateExec extends AggregateExec {
         this.timeBucket = timeBucket;
     }
 
-    private TimeSeriesAggregateExec(StreamInput in) throws IOException {
+    protected TimeSeriesAggregateExec(StreamInput in) throws IOException {
         super(in);
         this.timeBucket = in.readOptionalWriteable(inp -> (Bucket) Bucket.ENTRY.reader.read(inp));
         if (in.getTransportVersion().supports(TimeSeriesAggregate.TIME_SERIES_OUTPUT_BUCKET)) {

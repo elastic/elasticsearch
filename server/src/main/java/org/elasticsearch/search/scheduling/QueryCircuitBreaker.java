@@ -64,6 +64,17 @@ final class QueryCircuitBreaker implements CircuitBreaker {
         parent.moveHeld(bytes, fromLabel, toLabel);
     }
 
+    @Override
+    public void handOver(long bytes, String fromLabel, CircuitBreaker to, String toLabel) {
+        if (to == parent) {
+            // The parent counts these bytes already, so only the query lets go of them.
+            parent.moveHeld(bytes, fromLabel, toLabel);
+            add(-bytes);
+        } else {
+            CircuitBreaker.super.handOver(bytes, fromLabel, to, toLabel);
+        }
+    }
+
     private void add(long bytes) {
         long current = used.addAndGet(bytes);
         assert current >= 0 : "the query released more than it charged: " + current;

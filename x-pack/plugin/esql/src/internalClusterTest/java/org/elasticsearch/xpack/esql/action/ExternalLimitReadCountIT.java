@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntPredicate;
 
@@ -43,10 +44,13 @@ import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.deleteAsyncId;
 import static org.elasticsearch.xpack.esql.action.EsqlAsyncTestUtils.startAsyncQueryWithPragmas;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
+import static org.hamcrest.Matchers.both;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
 import static org.hamcrest.Matchers.notNullValue;
 
@@ -357,9 +361,9 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             }
         }
         assertThat(
-            "WHERE | LIMIT 10 must list only through the page that holds the 10th match, pages=" + CountingStorageProvider.listingPages(),
+            "WHERE | LIMIT 10 lists the satisfying page and at most one prefetch, pages=" + CountingStorageProvider.listingPages(),
             CountingStorageProvider.listingPages(),
-            equalTo(2L)
+            both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L))
         );
     }
 
@@ -398,7 +402,11 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
                 assertThat(row.get(1), equalTo("REJECT"));
             }
         }
-        assertThat("unpushed WHERE | LIMIT pages through the matching page", CountingStorageProvider.listingPages(), equalTo(2L));
+        assertThat(
+            "unpushed WHERE | LIMIT pages through the matching page plus at most one prefetch",
+            CountingStorageProvider.listingPages(),
+            both(greaterThanOrEqualTo(2L)).and(lessThanOrEqualTo(3L))
+        );
 
         CountingStorageProvider.reset();
         CountingStorageProvider.listPageSize(2);
@@ -449,6 +457,60 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
             }
         }
         assertThat("first match on page 4 lists four pages, not the glob", CountingStorageProvider.listingPages(), equalTo(4L));
+    }
+
+    /**
+     * First listed file holds the LIMIT; later files are larger so largest-first coalescing
+     * would have opened them first. Page size 2 leaves a listing continuation, which is what
+     * keeps dispatch in listing order.
+     */
+    public void testDenseMatchOnFirstListedFileReadsOneFile() throws Exception {
+        int fileCount = 40;
+        String dataset = registerCsvActionSizedDataset("listing_order", fileCount, 10, 200, f -> f == 0);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        QueryPragmas oneDriver = new QueryPragmas(Settings.builder().put(QueryPragmas.TASK_CONCURRENCY.getKey(), 1).build());
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | WHERE action == \"REJECT\" | LIMIT 10", oneDriver)) {
+            assertThat(getValuesList(response).size(), equalTo(10));
+        }
+        var read = CountingStorageProvider.pathsRead();
+        assertThat(
+            "dense match must open the first listed file, read=" + read,
+            read.stream().anyMatch(p -> p.contains("part-0000")),
+            is(true)
+        );
+        assertThat(
+            "listing order, not largest-first: later listed files stay closed, read=" + read,
+            read.stream().noneMatch(p -> p.contains("part-003")),
+            is(true)
+        );
+        assertThat("ramp may open a neighbor; coalescing used to open 21-25", read.size(), lessThanOrEqualTo(3));
+    }
+
+    /**
+     * vpcfmt {@code LIMIT 10000} analog: a LIMIT that needs many pages lists at most the
+     * satisfying page plus one prefetch. {@code LIMIT 10} stays one LIST in
+     * {@link #testLimitTenListsOnePage}.
+     */
+    public void testLimitNeedingManyPagesListsAtMostSatisfyingPlusOne() throws Exception {
+        int fileCount = 12;
+        String dataset = registerCsvDataset("limit_prefetch_bound", fileCount, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        try (EsqlQueryResponse response = query(coordinator, "FROM " + dataset + " | LIMIT 20")) {
+            assertThat(getValuesList(response).size(), equalTo(20));
+        }
+        assertThat(
+            "LIMIT 20 needs 5 pages of 4 rows; prefetch may add one LIST, pages=" + CountingStorageProvider.listingPages(),
+            CountingStorageProvider.listingPages(),
+            both(greaterThanOrEqualTo(5L)).and(lessThanOrEqualTo(6L))
+        );
     }
 
     public void testInvalidTokenOnPageTwoFailsCleanly() throws Exception {
@@ -584,6 +646,51 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
         }
     }
 
+    /**
+     * STOP cuts the producer parked on refill, and the query stores its response before STOP's own thread
+     * gets back to mark it partial. A test stop hook, which runs after the driver hooks, holds STOP there
+     * until the async task has stored its result.
+     */
+    public void testStopCutIsPartialWhenResponseIsStoredBeforeStopReturns() throws Exception {
+        String dataset = registerCsvDataset("stop_refill_stored_first", 6, 2);
+        String coordinator = internalCluster().getNodeNames()[0];
+        query(coordinator, "FROM " + dataset + " | LIMIT 1").close();
+
+        CountingStorageProvider.reset();
+        CountingStorageProvider.listPageSize(2);
+        CountingStorageProvider.holdOnResume();
+        String asyncId = startAsyncQueryWithPragmas(client(coordinator), "FROM " + dataset + " | LIMIT 100", null, Map.of());
+        try {
+            assertTrue(CountingStorageProvider.resumeArrived().await(30, TimeUnit.SECONDS));
+            EsqlQueryTask task = storedEsqlQueryTask(coordinator);
+            assertThat(task, notNullValue());
+            assertBusy(() -> assertThat(task.executionInfo(), notNullValue()));
+            AtomicBoolean storedBeforeStopReturned = new AtomicBoolean();
+            task.executionInfo().addStopHook(() -> {
+                CountingStorageProvider.resumeRelease().countDown();
+                storedBeforeStopReturned.set(waitUntil(() -> storedEsqlQueryTask(coordinator) == null, 30, TimeUnit.SECONDS));
+                return false;
+            });
+            ActionFuture<EsqlQueryResponse> stopFuture = client(coordinator).execute(
+                EsqlAsyncStopAction.INSTANCE,
+                new AsyncStopRequest(asyncId)
+            );
+            try (EsqlQueryResponse response = stopFuture.actionGet(60, TimeUnit.SECONDS)) {
+                assertTrue("the query must store its response while STOP is still in its hooks", storedBeforeStopReturned.get());
+                assertThat(response.isRunning(), is(false));
+                assertThat("STOP cut the read before all 12 rows", getValuesList(response).size(), lessThan(12));
+                assertThat(response.isPartial(), is(true));
+            }
+        } finally {
+            if (CountingStorageProvider.resumeRelease() != null) {
+                CountingStorageProvider.resumeRelease().countDown();
+            }
+            try {
+                deleteAsyncId(client(), asyncId);
+            } catch (Exception ignored) {}
+        }
+    }
+
     private EsqlQueryResponse query(String coordinator, String query) {
         return query(coordinator, query, null);
     }
@@ -694,6 +801,23 @@ public class ExternalLimitReadCountIT extends AbstractExternalDataSourceIT {
      * CSV files named so they list in order. Matching files hold {@code action=REJECT} rows;
      * the rest hold {@code action=ACCEPT}. Page size 2 therefore makes files 0–1 page 1.
      */
+    private String registerCsvActionSizedDataset(String name, int fileCount, int matchRows, int otherRows, IntPredicate matchingFile)
+        throws IOException {
+        Path dir = createTempDir();
+        for (int f = 0; f < fileCount; f++) {
+            boolean reject = matchingFile.test(f);
+            int rows = reject ? matchRows : otherRows;
+            StringBuilder sb = new StringBuilder("id,action\n");
+            for (int r = 0; r < rows; r++) {
+                int id = f * otherRows + r;
+                sb.append(id).append(',').append(reject ? "REJECT" : "ACCEPT").append('\n');
+            }
+            Files.writeString(dir.resolve(String.format(Locale.ROOT, "part-%04d.csv", f)), sb.toString(), StandardCharsets.UTF_8);
+        }
+        String glob = CountingStorageProvider.location(dir) + "/*.csv";
+        return registerDataset(name, glob, Map.of("format", "csv", "schema_resolution", "first_file_wins"));
+    }
+
     private String registerCsvActionDataset(String name, int fileCount, int rowsPerFile, IntPredicate matchingFile) throws IOException {
         Path dir = createTempDir();
         for (int f = 0; f < fileCount; f++) {

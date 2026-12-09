@@ -323,9 +323,10 @@ public final class GlobExpander {
     /**
      * Files one LIST page keeps, plus the counters a later page resumes from. Not a cacheable listing.
      */
-    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken) {
+    public record FilteredListing(List<StorageEntry> kept, int listed, int keptCount, @Nullable String nextToken, List<String> warnings) {
         public FilteredListing {
             kept = List.copyOf(kept);
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
         }
     }
 
@@ -373,7 +374,7 @@ public final class GlobExpander {
                 kept.add(entry);
             }
         }
-        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken());
+        return new FilteredListing(kept, drain.listed, drain.keptFiles(), page.nextToken(), List.of());
     }
 
     /** Compresses a raw file list into a compact representation (dictionary or Hive-partitioned). */

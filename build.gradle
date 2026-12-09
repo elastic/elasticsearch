@@ -642,6 +642,7 @@ tasks.register("checkBuildLogic").configure {
     // Explicit task path — runs only the REST variants (csvSpecTests runs in its own Qa1 job).
     ':x-pack:plugin:esql:qa:server:single-node:releaseTestCheckRest',
     ':x-pack:plugin:esql:qa:server:multi-clusters',
+    ':x-pack:plugin:esql:qa:server:arrow-interop',
   ],
   releaseTestCheckEsqlDatasourceCore: [
     ':x-pack:plugin:esql-datasource-azure',

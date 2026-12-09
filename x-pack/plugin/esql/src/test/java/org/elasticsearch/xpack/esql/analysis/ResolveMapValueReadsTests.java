@@ -149,6 +149,25 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         }
     }
 
+    /**
+     * A join does not take a child in its {@code ON}. A name there that could be the child of a map of either side stays an unknown
+     * column in every mode of {@code unmapped_fields}: it is not nullified, and not loaded from {@code _source}.
+     */
+    public void testAJoinDoesNotTakeAChildInAnyMode() {
+        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+            for (String query : List.of(
+                // the map is on the left
+                "FROM flat | LOOKUP JOIN lk_host ON attrs.host",
+                "FROM flat | LOOKUP JOIN lk_name ON attrs.host == lname",
+                // the map is on the right
+                "FROM plain | LOOKUP JOIN lk_map ON id == lid AND attrs.host == \"x\"",
+                "FROM plain | LOOKUP JOIN lk_map ON name == attrs.host"
+            )) {
+                flat().statementError(set + query, containsString("Unknown column [attrs.host]"));
+            }
+        }
+    }
+
     public void testNoChildrenWithoutTheSetting() {
         analyzer().addIndex(flatIndex())
             .minimumTransportVersion(TransportVersion.current())
@@ -165,6 +184,16 @@ public class ResolveMapValueReadsTests extends ESTestCase {
             .addLookupIndex(
                 IndexResolution.valid(
                     index("lk", IndexMode.LOOKUP, Map.of("id", field("id", DataType.INTEGER), "attrs", field("attrs", DataType.FLATTENED)))
+                )
+            )
+            .addLookupIndex(IndexResolution.valid(index("lk_name", IndexMode.LOOKUP, Map.of("lname", field("lname", DataType.KEYWORD)))))
+            .addLookupIndex(
+                IndexResolution.valid(
+                    index(
+                        "lk_map",
+                        IndexMode.LOOKUP,
+                        Map.of("lid", field("lid", DataType.INTEGER), "attrs", field("attrs", DataType.FLATTENED))
+                    )
                 )
             )
             .addLookupIndex(

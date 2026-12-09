@@ -77,16 +77,23 @@ public final class ResolveMapValueReads extends ParameterizedRule<LogicalPlan, L
      * Whether {@code name}, which {@code plan} could not resolve, is the child of a map-like column of the input of {@code plan}.
      * Such a name is not unmapped. In an {@code EVAL} the columns that its earlier fields define count as well: the fields of one
      * {@code EVAL} work like a chain of {@code EVAL}s.
+     * <p>
+     * For a join each side is looked at by itself: a name in its {@code ON} that could be the child of a map of either side is not
+     * unmapped either, also when the other side has a column of that name, as in {@code LOOKUP JOIN lk ON attrs.host} where
+     * {@code lk} has the field and the left side has the map. A join does not take a child yet, so the name stays an unknown
+     * column there, in every mode of {@code unmapped_fields}, instead of being nullified or loaded from {@code _source}.
      */
     public static boolean isChildOfMapInScope(LogicalPlan plan, UnresolvedAttribute name, AnalyzerContext context) {
-        if (mapChildren(context) == false || plan instanceof UnaryPlan == false) {
+        if (mapChildren(context) == false) {
             return false;
         }
-        List<Attribute> scope = new ArrayList<>(((UnaryPlan) plan).child().output());
-        if (mapColumn(name, scope) != null) {
-            return true;
+        for (LogicalPlan child : plan.children()) {
+            if (mapColumn(name, child.output()) != null) {
+                return true;
+            }
         }
         if (plan instanceof Eval eval) {
+            List<Attribute> scope = new ArrayList<>(eval.child().output());
             for (Alias field : eval.fields()) {
                 if (field.resolved()) {
                     define(scope, field);

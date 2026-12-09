@@ -5577,6 +5577,122 @@ x:integer | a:long | b:long | c:boolean | d:boolean
 0         | 0      | 0      | false     | true
 ;
 
+inlineStatsNullAggsKeepLeftColumnAliases
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+;
+
+c1:long | c2:long | x:double
+100     | 100     | null
+;
+
+inlineStatsNullAggsOriginalDuplicateName
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = COUNT_DISTINCT(c1), x = SUM(null) + STD_DEV(null)
+;
+warning:Line 3:16: Field 'x' shadowed by field at line 3:40
+
+c1:long | c2:long | x:double
+100     | 100     | null
+;
+
+inlineStatsNullAggsKeepEvalAlias
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*)
+| EVAL c2 = c1
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+;
+
+c1:long | c2:long | x:double
+100     | 100     | null
+;
+
+inlineStatsNullAggsKeepAliasAfterDrop
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| DROP c1
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+| KEEP c2
+;
+
+c2:long
+100
+;
+
+inlineStatsNullAggsShadowLeftAlias
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS c2 = SUM(null) + STD_DEV(null)
+;
+
+c1:long | c2:double
+100     | null
+;
+
+inlineStatsFalseFilterExpressionKeepsLeftAlias
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = MIN(c1) + MAX(c1) WHERE false
+;
+
+c1:long | c2:long | x:long
+100     | 100     | null
+;
+
+inlineStatsNullAggsKeepAliasAcrossTwoFolds
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+| INLINE STATS y = AVG(null)
+;
+
+c1:long | c2:long | x:double | y:double
+100     | 100     | null     | null
+;
+
+inlineStatsNullAggsKeepAliasAndGrouping
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*) BY gender
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+| SORT gender
+;
+
+c1:long | c2:long | gender:keyword | x:double
+33      | 33      | F              | null
+57      | 57      | M              | null
+10      | 10      | null           | null
+;
+
+inlineStatsPartialNullFoldStillKeepsAlias
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = SUM(null) + STD_DEV(null), y = MAX(c1)
+;
+
+c1:long | c2:long | x:double | y:long
+100     | 100     | null     | 100
+;
+
 
 inlineStatsGroupByNull_Basic
 required_capability: fix_inline_stats_group_by_null

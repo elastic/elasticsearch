@@ -73,16 +73,17 @@ To control which rows are embedded, filter, sort, or
 [`SAMPLE`](/reference/query-languages/esql/commands/sample.md) the rows before
 `DENSE_VECTOR`. Refer to [Resource controls](#resource-controls).
 
-A `LIMIT` in the query can lower this cap but can't raise it. For example, this
-query still embeds and returns at most 1,000 rows:
+A `LIMIT` in the query can lower this cap but can't raise it:
 
 ```esql
 FROM books
-| DENSE_VECTOR v = title
-| LIMIT 5000
+| DENSE_VECTOR v = title <1>
+| LIMIT 5000 <2>
 ```
 
-To embed more rows, raise `esql.command.dense_vector.limit`.
+1. Embeds at most 1,000 rows, the default `esql.command.dense_vector.limit`. To
+   embed more rows, raise the setting.
+2. Returns at most 1,000 rows. A `LIMIT` larger than the cap doesn't raise it.
 
 If an inference request fails, the query doesn't fail. The rows in that request
 get `null` vectors, and the query returns a warning.

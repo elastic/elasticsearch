@@ -150,6 +150,8 @@ public class DesiredBalanceNewShardsBenchmark {
         final ProjectMetadata.Builder project = ProjectMetadata.builder(ProjectId.DEFAULT);
         final RoutingTable.Builder routingTable = RoutingTable.builder(TestShardRoutingRoleStrategies.DEFAULT_ROLE_ONLY);
         final Map<String, Long> shardSizes = new HashMap<>();
+        // without a data path ClusterInfo#hasShardMoved is true, and the computation simulates every started shard as newly started
+        final Map<ClusterInfo.NodeAndShard, String> dataPaths = new HashMap<>();
         int shardCounter = 0;
         for (int i = 0; i < allocatedIndices + newReplicaIndices; i++) {
             final boolean replicasAllocated = i < allocatedIndices;
@@ -173,9 +175,11 @@ public class DesiredBalanceNewShardsBenchmark {
                 final IndexShardRoutingTable.Builder shard = new IndexShardRoutingTable.Builder(shardId);
                 shard.addShard(startedShard(shardId, true, primaryNode, shardSize));
                 shardSizes.put(ClusterInfo.shardIdentifierFromRouting(shardId, true), shardSize);
+                dataPaths.put(new ClusterInfo.NodeAndShard(primaryNode, shardId), "/data");
                 if (replicasAllocated) {
                     shard.addShard(startedShard(shardId, false, replicaNode, shardSize));
                     shardSizes.put(ClusterInfo.shardIdentifierFromRouting(shardId, false), shardSize);
+                    dataPaths.put(new ClusterInfo.NodeAndShard(replicaNode, shardId), "/data");
                 } else {
                     shard.addShard(unassignedReplica(shardId));
                 }
@@ -193,6 +197,7 @@ public class DesiredBalanceNewShardsBenchmark {
             .leastAvailableSpaceUsage(diskUsages)
             .mostAvailableSpaceUsage(diskUsages)
             .shardSizes(shardSizes)
+            .dataPath(dataPaths)
             .build();
 
         final AllocationDeciders allocationDeciders = new AllocationDeciders(

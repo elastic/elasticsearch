@@ -5701,9 +5701,8 @@ public class ExternalSourceResolver {
      * The config the strict declared probe reads the anchor's footer with. The probe only checks the declared types
      * against the file, so for Parquet it raises {@code schema_max_fields} to its ceiling, and a footer up to that
      * width does not fail it; the reader charges the schema it flattens to the breaker. A wider footer still fails the
-     * probe. The key is
-     * part of the reader's config identity, so the probe's schema cache entry is kept apart from the inferred one, which
-     * stays capped.
+     * probe. The key is part of the reader's config identity, so the probe's schema cache entry is kept apart from the
+     * inferred one, which stays capped.
      */
     private static Map<String, Object> declaredProbeConfig(String sourceType, Map<String, Object> config) {
         if ("parquet".equals(sourceType) == false) {

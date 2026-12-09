@@ -2819,15 +2819,7 @@ public class ParquetFormatReaderTests extends ESTestCase {
         byte[] data = wideOptionalLongFile(6);
         FormatReader capped = new ParquetFormatReader(blockFactory).withSchemaMaxFields(5);
         FormatReadContext ctx = FormatReadContext.builder().readSchema(List.of()).projectedColumns(List.of()).batchSize(100).build();
-        long rows = 0;
-        try (var it = capped.read(createStorageObject(data), ctx)) {
-            while (it.hasNext()) {
-                Page page = it.next();
-                rows += page.getPositionCount();
-                page.releaseBlocks();
-            }
-        }
-        assertEquals(1, rows); // the fixture writes one row
+        assertEquals(1, countRows(capped.read(createStorageObject(data), ctx))); // the fixture writes one row
 
         // A read that does materialise a column is still bounded, which is what the cap is for.
         FormatReadContext projecting = FormatReadContext.builder()

@@ -1,0 +1,6 @@
+area: ES|QL
+issues:
+ - 168954
+pr: 169315
+summary: Record a stopped external read as partial
+type: bug

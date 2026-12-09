@@ -263,7 +263,8 @@ exists matches only documents with a non-null value on a keyword field after a m
         index: test
         body:
           query: { exists: { field: kwd_indexed } }
-          sort: [ _doc ]
+          # A merge of several segments need not keep the indexing order, so sort on the order the documents were indexed in.
+          sort: [ _seq_no ]
           track_total_hits: true
           _source: false
 

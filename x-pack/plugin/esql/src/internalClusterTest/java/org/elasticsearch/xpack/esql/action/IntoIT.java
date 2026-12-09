@@ -26,9 +26,11 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.logging.HeaderWarning;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
@@ -38,6 +40,7 @@ import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.FailingFieldPlugin;
 import org.elasticsearch.test.transport.MockTransportService;
+import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.into.IntoOptions.Collisions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
@@ -48,28 +51,33 @@ import org.junit.Before;
 
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.elasticsearch.test.MapMatcher.assertMap;
+import static org.elasticsearch.test.MapMatcher.matchesMap;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertResponse;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.singleValue;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasItem;
 import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.startsWith;
 
 @ESIntegTestCase.ClusterScope(minNumDataNodes = 2)
 public class IntoIT extends AbstractEsqlIntegTestCase {
@@ -80,9 +88,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     private static final String RETRY_SOURCE = "src-into-retry";
     private static final String DATA_STREAM_PREFIX = "into-ds-";
     private static final String DATA_STREAM = DATA_STREAM_PREFIX + "logs";
-    private static final String UNMAPPED_COL_REFUSAL =
-        "[400] [0:0] mapping set to strict, dynamic introduction of [unmapped_col] within [_doc] is not allowed";
     private static final String COLLIDING_ROWS = "ROW _id = [\"a\", \"b\"], k = \"new\" | MV_EXPAND _id";
+    // A row whose n does not fit the integer field of the destination is refused when it is indexed
+    private static final String REFUSAL = "(?s)\\[400] .*\\[n].*";
     private static final String MAPPING = """
         {
           "dynamic": "strict",
@@ -219,19 +227,21 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testRefusedRowFailsTheQuery() {
+        createDestinationThatRefusesLargeNumbers();
         ElasticsearchStatusException e = expectThrows(
             ElasticsearchStatusException.class,
-            () -> run("ROW k = \"ok\", unmapped_col = \"nope\" | INTO " + DESTINATION).close()
+            () -> run("ROW k = \"ok\", n = 3000000000 | INTO " + DESTINATION).close()
         );
         assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(e.getMessage(), containsString("unmapped_col"));
+        assertThat(e.getMessage(), containsString("[n]"));
     }
 
     public void testKeepGoingSkipsRefusedRows() {
+        createDestinationThatRefusesLargeNumbers();
         String query = Strings.format("""
             ROW k = ["ok1", "bad", "ok2"]
             | MV_EXPAND k
-            | EVAL unmapped_col = CASE(k == "bad", "nope", null)
+            | EVAL n = CASE(k == "bad", 3000000000, 1)
             | INTO %s WITH {"keep_going": true}
             """, DESTINATION);
         try (EsqlQueryResponse response = run(query)) {
@@ -239,20 +249,63 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             List<Object> summary = singleValue(getValuesList(response));
             assertThat(summary, hasSize(6));
             assertThat(summary.subList(0, 5), equalTo(List.of(3L, 2L, 0L, 0L, 1L)));
-            assertThat(summary.get(5), equalTo(UNMAPPED_COL_REFUSAL));
+            assertRefusals(summary.get(5), 1);
         }
         assertReadBack("KEEP k | SORT k", List.of(List.of("ok1"), List.of("ok2")));
     }
 
     public void testKeepGoingFromSourceCountsEveryRefusal() {
         createSource();
-        try (var response = run("FROM " + SOURCE + " | EVAL unmapped_col = k | INTO " + DESTINATION + " WITH {\"keep_going\": true}")) {
+        createDestinationThatRefusesLargeNumbers();
+        try (var response = run("FROM " + SOURCE + " | EVAL n = 3000000000 | INTO " + DESTINATION + " WITH {\"keep_going\": true}")) {
             List<Object> summary = getValuesList(response).getFirst();
             assertThat(summary, hasSize(6));
             assertThat(summary.subList(0, 5), equalTo(List.of(3L, 0L, 0L, 0L, 3L)));
-            assertThat(summary.get(5), equalTo(Collections.nCopies(3, UNMAPPED_COL_REFUSAL)));
+            assertRefusals(summary.get(5), 3);
         }
         assertReadBack(List.of());
+    }
+
+    // A runtime field is computed at query time and never indexed, but a strict mapping accepts a value for it, which stays in _source
+    public void testColumnNamedAsARuntimeFieldIsKeptInSource() {
+        assertAcked(indicesAdmin().prepareDelete(DESTINATION));
+        assertAcked(indicesAdmin().prepareCreate(DESTINATION).setMapping("""
+            {"dynamic": "strict", "properties": {"k": {"type": "keyword"}}, "runtime": {"rt": {"type": "keyword"}}}"""));
+        assertInto("ROW k = \"a\", rt = \"b\"", 1);
+        assertSources(DESTINATION, List.of(Map.of("k", "a", "rt", "b")));
+    }
+
+    // ES|QL reads a binary field as unsupported, and the writer leaves such a column out of the documents without a warning
+    public void testUnsupportedColumnIsLeftOutOfTheWrittenDocuments() throws Exception {
+        assertAcked(indicesAdmin().prepareCreate(SOURCE).setMapping("""
+            {"properties": {"k": {"type": "keyword"}, "b": {"type": "binary"}}}"""));
+        indexRandom(true, client().prepareIndex(SOURCE).setSource("k", "a", "b", "aGVsbG8="));
+        List<String> warnings = warningsOf("FROM " + SOURCE + " | KEEP k, b | INTO " + DESTINATION);
+        assertThat(warnings.stream().filter(warning -> warning.startsWith("INTO")).toList(), empty());
+        assertSources(DESTINATION, List.of(Map.of("k", "a")));
+    }
+
+    // ES|QL has no _doc_count to read, so the column is one that the query built to say how many documents a row stands for
+    public void testDocCountColumnIsWritten() {
+        assertInto("ROW k = \"a\", _doc_count = 5", 1);
+        assertSources(DESTINATION, List.of(Map.of("k", "a", "_doc_count", 5)));
+    }
+
+    // TODO: write a _slice column as the slice of the document, like _id. Until then a slice-enabled destination refuses every row
+    public void testSliceEnabledDestinationIsNotSupportedYet() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        assumeTrue("_slice metadata required", EsqlCapabilities.Cap.METADATA_SLICE.isEnabled());
+        String sliced = "dest-into-sliced";
+        assertAcked(
+            indicesAdmin().prepareCreate(sliced)
+                .setSettings(Settings.builder().put("index.slice.enabled", true).put("number_of_shards", 1).put("number_of_replicas", 0))
+                .setMapping("{\"dynamic\": \"strict\", \"properties\": {\"k\": {\"type\": \"keyword\"}}}")
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> run("ROW k = \"a\", _slice = \"tenant-a\" | INTO " + sliced).close()
+        );
+        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
     }
 
     public void testFromSource() {
@@ -289,7 +342,7 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         int dataNodeRequests = countDataNodeRequests(() -> {
             ElasticsearchStatusException e = expectThrows(
                 ElasticsearchStatusException.class,
-                () -> run("FROM " + SOURCE + " | INTO " + pipelineDest).close()
+                () -> run("FROM " + SOURCE + " | KEEP k | INTO " + pipelineDest).close()
             );
             assertThat(e.status(), equalTo(RestStatus.BAD_REQUEST));
             assertThat(e.getMessage(), containsString("ingest pipelines"));
@@ -321,7 +374,9 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 "unit": { "type": "keyword" },
                 "interval": { "type": "keyword" },
                 "time_zone": { "type": "keyword" },
-                "description": { "type": "keyword" }
+                "description": { "type": "keyword" },
+                "original_types": { "type": "keyword" },
+                "suggested_cast": { "type": "keyword" }
               }
             }
             """));
@@ -405,17 +460,18 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
                 .mapToObj(i -> client().prepareIndex(SOURCE).setSource("k", "k" + i, "l", i))
                 .collect(Collectors.toList())
         );
-        // The rows with an even l are refused, since the mapping of the destination has no unmapped_col
+        createDestinationThatRefusesLargeNumbers();
+        // The rows with an even l are refused, since their n does not fit the integer field of the destination
         String query = "FROM "
             + SOURCE
-            + " | KEEP k, l | EVAL unmapped_col = CASE(l % 2 == 0, \"nope\", null) | INTO "
+            + " | KEEP k, l | EVAL n = CASE(l % 2 == 0, 3000000000, 1) | INTO "
             + DESTINATION
             + " WITH {\"keep_going\": true}";
         try (EsqlQueryResponse response = run(requestWithManyWriters(query))) {
             List<Object> summary = singleValue(getValuesList(response));
             assertThat(summary, hasSize(6));
             assertThat(summary.subList(0, 5), equalTo(List.of(600L, 300L, 0L, 0L, 300L)));
-            assertThat(summary.get(5), equalTo(Collections.nCopies(IntoStats.MAX_FAILURE_DETAILS, UNMAPPED_COL_REFUSAL)));
+            assertRefusals(summary.get(5), IntoStats.MAX_FAILURE_DETAILS);
             // Writers on one node share their stats, so the stats of several nodes are only merged if writers ran on several nodes
             assertThat(writerNodes(response), hasSize(greaterThan(1)));
         }
@@ -498,19 +554,20 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     }
 
     public void testShardFailureAfterBulkIsNotRetried() {
-        // The destination's strict mapping refuses "extra", so the bulk writes "a" and fails on "b"
+        // The destination refuses the n of "b", so the bulk writes "a" and fails on "b"
+        createDestinationThatRefusesLargeNumbers();
         createRetrySource();
-        client().prepareIndex(RETRY_SOURCE).setSource("k", "a").get();
-        client().prepareIndex(RETRY_SOURCE).setSource("k", "b", "extra", "boom").get();
+        client().prepareIndex(RETRY_SOURCE).setSource("k", "a", "extra", "1").get();
+        client().prepareIndex(RETRY_SOURCE).setSource("k", "b", "extra", "3000000000").get();
         refresh(RETRY_SOURCE);
-        EsqlQueryRequest request = syncEsqlQueryRequest("FROM " + RETRY_SOURCE + " | KEEP k, extra | INTO " + DESTINATION);
+        EsqlQueryRequest request = syncEsqlQueryRequest(
+            "FROM " + RETRY_SOURCE + " | EVAL n = TO_LONG(extra) | KEEP k, n | INTO " + DESTINATION
+        );
         request.pragmas(new QueryPragmas(Settings.builder().put(QueryPragmas.PAGE_SIZE.getKey(), 10).build()));
         request.acceptedPragmaRisks(true);
         ElasticsearchStatusException e = expectThrows(ElasticsearchStatusException.class, () -> run(request).close());
-        assertThat(
-            e.getMessage(),
-            equalTo("INTO [dest-into] failed: [0:0] mapping set to strict, dynamic introduction of [extra] within [_doc] is not allowed")
-        );
+        assertThat(e.getMessage(), startsWith("INTO [dest-into] failed: "));
+        assertThat(e.getMessage(), containsString("[n]"));
         assertReadBack("KEEP k", List.of(List.of("a")));
     }
 
@@ -625,14 +682,76 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    public void testUnknownColumnUnderFalseDynamicIsWrittenWithAWarning() throws Exception {
+        String loose = "dest-into-loose";
+        assertAcked(
+            indicesAdmin().prepareCreate(loose).setMapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}")
+        );
+        List<String> values = warningsOf("ROW k = \"x\", extra = 7 | INTO " + loose);
+        assertThat(
+            values,
+            hasItem(
+                "INTO column [extra] is not mapped in ["
+                    + loose
+                    + "] and will not be indexed, as ["
+                    + loose
+                    + "] is configured with [dynamic: false]"
+            )
+        );
+
+        assertSources(loose, List.of(Map.of("k", "x", "extra", 7)));
+        Map<String, Object> mapping = indicesAdmin().prepareGetMappings(TEST_REQUEST_TIMEOUT, loose)
+            .get()
+            .mappings()
+            .get(loose)
+            .sourceAsMap();
+        assertMap(
+            mapping,
+            matchesMap().entry("dynamic", "false").entry("properties", matchesMap().entry("k", matchesMap().entry("type", "keyword")))
+        );
+    }
+
+    public void testMetadataColumnsAreDroppedWithAWarningAndIdNamesTheDocument() throws Exception {
+        String dest = "dest-into-metadata";
+        assertAcked(indicesAdmin().prepareCreate(dest).setMapping("{\"properties\": {\"k\": {\"type\": \"keyword\"}}}"));
+        List<String> values = warningsOf("ROW k = \"x\", _score = 1.5, _id = \"doc-1\" | INTO " + dest);
+        assertThat(values, hasItem("INTO dropped metadata column [_score] from the rows it writes"));
+
+        assertSources(dest, List.of(Map.of("k", "x")));
+        assertThat(client().prepareGet(dest, "doc-1").get().isExists(), equalTo(true));
+    }
+
+    /** Runs {@code query} through a random coordinator and returns the warnings it responded with. */
+    private List<String> warningsOf(String query) throws Exception {
+        DiscoveryNode coordinator = randomFrom(clusterService().state().nodes().stream().toList());
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<List<String>> warnings = new AtomicReference<>();
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        client(coordinator.getName()).execute(
+            EsqlQueryAction.INSTANCE,
+            syncEsqlQueryRequest(query),
+            ActionListener.runAfter(ActionListener.wrap(response -> {
+                ThreadContext threadContext = internalCluster().getInstance(TransportService.class, coordinator.getName())
+                    .getThreadPool()
+                    .getThreadContext();
+                warnings.set(threadContext.getResponseHeaders().getOrDefault("Warning", List.of()));
+            }, failure::set), latch::countDown)
+        );
+        assertTrue("query timed out", latch.await(30, TimeUnit.SECONDS));
+        if (failure.get() != null) {
+            throw failure.get();
+        }
+        return warnings.get().stream().map(w -> HeaderWarning.extractWarningValueFromWarningHeader(w, false)).toList();
+    }
+
     public void testAllowPartialResultsDoesNotBypassRowFailure() {
+        createDestinationThatRefusesLargeNumbers();
         ElasticsearchStatusException failed = expectThrows(
             ElasticsearchStatusException.class,
-            () -> run(syncEsqlQueryRequest("ROW k = \"ok\", unmapped_col = \"nope\" | INTO " + DESTINATION).allowPartialResults(true))
-                .close()
+            () -> run(syncEsqlQueryRequest("ROW k = \"ok\", n = 3000000000 | INTO " + DESTINATION).allowPartialResults(true)).close()
         );
         assertThat(failed.status(), equalTo(RestStatus.BAD_REQUEST));
-        assertThat(failed.getMessage(), containsString("unmapped_col"));
+        assertThat(failed.getMessage(), containsString("[n]"));
     }
 
     public void testRefreshByDefaultMakesRowsVisible() {
@@ -898,6 +1017,21 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
             prepareSearch(index),
             r -> assertThat(Arrays.stream(r.getHits().getHits()).map(SearchHit::getSourceAsMap).toList(), equalTo(expected))
         );
+    }
+
+    // Now that a column the mapping does not have fails at planning, a refused row needs a value that its field cannot take
+    private void createDestinationThatRefusesLargeNumbers() {
+        assertAcked(indicesAdmin().prepareDelete(DESTINATION));
+        assertAcked(
+            indicesAdmin().prepareCreate(DESTINATION).setMapping(MAPPING.replace("\"k\":", "\"n\": { \"type\": \"integer\" }, \"k\":"))
+        );
+    }
+
+    /** The details of the refusals of a write: one string for a single refusal, and a list for several. */
+    private static void assertRefusals(Object details, int count) {
+        List<?> refusals = details instanceof List<?> list ? list : List.of(details);
+        assertThat(refusals, hasSize(count));
+        refusals.forEach(refusal -> assertThat((String) refusal, matchesPattern(REFUSAL)));
     }
 
     private void createRetrySource() {

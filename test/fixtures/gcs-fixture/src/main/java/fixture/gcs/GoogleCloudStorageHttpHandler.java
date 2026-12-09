@@ -131,7 +131,9 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 final String pageToken = params.get("pageToken");
                 final String fields = params.get("fields");
                 if (fields != null && LIST_FIELDS.equals(Sets.newHashSet(fields.split(",", -1))) == false) {
-                    throw new AssertionError("unsupported fields parameter [" + fields + "]");
+                    throw new AssertionError(
+                        "unsupported fields parameter [" + fields + "], expected these fields in any order: " + LIST_FIELDS
+                    );
                 }
 
                 final MockGcsBlobStore.PageOfBlobs pageOfBlobs;

@@ -40,8 +40,8 @@ import org.elasticsearch.xpack.esql.analysis.rules.ResolveFunctions;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightFieldMappings;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
+import org.elasticsearch.xpack.esql.analysis.rules.ResolveMapValueReads;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvePromqlFunctions;
-import org.elasticsearch.xpack.esql.analysis.rules.ResolveUnmapped;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvedProjects;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
 import org.elasticsearch.xpack.esql.capabilities.ConfigurationAware;
@@ -372,7 +372,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ReplaceAnyParams(),
                 new ResolveUnionTypes(),  // Must be after ResolveRefs, so union types can be found
                 new ResolveUnionTypesInUnionAll(),
-                new ResolveUnmapped(),
+                // Applies ResolveUnmapped, and makes a name under a map-like column an expression on that column
+                new ResolveMapValueReads(),
                 new InsertDefaultInnerTimeSeriesAggregate(),
                 new ImplicitCastAggregateMetricDoubles(),
                 new InsertFromAggregateMetricDouble()
@@ -716,7 +717,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
             EsIndex esIndex = indexResolution.get();
 
-            var attributes = mappingAsAttributes(plan.source(), esIndex.mapping());
+            var attributes = indexAsAttributes(plan.source(), esIndex);
             attributes.addAll(metadata.stream().map(NamedExpression::toAttribute).toList());
 
             return new EsRelation(
@@ -774,6 +775,18 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             }
             return result;
         }
+    }
+
+    /**
+     * The columns of {@code index}: its mapping as attributes, without the names that no index maps as a field. Such a name is a
+     * child of a map-like field, which is an expression on that field and not a column, see {@code MapLike}. Every relation over
+     * an index that a query reads rows from gets its columns here, so that a child means the same over an index, a view, a
+     * dataset and an {@code EQL} source.
+     */
+    private static List<Attribute> indexAsAttributes(Source source, EsIndex index) {
+        List<Attribute> attributes = mappingAsAttributes(source, index.mapping());
+        attributes.removeIf(attribute -> index.childNames().contains(attribute.name()));
+        return attributes;
     }
 
     /**
@@ -861,7 +874,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return shadow;
             }
             EsIndex esIndex = resolution.get();
-            var attributes = mappingAsAttributes(shadow.source(), esIndex.mapping());
+            var attributes = indexAsAttributes(shadow.source(), esIndex);
             return new EsRelation(
                 shadow.source(),
                 esIndex.name(),
@@ -1026,7 +1039,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return shadow;
             }
             EsIndex esIndex = resolution.get();
-            var attributes = mappingAsAttributes(shadow.source(), esIndex.mapping());
+            var attributes = indexAsAttributes(shadow.source(), esIndex);
             return new EsRelation(
                 shadow.source(),
                 esIndex.name(),
@@ -1275,7 +1288,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return unresolvedWith(plan, metadataError);
             }
 
-            List<Attribute> mapped = mappingAsAttributes(plan.source(), resolution.get().mapping());
+            List<Attribute> mapped = indexAsAttributes(plan.source(), resolution.get());
             List<Attribute> synthetics = EqlRelation.syntheticColumns(plan.source(), plan.mode());
             Set<String> reserved = new HashSet<>();
             for (Attribute synthetic : synthetics) {
@@ -2907,6 +2920,17 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
+         * Whether the column {@code attr} of a merge, which some branch has and another lacks, can be filled from the child of a
+         * map-like column of the other branch: it is not metadata or something the analyzer made, and the branches that have it agree
+         * on its type. A sibling that nullified the name has it with the null type, and the keyword of a child beside it would be a
+         * type conflict, so the branch contributes nulls there.
+         */
+        private static boolean siblingColumnMayBeAChild(Attribute attr) {
+            // The same columns that a branch can load from its own _source
+            return siblingColumnMayBeInSource(attr);
+        }
+
+        /**
          * Whether the column {@code attr} of a merge, which some branch has and another lacks, can be one that the other branch has in
          * its own {@code _source}: it has a type, which is the one that every branch that has it agrees on, and it is not metadata or
          * something the analyzer made, neither of which is in {@code _source}.
@@ -3034,11 +3058,30 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<FieldAttribute> toLoad,
             AnalyzerContext context
         ) {
+            LogicalPlan branch = mergePlan.children().get(branchIndex);
+            if ((mergePlan instanceof UnionAll || mergePlan instanceof Fork)
+                && ResolveMapValueReads.mapChildren(context)
+                && siblingColumnMayBeAChild(attr)) {
+                // A sibling has the column, and this branch has a map-like column that the name is a child of. The branch fills the
+                // column with that child, in every mode, as an index does in a FROM over two indices where one maps the name as a
+                // field and the other has it as a key. The child is read from the output of the branch, so a view answers too.
+                Expression child = ResolveMapValueReads.valueRead(new UnresolvedAttribute(branch.source(), attr.name()), branch.output());
+                if (child != null) {
+                    // The child is a keyword. Where the sibling has another type, it is cast to that type, as a field that is
+                    // unmapped in some indices is under load, and where no cast exists the branch contributes nulls, with a warning.
+                    AbstractConvertFunction cast = EsqlDataTypeConverter.castFromKeyword(attr.dataType(), child, context.configuration());
+                    if (cast != null) {
+                        aliases.add(new Alias(branch.source(), attr.name(), cast.isNoop() ? child : cast));
+                    } else {
+                        context.subqueryNonLoadableNullFills().add(attr.name());
+                    }
+                    return true;
+                }
+            }
             if (ViewUtils.isViewBody(mergePlan, branchIndex)) {
                 return false;
             }
             UnmappedResolution unmappedResolution = context.unmappedResolution();
-            LogicalPlan branch = mergePlan.children().get(branchIndex);
             if ((mergePlan instanceof UnionAll || mergePlan instanceof Fork)
                 && unmappedResolution.loadsAllUnmappedFields()
                 && siblingColumnMayBeInSource(attr)

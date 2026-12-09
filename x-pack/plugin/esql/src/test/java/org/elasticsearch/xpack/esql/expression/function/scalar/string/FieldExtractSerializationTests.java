@@ -19,7 +19,7 @@ public class FieldExtractSerializationTests extends AbstractExpressionSerializat
         Source source = randomSource();
         Expression field = randomChild();
         Expression path = randomChild();
-        return new FieldExtract(source, field, path);
+        return new FieldExtract(source, field, path, randomBoolean());
     }
 
     @Override
@@ -27,10 +27,13 @@ public class FieldExtractSerializationTests extends AbstractExpressionSerializat
         Source source = instance.source();
         Expression field = instance.field();
         Expression path = instance.path();
-        switch (between(0, 1)) {
+        boolean silentMissingKey = instance.silentMissingKey();
+        switch (between(0, 2)) {
             case 0 -> field = randomValueOtherThan(field, AbstractExpressionSerializationTests::randomChild);
             case 1 -> path = randomValueOtherThan(path, AbstractExpressionSerializationTests::randomChild);
+            case 2 -> silentMissingKey = silentMissingKey == false;
+            default -> throw new AssertionError("unreachable");
         }
-        return new FieldExtract(source, field, path);
+        return new FieldExtract(source, field, path, silentMissingKey);
     }
 }

@@ -91,7 +91,9 @@ public class UnmappedFieldsNestedComparisonIT extends AbstractEsqlIntegTestCase 
         ABSENT,
         NULL,
         LOADED,
-        VERIFIER_ERROR
+        VERIFIER_ERROR,
+        /** the name is a key of a flattened field that no index maps as a field: an expression, which KEEP does not take */
+        UNKNOWN_COLUMN
     }
 
     /**
@@ -200,12 +202,20 @@ public class UnmappedFieldsNestedComparisonIT extends AbstractEsqlIntegTestCase 
             presence(prefix + "FROM " + noField[0] + ", " + noField[1] + " | KEEP " + nestedKeep + " | SORT id", "item.extra"),
             equalTo(cell.noField)
         );
-        // Where a name under a flattened field is its key, the flattened index reads it wherever the query names it or another
-        // index maps it
-        boolean readsKey = EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled() && (keepStar == false || extraMappedOnOther);
+        // Where a name under a flattened field is its key: when the other index maps the name as a field, it is a column, and the
+        // flattened index fills it with its key. When no index maps it, the name is an expression on the flattened field and not a
+        // column, so a KEEP that names it is an unknown column, in every mode, and a KEEP * does not see it.
+        Presence expected = cell.flattened;
+        if (EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled()) {
+            if (extraMappedOnOther) {
+                expected = LOADED;
+            } else if (keepStar == false) {
+                expected = Presence.UNKNOWN_COLUMN;
+            }
+        }
         assertThat(
             presence(prefix + "FROM " + flattened[0] + ", " + flattened[1] + " | KEEP " + nestedKeep + " | SORT id", "item.extra"),
-            equalTo(readsKey ? LOADED : cell.flattened)
+            equalTo(expected)
         );
     }
 
@@ -400,7 +410,10 @@ public class UnmappedFieldsNestedComparisonIT extends AbstractEsqlIntegTestCase 
         try (var resp = run(query)) {
             return presence(resp, field);
         } catch (VerificationException e) {
-            // The only verifier rejection these scenarios can hit: loading a sub-key of a flattened parent.
+            if (e.getMessage().contains("Unknown column [" + field + "]")) {
+                return Presence.UNKNOWN_COLUMN;
+            }
+            // The only other verifier rejection these scenarios can hit: loading a sub-key of a flattened parent.
             assertThat(e.getMessage(), containsString("is of flattened field type is not supported"));
             return Presence.VERIFIER_ERROR;
         }

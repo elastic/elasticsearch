@@ -505,7 +505,7 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [flattened_keys]
+          capabilities: [flattened_keys, map_value_reads]
       reason: "flattened keys are behind a feature flag"
   - do:
       indices.create:
@@ -1398,7 +1398,7 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [flattened_keys]
+          capabilities: [flattened_keys, map_value_reads]
       reason: "flattened keys are behind a feature flag"
   - do:
       indices.create:

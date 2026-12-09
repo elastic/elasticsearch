@@ -586,7 +586,7 @@ public class IndexResolver {
             if (namedFields == null || flattenedDataTypeEnabled == false || minTransportVersion == null) {
                 return Set.of();
             }
-            if (minTransportVersion.supports(Configuration.ESQL_FLATTENED_KEYS) == false) {
+            if (Configuration.supportsFlattenedKeys(minTransportVersion) == false) {
                 return Set.of();
             }
             Set<String> keys = new HashSet<>();
@@ -760,7 +760,8 @@ public class IndexResolver {
             // once all remotes support it (v9.3+)
             originalIndexExtractor.apply(indexPattern, fieldsInfo.caps),
             concreteIndices,
-            fieldSemantics
+            fieldSemantics,
+            collectedFieldCaps.childNames
         );
         var failures = EsqlCCSUtils.groupFailuresPerCluster(fieldsInfo.caps.getFailures());
         return IndexResolution.valid(index, indexProperties.keySet(), failures);
@@ -772,7 +773,9 @@ public class IndexResolver {
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps,
         // The map won't contain entries without duplicates, i.e., it's number of occurrences - 1.
         Map<String, Integer> indexMappingHashDuplicates,
-        Map<String, Set<String>> fieldToMappedIndices
+        Map<String, Set<String>> fieldToMappedIndices,
+        // The names that are only the key of a flattened field, in every index that has them
+        Set<String> childNames
     ) {}
 
     /**
@@ -789,6 +792,8 @@ public class IndexResolver {
         Map<String, Integer> indexMappingHashToDuplicateCount = new HashMap<>();
         Map<String, IndexFieldCapabilitiesWithSourceHash> fieldsCaps = new HashMap<>();
         Map<String, Set<String>> fieldToMappedIndices = trackUnmappedFieldIndices ? new HashMap<>() : null;
+        Set<String> mappedNames = new HashSet<>();
+        Set<String> childNames = new HashSet<>();
 
         for (FieldCapabilitiesIndexResponse response : fieldCapsResponse.getIndexResponses()) {
             boolean isNew = indexMappingHashToDuplicateCount.compute(response.getIndexMappingHash(), (k, v) -> v == null ? 1 : v + 1) <= 1;
@@ -801,6 +806,10 @@ public class IndexResolver {
                 // Nested fields are visible only through the private scope attached above, never as ordinary columns.
                 if (nestedScope && NestedScopeField.inNestedScope(fc, response.get())) {
                     continue;
+                }
+                // An object holds the names below it and is no field itself, so it does not make a key of that name a column
+                if (isObject(fc) == false) {
+                    mappedNames.add(fc.name());
                 }
                 if (isNew) {
                     List<IndexFieldCapabilities> all = fieldsCaps.computeIfAbsent(
@@ -819,6 +828,7 @@ public class IndexResolver {
                 if (root == null || (nestedScope && NestedScopeField.inNestedScope(root, response.get()))) {
                     continue;
                 }
+                childNames.add(name);
                 if (isNew) {
                     fieldsCaps.computeIfAbsent(
                         name,
@@ -850,7 +860,9 @@ public class IndexResolver {
             }
         }
 
-        return new CollectedFieldCaps(fieldsCaps, indexMappingHashToDuplicateCount, fieldToMappedIndices);
+        // A name that some index maps as a field is a column, whatever it is in the others
+        childNames.removeAll(mappedNames);
+        return new CollectedFieldCaps(fieldsCaps, indexMappingHashToDuplicateCount, fieldToMappedIndices, childNames);
     }
 
     /**

@@ -1,0 +1,370 @@
+// A flattened field is a map, and the columns of a query form a tree. See ResolveMapValueReads for the contract; each
+// test names the rule it follows from.
+//
+// flattened_paths_mapped:  [attributes] flattened, keys host (a, c) and env; [meta.labels] flattened, key team
+// flattened_paths_keyword: [attributes.host] keyword (k)
+// flattened_paths_lookup:  lookup index, [attributes] flattened, keys host (L) and zone (L)
+
+// Rule 2: an expression reads the key in place, and the output has no column for it
+keyReadInAnExpressionIsNotAColumn
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| WHERE attributes.host == "a"
+| KEEP id, attr*
+| KEEP id
+;
+
+id:keyword
+f1
+;
+
+// Rule 2: KEEP takes a column, and an EVAL makes the key one
+evalMakesTheKeyAColumnForKeep
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| EVAL attributes.host = attributes.host
+| KEEP id, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.host:keyword
+f1         | a
+f2         | c
+;
+
+// Rule 3: a renamed map is the same map under another name
+keysFollowARenamedMap
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| WHERE a.host == "a"
+| EVAL env = a.env
+| KEEP id, env
+;
+
+id:keyword | env:keyword
+f1         | prod
+;
+
+// Rule 3 and 5: the child column [attributes.host] of one index is renamed with the map of the other
+// A name under a renamed or copied map is read from its value. An index that maps the name as a
+// field has no map, so its rows are null. The original name still has the values of both.
+childColumnsFollowARenamedMap
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped, flattened_paths_keyword
+| RENAME attributes AS a
+| EVAL a.host = a.host
+| KEEP id, a.host
+| SORT id
+;
+
+id:keyword | a.host:keyword
+f1         | a
+f2         | c
+k1         | null
+;
+
+// Rule 3: the join writes a map at [attributes]. The column [attributes.host] keeps its name and wins over the key
+joinKeepsTheColumnUnderAMap
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL host = attributes.host, zone = attributes.zone
+| KEEP id, host, zone
+;
+
+id:keyword | host:keyword | zone:keyword
+k1         | k            | L
+;
+
+// Rule 3: a value that is not a map replaces only its own name
+nonMapValueReplacesOnlyItsName
+required_capability: map_value_reads
+
+FROM flattened_paths_keyword
+| EVAL attributes = "x"
+| KEEP id, attributes, attributes.host
+;
+
+id:keyword | attributes:keyword | attributes.host:keyword
+k1         | x                  | k
+;
+
+// Rule 4: KEEP attributes* takes the map and does not exclude the names under it
+wildcardKeepLeavesTheMapOpen
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| KEEP id, attributes*
+| EVAL host = attributes.host
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+f2         | c
+;
+
+// [meta.labels] renamed under [attributes] gives a row maps at two levels. The nearest one in scope is read: [attributes.sub]
+nearestMapIsRead
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME meta.labels AS attributes.sub
+| EVAL team = attributes.sub.team, host = attributes.host
+| KEEP id, team, host
+| SORT id
+;
+
+id:keyword | team:keyword | host:keyword
+f1         | red          | a
+f2         | blue         | c
+;
+
+// Under load too, a name under a renamed map is its child. Before children it was the source field [a.host].
+nameUnderARenamedMapIsItsChildUnderLoad
+required_capability: map_value_reads
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| EVAL a.host = a.host
+| KEEP id, a.host
+| SORT id
+;
+
+id:keyword | a.host:keyword
+f1         | a
+f2         | c
+;
+
+// The name is an expression on [attributes], which is null for the index that does not map it. Without children, load reads
+// the name from _source there, where u1 has "d".
+loadOverIndicesWhereOnlySomeMapTheMap
+required_capability: map_value_reads
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| WHERE attributes.host IS NOT NULL
+| EVAL host = attributes.host
+| KEEP id, host
+| SORT id
+;
+warningRegex:Field \[attributes\] is unmapped in some indices and has no implicit conversion from KEYWORD.*
+
+id:keyword | host:keyword
+f1         | a
+f2         | c
+;
+
+// Rule 1 and 5: the key of one index and the keyword field of another are one child, without a rename too
+keysFromFromAreAUnionWithMappedFields
+skip_flattened_rewrite: keyword_also_a_flattened_key
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped, flattened_paths_keyword
+| WHERE attributes.host IN ("a", "k")
+| EVAL host = attributes.host
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+k1         | k
+;
+
+// A union is one FROM: a sibling has the column [attributes.host], and the subquery has the map, so it answers with the child
+keysOfAMapThatASubqueryKeptWithoutItsChildren
+skip_flattened_rewrite: keyword_also_a_flattened_key
+required_capability: map_value_reads
+required_capability: subquery_in_from_command
+
+FROM flattened_paths_keyword, (FROM flattened_paths_mapped | KEEP id, attributes)
+| WHERE attributes.host IN ("a", "k")
+| EVAL host = attributes.host
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+k1         | k
+;
+
+// A union asks every branch for a column that one of its branches has: the main index has attributes.host, and the subquery, whose
+// wildcard lets the name through, answers with its key
+keysOfAMapThatASubqueryKeptOpen
+skip_flattened_rewrite: keyword_also_a_flattened_key
+required_capability: map_value_reads
+required_capability: subquery_in_from_command
+
+FROM flattened_paths_keyword, (FROM flattened_paths_mapped | KEEP id, attributes*)
+| WHERE attributes.host IN ("a", "k")
+| EVAL host = attributes.host
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+k1         | k
+;
+
+// Rule 1: a lookup index is a source. It answers the name, and the join brings in the child, hidden.
+keysOfAMapFromALookupIndex
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| WHERE attributes.zone == "L"
+| KEEP id, attr*
+| KEEP id
+;
+
+id:keyword
+k1
+;
+
+// EVAL makes the child from the lookup index a column
+// The map in scope answers: after the command that is the [attributes] it brings in, and not the one of FROM. f2 has no match
+keysOfAMapFromALookupIndexKept
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL attributes.zone = attributes.zone, attributes.host = attributes.host
+| KEEP id, attributes.zone, attributes.host
+| SORT id
+;
+
+id:keyword | attributes.zone:keyword | attributes.host:keyword
+f1         | L                       | L
+f2         | null                    | null
+;
+
+// Rule 1 and 3: an enrich policy is a source too. The column [attributes.host] keeps its name and wins over the key
+keysOfAMapFromAnEnrichPolicy
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: map_value_reads
+required_capability: enrich_load
+
+FROM flattened_paths_keyword
+| ENRICH flattened_attributes_policy ON id
+| EVAL zone = attributes.zone, host = attributes.host
+| KEEP id, zone, host
+;
+
+id:keyword | zone:keyword | host:keyword
+k1         | L            | k
+;
+
+// Rule 3: a renamed map from a lookup index is the same map under another name
+keysOfARenamedMapFromALookupIndex
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| RENAME attributes AS a
+| EVAL zone = a.zone
+| KEEP id, zone
+;
+
+id:keyword | zone:keyword
+k1         | L
+;
+
+// Rule 3: a copy of a map has the children of the original, here the keyword field [attributes.host] of the other index
+// A name under a renamed or copied map is read from its value. An index that maps the name as a
+// field has no map, so its rows are null. The original name still has the values of both.
+copyOfAMapHasItsChildColumns
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped, flattened_paths_keyword
+| EVAL x = attributes
+| WHERE x.host IN ("a", "k")
+| EVAL host = x.host
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+;
+
+// Under load too, a name under a copy is the child of the copy. Before children it was the source field [x.host].
+nameUnderACopyIsItsChildUnderLoad
+required_capability: map_value_reads
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_mapped
+| EVAL x = attributes
+| EVAL x.host = x.host
+| KEEP id, x.host
+| SORT id
+;
+
+id:keyword | x.host:keyword
+f1         | a
+f2         | c
+;
+
+// Rule 2: the children of a copy are hidden, so the copy adds one column
+copyOfAMapAddsOneColumn
+required_capability: map_value_reads
+
+FROM flattened_paths_keyword
+| EVAL x = attributes.host
+| KEEP id, x*
+;
+
+id:keyword | x:keyword
+k1         | k
+;
+
+// Above a FORK the name is an expression on [attributes], as it is above the FROM: null for the index that does not map the map.
+// A FORK that changes nothing changes no result.
+forkCarriesChildren
+required_capability: map_value_reads
+required_capability: fork_v9
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_mapped, flattened_paths_unmapped
+| FORK (WHERE id == "f1") (WHERE id == "u1")
+| EVAL host = attributes.host
+| KEEP id, host
+| SORT id
+;
+warningRegex:Field \[attributes\] is unmapped in some indices and has no implicit conversion from KEYWORD.*
+
+id:keyword | host:keyword
+f1         | a
+u1         | null
+;
+
+// Above the FORK the name is read from the value of [attributes], which both branches have
+forkBranchThatKeepsTheMapWithoutItsChildren
+required_capability: map_value_reads
+required_capability: fork_v9
+
+FROM flattened_paths_mapped
+| FORK (WHERE id == "f1") (WHERE id == "f2" | KEEP id, attributes)
+| EVAL host = attributes.host
+| KEEP id, host
+| SORT id
+;
+
+id:keyword | host:keyword
+f1         | a
+f2         | c
+;

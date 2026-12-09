@@ -148,8 +148,13 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         };
         return switch (resolution) {
             case UnmappedResolution.DEFAULT -> withInnerScopes;
-            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill);
-            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(withInnerScopes, true, onViewNullFill);
+            case UnmappedResolution.NULLIFY -> resolveOutsideViews(withInnerScopes, false, onViewNullFill, context);
+            case UnmappedResolution.LOAD, UnmappedResolution.LOAD_ALL -> resolveOutsideViews(
+                withInnerScopes,
+                true,
+                onViewNullFill,
+                context
+            );
         };
     }
 
@@ -192,11 +197,21 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
      * {@link AnalyzerRules.ParameterizedAnalyzerRule} would, except that view
      * bodies are skipped entirely: the rule never fires on a node inside one.
      */
-    private static LogicalPlan resolveOutsideViews(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
-        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill));
+    private static LogicalPlan resolveOutsideViews(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
+        return ViewUtils.transformUpOutsideViews(plan, p -> p.analyzed() || p.resolved() ? p : resolve(p, load, onViewNullFill, context));
     }
 
-    private static LogicalPlan resolve(LogicalPlan plan, boolean load, BiConsumer<BranchIdentity, String> onViewNullFill) {
+    private static LogicalPlan resolve(
+        LogicalPlan plan,
+        boolean load,
+        BiConsumer<BranchIdentity, String> onViewNullFill,
+        AnalyzerContext context
+    ) {
         if (plan.childrenResolved() == false) {
             return plan;
         }
@@ -213,6 +228,12 @@ public class ResolveUnmapped extends ParameterizedRule<LogicalPlan, LogicalPlan,
         for (List<UnresolvedAttribute> uas : unresolvedByName.values()) {
             unresolved.add(uas.getFirst());
             allUnresolved.addAll(uas);
+        }
+        // A name under a map-like column in scope is an expression on that column, see MapLike. It is not unmapped, so it is
+        // neither loaded nor nullified, and ResolveMapValueReads resolves it.
+        unresolved.removeIf(ua -> ResolveMapValueReads.isChildOfMapInScope(plan, ua, context));
+        if (unresolved.isEmpty()) {
+            return plan;
         }
 
         var transformed = load ? load(plan, unresolved, observedOnly(plan, onViewNullFill)) : nullify(plan, unresolved);

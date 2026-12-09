@@ -1,0 +1,275 @@
+// A name under a column of a map-like type (flattened so far) means, in this order: the column of that name, else an expression on
+// the most specific map-like column in scope, which reads the child from its value. Only a name with no map in scope is unmapped, so
+// the map answers before unmapped_fields does.
+//
+// A child that is not a column adds no column, and a command that takes the names of columns (KEEP, DROP, RENAME, MV_EXPAND) does
+// not take it. EVAL makes it a column.
+//
+// [attributes] is flattened in [flattened_paths_mapped] and in [flattened_paths_lookup]. [flattened_paths_keyword] has a keyword
+// [attributes.host] and no [attributes]. [flattened_paths_unmapped] has [attributes.host] only in _source.
+
+// Naming a child reads it and adds no column
+whereOnAChildAddsNoColumn
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| WHERE a.host == "a"
+| KEEP id, a*
+;
+
+id:keyword | a:flattened
+f1         | "{""env"":""prod"",""host"":""a""}"
+;
+
+evalMakesTheChildOfARenamedMapAColumn
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| EVAL a.host = a.host
+| KEEP id, a.host
+| SORT id
+;
+
+id:keyword | a.host:keyword
+f1         | a
+f2         | c
+;
+
+readFromACopy
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| EVAL x = attributes
+| EVAL h = x.host
+| KEEP id, h
+| SORT id
+;
+
+id:keyword | h:keyword
+f1         | a
+f2         | c
+;
+
+// The fields of one EVAL work like a chain of EVALs, so this is the same as the spec before it
+readFromACopyInTheSameEval
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| EVAL x = attributes, h = x.host
+| KEEP id, h
+| SORT id
+;
+
+id:keyword | h:keyword
+f1         | a
+f2         | c
+;
+
+// The map is in scope after a SORT and a LIMIT
+readAfterSortAndLimit
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| SORT id
+| LIMIT 1
+| EVAL h = attributes.host
+| KEEP id, h
+;
+
+id:keyword | h:keyword
+f1         | a
+;
+
+sortByAChildOfARenamedMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| SORT a.host DESC
+| KEEP id
+;
+
+id:keyword
+f2
+f1
+;
+
+groupByAChildOfARenamedMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| STATS c = COUNT(*) BY a.host
+| SORT a.host
+;
+
+c:long | a.host:keyword
+1      | a
+1      | c
+;
+
+readAfterStats
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+FROM flattened_paths_mapped
+| STATS v = VALUES(attributes) BY id
+| EVAL h = v.host
+| KEEP id, h
+| SORT id
+;
+
+id:keyword | h:keyword
+f1         | a
+f2         | c
+;
+
+// The column [attributes.host] of the main index stays what it is. No column is called [attributes.zone], so the name is read from
+// the map that the join brought in.
+readFromTheMapOfALookupIndex
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_keyword
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL zone = attributes.zone
+| KEEP id, attributes.host, zone
+;
+
+id:keyword | attributes.host:keyword | zone:keyword
+k1         | k                       | L
+;
+
+// With or without the DROP: the map in scope after the join is the one of the lookup index
+readFromTheMapOfALookupIndexAfterADrop
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| DROP attributes*
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL host = attributes.host, zone = attributes.zone
+| KEEP id, host, zone
+| SORT id
+;
+
+id:keyword | host:keyword | zone:keyword
+f1         | L            | L
+f2         | null         | null
+;
+
+// Under load too, the map in scope answers. Before children the name was the source field literally named [a.host], which
+// no document has.
+nameUnderARenamedMapIsItsChildUnderLoad
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| EVAL h = a.host
+| KEEP id, h
+| SORT id
+;
+
+id:keyword | h:keyword
+f1         | a
+f2         | c
+;
+
+// Under nullify a name that no index answers is null, but not when it is under a map in scope: the value is there, and is read
+nullifyReadsTheChildOfARenamedMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: optional_fields_nullify_tech_preview
+
+SET unmapped_fields="nullify"\;
+FROM flattened_paths_mapped
+| RENAME attributes AS a
+| WHERE a.host == "a"
+| EVAL host = a.host, missing = a.nope
+| KEEP id, host, missing, nope
+;
+
+id:keyword | host:keyword | missing:keyword | nope:null
+f1         | a            | null            | null
+;
+
+// Without children the name is loaded from _source, where u1 has "d". With them the map that the join brings
+// in answers, and it has no row for u1.
+loadReadsTheMapOfALookupIndexAndNotSource
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_unmapped
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL h = attributes.host
+| KEEP id, h
+;
+
+id:keyword | h:keyword
+u1         | null
+;
+
+// The same for a map that an ENRICH brings in
+loadReadsTheMapOfAnEnrichPolicyAndNotSource
+skip_flattened_rewrite: enrich_on_rejects_flattened
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: enrich_load
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_unmapped
+| ENRICH flattened_attributes_policy ON id
+| EVAL h = attributes.host
+| KEEP id, h
+;
+
+id:keyword | h:keyword
+u1         | null
+;
+
+// Without a map in scope the name is unmapped, and load reads it from _source as before
+loadReadsSourceWithoutAMapInScope
+required_capability: flattened_keys
+required_capability: map_value_reads
+
+SET unmapped_fields="load"\;
+FROM flattened_paths_unmapped
+| KEEP id, attributes.host
+;
+
+id:keyword | attributes.host:keyword
+u1         | d
+;
+
+// The same query as readFromTheMapOfALookupIndexAfterADrop without the DROP
+readFromTheMapOfALookupIndexThatReplacesAMap
+required_capability: flattened_keys
+required_capability: map_value_reads
+required_capability: join_lookup_v12
+
+FROM flattened_paths_mapped
+| LOOKUP JOIN flattened_paths_lookup ON id
+| EVAL host = attributes.host, zone = attributes.zone
+| KEEP id, host, zone
+| SORT id
+;
+
+id:keyword | host:keyword | zone:keyword
+f1         | L            | L
+f2         | null         | null
+;

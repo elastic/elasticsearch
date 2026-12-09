@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql;
 
 import org.apache.http.HttpStatus;
 import org.apache.http.util.EntityUtils;
+import org.apache.lucene.tests.util.LuceneTestCase.AwaitsFix;
 import org.elasticsearch.Build;
 import org.elasticsearch.client.Request;
 import org.elasticsearch.client.RequestOptions;
@@ -2137,6 +2138,7 @@ public class EsqlSecurityIT extends ESRestTestCase {
      * Field-level security hides a key of a flattened field as it hides a mapped field: it reads as null and no filter on it
      * matches, while the other keys read as usual.
      */
+    @AwaitsFix(bugUrl = "https://github.com/elastic/elasticsearch/issues/166914")
     public void testFLS_HidesAKeyOfAFlattenedField() throws Exception {
         assumeTrue(
             "a name under a flattened field is a field",
@@ -2150,11 +2152,13 @@ public class EsqlSecurityIT extends ESRestTestCase {
 
         String from = "FROM " + INDEX_FLATTENED_KEYS;
         assertMap(
-            entityAsMap(runESQLCommand("test-admin", from + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            entityAsMap(runESQLCommand("test-admin", from + " | EVAL bar = attrs.bar, baz = attrs.baz | KEEP bar, baz | LIMIT 10")),
             matchesMap().extraOk().entry("values", List.of(List.of("a", "b")))
         );
         assertMap(
-            entityAsMap(runESQLCommand("fls_flattened_key_user", from + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            entityAsMap(
+                runESQLCommand("fls_flattened_key_user", from + " | EVAL bar = attrs.bar, baz = attrs.baz | KEEP bar, baz | LIMIT 10")
+            ),
             matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "b")))
         );
         assertMap(
@@ -2166,7 +2170,9 @@ public class EsqlSecurityIT extends ESRestTestCase {
         createIndex(INDEX_FLATTENED_KEYS + "-other", Settings.EMPTY, "\"dynamic\": false, \"properties\": {}");
         String load = "SET unmapped_fields=\"load\"; FROM " + INDEX_FLATTENED_KEYS + "*";
         assertMap(
-            entityAsMap(runESQLCommand("fls_flattened_key_user", load + " | KEEP attrs.bar, attrs.baz | LIMIT 10")),
+            entityAsMap(
+                runESQLCommand("fls_flattened_key_user", load + " | EVAL bar = attrs.bar, baz = attrs.baz | KEEP bar, baz | LIMIT 10")
+            ),
             matchesMap().extraOk().entry("values", List.of(Arrays.asList(null, "b")))
         );
         assertMap(

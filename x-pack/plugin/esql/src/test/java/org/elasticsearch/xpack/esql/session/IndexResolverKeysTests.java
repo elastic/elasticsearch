@@ -17,6 +17,7 @@ import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TransportVersionUtils;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.index.EsIndex;
 
 import java.util.HashMap;
 import java.util.List;
@@ -24,6 +25,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.hasItem;
 
 /**
  * A name the query uses under a {@code flattened} field is the {@code keyword} key of that name, unless an index maps it as a leaf.
@@ -44,6 +46,41 @@ public class IndexResolverKeysTests extends ESTestCase {
             index("typed", field("attrs", "object"), field("attrs.bar", "long"))
         );
         assertThat(mapping.get("attrs").getProperties().get("bar").getDataType(), equalTo(DataType.LONG));
+    }
+
+    /**
+     * Only a field makes a name a column. An index that maps the name as an object has no values under it, so the name stays a
+     * child of the flattened field of the other index.
+     */
+    public void testAnObjectOfThatNameDoesNotMakeItAField() {
+        FieldCapabilitiesResponse caps = FieldCapabilitiesResponse.builder()
+            .withIndexResponses(
+                List.of(
+                    index("flat", field("attrs", "flattened")),
+                    index("objects", field("attrs", "object"), field("attrs.bar", "object"), field("attrs.bar.baz", "keyword"))
+                )
+            )
+            .build();
+        EsIndex index = IndexResolver.mergedMappings(
+            "*",
+            false,
+            new IndexResolver.FieldsInfo(
+                caps,
+                TransportVersion.current(),
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                true,
+                new IndexResolver.NamedFields(Set.of("attrs.bar"), Set.of()),
+                false
+            ),
+            false,
+            IndexResolver.DO_NOT_GROUP
+        ).get();
+        assertThat(index.childNames(), hasItem("attrs.bar"));
     }
 
     public void testANameUnderNoFlattenedFieldIsNotAKey() {

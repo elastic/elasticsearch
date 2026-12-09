@@ -75,6 +75,39 @@ public class AnalyzerEqlTests extends ESTestCase {
         assertThat(types(output), contains(DATETIME, KEYWORD, DATETIME, KEYWORD, LONG));
     }
 
+    /**
+     * A name that no index maps as a field, here the key {@code attrs.host} of a flattened field, is not a column of an EQL source,
+     * as it is not one of a {@code FROM} index.
+     */
+    public void testAChildOfAMapIsNotAColumn() {
+        assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
+        EsField attrs = new EsField(
+            "attrs",
+            DataType.FLATTENED,
+            Map.of("host", field("host", KEYWORD)),
+            true,
+            EsField.TimeSeriesFieldType.NONE
+        );
+        Map<String, EsField> mapping = new LinkedHashMap<>();
+        mapping.put("attrs", attrs);
+        mapping.put("name", field("name", KEYWORD));
+        IndexResolution resolution = IndexResolution.valid(
+            new EsIndex(
+                "flat",
+                mapping,
+                Map.of("flat", new IndexProperties(IndexMode.STANDARD, 0)),
+                Map.of("", List.of("flat")),
+                Map.of("", List.of("flat")),
+                Map.of(),
+                Set.of("attrs.host")
+            )
+        );
+
+        List<Attribute> output = eqlLeafOutput(analyze("flat", resolution, "EQL flat \"process where true\""));
+
+        assertThat(names(output), contains("attrs", "name"));
+    }
+
     public void testSequenceQuerySchema() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
 

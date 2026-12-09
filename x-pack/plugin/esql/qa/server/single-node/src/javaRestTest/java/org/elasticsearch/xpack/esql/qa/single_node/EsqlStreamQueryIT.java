@@ -845,8 +845,9 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
     }
 
     /**
-     * Field caps never reports the key of a {@code flattened} field, so the emptiness probe flags it. Only the lookup of the
-     * mappings that follows keeps it, so this fails if that lookup is not made or its result is not used.
+     * Field caps never reports the key of a {@code flattened} field. A key is read from the value of the field and is not a
+     * field of the index, so the emptiness probe must not flag the column that holds it, while it still drops the empty field
+     * beside it.
      */
     public void testDropNullColumnsKeepsFlattenedKey() throws IOException {
         assumeTrue(
@@ -881,20 +882,20 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         assertOK(client().performRequest(bulk));
 
         Streamed streamed = stream(
-            streamBody("FROM stream-test-flattened | SORT value | LIMIT 100 | KEEP attributes.host.name, sparse_field"),
+            streamBody("FROM stream-test-flattened | SORT value | LIMIT 100 | EVAL host = attributes.host.name | KEEP host, sparse_field"),
             "drop_null_columns=true"
         );
 
         Map<String, Object> header = streamed.header();
         assertThat(
-            "all_columns must list both requested fields",
+            "all_columns must list both requested columns",
             columnNames(header, "all_columns"),
-            equalTo(List.of("attributes.host.name", "sparse_field"))
+            equalTo(List.of("host", "sparse_field"))
         );
         assertThat(
             "the flattened key has values and must be kept, while the empty field is still dropped",
             columnNames(header, "columns"),
-            equalTo(List.of("attributes.host.name"))
+            equalTo(List.of("host"))
         );
         assertThat(columnList(header, "columns").get(0).get("type"), equalTo("keyword"));
         assertThat(

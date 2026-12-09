@@ -311,11 +311,6 @@ tests:
     - testStatsOnEviction
     - testGetStatsMemory
   issue: https://github.com/elastic/elasticsearch/issues/163523
-- class: org.elasticsearch.indices.IndicesServiceCloseTests
-  methods:
-    - testCloseAfterRequestHasUsedQueryCache
-    - testCloseWhileOngoingRequestUsesQueryCache
-  issue: https://github.com/elastic/elasticsearch/issues/163523
 - class: org.elasticsearch.indices.stats.IndexStatsIT
   methods:
     - testClearAllCaches
@@ -327,22 +322,6 @@ tests:
     - testClearOnlyQueryCache
     - testClearQueryAndRequestCache
     - testClearQueryAndFielddataCache
-  issue: https://github.com/elastic/elasticsearch/issues/163523
-# Lucene 11 IndexSearcher.DEFAULT_QUERY_CACHE is null. The second pass expects a
-# cached constant-time phrase count and stays at 0 without a default cache.
-- class: org.elasticsearch.search.aggregations.bucket.filter.FiltersAggregatorTests
-  methods:
-    - testPhraseFilter
-  issue: https://github.com/elastic/elasticsearch/issues/163523
-# #161932 cache-hit breaker tests: Lucene 11 LRUQueryCache getHitCount stays 0
-# after a fill (per-(segment, query) keys).
-- class: org.elasticsearch.search.internal.PointRangeBreakerWeightTests
-  methods:
-    - testClauseServedFromQueryCacheIsNotCharged
-    - testScorersOfACachedLeafAreNotCharged
-  issue: https://github.com/elastic/elasticsearch/issues/163523
-- class: org.elasticsearch.search.internal.MultiTermBreakerWeightTests
-  method: testClauseServedFromQueryCacheIsNotCharged
   issue: https://github.com/elastic/elasticsearch/issues/163523
 # Lucene 11 RandomIndexWriter update+merge can drop Lucene90 .dvm in
 # ByteBuffersDirectory (FileNotFoundException on commit). lucene_snapshot_11

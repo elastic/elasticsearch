@@ -675,8 +675,6 @@ public class PointRangeBreakerWeightTests extends ESTestCase {
     }
 
     /** A clause served from the query cache builds nothing, so only the search that fills the cache is charged. */
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523):
-    // getHitCount stays 0 after a fill (per-(segment, query) keys).
     public void testClauseServedFromQueryCacheIsNotCharged() throws IOException {
         LRUQueryCache queryCache = newQueryCache();
         Query query = conjunction(denseRangeQuery(), new TermQuery(new Term(KEYWORD_FIELD, RARE_TERM)));
@@ -694,7 +692,6 @@ public class PointRangeBreakerWeightTests extends ESTestCase {
     }
 
     /** Scorers built for a leaf that is already cached, as concurrent readers of one segment do, are not charged. */
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523): see testClauseServedFromQueryCacheIsNotCharged.
     public void testScorersOfACachedLeafAreNotCharged() throws IOException {
         LRUQueryCache queryCache = newQueryCache();
         try (ContextIndexSearcher searcher = newCachingSearcher(queryCache, true)) {
@@ -734,9 +731,12 @@ public class PointRangeBreakerWeightTests extends ESTestCase {
         }
     }
 
-    /** A cache that accepts every leaf and never skips caching for being too costly. */
+    /**
+     * A cache that accepts every leaf and never skips caching for being too costly. It has one partition, so the size is the whole
+     * cache. By default {@link LRUQueryCache} splits it across 16 partitions.
+     */
     private static LRUQueryCache newQueryCache() {
-        return new LRUQueryCache(10, Long.MAX_VALUE, leaf -> true, Float.POSITIVE_INFINITY);
+        return new LRUQueryCache(10, Long.MAX_VALUE, leaf -> true, Float.POSITIVE_INFINITY, 1, null);
     }
 
     /** A searcher that caches point range queries only when {@code cacheRanges} is set, and no other query. */

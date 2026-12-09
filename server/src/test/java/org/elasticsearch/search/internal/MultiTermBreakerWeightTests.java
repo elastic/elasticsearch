@@ -321,11 +321,10 @@ public class MultiTermBreakerWeightTests extends ESTestCase {
     }
 
     /** A clause served from the query cache builds nothing, so only the search that fills the cache is charged. */
-    // TODO: LUCENE11 (https://github.com/elastic/elasticsearch/issues/163523):
-    // getHitCount stays 0 after a fill. Same leftover as PointRangeBreakerWeightTests.
     public void testClauseServedFromQueryCacheIsNotCharged() throws IOException {
         TrackingCircuitBreaker breaker = new TrackingCircuitBreaker(-1L);
-        LRUQueryCache queryCache = new LRUQueryCache(10, Long.MAX_VALUE, leaf -> true, Float.POSITIVE_INFINITY);
+        // One partition, so the size is the whole cache (by default LRUQueryCache splits it across 16 partitions)
+        LRUQueryCache queryCache = new LRUQueryCache(10, Long.MAX_VALUE, leaf -> true, Float.POSITIVE_INFINITY, 1, null);
         // Caches the multi-term clause only, not the term clause or the queries that enclose them.
         QueryCachingPolicy policy = new QueryCachingPolicy() {
             @Override

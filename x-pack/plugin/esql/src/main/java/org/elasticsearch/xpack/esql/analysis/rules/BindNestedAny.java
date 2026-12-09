@@ -124,23 +124,22 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             if (attribute == nested.collection() && isNoColumn(attribute.name(), names, assigned)) {
                 return attribute;
             }
-            UnresolvedAttribute dereferenced = dereference(attribute, names, assigned, aliases);
-            Attribute field = nestedField(dereferenced, names, assigned, dereferenced != attribute);
+            Dereferenced dereferenced = dereference(attribute, names, assigned, aliases);
+            Attribute field = nestedField(dereferenced.attribute(), names, assigned, dereferenced.viaColumn());
             return field == null ? attribute : field;
         });
     }
 
+    /** A name with its leading collection column replaced by the collection, and whether a collection column matched at all. */
+    private record Dereferenced(UnresolvedAttribute attribute, boolean viaColumn) {}
+
     /**
      * Replaces the leading collection column of a name by the collection it stands for, trying the whole name first and then shorter
      * prefixes. At each length a column that an earlier assignment of the same {@code EVAL} made is looked at before the columns of
-     * the input, which an assignment of the same name has replaced.
+     * the input, which an assignment of the same name has replaced. A collection restored to its mapped name matches, though the
+     * name stays the same.
      */
-    private static UnresolvedAttribute dereference(
-        UnresolvedAttribute attribute,
-        Names names,
-        Set<String> assigned,
-        Map<String, String> aliases
-    ) {
+    private static Dereferenced dereference(UnresolvedAttribute attribute, Names names, Set<String> assigned, Map<String, String> aliases) {
         String name = attribute.name();
         for (int end = name.length(); end > 0; end = name.lastIndexOf('.', end - 1)) {
             String prefix = name.substring(0, end);
@@ -149,10 +148,13 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
                 path = names.collectionColumn(prefix);
             }
             if (path != null) {
-                return path.equals(prefix) ? attribute : new UnresolvedAttribute(attribute.source(), path + name.substring(end));
+                return new Dereferenced(
+                    path.equals(prefix) ? attribute : new UnresolvedAttribute(attribute.source(), path + name.substring(end)),
+                    true
+                );
             }
         }
-        return attribute;
+        return new Dereferenced(attribute, false);
     }
 
     /** Whether an earlier assignment of the same {@code EVAL} defines {@code name} or a column it is the parent of. */

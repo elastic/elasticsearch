@@ -862,6 +862,25 @@ id:keyword | items.sku:keyword
 3          | c
 ;
 
+expandAnAliasThatAnEvalBeforeItDefinesAfterFork
+required_capability: nested_expand
+required_capability: nested_collection_column
+required_capability: fork_v9
+
+FROM nested_orders
+| FORK (WHERE id == "1") (WHERE id == "3")
+| EVAL o = items
+| NESTED_EXPAND o
+| KEEP id, o.sku
+| SORT id, o.sku
+;
+
+id:keyword | o.sku:keyword
+1          | a
+1          | b
+3          | c
+;
+
 aliasOfACollectionAfterForkIsLeftOutOfTheResult
 required_capability: nested_expand
 required_capability: nested_collection_column

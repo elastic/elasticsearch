@@ -28,6 +28,7 @@ import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.fi
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.index;
 import static org.elasticsearch.xpack.esql.analysis.AnalyzerNestedExpandTests.resolution;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasItems;
@@ -183,6 +184,44 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         );
         assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
         assertThat(names(plan.output()), contains("id", "hit", "y", "z"));
+    }
+
+    public void testAFilterBeforeAnEvalThatAssignsAnAliasStillReadsTheEarlierColumn() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | WHERE id == \"1\" "
+                + "| EVAL id = items, hit = NESTED_ANY(id, id.qty > 1) | KEEP hit"
+        );
+        assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
+        assertThat(names(plan.output()), contains("hit"));
+    }
+
+    public void testEachPredicateOfOneEvalReadsTheAliasThatIsInForceAtIt() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") "
+                + "| EVAL o = items, p = NESTED_ANY(o.qty > 1), o = events, q = NESTED_ANY(o.start > 20), both = p AND q "
+                + "| KEEP id, both"
+        );
+        assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), containsInAnyOrder("items", "items", "events", "events"));
+        assertThat(names(plan.output()), contains("id", "both"));
+    }
+
+    public void testDottedAliasesOfOneEvalResolveByTheLongestPrefixAfterAMerge() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") "
+                + "| EVAL a.b = events, a = items, hit = NESTED_ANY(a.b.start > 20) | KEEP id, hit"
+        );
+        assertThat(predicates(plan).stream().map(NestedPredicate::path).toList(), contains("events", "events"));
+    }
+
+    public void testNestedCommandsReadAnAliasThatACommandBetweenThemAndTheMergeDefines() {
+        String fork = "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | ";
+        LogicalPlan any = nestedAnalyzer().statement(fork + "EVAL o = items | WHERE NESTED_ANY(o, o.qty > 1) | KEEP id");
+        assertThat(predicates(any).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
+        LogicalPlan anyInEval = nestedAnalyzer().statement(fork + "EVAL o = items | EVAL hit = NESTED_ANY(o, o.qty > 1) | KEEP id, hit");
+        assertThat(predicates(anyInEval).stream().map(NestedPredicate::path).toList(), contains("items", "items"));
+        LogicalPlan expand = nestedAnalyzer().statement(fork + "EVAL o = items | NESTED_EXPAND o | KEEP id, o.sku");
+        assertThat(expands(expand).stream().map(NestedExpand::path).toList(), contains("items", "items"));
+        assertThat(names(expand.output()), contains("id", "o.sku"));
     }
 
     public void testFilterWithOnlyNestedConjunctsMovesCompletely() {

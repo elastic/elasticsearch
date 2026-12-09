@@ -181,6 +181,10 @@ public final class NestedReference {
      * know the nested type yet, field discovery gives the parent as an unsupported field of the original type nested, which is the same
      * column for the commands that read the collection.
      */
+    public static boolean isCollectionColumn(Expression expression) {
+        return path(expression) != null;
+    }
+
     @Nullable
     public static String path(Expression expression) {
         if (expression instanceof UnsupportedAttribute unsupported) {

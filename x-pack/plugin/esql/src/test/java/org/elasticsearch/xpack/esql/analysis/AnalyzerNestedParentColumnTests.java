@@ -7,8 +7,11 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.fieldcaps.FieldCapabilitiesResponse;
+import org.elasticsearch.compute.data.BytesRefBlock;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
@@ -22,6 +25,7 @@ import org.elasticsearch.xpack.esql.index.IndexResolution;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.NestedExpand;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 import org.junit.Before;
 
@@ -218,6 +222,21 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
+    public void testACollectionRestoredToItsMappedNameIsStillTheCollection() {
+        LogicalPlan plan = nestedAnalyzer().statement(
+            "FROM ne | RENAME items AS saved | EVAL items = saved, hit = NESTED_ANY(items.qty > 1) | KEEP id, hit"
+        );
+        List<NestedPredicate> found = new ArrayList<>();
+        plan.forEachExpressionDown(NestedPredicate.class, found::add);
+        assertThat(found, hasSize(1));
+        assertThat(found.getFirst().path(), equalTo("items"));
+    }
+
+    public void testDescribeLeavesOutTheCollectionColumnWhereNoNodeKnowsTheNestedTypeYet() {
+        LogicalPlan plan = analyzerWithoutTheNestedType().statement("FROM nm | NESTED_EXPAND items | DESCRIBE");
+        assertThat(describedColumns(plan.collect(LocalRelation.class).getFirst()), equalTo(List.of("id", "items.qty", "items.sku")));
+    }
+
     public void testAnyDoesNotReadACollectionAliasThatALaterAssignmentOfTheSameEvalReplaced() {
         nestedAnalyzer().error(
             "FROM ne | EVAL o = items, o = 1, hit = NESTED_ANY(o, true)",
@@ -281,18 +300,18 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         nestedAnalyzer().error("FROM ne | EVAL items = 1, h = NESTED_ANY(items.qty > 1)", containsString("Unknown column [items.qty]"));
     }
 
-    public void testTerminalKeepOfTheMappedParentLeavesItOutOfTheResultLikeKeepOfAnAlias() {
+    public void testTerminalKeepOfTheMappedParentOfAQueryThatReadsNestedLeavesItOutOfTheResultLikeKeepOfAnAlias() {
         for (String mode : MODES) {
             for (String query : List.of(
-                "FROM ne | KEEP items",
-                "FROM ne | EVAL o = items | KEEP o",
+                "FROM ne | WHERE NESTED_ANY(items.qty > 1) | KEEP items",
+                "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 1) | KEEP o",
                 "FROM ne | NESTED_EXPAND items | KEEP items"
             )) {
                 assertThat(mode + query, nestedAnalyzer().statement(mode + query).output(), is(empty()));
             }
             for (String query : List.of(
-                "FROM ne | KEEP id, items",
-                "FROM ne | EVAL o = items | KEEP id, o",
+                "FROM ne | WHERE NESTED_ANY(items.qty > 1) | KEEP id, items",
+                "FROM ne | EVAL o = items | WHERE NESTED_ANY(o, o.qty > 1) | KEEP id, o",
                 "FROM ne | NESTED_EXPAND items | KEEP id, items"
             )) {
                 assertThat(mode + query, names(nestedAnalyzer().statement(mode + query)), equalTo(List.of("id")));
@@ -461,6 +480,17 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
             IndexResolver.DO_NOT_GROUP
         );
         return EsqlTestUtils.analyzer().addIndex("nm", resolution).stripErrorPrefix(true).minimumTransportVersion(version);
+    }
+
+    private static List<String> describedColumns(LocalRelation relation) {
+        Page page = relation.supplier().get();
+        BytesRefBlock names = page.getBlock(0);
+        List<String> columns = new ArrayList<>();
+        for (int i = 0; i < names.getPositionCount(); i++) {
+            columns.add(names.getBytesRef(i, new BytesRef()).utf8ToString());
+        }
+        columns.sort(String::compareTo);
+        return columns;
     }
 
     private static EsRelation onlyRelation(LogicalPlan plan) {

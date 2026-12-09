@@ -7,6 +7,7 @@
 package org.elasticsearch.xpack.esql.plan.logical;
 
 import org.elasticsearch.common.io.stream.StreamOutput;
+import org.elasticsearch.xpack.esql.analysis.rules.NestedReference;
 import org.elasticsearch.xpack.esql.capabilities.PostAnalysisVerificationAware;
 import org.elasticsearch.xpack.esql.capabilities.TelemetryAware;
 import org.elasticsearch.xpack.esql.common.Failures;
@@ -82,7 +83,7 @@ public class Dedup extends UnaryPlan implements SurrogateLogicalPlan, TelemetryA
      */
     private static boolean isDedupKey(Attribute attr) {
         return attr.dataType() != DataType.DOC_DATA_TYPE
-            && attr.dataType() != DataType.NESTED
+            && NestedReference.isCollectionColumn(attr) == false
             && attr instanceof UnsupportedAttribute == false
             && attr.synthetic() == false;
     }

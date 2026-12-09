@@ -215,6 +215,11 @@ setup:
       esql.query:
         body:
           query: 'FROM nested_expand | KEEP id, items.sku'
+  - do:
+      catch: /Unknown column \[items\]/
+      esql.query:
+        body:
+          query: 'FROM nested_expand | KEEP id, items'
 
 ---
 "NESTED_EXPAND of an unknown field reports the unknown column":

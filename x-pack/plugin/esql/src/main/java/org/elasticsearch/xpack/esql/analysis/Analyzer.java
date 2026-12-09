@@ -6560,7 +6560,10 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             List<Predicate<Attribute>> onlyNull = commonTypes.contains(null)
                 ? unionAll.children().stream().map(MergePlan::producesOnlyNull).toList()
                 : List.of();
-            IntPredicate alwaysNull = column -> isAlwaysNullInEverySubquery(column, currentOutputs, onlyNull);
+            List<Set<NameId>> producedIds = commonTypes.contains(null)
+                ? unionAll.children().stream().map(child -> child.output().stream().map(Attribute::id).collect(Collectors.toSet())).toList()
+                : List.of();
+            IntPredicate alwaysNull = column -> isAlwaysNullInEverySubquery(column, currentOutputs, producedIds, onlyNull);
 
             // Collect UnsupportedAttributes by column index so that rebuildUnionAllOutput
             // can use them for the UnionAll output, preserving original_types metadata.
@@ -6747,21 +6750,24 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
 
         /**
          * Whether every subquery supplies the column at {@code columnIndex} as {@code null}, typed or not, or as an
-         * {@link UnsupportedAttribute#isAlwaysNull() always null} unsupported column.
+         * {@link UnsupportedAttribute#isAlwaysNull() always null} unsupported column, or lacks it.
          *
+         * @param producedIds the ids each subquery outputs; a null fill for a column the subquery lacks is not one of them
          * @param onlyNull {@link MergePlan#producesOnlyNull} of each subquery
          */
         private static boolean isAlwaysNullInEverySubquery(
             int columnIndex,
             List<List<Attribute>> outputs,
+            List<Set<NameId>> producedIds,
             List<Predicate<Attribute>> onlyNull
         ) {
             for (int i = 0; i < outputs.size(); i++) {
                 Attribute attr = outputs.get(i).get(columnIndex);
                 // A type conflict in a nested merge is null filled in that merge's branches, so only its marker tells it holds values.
-                boolean isNull = attr instanceof UnsupportedAttribute ua
-                    ? ua.isAlwaysNull()
-                    : attr.dataType() == NULL || onlyNull.get(i).test(attr);
+                boolean isNull = producedIds.get(i).contains(attr.id()) == false
+                    || (attr instanceof UnsupportedAttribute ua
+                        ? ua.isAlwaysNull()
+                        : attr.dataType() == NULL || onlyNull.get(i).test(attr));
                 if (isNull == false) {
                     return false;
                 }

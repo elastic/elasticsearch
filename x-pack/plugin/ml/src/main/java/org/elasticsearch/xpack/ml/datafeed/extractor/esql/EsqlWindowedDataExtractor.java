@@ -7,7 +7,10 @@
 
 package org.elasticsearch.xpack.ml.datafeed.extractor.esql;
 
-import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
+import org.elasticsearch.common.bytes.BytesArray;
+import org.elasticsearch.common.bytes.BytesReference;
+import org.elasticsearch.common.bytes.CompositeBytesReference;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -36,6 +39,7 @@ import static org.elasticsearch.xpack.core.esql.action.EsqlQueryRequestBuilder.E
 final class EsqlWindowedDataExtractor implements DataExtractor {
 
     private static final Logger LOGGER = LogManager.getLogger(EsqlWindowedDataExtractor.class);
+    private static final int MAX_EMPTY_WINDOWS_BEFORE_PROBE = 1024;
 
     private final EsqlDataExtractor queries;
     private final EsqlDataExtractorContext context;
@@ -43,7 +47,12 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     private final long bucketSpanMs;
     private final long rowLimit;
     private final boolean multiBucket;
+    /** Whether the rows of a window can be told from the whole range, so an empty stretch can be proven empty. */
+    private final boolean canSkipGaps;
     private boolean probed;
+    private boolean gapProbesDisabled;
+    private int emptyWindowsSinceProbe;
+    private int emptyWindowsBeforeProbe = 1;
     private volatile boolean cancelled;
     private volatile List<LinkedClusterState> linkedClusterStates = List.of();
     private Optional<SearchInterval> incompleteInterval = Optional.empty();
@@ -65,6 +74,7 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         this.bucketSpanMs = bucketSpanMs;
         this.multiBucket = multiBucket;
         this.rowLimit = rowLimit;
+        this.canSkipGaps = multiBucket && EsqlDataExtractorQueryUtils.hasWindowIndependentRows(context.esqlQuery());
         this.planner = new EsqlWindowPlanner(context.start(), context.end(), bucketSpanMs, multiBucket, maxSpanMs, minWindowMs);
     }
 
@@ -99,9 +109,14 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
             }
             planner.onWindowRead(window, documents.size(), rowLimit);
             LOGGER.debug("[{}] read [{}] rows for window [{}, {})", context.jobId(), documents.size(), window.startMs(), window.endMs());
-            // Empty windows are skipped, so a caller that reads one result, such as preview, gets rows when the range has any.
-            if (documents.isEmpty() && planner.hasNext()) {
-                continue;
+            if (documents.isEmpty()) {
+                skipProvenEmptyStretch(window);
+                // Empty windows are skipped, so a caller that reads one result, such as preview, gets rows when the range has any.
+                if (planner.hasNext()) {
+                    continue;
+                }
+            } else {
+                emptyWindowsSinceProbe = 0;
             }
             // A window at its minimum length that reaches the row limit is posted in part.
             if (documents.size() >= rowLimit && incompleteInterval.isEmpty()) {
@@ -114,8 +129,8 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
     }
 
     /**
-     * A lookback skips the empty time before the first row with one summary query, and sizes the first window from the rows it
-     * counts. A real-time window is one bucket.
+     * A lookback sizes the first window from one summary query. When the query rows do not depend on the window, the same query
+     * also skips the empty time before the first row, or all of the range when it has no rows.
      */
     private void skipToEarliestData() {
         if (multiBucket == false || probed) {
@@ -126,14 +141,51 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
             DataSummary data = queries.getSummary();
             if (data.hasData()) {
                 long firstBucket = Math.floorDiv(data.earliestTime(), bucketSpanMs) * bucketSpanMs;
-                planner.skipTo(firstBucket);
+                if (canSkipGaps) {
+                    planner.skipTo(firstBucket);
+                }
                 planner.onWindowRead(new SearchInterval(firstBucket, data.latestTime() + 1), data.totalHits(), rowLimit);
-            } else {
+            } else if (canSkipGaps) {
                 planner.skipTo(context.end());
             }
         } finally {
             linkedClusterStates = queries.getLinkedClusterStates();
         }
+    }
+
+    /**
+     * After empty windows, asks whether any row is left in the rest of the range and jumps to it. The wait for the next ask doubles
+     * while an ask finds rows right ahead, so dense data with short empty stretches does not pay for a probe on every window. A
+     * failure of the probe fails the extraction, except for a circuit breaker, which only stops later probes.
+     */
+    private void skipProvenEmptyStretch(SearchInterval emptyWindow) {
+        if (canSkipGaps == false
+            || gapProbesDisabled
+            || planner.hasRequeued()
+            || ++emptyWindowsSinceProbe < emptyWindowsBeforeProbe
+            || planner.hasNext() == false) {
+            return;
+        }
+        emptyWindowsSinceProbe = 0;
+        DataSummary ahead;
+        try {
+            ahead = queries.getSummary(emptyWindow.endMs(), context.end());
+        } catch (CircuitBreakingException e) {
+            LOGGER.debug(() -> "[" + context.jobId() + "] the gap probe tripped a circuit breaker, reading windows without it", e);
+            gapProbesDisabled = true;
+            return;
+        } finally {
+            linkedClusterStates = queries.getLinkedClusterStates();
+        }
+        boolean skipped;
+        if (ahead.hasData()) {
+            long firstBucket = Math.floorDiv(ahead.earliestTime(), bucketSpanMs) * bucketSpanMs;
+            skipped = planner.skipTo(firstBucket);
+            planner.onWindowRead(new SearchInterval(firstBucket, ahead.latestTime() + 1), ahead.totalHits(), rowLimit);
+        } else {
+            skipped = planner.skipTo(context.end());
+        }
+        emptyWindowsBeforeProbe = skipped ? 1 : Math.min(emptyWindowsBeforeProbe * 2, MAX_EMPTY_WINDOWS_BEFORE_PROBE);
     }
 
     private List<BucketDocument> readWindow(SearchInterval window) throws IOException {
@@ -178,11 +230,12 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         if (documents.isEmpty()) {
             return Optional.empty();
         }
-        BytesStreamOutput out = new BytesStreamOutput();
-        for (BucketDocument document : documents) {
-            out.write(document.json());
+        // The parts are chained, not copied, and stay readable after the extractor is destroyed.
+        BytesReference[] parts = new BytesReference[documents.size()];
+        for (int i = 0; i < parts.length; i++) {
+            parts[i] = new BytesArray(documents.get(i).json());
         }
-        return Optional.of(out.bytes().streamInput());
+        return Optional.of(CompositeBytesReference.of(parts).streamInput());
     }
 
     @Override

@@ -203,7 +203,8 @@ public class StSimplifyUnitTests extends ESTestCase {
         var wkb = process("BBOX (170, -170, 10, -10)", 0.1);
         var result = UNSPECIFIED.wkbToWkt(wkb);
         assertEquals(
-            "MULTIPOLYGON (((170.0 -10.0, 180.0 -10.0, 180.0 10.0, 170.0 10.0, 170.0 -10.0)),((-180.0 -10.0, -170.0 -10.0, -170.0 10.0, -180.0 10.0, -180.0 -10.0)))",
+            "MULTIPOLYGON (((170.0 -10.0, 180.0 -10.0, 180.0 10.0, 170.0 10.0, 170.0 -10.0)),"
+                + "((-180.0 -10.0, -170.0 -10.0, -170.0 10.0, -180.0 10.0, -180.0 -10.0)))",
             result
         );
     }

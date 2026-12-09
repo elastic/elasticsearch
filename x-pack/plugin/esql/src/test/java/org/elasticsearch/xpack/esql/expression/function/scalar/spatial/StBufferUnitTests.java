@@ -248,7 +248,8 @@ public class StBufferUnitTests extends ESTestCase {
         var wkb = process("BBOX (170, -170, 10, -10)", -1.0);
         var result = UNSPECIFIED.wkbToWkt(wkb);
         assertEquals(
-            "MULTIPOLYGON (((171.0 -9.0, 171.0 9.0, 179.0 9.0, 179.0 -9.0, 171.0 -9.0)),((-179.0 -9.0, -179.0 9.0, -171.0 9.0, -171.0 -9.0, -179.0 -9.0)))",
+            "MULTIPOLYGON (((171.0 -9.0, 171.0 9.0, 179.0 9.0, 179.0 -9.0, 171.0 -9.0)),"
+                + "((-179.0 -9.0, -179.0 9.0, -171.0 9.0, -171.0 -9.0, -179.0 -9.0)))",
             result
         );
     }

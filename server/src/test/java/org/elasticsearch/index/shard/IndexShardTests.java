@@ -6870,6 +6870,44 @@ public class IndexShardTests extends IndexShardTestCase {
         closeShards(shard);
     }
 
+    public void testPostRecoverySkipsWriteLockByDefault() throws Exception {
+        final var postRecoveryRefreshes = new AtomicInteger();
+        final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            public RefreshResult refresh(String source) {
+                if ("post_recovery".equals(source)) {
+                    assertFalse(engineConfig.getEngineResetLock().isWriteLockedByCurrentThread());
+                    assertTrue(engineConfig.getEngineResetLock().isReadLockedByCurrentThread());
+                    postRecoveryRefreshes.incrementAndGet();
+                }
+                return super.refresh(source);
+            }
+        });
+        assertThat(postRecoveryRefreshes.get(), equalTo(1));
+        closeShard(shard, false);
+    }
+
+    public void testPostRecoveryAcquiresWriteLockWhenRequired() throws Exception {
+        final var postRecoveryRefreshes = new AtomicInteger();
+        final IndexShard shard = newStartedShard(true, Settings.EMPTY, config -> new InternalEngine(config) {
+            @Override
+            public boolean requiresEngineResetWriteLockForPostRecoveryRefresh() {
+                return true;
+            }
+
+            @Override
+            public RefreshResult refresh(String source) {
+                if ("post_recovery".equals(source)) {
+                    assertTrue(engineConfig.getEngineResetLock().isWriteLockedByCurrentThread());
+                    postRecoveryRefreshes.incrementAndGet();
+                }
+                return super.refresh(source);
+            }
+        });
+        assertThat(postRecoveryRefreshes.get(), equalTo(1));
+        closeShard(shard, false);
+    }
+
     static class FakeClock implements LongSupplier {
         private final AtomicLong currentRelativeTime = new AtomicLong();
         private volatile TimeValue tickLength = TimeValue.ZERO;

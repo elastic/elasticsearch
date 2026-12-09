@@ -1610,6 +1610,13 @@ public abstract class Engine implements Closeable {
     public abstract RefreshResult refresh(String source) throws EngineException;
 
     /**
+     * Returns {@code true} if {@link IndexShard#postRecovery} must acquire {@link EngineResetLock#writeLock()} upfront before refreshing.
+     */
+    public boolean requiresEngineResetWriteLockForPostRecoveryRefresh() {
+        return false;
+    }
+
+    /**
      * An async variant of {@link Engine#refresh(String)} that may apply some rate-limiting.
      */
     public void externalRefresh(String source, ActionListener<Engine.RefreshResult> listener) {

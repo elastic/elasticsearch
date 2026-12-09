@@ -359,6 +359,11 @@ public class HollowIndexEngine extends Engine {
     }
 
     @Override
+    public boolean requiresEngineResetWriteLockForPostRecoveryRefresh() {
+        return true;
+    }
+
+    @Override
     public RefreshResult refresh(String source) {
         // Acquire the engine reset write lock to avoid shard engine resets to run concurrently while calling the refresh listeners.
         // We could use the engine reset read lock instead, but since we need refresh listeners to be called by a single thread at a time

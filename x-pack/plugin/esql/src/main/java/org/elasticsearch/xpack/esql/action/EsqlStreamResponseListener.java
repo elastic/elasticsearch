@@ -732,10 +732,11 @@ public class EsqlStreamResponseListener implements ActionListener<ActionResponse
         public void onError(Throwable throwable) {
             Exception e = throwable instanceof Exception ex ? ex : new RuntimeException(throwable);
             if (writer != null) {
+                long tookMillis = (nanoTime.getAsLong() - startNanos) / 1_000_000L;
                 if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) != null) {
-                    writer.markCanceled();
+                    writer.markCanceled(tookMillis, pagesSeen.get(), rowsSeen.get());
                 } else {
-                    writer.markFailed(isPartial.getAsBoolean(), (nanoTime.getAsLong() - startNanos) / 1_000_000L, e);
+                    writer.markFailed(tookMillis, pagesSeen.get(), rowsSeen.get(), e);
                 }
             }
             if (terminalEmitted.compareAndSet(false, true)) {

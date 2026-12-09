@@ -163,13 +163,13 @@ public class SystemIndexStreamWriter {
     }
 
     /** Ends the stream because the query failed. */
-    public void markFailed(boolean partial, long tookMillis, Exception e) {
-        terminate(() -> started.failed(partial, tookMillis, e));
+    public void markFailed(long tookMillis, long pages, long rows, Exception e) {
+        terminate(() -> started.failed(tookMillis, pages, rows, e));
     }
 
     /** Ends the stream because the query was canceled. */
-    public void markCanceled() {
-        terminate(() -> started.canceled());
+    public void markCanceled(long tookMillis, long pages, long rows) {
+        terminate(() -> started.canceled(tookMillis, pages, rows));
     }
 
     public void onCapacity(Runnable runnable) {
@@ -267,12 +267,8 @@ public class SystemIndexStreamWriter {
             if (completion != null) {
                 row.booleanField(STREAM_PARTIAL, completion.partial());
                 row.longField(STREAM_TOOK, completion.tookMillis());
-                if (completion.pages() != null) {
-                    row.longField(STREAM_TOTAL_PAGES, completion.pages());
-                }
-                if (completion.rows() != null) {
-                    row.longField(STREAM_TOTAL_ROWS, completion.rows());
-                }
+                row.longField(STREAM_TOTAL_PAGES, completion.pages());
+                row.longField(STREAM_TOTAL_ROWS, completion.rows());
                 StreamMetadata.StreamFailure failure = completion.failure();
                 if (failure != null) {
                     jsonField(

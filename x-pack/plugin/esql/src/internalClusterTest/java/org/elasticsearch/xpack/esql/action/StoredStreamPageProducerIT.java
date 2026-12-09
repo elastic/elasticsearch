@@ -566,9 +566,9 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
 
         Read read = read(readStored(readNode, id("deleted-failed"), found, 0, NO_LIMIT, NO_LIMIT, false));
 
-        assertThat(read.values(), equalTo(range(0, 6)));
+        assertThat(read.values(), empty());
         assertThat("the last line: " + read.last(), read.last(), not(hasKey("error")));
-        assertEnd(read, false, 6);
+        assertEnd(read, false, 0);
     }
 
     public void testAStreamDeletedBetweenTwoReadsEndsAsNotComplete() throws Exception {
@@ -788,13 +788,13 @@ public class StoredStreamPageProducerIT extends AbstractEsqlIntegTestCase {
         }
 
         Writer cancel() {
-            writer.markCanceled();
+            writer.markCanceled(5, pages, rows);
             status = StreamMetadata.Status.CANCELED;
             return this;
         }
 
         Writer fail(Exception e) {
-            writer.markFailed(false, 5, e);
+            writer.markFailed(5, pages, rows, e);
             status = StreamMetadata.Status.FAILED;
             return this;
         }

@@ -535,7 +535,7 @@ public class TransportEsqlStreamGetResultsActionIT extends AbstractEsqlIntegTest
         }
 
         Writer fail(Exception e) {
-            writer.markFailed(false, 5, e);
+            writer.markFailed(5, pages, rows, e);
             status = StreamMetadata.Status.FAILED;
             return this;
         }

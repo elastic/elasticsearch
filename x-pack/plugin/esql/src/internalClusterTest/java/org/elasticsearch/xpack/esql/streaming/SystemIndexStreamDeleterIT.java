@@ -326,11 +326,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         assertThat("flip when the pages of a stream without a number of pages are searched for", pageExists(id, 0), is(true));
     }
 
-    /**
-     * Pins today's behaviour: the number of pages is stored only with a stream that completed, so only the metadata document of a failed
-     * or cancelled stream is deleted. See the TODO in {@link SystemIndexStreamDeleter#delete}.
-     */
-    public void testDeleteWithoutPageCountLeavesPages() {
+    public void testDeleteOfFailedOrCanceledStreamDeletesPages() {
         Writer writer = createStream(streamId(randomNonNegativeLong())).append(2).append(2);
         String id = writer.id;
         if (randomBoolean()) {
@@ -343,8 +339,9 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         assertThat(delete(streamDeleter(client), metadata(id)), is(true));
 
         assertThat(metadata(id), nullValue());
-        assertThat(client.bulks(), hasSize(0));
-        assertThat("flip when the number of pages is always stored", pageExists(id, 0), is(true));
+        assertThat(pageDeletes(client), equalTo(2));
+        assertThat(pageExists(id, 0), is(false));
+        assertThat(pageExists(id, 1), is(false));
     }
 
     // Nothing left to delete: the listener gets false
@@ -575,7 +572,7 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
             columns(),
             Map.of(),
             List.of()
-        ).canceled();
+        ).canceled(0, 0, 0);
     }
 
     /** How many pages the bulks sent through this client delete. */
@@ -730,12 +727,12 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         }
 
         Writer fail(Exception e) {
-            writer.markFailed(false, 10, e);
+            writer.markFailed(10, pages, rows, e);
             return awaitStatus(StreamMetadata.Status.FAILED);
         }
 
         Writer cancel() {
-            writer.markCanceled();
+            writer.markCanceled(10, pages, rows);
             return awaitStatus(StreamMetadata.Status.CANCELED);
         }
 

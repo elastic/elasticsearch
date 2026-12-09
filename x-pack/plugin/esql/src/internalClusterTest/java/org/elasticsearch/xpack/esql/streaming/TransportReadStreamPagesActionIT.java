@@ -111,7 +111,9 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writePages(streamId, 0, randomBlobs(pages));
         boolean failed = randomBoolean();
         writeMetadata(
-            failed ? started.failed(false, 10, new IllegalStateException("boom")) : started.complete(false, 10, pages, pages * 10L)
+            failed
+                ? started.failed(10, pages, pages * 10L, new IllegalStateException("boom"))
+                : started.complete(false, 10, pages, pages * 10L)
         );
         refreshPages();
 
@@ -218,8 +220,8 @@ public class TransportReadStreamPagesActionIT extends AbstractEsqlIntegTestCase 
         writeMetadata(
             randomFrom(
                 started.complete(false, 10, pages, pages * 10L),
-                started.failed(false, 10, new IllegalStateException("boom")),
-                started.canceled()
+                started.failed(10, pages, pages * 10L, new IllegalStateException("boom")),
+                started.canceled(10, pages, pages * 10L)
             )
         );
         refreshPages();

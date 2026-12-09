@@ -120,8 +120,8 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         writer.markComplete(false, 10, 0, 0);
         awaitCapacity(writer);
 
-        writer.markFailed(false, 20, new RuntimeException("test"));
-        writer.markCanceled();
+        writer.markFailed(20, 0, 0, new RuntimeException("test"));
+        writer.markCanceled(20, 0, 0);
         try (Page page = new Page(TestBlockFactory.getNonBreakingInstance().newConstantIntBlockWith(1, 3))) {
             writer.appendPage(1, 0, page);
         }
@@ -144,10 +144,13 @@ public class SystemIndexStreamIT extends AbstractEsqlIntegTestCase {
         ZoneId zoneId = randomZone();
 
         String streamId = writer.createStarted(StreamId.newStreamId(taskId), expiration, zoneId, columns, headers, warnings);
-        writer.markCanceled();
+        writer.markCanceled(7, 0, 0);
         awaitCapacity(writer);
 
-        assertMetadata(streamId, StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).canceled());
+        assertMetadata(
+            streamId,
+            StreamMetadata.started(streamId, taskId, expiration, zoneId, columns, headers, warnings).canceled(7, 0, 0)
+        );
     }
 
     public void testReadMissingStream() {

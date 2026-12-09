@@ -38,9 +38,9 @@ public class EsqlStreamResultsIndexIT extends AbstractEsqlIntegTestCase {
 
         for (var metadata : List.of(
             started,
-            started.canceled(),
+            started.canceled(randomNonNegativeLong(), randomNonNegativeLong(), randomNonNegativeLong()),
             started.complete(randomBoolean(), randomNonNegativeLong(), randomNonNegativeLong(), randomNonNegativeLong()),
-            started.failed(randomBoolean(), randomNonNegativeLong(), new RuntimeException("test"))
+            started.failed(randomNonNegativeLong(), randomNonNegativeLong(), randomNonNegativeLong(), new RuntimeException("test"))
         )) {
             client().index(StreamMetadataDocument.indexRequest(metadata)).actionGet();
 

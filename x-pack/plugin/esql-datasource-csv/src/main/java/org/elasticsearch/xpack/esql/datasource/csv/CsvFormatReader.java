@@ -3677,12 +3677,13 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * {@link ExternalClientException} rather than an {@link IllegalArgumentException}: the file is not malformed, and
      * {@code error_mode}, which treats an {@code IllegalArgumentException} as a bad row, must not suppress it.
      * {@code columns} counts the columns seen so far, so this trips at the first column over the cap.
-     * {@code settled} says whether the count only locates a settled schema's columns rather than resolving an unpinned
-     * schema from a headerless file's sampled rows; see {@link #columnCapMessage}.
+     * {@code fileTooWide} says whether a count over the cap means the file itself is too wide to read, whatever schema
+     * is declared, as for a header or a settled schema's sample, rather than only that inference from a headerless
+     * file's sampled rows hit it; see {@link #columnCapMessage}.
      */
-    static void checkColumnCap(int columns, int maxFields, boolean settled) {
+    static void checkColumnCap(int columns, int maxFields, boolean fileTooWide) {
         if (columns > maxFields) {
-            throw ExternalClientException.schemaTooWide(columnCapMessage(maxFields, settled));
+            throw ExternalClientException.schemaTooWide(columnCapMessage(maxFields, fileTooWide));
         }
     }
 
@@ -3690,12 +3691,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * The refusal for a width over {@code maxFields}. Below the ceiling only a read resolving its own schema can reach
      * it, and raising the cap is the remedy, so the message names the setting. At the ceiling raising it is rejected
      * too. Sampled rows resolving an unpinned schema hit a limit of inference, so that refusal states what inference
-     * found and offers no remedy. A split or sample locating a settled schema's columns ({@code settled}) is bounded by
-     * {@link #MAX_SETTLED_SCHEMA_COLUMNS}, which no setting raises, so that refusal states the file's width.
+     * found and offers no remedy. A header, or a sample locating a settled schema's columns ({@code fileTooWide}), is
+     * the file's own width, which no setting raises, so that refusal states the file's width.
      */
-    static String columnCapMessage(int maxFields, boolean settled) {
+    static String columnCapMessage(int maxFields, boolean fileTooWide) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {
-            if (settled) {
+            if (fileTooWide) {
                 return "the file has more than [" + maxFields + "] columns, the most that can be read";
             }
             return "schema inference found more than [" + maxFields + "] columns, the most [" + CONFIG_SCHEMA_MAX_FIELDS + "] allows";

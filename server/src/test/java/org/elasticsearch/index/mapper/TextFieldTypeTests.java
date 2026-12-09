@@ -319,26 +319,12 @@ public class TextFieldTypeTests extends FieldTypeTestCase {
         BytesRef tooLong = new BytesRef("telefónicas");
         assertEquals(Intervals.prefix(tooLong), ft.prefixIntervals(tooLong, MOCK_CONTEXT));
 
-        // 2 chars, 4 bytes: shorter than min_chars, so it must not be looked up as a single prefix term
-        BytesRef shortPrefix = new BytesRef("ра");
-        assertEquals(
-            Intervals.or(
-                Intervals.fixField("field._index_prefix", Intervals.wildcard(new BytesRef("ра?"), IndexSearcher.getMaxClauseCount())),
-                Intervals.term(shortPrefix)
-            ),
-            ft.prefixIntervals(shortPrefix, MOCK_CONTEXT)
-        );
+        // 1 char, 2 bytes: shorter than min_chars - 1, so it is expanded on the parent field
+        BytesRef shortPrefix = new BytesRef("р");
+        assertEquals(Intervals.prefix(shortPrefix, IndexSearcher.getMaxClauseCount()), ft.prefixIntervals(shortPrefix, MOCK_CONTEXT));
 
         // a supplementary character is 1 code point, but 2 UTF-16 chars and 4 bytes
         ft.setIndexPrefixes(2, 2);
-        BytesRef emoji = new BytesRef("😀");
-        assertEquals(
-            Intervals.or(
-                Intervals.fixField("field._index_prefix", Intervals.wildcard(new BytesRef("😀?"), IndexSearcher.getMaxClauseCount())),
-                Intervals.term(emoji)
-            ),
-            ft.prefixIntervals(emoji, MOCK_CONTEXT)
-        );
         BytesRef emojiTwoCodePoints = new BytesRef("😀a");
         assertEquals(
             Intervals.fixField("field._index_prefix", Intervals.term(emojiTwoCodePoints)),

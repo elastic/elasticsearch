@@ -59,6 +59,7 @@ import org.apache.lucene.util.FixedBitSet;
 import org.apache.lucene.util.IOFunction;
 import org.apache.lucene.util.automaton.Automata;
 import org.apache.lucene.util.automaton.Automaton;
+import org.apache.lucene.util.automaton.CompiledAutomaton;
 import org.apache.lucene.util.automaton.Operations;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.columnar.string.DictionaryPolicy;
@@ -813,12 +814,25 @@ public final class TextFieldMapper extends FieldMapper {
             if (length > maxChars) {
                 return Intervals.prefix(term);
             }
+            if (length < minChars - 1) {
+                // tokens longer than the prefix but shorter than min_chars are in neither the prefix subfield nor
+                // matched by an exact term on the parent field, so expand the prefix on the parent field instead
+                return Intervals.prefix(term, IndexSearcher.getMaxClauseCount());
+            }
             if (length >= minChars) {
                 return Intervals.fixField(name(), Intervals.term(term));
             }
-            String wildcardTerm = prefix + "?".repeat(Math.max(0, minChars - length));
+            // the prefix is one character shorter than min_chars: match the indexed prefixes that add one more character,
+            // or the prefix itself as a whole token on the parent field. The prefix is matched literally, not as a wildcard.
+            Automaton automaton = Operations.determinize(
+                Operations.concatenate(List.of(Automata.makeString(prefix), Automata.makeAnyChar())),
+                Operations.DEFAULT_DETERMINIZE_WORK_LIMIT
+            );
             return Intervals.or(
-                Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), IndexSearcher.getMaxClauseCount())),
+                Intervals.fixField(
+                    name(),
+                    Intervals.multiterm(new CompiledAutomaton(automaton), IndexSearcher.getMaxClauseCount(), prefix + "?")
+                ),
                 Intervals.term(term)
             );
         }

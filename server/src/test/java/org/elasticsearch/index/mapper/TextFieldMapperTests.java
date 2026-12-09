@@ -68,6 +68,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.CheckedConsumer;
+import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
@@ -89,6 +90,8 @@ import org.elasticsearch.index.fielddata.LeafFieldData;
 import org.elasticsearch.index.fielddata.SortableBinaryDocValues;
 import org.elasticsearch.index.fieldvisitor.StoredFieldLoader;
 import org.elasticsearch.index.mapper.TextFieldMapper.TextFieldType;
+import org.elasticsearch.index.query.IntervalQueryBuilder;
+import org.elasticsearch.index.query.IntervalsSourceProvider;
 import org.elasticsearch.index.query.MatchPhrasePrefixQueryBuilder;
 import org.elasticsearch.index.query.MatchPhraseQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -2145,6 +2148,42 @@ public class TextFieldMapperTests extends MapperTestCase {
             })));
             assertThat(e.getMessage(), containsString("Cannot set index_prefixes on unindexed field [field]"));
         }
+    }
+
+    /**
+     * Intervals prefix rules on a field with index_prefixes must find every token starting with the prefix,
+     * whatever the prefix length in characters relative to min_chars, and must match the prefix literally.
+     */
+    public void testPrefixIntervalsWithIndexPrefixes() throws IOException {
+        MapperService mapperService = createMapperService(fieldMapping(b -> {
+            b.field("type", "text");
+            b.field("analyzer", "keyword");
+            b.startObject("index_prefixes").field("min_chars", 3).field("max_chars", 3).endObject();
+        }));
+        List<String> values = List.of("😀", "😀a", "😀ab", "😀abc", "😀?", "😀?c", "ab", "telefónica");
+        withLuceneIndex(mapperService, iw -> {
+            for (String value : values) {
+                iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", value))).rootDoc());
+            }
+        }, reader -> {
+            IndexSearcher searcher = newSearcher(reader);
+            SearchExecutionContext context = createSearchExecutionContext(mapperService, searcher);
+            CheckedFunction<String, Integer, IOException> count = prefix -> searcher.count(
+                new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix(prefix, null, null)).toQuery(context)
+            );
+            // shorter than min_chars - 1: also tokens shorter than min_chars
+            assertEquals(6, (int) count.apply("😀"));
+            assertEquals(1, (int) count.apply("a"));
+            // min_chars - 1
+            assertEquals(3, (int) count.apply("😀a"));
+            // a literal ? is not a wildcard
+            assertEquals(2, (int) count.apply("😀?"));
+            // between min_chars and max_chars
+            assertEquals(2, (int) count.apply("😀ab"));
+            assertEquals(1, (int) count.apply("tel"));
+            // longer than max_chars
+            assertEquals(1, (int) count.apply("telefónica"));
+        });
     }
 
     public void testFastPhrasePrefixes() throws IOException {

@@ -807,7 +807,10 @@ public class IndexResolver {
                 if (nestedScope && NestedScopeField.inNestedScope(fc, response.get())) {
                     continue;
                 }
-                mappedNames.add(fc.name());
+                // An object holds the names below it and is no field itself, so it does not make a key of that name a column
+                if (isObject(fc) == false) {
+                    mappedNames.add(fc.name());
+                }
                 if (isNew) {
                     List<IndexFieldCapabilities> all = fieldsCaps.computeIfAbsent(
                         fc.name(),

@@ -2796,6 +2796,21 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
         }
 
         /**
+         * Whether the column {@code attr} of a merge, which some branch has and another lacks, can be filled from the child of a
+         * map-like column of the other branch: it is not metadata or something the analyzer made, and the branches that have it agree
+         * on its type. A sibling that nullified the name has it with the null type, and the keyword of a child beside it would be a
+         * type conflict, so the branch contributes nulls there.
+         */
+        private static boolean siblingColumnMayBeAChild(Attribute attr) {
+            return attr instanceof UnsupportedAttribute == false
+                && attr instanceof MetadataAttribute == false
+                && MetadataAttribute.isSupported(attr.name()) == false
+                && attr.synthetic() == false
+                && attr.dataType() != NULL
+                && attr.dataType() != UNSUPPORTED;
+        }
+
+        /**
          * Whether the column {@code attr} of a merge, which some branch has and another lacks, can be one that the other branch has in
          * its own {@code _source}: it has a type, which is the one that every branch that has it agrees on, and it is not metadata or
          * something the analyzer made, neither of which is in {@code _source}.
@@ -2926,14 +2941,20 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
             LogicalPlan branch = mergePlan.children().get(branchIndex);
             if ((mergePlan instanceof UnionAll || mergePlan instanceof Fork)
                 && ResolveMapValueReads.mapChildren(context)
-                && siblingColumnMayBeInSource(attr)) {
+                && siblingColumnMayBeAChild(attr)) {
                 // A sibling has the column, and this branch has a map-like column that the name is a child of. The branch fills the
                 // column with that child, in every mode, as an index does in a FROM over two indices where one maps the name as a
-                // field and the other has it as a key. The child is read from the output of the branch, so a view answers too. It
-                // keeps its own type, so a sibling with another type is a conflict.
+                // field and the other has it as a key. The child is read from the output of the branch, so a view answers too.
                 Expression child = ResolveMapValueReads.valueRead(new UnresolvedAttribute(branch.source(), attr.name()), branch.output());
                 if (child != null) {
-                    aliases.add(new Alias(branch.source(), attr.name(), child));
+                    // The child is a keyword. Where the sibling has another type, it is cast to that type, as a field that is
+                    // unmapped in some indices is under load, and where no cast exists the branch contributes nulls, with a warning.
+                    AbstractConvertFunction cast = EsqlDataTypeConverter.castFromKeyword(attr.dataType(), child, context.configuration());
+                    if (cast != null) {
+                        aliases.add(new Alias(branch.source(), attr.name(), cast.isNoop() ? child : cast));
+                    } else {
+                        context.subqueryNonLoadableNullFills().add(attr.name());
+                    }
                     return true;
                 }
             }

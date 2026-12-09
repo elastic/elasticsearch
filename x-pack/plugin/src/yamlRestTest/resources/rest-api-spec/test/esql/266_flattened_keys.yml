@@ -200,7 +200,20 @@ setup:
       esql.query:
         body:
           query: 'FROM flat, kw METADATA _id | EVAL n = attrs.n | KEEP _id, n | SORT _id | LIMIT 10'
-  - match: { error.reason: "/(?s).*Unknown.column.\\[attrs.n\\].*/" }
+  - match: { error.reason: "/(?s).*Cannot.read.\\[attrs.n\\].from.\\[attrs\\],.which.has.conflicting.types.\\[flattened,.keyword\\].*/" }
+  # The conflict decides in every mode of unmapped_fields: the name is not nullified and not loaded from _source
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="nullify"; FROM flat, kw METADATA _id | EVAL n = attrs.n | KEEP _id, n | SORT _id | LIMIT 10'
+  - match: { error.reason: "/(?s).*Cannot.read.\\[attrs.n\\].from.\\[attrs\\],.which.has.conflicting.types.\\[flattened,.keyword\\].*/" }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM flat, kw METADATA _id | EVAL n = attrs.n | KEEP _id, n | SORT _id | LIMIT 10'
+  - match: { error.reason: "/(?s).*Cannot.read.\\[attrs.n\\].from.\\[attrs\\],.which.has.conflicting.types.\\[flattened,.keyword\\].*/" }
 
 ---
 "filters on a key":

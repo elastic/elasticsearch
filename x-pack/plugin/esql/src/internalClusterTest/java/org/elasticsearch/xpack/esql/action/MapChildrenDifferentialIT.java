@@ -90,7 +90,11 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
         "flat, src",
         "plain, flat",
         "kw, flat, src",
-        "deep, flat"
+        "deep, flat",
+        // a union is a union: the same indices as branches
+        "kw, (FROM flat METADATA _index)",
+        "plain, (FROM flat METADATA _index)",
+        "(FROM flat METADATA _index), (FROM src METADATA _index)"
     );
 
     /**
@@ -126,6 +130,32 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
         assertThat(run(loaded, true).error, containsString("Unknown column [attrs.host]"));
     }
 
+    /**
+     * The most specific map in scope answers, and which one that is is decided when the query is planned, not per row. In
+     * {@code deep} the field {@code attrs.sub} is flattened, and in {@code flat} it is a key of the flattened {@code attrs}: the name
+     * {@code attrs.sub.x} is read from the column {@code attrs.sub}, which the rows of {@code flat} do not have.
+     */
+    public void testTheMostSpecificMapAnswersForEveryRow() {
+        assumeTrue("requires keys of flattened fields", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());
+        Result result = run(
+            "FROM deep, flat METADATA _index | EVAL r = attrs.sub.x | KEEP _index, id, r | SORT _index, id | LIMIT 10",
+            true
+        );
+        assertNull(result.error, result.error);
+        assertEquals(List.of(Arrays.asList("deep", 1, "d1"), Arrays.asList("flat", 1, null), Arrays.asList("flat", 3, null)), result.rows);
+    }
+
+    /**
+     * A column that holds several maps per row, here the maps of two documents collected by {@code VALUES}, has no single value to
+     * read a child from: the child is {@code null}. Giving the values of the key from all the maps is a follow-up.
+     */
+    public void testAChildOfSeveralMapsIsNull() {
+        assumeTrue("requires keys of flattened fields", EsqlCapabilities.Cap.FLATTENED_KEYS.isEnabled());
+        Result result = run("FROM flat | STATS v = VALUES(attrs) | EVAL h = v.host | KEEP h | LIMIT 10", true);
+        assertNull(result.error, result.error);
+        assertEquals(List.of(Arrays.asList((Object) null)), result.rows);
+    }
+
     private static final String RENAME_OF_A_CHILD = "| RENAME attrs.host AS h";
 
     /** Commands between the source and the read. They keep {@code _index} and {@code id}, which identify a row. */
@@ -143,7 +173,12 @@ public class MapChildrenDifferentialIT extends AbstractEsqlIntegTestCase {
         "| DROP attrs",
         RENAME_OF_A_CHILD,
         "| LOOKUP JOIN lk ON id | RENAME attrs AS a",
-        "| EVAL attrs.host = \"computed\" | LOOKUP JOIN lk ON id"
+        "| EVAL attrs.host = \"computed\" | LOOKUP JOIN lk ON id",
+        // branches that agree on their columns, and branches where only one has a column under the map. No row is in both
+        // branches, so that the order of the rows is fixed
+        "| FORK (WHERE id <= 1) (WHERE id > 1) | DROP _fork",
+        "| FORK (WHERE id <= 1 | EVAL attrs.host = \"computed\") (WHERE id > 1) | DROP _fork",
+        "| FORK (WHERE id <= 1 | EVAL attrs.count = 1) (WHERE id > 1) | DROP _fork"
     );
 
     private static final String DERIVED = " | EVAL r = /*derived*/ ";

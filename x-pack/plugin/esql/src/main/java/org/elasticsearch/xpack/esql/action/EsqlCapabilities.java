@@ -612,14 +612,14 @@ public class EsqlCapabilities {
         OBJECTS_ARE_NOT_FIELDS,
 
         /**
-         * A name under a {@code flattened} field is a field, the key of that name. Its type is that of the field other indices map
-         * there, or {@code keyword} if none does.
+         * A name under a {@code flattened} field that no index maps as a field of its own is the key of that name: an expression on
+         * the {@code flattened} column that gives a {@code keyword}, not a column.
          */
         FLATTENED_KEYS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),
 
         /**
-         * A name under a column of a map-like type, such as {@code flattened}, that is not a column and that {@code FROM} does not
-         * answer is read from the value of that column: after a {@code RENAME}, a {@code LOOKUP JOIN}, an {@code ENRICH} or a
+         * A name under a column of a map-like type, such as {@code flattened}, that is not a column is read from the value of the
+         * most specific such column in scope, also after a {@code RENAME}, a {@code LOOKUP JOIN}, an {@code ENRICH} or a
          * {@code STATS}.
          */
         MAP_VALUE_READS(EsqlPlugin.FLATTENED_KEYS_FEATURE_FLAG),

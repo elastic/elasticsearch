@@ -352,10 +352,17 @@ setup:
           query: 'SET unmapped_fields="nullify"; FROM fa-flat | EVAL alias_sub = attributes_alias.sub | KEEP alias_sub | LIMIT 10'
   - match: { columns.0: { name: alias_sub, type: keyword } }
   - match: { values: [ [ "v" ] ] }
+  # A root that is flattened in one index and keyword in another is a conflict. A name under it is no key while the conflict
+  # stands, and it is not loaded from _source either.
   - do:
+      catch: bad_request
       esql.query:
         body:
-          # a root that is flattened in one index and keyword in another is a conflict, its keys are not
           query: 'SET unmapped_fields="load"; FROM fa-flat, fa-flat-kw | KEEP attributes_alias.sub | SORT attributes_alias.sub | LIMIT 10'
-  - match: { columns.0: { name: attributes_alias.sub, type: keyword } }
-  - match: { values: [ [ "v" ], [ null ] ] }
+  - match: { error.reason: "/(?s).*Unknown.column.\\[attributes_alias.sub\\].*/" }
+  - do:
+      catch: bad_request
+      esql.query:
+        body:
+          query: 'SET unmapped_fields="load"; FROM fa-flat, fa-flat-kw | EVAL s = attributes_alias.sub | KEEP s | LIMIT 10'
+  - match: { error.reason: "/(?s).*Cannot.read.\\[attributes_alias.sub\\].from.\\[attributes_alias\\],.which.has.conflicting.types.\\[flattened,.keyword\\].*/" }

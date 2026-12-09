@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis;
 
+import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.test.ESTestCase;
@@ -15,9 +16,11 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.Expressions;
+import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
+import org.elasticsearch.xpack.esql.core.type.InvalidMappedField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.FieldExtract;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -30,6 +33,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.hamcrest.Matchers.contains;
@@ -64,11 +68,49 @@ public class ResolveMapValueReadsTests extends ESTestCase {
     }
 
     public void testSortDissectAndGrokTakeAChild() {
-        for (String command : List.of("SORT attrs.host", "DISSECT attrs.host \"%{a}-%{b}\"", "GROK attrs.host \"%{WORD:a}\"")) {
+        for (String command : List.of(
+            "SORT attrs.host",
+            "DISSECT attrs.host \"%{a}-%{b}\"",
+            "GROK attrs.host \"%{WORD:a}\"",
+            "LIMIT 1 BY attrs.host",
+            "URI_PARTS u = attrs.host",
+            "REGISTERED_DOMAIN d = attrs.host",
+            "USER_AGENT ua = attrs.host"
+        )) {
             LogicalPlan plan = flat().query("FROM flat | " + command);
             assertThat(command, Expressions.names(plan.output()), not(hasItem("attrs.host")));
             assertThat(command, mapOf(singleRead(plan)).name(), equalTo("attrs"));
         }
+    }
+
+    public void testInlineStatsTakesAChild() {
+        LogicalPlan plan = flat().query("FROM flat | INLINE STATS c = COUNT(*) BY attrs.host");
+        assertThat(Expressions.names(plan.output()), hasItem("attrs.host"));
+        assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
+    }
+
+    /**
+     * Under {@code nullify} a branch of a union that lacks the map nullifies the name. The branch with the map does not fill that
+     * column: the keyword of its child next to the null type of its sibling would be a type conflict.
+     */
+    public void testAUnionBranchDoesNotFillANullifiedSiblingColumn() {
+        LogicalPlan plan = flat().statement(
+            "SET unmapped_fields=\"nullify\"; FROM (FROM plain | KEEP id, attrs.host), (FROM flat) | KEEP attrs.host"
+        );
+        assertThat(reads(plan), empty());
+        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
+    }
+
+    /**
+     * Names under a map that are no usual path to a key.
+     */
+    public void testNamesThatAreNoPath() {
+        // An empty segment is part of the key
+        FieldExtract read = singleRead(flat().query("FROM flat | EVAL h = `attrs..x`"));
+        assertThat(read.children().get(1).fold(FoldContext.small()), equalTo(new BytesRef(".x")));
+        // These messages name the function that reads the key, which the query did not write
+        flat().error("FROM flat | EVAL h = `attrs.`", containsString("field_extract path must not be empty"));
+        flat().error("FROM flat | EVAL h = `attrs.a[0]`", containsString("Brackets and array indices are not supported"));
     }
 
     public void testEvalMakesTheChildAColumn() {
@@ -85,6 +127,27 @@ public class ResolveMapValueReadsTests extends ESTestCase {
     public void testEvalFieldsSeeTheFieldsBeforeThem() {
         LogicalPlan plan = flat().query("FROM flat | EVAL a = attrs, h = a.host | KEEP h");
         assertThat(mapOf(singleRead(plan)).name(), equalTo("a"));
+    }
+
+    /**
+     * The scope of a name in a field of an {@code EVAL} is the input with the fields before it, also for whether the name is
+     * unmapped: after {@code attrs = "x"} the name is under no map, so {@code unmapped_fields} decides.
+     */
+    public void testEvalFieldsShadowTheMapForLaterFields() {
+        flat().error("FROM flat | EVAL attrs = \"x\", h = attrs.host", containsString("Unknown column [attrs.host]"));
+        LogicalPlan plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL attrs = \"x\", h = attrs.host | KEEP h");
+        assertThat(reads(plan), empty());
+        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
+
+        // A field does not see the fields after it: [m] is not a map yet where [m.host] is written
+        flat().error("FROM flat | EVAL h = m.host, m = attrs", containsString("Unknown column [m.host]"));
+        plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL h = m.host, m = attrs | KEEP h");
+        assertThat(reads(plan), empty());
+        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.NULL));
+
+        // A field before it that is nullified in the same pass does not hide the map
+        plan = flat().statement("SET unmapped_fields=\"nullify\"; FROM flat | EVAL x = nope, h = attrs.host | KEEP h");
+        assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
     }
 
     public void testStatsNamesAGroupingByItsText() {
@@ -168,6 +231,38 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         }
     }
 
+    /**
+     * A union is a union: a branch that lacks a column its sibling has fills it from the child of its map, as an index does in a
+     * {@code FROM} over several indices. The child is a keyword, and is cast to the type of the sibling's column.
+     */
+    public void testAUnionBranchFillsASiblingColumnFromItsMap() {
+        // [typed] maps attrs.host as a long
+        LogicalPlan plan = flat().query("FROM typed, (FROM flat) | KEEP attrs.host");
+        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.LONG));
+        assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
+
+        plan = flat().query("FROM flat | FORK (EVAL attrs.count = 1) (WHERE true) | KEEP attrs.count");
+        assertThat(EsqlTestUtils.singleValue(plan.output()).dataType(), equalTo(DataType.INTEGER));
+        assertThat(mapOf(singleRead(plan)).name(), equalTo("attrs"));
+    }
+
+    /**
+     * A column that is a map in one index and a keyword in another is no map while its types conflict. A name under it is an error
+     * in every mode of {@code unmapped_fields}: it is not nullified and not loaded from {@code _source}, so that a later conversion
+     * of the column to a map does not change what such a query returns.
+     */
+    public void testANameUnderAMapWithATypeConflictIsAnError() {
+        for (String set : List.of("", "SET unmapped_fields=\"nullify\"; ", "SET unmapped_fields=\"load\"; ")) {
+            for (String command : List.of("WHERE attrs.host == \"x\"", "EVAL h = attrs.host", "STATS c = COUNT(*) BY attrs.host")) {
+                flat().statementError(
+                    set + "FROM conflicted | " + command,
+                    containsString("Cannot read [attrs.host] from [attrs], which has conflicting types [flattened, keyword]")
+                );
+            }
+            flat().statementError(set + "FROM conflicted | KEEP attrs.host", containsString("Unknown column [attrs.host]"));
+        }
+    }
+
     public void testNoChildrenWithoutTheSetting() {
         analyzer().addIndex(flatIndex())
             .minimumTransportVersion(TransportVersion.current())
@@ -184,6 +279,25 @@ public class ResolveMapValueReadsTests extends ESTestCase {
             .addLookupIndex(
                 IndexResolution.valid(
                     index("lk", IndexMode.LOOKUP, Map.of("id", field("id", DataType.INTEGER), "attrs", field("attrs", DataType.FLATTENED)))
+                )
+            )
+            .addIndex(
+                index(
+                    "typed",
+                    IndexMode.STANDARD,
+                    Map.of("id", field("id", DataType.INTEGER), "attrs.host", field("attrs.host", DataType.LONG))
+                )
+            )
+            .addIndex(
+                index(
+                    "conflicted",
+                    IndexMode.STANDARD,
+                    Map.of(
+                        "id",
+                        field("id", DataType.INTEGER),
+                        "attrs",
+                        new InvalidMappedField("attrs", Map.of("flattened", Set.of("flat"), "keyword", Set.of("kw")))
+                    )
                 )
             )
             .addLookupIndex(IndexResolution.valid(index("lk_name", IndexMode.LOOKUP, Map.of("lname", field("lname", DataType.KEYWORD)))))

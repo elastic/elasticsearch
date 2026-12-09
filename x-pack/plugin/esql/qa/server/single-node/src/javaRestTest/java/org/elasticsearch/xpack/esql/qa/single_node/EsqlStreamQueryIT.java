@@ -668,7 +668,8 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
 
     /**
      * Either a {@code k} option or a LIMIT after the {@code knn} gives it a k. {@code knn} is approximate, so the test checks
-     * only how many rows come back, not which.
+     * only how many rows come back, not which. The count of the {@code k} case depends on the single shard set up in
+     * {@link #initVectorIndex()}, as {@code k} applies per shard.
      */
     public void testStoreNoneAcceptsKnnWithKOrLimit() throws IOException {
         initVectorIndex();
@@ -683,11 +684,16 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         }
     }
 
-    /** Creates {@code stream-knn}, with an explicit mapping so it does not rely on dynamic mapping, and puts four vectors in it. */
+    /**
+     * Creates {@code stream-knn}, with an explicit mapping so it does not rely on dynamic mapping, and puts four vectors in it.
+     * The index has one shard because the {@code k} of a {@code knn} applies per shard: without a LIMIT, ES|QL does not cap the
+     * result to {@code k} across shards, so a build whose default is more than one shard would return more rows.
+     */
     private void initVectorIndex() throws IOException {
         Request createIndex = new Request("PUT", "/stream-knn");
         createIndex.setJsonEntity("""
             {
+              "settings": { "index": { "number_of_shards": 1 } },
               "mappings": {
                 "properties": {
                   "v": { "type": "dense_vector", "dims": 3, "similarity": "l2_norm" }

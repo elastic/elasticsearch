@@ -12,7 +12,7 @@ For [macOS `.tar.gz`](docs-content://deploy-manage/deploy/self-managed/install-e
 
 In production, we strongly recommend you set the `path.data` and `path.logs` in `elasticsearch.yml` to locations outside of `$ES_HOME`. [Docker](docs-content://deploy-manage/deploy/self-managed/install-elasticsearch-with-docker.md), [Debian](docs-content://deploy-manage/deploy/self-managed/install-elasticsearch-with-debian-package.md), and [RPM](docs-content://deploy-manage/deploy/self-managed/install-elasticsearch-with-rpm.md) installations write data and log to locations outside of `$ES_HOME` by default.
 
-Supported `path.data` and `path.logs` values vary by platform:
+Supported `path.data` and `path.logs` values vary by operating system:
 
 :::::::{tab-set}
 
@@ -37,6 +37,15 @@ path:
 ::::::
 
 :::::::
+
+Like all node settings, you can also specify `path.data` on the command line:
+
+```sh
+./bin/elasticsearch -Epath.data=/var/elasticsearch/data
+```
+
+The contents of the `path.data` directory must persist across restarts, because this is where your data is stored. {{es}} requires the filesystem to act as if it were backed by a local disk, but this means that it works correctly on properly-configured remote block devices (for example, a SAN) and remote filesystems (for example, NFS) as long as the remote storage behaves no differently from local storage. Refer to [Local vs. remote storage](docs-content://deploy-manage/production-guidance/optimize-performance/indexing-speed.md#_local_vs_remote_storage) for more information. You can run multiple {{es}} nodes on the same filesystem, but each {{es}} node must have its own data path.
+
 ::::{warning}
 Follow these precautions to protect the contents of the {{es}} data directory:
 
@@ -47,6 +56,26 @@ Follow these precautions to protect the contents of the {{es}} data directory:
 * Don’t run virus scanners on the data directory. A virus scanner can prevent {{es}} from working correctly and may modify the contents of the data directory. The data directory contains no executables so a virus scan will only find false positives.
 ::::
 
+## Filesystem requirements for nodes with a shared cache [shared-cache-filesystem]
+```{applies_to}
+deployment:
+  self: all
+  eck: all
+```
+
+Nodes that have a [shared cache for partially mounted indices](docs-content://deploy-manage/tools/snapshot-and-restore/searchable-snapshots.md#searchable-snapshots-shared-cache), such as dedicated [frozen tier](docs-content://manage-data/lifecycle/data-tiers.md#frozen-tier) nodes, preallocate the entire cache as a single file named `shared_snapshot_cache` in the data path when they start. A node that uses a shared cache can have only one data path, and the filesystem that holds it must meet the following requirements.
+
+The size of the shared cache is calculated from the *total* size of the filesystem. By default, on a dedicated frozen node it is the greater of 90% of the total size and the total size minus 100GB. {{es}} then requires that much space to be *usable* by the user that runs {{es}}. The startup check compares the space that is usable by that user against the cache size, so space that the filesystem reserves for privileged processes doesn't count. If the usable space is smaller than the cache size, the node fails to start with an error similar to the following:
+
+```text
+Not enough free space [4818024595456] for cache file of size [4966425034752] in path [/<path.data>]
+```
+
+Many Linux filesystems reserve a share of their blocks for the `root` user. For example, `ext4` reserves 5% by default. This reservation is intended for system partitions, where it helps keep the system usable when the disk is full. It serves no purpose on a filesystem that holds only the {{es}} data path, and it can be a significant amount of wasted space: 5% of a 4 TiB filesystem is over 200 GiB. Because the default headroom of a frozen node is 100GB, a 5% reservation makes the node fail to start on any filesystem larger than about 2 TB, even when the filesystem is brand new and empty.
+
+To avoid this problem, use a dedicated filesystem for the data path of a node with a shared cache, and make sure that it has no root reservation, or only a small one. Before you start the node, compare the `Size` and `Avail` columns that `df -h` reports for the data path. On a new, empty filesystem, `Avail` should be close to `Size`. If `Avail` is noticeably smaller, the filesystem might have reserved blocks.
+
+How you check for and change reserved space depends on your filesystem and operating system. Refer to the documentation for your filesystem. For example, for `ext4` refer to the [`mke2fs`](https://man7.org/linux/man-pages/man8/mke2fs.8.html) and [`tune2fs`](https://man7.org/linux/man-pages/man8/tune2fs.8.html) manual pages, which describe the reserved blocks percentage.
 
 ## Multiple data paths [multiple-data-paths]
 

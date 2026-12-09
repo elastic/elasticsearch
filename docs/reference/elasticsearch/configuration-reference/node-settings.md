@@ -71,43 +71,11 @@ Some {{stack}} features also require specific node roles:
 
 As the cluster grows and in particular if you have large {{ml}} jobs or {{ctransforms}}, consider separating dedicated master-eligible nodes from dedicated data nodes, {{ml}} nodes, and {{transform}} nodes.
 
-To learn more about the available node roles, see [*Node roles*](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md).
+To learn more about the available node roles, see [Node roles](docs-content://deploy-manage/distributed-architecture/clusters-nodes-shards/node-roles.md).
 
+### Data directory location (`path.data`) [data-path]
 
-## Node data path settings [_node_data_path_settings]
-
-
-## `path.data` [data-path]
-
-Every data and master-eligible node requires access to a data directory where shards and index and cluster metadata will be stored. The `path.data` defaults to `$ES_HOME/data` but can be configured in the `elasticsearch.yml` config file an absolute path or a path relative to `$ES_HOME` as follows:
-
-```yaml
-path.data:  /var/elasticsearch/data
-```
-
-Like all node settings, it can also be specified on the command line as:
-
-```sh
-./bin/elasticsearch -Epath.data=/var/elasticsearch/data
-```
-
-The contents of the `path.data` directory must persist across restarts, because this is where your data is stored. {{es}} requires the filesystem to act as if it were backed by a local disk, but this means that it will work correctly on properly-configured remote block devices (e.g. a SAN) and remote filesystems (e.g. NFS) as long as the remote storage behaves no differently from local storage. Refer to [Local vs. remote storage](docs-content://deploy-manage/production-guidance/optimize-performance/indexing-speed.md#_local_vs_remote_storage) for more information. You can run multiple {{es}} nodes on the same filesystem, but each {{es}} node must have its own data path.
-
-::::{tip}
-When using the `.zip` or `.tar.gz` distributions, the `path.data` setting should be configured to locate the data directory outside the {{es}} home directory, so that the home directory can be deleted without deleting your data! The RPM and Debian distributions do this for you already.
-::::
-
-
-::::{warning}
-Follow these precautions to protect the contents of the {{es}} data directory:
-
-* Don’t modify anything within the data directory or run processes that might interfere with its contents.
-
-  If something other than {{es}} modifies the contents of the data directory, then {{es}} may fail, reporting corruption or other data inconsistencies, or may appear to work correctly having silently lost some of your data.
-* Don’t attempt to take filesystem backups of the data directory; there is no supported way to restore such a backup. Instead, use [Snapshot and restore](docs-content://deploy-manage/tools/snapshot-and-restore.md) to take backups safely.
-* Don’t run virus scanners on the data directory. A virus scanner can prevent {{es}} from working correctly and may modify the contents of the data directory. The data directory contains no executables so a virus scan will only find false positives.
-::::
-
+Nodes with the `master` role or any of the `data` roles store shards, indices, and cluster metadata in a data directory, which you set with `path.data`. It defaults to `$ES_HOME/data`, so in production set it to a location outside `$ES_HOME`. For supported values on each operating system, how to protect the contents of the data directory, and the filesystem requirements for nodes that use a shared cache, refer to [Path settings](/reference/elasticsearch/configuration-reference/path.md).
 
 
 ## Custom node attributes [custom-node-attributes]

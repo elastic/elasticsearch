@@ -8,18 +8,26 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.index.IndexRequest;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.engine.Engine;
+import org.elasticsearch.index.engine.EngineTestCase;
+import org.elasticsearch.index.engine.IndexOperationBatch;
+import org.elasticsearch.index.mapper.Uid;
 import org.elasticsearch.index.shard.IndexShardClosedException;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.threadpool.TestThreadPool;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xcontent.XContentType;
 import org.junit.After;
 import org.junit.Before;
 
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.containsString;
@@ -59,6 +67,50 @@ public class StreamWriteNotifierTests extends ESTestCase {
         notifier.streamWritten("b");
         assertTrue(other.actionGet());
         assertThat(notifier.waiterCount(), equalTo(0));
+    }
+
+    public void testPostIndexWakesWaitersOfItsStream() {
+        PlainActionFuture<Boolean> woken = await("a");
+        PlainActionFuture<Boolean> other = await("b");
+
+        notifier.postIndex(shardId, indexOperation("a"), new Engine.IndexResult(1, 1, 0, true, "a"));
+
+        assertTrue(woken.actionGet());
+        assertFalse(other.isDone());
+    }
+
+    public void testPostIndexOfFailedWriteWakesNobody() {
+        PlainActionFuture<Boolean> future = await("a");
+
+        notifier.postIndex(shardId, indexOperation("a"), new Engine.IndexResult(new IllegalStateException("failed"), 1, "a"));
+
+        assertFalse(future.isDone());
+        assertThat(notifier.waiterCount(), equalTo(1));
+    }
+
+    public void testPostIndexBatchWakesWaitersOfSuccessfulWritesOnly() {
+        PlainActionFuture<Boolean> written = await("a");
+        PlainActionFuture<Boolean> failed = await("b");
+        PlainActionFuture<Boolean> alsoWritten = await("c");
+        PlainActionFuture<Boolean> notInBatch = await("d");
+        IndexOperationBatch batch = EngineTestCase.initFromRequests(
+            new IndexRequest[] { indexRequest("a"), indexRequest("b"), indexRequest("c") }
+        );
+
+        notifier.postIndexBatch(
+            shardId,
+            batch,
+            List.of(
+                new Engine.IndexResult(1, 1, 0, true, "a"),
+                new Engine.IndexResult(new IllegalStateException("failed"), 1, "b"),
+                new Engine.IndexResult(1, 1, 1, true, "c")
+            )
+        );
+
+        assertTrue(written.actionGet());
+        assertTrue(alsoWritten.actionGet());
+        assertFalse(failed.isDone());
+        assertFalse(notInBatch.isDone());
     }
 
     public void testWriteBeforeWaitIsNotReported() {
@@ -109,6 +161,14 @@ public class StreamWriteNotifierTests extends ESTestCase {
 
         assertTrue(future.actionGet());
         assertThat(header.get(), equalTo("header"));
+    }
+
+    private static Engine.Index indexOperation(String streamId) {
+        return new Engine.Index(Uid.encodeId(streamId), 1, EngineTestCase.createParsedDoc(streamId, streamId));
+    }
+
+    private static IndexRequest indexRequest(String streamId) {
+        return new IndexRequest("index").id(streamId).routing(streamId).source("{}", XContentType.JSON);
     }
 
     private PlainActionFuture<Boolean> await(String streamId) {

@@ -68,9 +68,6 @@ public class SigtermTerminationHandler implements TerminationHandler {
     /// Timestamps that have not been observed yet.
     private static final long UNSET = -1L;
 
-    /// How long a node may keep running after its shard migration completed before we warn about it.
-    static final TimeValue LINGERING_NODE_WARN_THRESHOLD = TimeValue.timeValueMinutes(5);
-
     private final Client client;
     private final ThreadPool threadPool;
     private final ClusterService clusterService;
@@ -79,7 +76,11 @@ public class SigtermTerminationHandler implements TerminationHandler {
     private final TimeValue timeout;
     private final String nodeId;
     private final SigtermShutdownMetrics metrics;
+    private final TimeValue lingeringNodeWarnThreshold;
 
+    /**
+     * @param lingeringNodeWarnThreshold how long this node may keep running after its shard migration completed before it logs a warning
+     */
     public SigtermTerminationHandler(
         Client client,
         ThreadPool threadPool,
@@ -88,7 +89,8 @@ public class SigtermTerminationHandler implements TerminationHandler {
         TimeValue pollInterval,
         TimeValue timeout,
         String nodeId,
-        SigtermShutdownMetrics metrics
+        SigtermShutdownMetrics metrics,
+        TimeValue lingeringNodeWarnThreshold
     ) {
         this.client = new OriginSettingClient(client, ClientHelper.STACK_ORIGIN);
         this.threadPool = threadPool;
@@ -98,6 +100,7 @@ public class SigtermTerminationHandler implements TerminationHandler {
         this.timeout = timeout;
         this.nodeId = nodeId;
         this.metrics = metrics;
+        this.lingeringNodeWarnThreshold = lingeringNodeWarnThreshold;
     }
 
     /**
@@ -471,8 +474,9 @@ public class SigtermTerminationHandler implements TerminationHandler {
 
     /**
      * Once the shard migration is complete the node has nothing left to hand over, so it should stop soon. If it is still running after
-     * {@link #LINGERING_NODE_WARN_THRESHOLD}, something is holding it up and each such case needs investigating. The task is not
-     * cancelled when the handler returns, since the hang may be in the rest of the shutdown; if the node stops, the task never runs.
+     * {@link #lingeringNodeWarnThreshold}, something is holding it up and each such case needs investigating. The task is not
+     * cancelled when the handler returns, since the hang may be in the rest of the shutdown. It cannot delay the node stopping: queued,
+     * the scheduler drops it on shutdown; running, it only samples threads for a bounded time.
      */
     private void scheduleLingeringNodeWarning(AtomicReference<SingleNodeShutdownStatus> lastStatus) {
         threadPool.schedule(() -> {
@@ -480,7 +484,7 @@ public class SigtermTerminationHandler implements TerminationHandler {
                 new ESLogMessage(
                     "node [{}] is still running [{}] after its shard migration for shutdown completed, last polled shutdown status [{}]",
                     nodeId,
-                    LINGERING_NODE_WARN_THRESHOLD,
+                    lingeringNodeWarnThreshold,
                     lastStatus.get()
                 ).withFields(Map.of("elasticsearch.shutdown.lingering", true))
             );
@@ -490,7 +494,7 @@ public class SigtermTerminationHandler implements TerminationHandler {
                 "hot threads of node still running after shutdown shard migration completed",
                 ReferenceDocs.LOGGING
             );
-        }, LINGERING_NODE_WARN_THRESHOLD, threadPool.generic());
+        }, lingeringNodeWarnThreshold, threadPool.generic());
     }
 
     private void pollStatusAndLoop(

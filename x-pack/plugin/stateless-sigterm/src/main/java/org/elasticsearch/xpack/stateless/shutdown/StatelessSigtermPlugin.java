@@ -48,6 +48,16 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
         Setting.Property.NodeScope
     );
 
+    /**
+     * How long a node may keep running after its shard migration completed before it logs a warning. A node that has handed over all its
+     * shards should stop soon, so each such warning needs investigating.
+     */
+    public static final Setting<TimeValue> LINGERING_NODE_WARN_THRESHOLD_SETTING = Setting.positiveTimeSetting(
+        "stateless.sigterm.lingering_node_warn_threshold",
+        new TimeValue(5, TimeUnit.MINUTES),
+        Setting.Property.NodeScope
+    );
+
     @Override
     public Collection<?> createComponents(PluginServices services) {
         ClusterService clusterService = services.clusterService();
@@ -60,7 +70,8 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
             POLL_INTERVAL_SETTING.get(clusterService.getSettings()),
             TIMEOUT_SETTING.get(clusterService.getSettings()),
             services.nodeEnvironment().nodeId(),
-            new SigtermShutdownMetrics(services.telemetryProvider().getMeterRegistry())
+            new SigtermShutdownMetrics(services.telemetryProvider().getMeterRegistry()),
+            LINGERING_NODE_WARN_THRESHOLD_SETTING.get(clusterService.getSettings())
         );
 
         NodeSeenService nodeSeenService = new NodeSeenService(clusterService);
@@ -82,7 +93,7 @@ public class StatelessSigtermPlugin extends ShutdownPlugin {
 
     @Override
     public List<Setting<?>> getSettings() {
-        return List.of(TIMEOUT_SETTING, POLL_INTERVAL_SETTING);
+        return List.of(TIMEOUT_SETTING, POLL_INTERVAL_SETTING, LINGERING_NODE_WARN_THRESHOLD_SETTING);
     }
 
     TerminationHandler getTerminationHandler() {

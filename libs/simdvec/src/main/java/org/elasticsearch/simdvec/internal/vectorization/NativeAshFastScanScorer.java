@@ -24,7 +24,7 @@ import java.lang.foreign.ValueLayout;
 
 /**
  * Scores blocks of codes in the {@link AshFastScan} layout with the native {@code vec_ash_fastscan_bulk} kernel, which gives
- * the same sums as {@link AshFastScanScorer}. The kernel always reads {@link AshFastScan#BLOCK_SIZE} bytes per pair of groups,
+ * the same raw scores as {@link AshFastScanScorer}. The kernel always reads {@link AshFastScan#BLOCK_SIZE} bytes per pair,
  * so a full block is scored in place, and the tail block of a posting list, which is stored with a pair stride of its own
  * size, is first spread to the full stride in a zeroed scratch segment.
  */

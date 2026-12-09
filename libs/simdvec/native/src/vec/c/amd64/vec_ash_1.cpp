@@ -15,12 +15,13 @@
 #include <algorithm>
 #include "vec.h"
 
-// Scores a block of 32 vectors: codes holds 32 bytes per pair of 4-bit groups (vector i at byte i, group 2p in the low
-// nibble, 2p+1 in the high one) and tables 32 bytes per pair (the 16 entries of group 2p, then those of 2p+1), each entry at
-// most 127. VPSHUFB looks up within each 128-bit lane, so both lanes (vectors 0-15 and 16-31) get the same table. The two
-// lookups of a pair are added in u8 (at most 254); each u16 lane element k then accumulates vector 2k in its low byte and,
-// shifted, vector 2k+1, which a second accumulator of the bytes shifted down by 8 separates when flushing: the low byte sum
-// is E - (O << 8) mod 2^16, exact while the true sums stay below 65536, i.e. for 256 pairs.
+// Scores a block of 32 vectors, in the terms of org.elasticsearch.simdvec.AshFastScan: codes holds 32 bytes per pair
+// (vector i at byte i, group 2p in the low nibble, 2p+1 in the high one) and tables 32 bytes per pair (the 16 entries of
+// the table of group 2p, then those of 2p+1), each entry at most 127. VPSHUFB looks up within each 128-bit lane, so both
+// lanes (vectors 0-15 and 16-31) get the same table. The two lookups of a pair are added in u8 (at most 254); each u16 lane
+// element k then accumulates vector 2k in its low byte and, shifted, vector 2k+1, which a second accumulator of the bytes
+// shifted down by 8 separates when flushing: the low byte sum is E - (O << 8) mod 2^16, exact while the true sums stay
+// below 65536, i.e. for 256 pairs.
 EXPORT void vec_ash_fastscan_bulk(const int8_t* codes, const int8_t* tables, const int32_t pairs, const int32_t count, f32_t* results) {
     const uint8_t* c8 = (const uint8_t*)codes;
     const uint8_t* t8 = (const uint8_t*)tables;

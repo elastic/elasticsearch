@@ -1131,23 +1131,22 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         ensureStableCluster(4);
 
         final var indexName = randomIndexName();
-        createIndex(indexName, indexSettings(randomIntBetween(1, 3), 1).build());
+        final int numShards = randomIntBetween(1, 3);
+        final int targetShard = randomIntBetween(numShards, 2 * numShards - 1);
+        createIndex(indexName, indexSettings(numShards, 1).build());
         ensureGreen(indexName);
         indexDocs(indexName, randomIntBetween(20, 50));
         // Flush here so the handoff flushes are no-ops
         flush(indexName);
 
-        // Block all commit notifications on one shard once the shard moves to SPLIT
-        final var splitStarted = new AtomicBoolean(false);
-        final var deferredShard = new AtomicReference<ShardId>();
+        // Block all commit notifications of the target shard once it moves to SPLIT
+        final var targetInSplit = new AtomicBoolean(false);
         final var notificationDeferred = new CountDownLatch(1);
         final var notificationReleased = new SubscribableListener<Void>();
         MockTransportService.getInstance(searchNode)
             .addRequestHandlingBehavior(TransportNewCommitNotificationAction.NAME + "[u]", (handler, request, channel, task) -> {
                 final var shardId = ((NewCommitNotificationRequest) request).shardId();
-                if (splitStarted.get()
-                    && shardId.getIndexName().equals(indexName)
-                    && (deferredShard.compareAndSet(null, shardId) || shardId.equals(deferredShard.get()))) {
+                if (targetInSplit.get() && shardId.getIndexName().equals(indexName) && shardId.id() == targetShard) {
                     logger.info("deferring new commit notification {}", request);
                     notificationDeferred.countDown();
                     notificationReleased.addListener(ActionListener.wrap(ignored -> {
@@ -1162,8 +1161,9 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
             MockTransportService.getInstance(indexNode).addSendBehavior((connection, requestId, action, request, options) -> {
                 if (TransportUpdateSplitTargetShardStateAction.TYPE.name().equals(action)
                     && MasterNodeRequestHelper.unwrapTermOverride(request) instanceof SplitStateRequest splitStateRequest
+                    && splitStateRequest.getShardId().id() == targetShard
                     && splitStateRequest.getNewTargetShardState() == IndexReshardingState.Split.TargetShardState.SPLIT) {
-                    splitStarted.set(true);
+                    targetInSplit.set(true);
                 }
                 connection.sendRequest(requestId, action, request, options);
             });
@@ -1173,32 +1173,28 @@ public class StatelessReshardIT extends AbstractStatelessPluginIntegTestCase {
         safeAwait(notificationDeferred);
 
         // The reshard should still be in progress since the commit with deleted unowned docs is blocked
-        final var shardId = deferredShard.get();
         final var clusterState = clusterService().state();
         assertNotNull(clusterState.projectState().metadata().index(indexName).getReshardingMetadata());
 
-        final var primary = clusterState.routingTable().index(indexName).shard(shardId.id()).primaryShard();
+        final var primary = clusterState.routingTable().index(indexName).shard(targetShard).primaryShard();
         final var fromNode = clusterState.nodes().get(primary.currentNodeId()).getName();
         final var toNode = fromNode.equals(indexNodeA) ? indexNodeB : indexNodeA;
         final var toNodeId = clusterState.nodes().resolveNode(toNode).getId();
-        logger.info("Relocating shard {} from {} to {}", shardId, fromNode, toNode);
-        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, shardId.id(), fromNode, toNode));
+        logger.info("Relocating target shard {} from {} to {}", targetShard, fromNode, toNode);
+        ClusterRerouteUtils.reroute(client(), new MoveAllocationCommand(indexName, targetShard, fromNode, toNode));
 
         // Relocation acquires all primary operation permits and must not wait for the search shard
         awaitClusterState(state -> {
-            final var relocated = state.routingTable().index(indexName).shard(shardId.id()).primaryShard();
+            final var relocated = state.routingTable().index(indexName).shard(targetShard).primaryShard();
             return relocated.started() && relocated.currentNodeId().equals(toNodeId);
         });
         assertFalse(notificationReleased.isDone());
 
         final var reshardingMetadata = clusterService().state().projectState().metadata().index(indexName).getReshardingMetadata();
         assertNotNull(reshardingMetadata);
-        final var split = reshardingMetadata.getSplit();
         assertFalse(
-            "shard reached DONE while its cleanup was blocked",
-            split.isTargetShard(shardId.id())
-                ? split.targetStateAtLeast(shardId.id(), IndexReshardingState.Split.TargetShardState.DONE)
-                : split.sourceStateAtLeast(shardId.id(), IndexReshardingState.Split.SourceShardState.DONE)
+            "target shard reached DONE while its cleanup was blocked",
+            reshardingMetadata.getSplit().targetStateAtLeast(targetShard, IndexReshardingState.Split.TargetShardState.DONE)
         );
 
         notificationReleased.onResponse(null);

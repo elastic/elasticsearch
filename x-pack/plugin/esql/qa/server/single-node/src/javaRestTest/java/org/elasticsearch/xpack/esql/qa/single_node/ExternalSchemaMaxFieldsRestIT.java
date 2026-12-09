@@ -202,9 +202,10 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
     }
 
     /**
-     * The same glob gzipped. A compressed file is read by the streaming parse coordinator, which resolves the first
-     * chunk's schema with the anchor's schema already pinned, so the wide file is read as the uncompressed one is: how
-     * a file is compressed does not decide whether it can be read.
+     * The same glob gzipped. Parsed in parallel, a compressed file is read by the streaming parse coordinator, which
+     * resolves the first chunk's schema with the anchor's schema already pinned; only {@code COUNT(*)} on a node with
+     * more than one processor goes that way, since a pushed {@code LIMIT} reads single-threaded. Either way the wide
+     * file is read as the uncompressed one is: how a file is compressed does not decide whether it can be read.
      */
     public void testMultiFileFirstFileWinsWithWideLaterGzippedFile() throws IOException {
         for (String ext : List.of("csv", "tsv", "ndjson")) {
@@ -310,9 +311,10 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
     }
 
     /**
-     * The same declared read of a gzipped file. A compressed file is read by the streaming parse coordinator, whose
-     * resolve of the first chunk runs after the planner has settled the declared schema, so the file's own width must
-     * not decide the read there either. {@code COUNT(*)} runs first, with every column pruned and
+     * The same declared read of a gzipped file. Parsed in parallel, which only {@code COUNT(*)} on a node with more
+     * than one processor is here, a compressed file is read by the streaming parse coordinator, whose resolve of the
+     * first chunk runs after the planner has settled the declared schema, so the file's own width must not decide the
+     * read there either. {@code COUNT(*)} runs first, with every column pruned and
      * nothing warmed: the state in which the reader carries no schema of its own, so only the schema the planner
      * settled can bound that resolve. The first-file-wins twin above guards the inferred side of the same decision;
      * this one guards the declared side against a change to how the pin travels.
@@ -491,7 +493,7 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
         }
     }
 
-    /** Gzips {@code source} into {@code target}, so a dataset over it is read by the streaming parse coordinator. */
+    /** Gzips {@code source} into {@code target}, so a parallel read of a dataset over it goes through the streaming parse coordinator. */
     private static void writeGzipped(Path target, Path source) throws IOException {
         try (OutputStream out = new GZIPOutputStream(Files.newOutputStream(target))) {
             Files.copy(source, out);

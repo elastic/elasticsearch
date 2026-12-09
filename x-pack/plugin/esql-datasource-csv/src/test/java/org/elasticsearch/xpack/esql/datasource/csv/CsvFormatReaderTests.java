@@ -371,7 +371,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      * its types came from: which limit applies is decided by whether a schema is already pinned, and nothing is
      * pinned on this reader - {@code schema()} is what settles the schema.
      * A read that does carry a pin is bounded by {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS} instead, which
-     * {@code CsvDeclaredHeaderMultiChunkTests} pins. Raising the cap resolves it, and the streaming read's headerless
+     * {@code testAPinnedSchemaIsRefusedPastTheReadableWidth} pins. Raising the cap resolves it, and the streaming read's headerless
      * inference then agrees with the plain read, which binds the declared columns without inferring. The synthesized
      * columns stay bounded by the breaker ({@link #testHeaderlessSyntheticColumnsAreChargedAndReleased}).
      */

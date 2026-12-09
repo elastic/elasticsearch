@@ -472,7 +472,8 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * The most columns a header split produces when it only locates a settled schema's columns rather than resolving one.
      * Such a split is not resolving the schema, so {@code schema_max_fields} does not bound it: the file's own width must
      * not decide whether a narrower schema can be read. This is the ceiling {@code schema_max_fields} accepts; a header
-     * wider than it is refused even when the schema names fewer columns.
+     * wider than it is refused even when the schema names fewer columns. It also bounds a headerless sample taken under a
+     * settled schema (see {@code widthBound}).
      */
     static final int MAX_HEADER_SPLIT_COLUMNS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
 

@@ -14,7 +14,6 @@ import org.elasticsearch.test.AbstractWireSerializingTestCase;
 import java.io.IOException;
 
 import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.is;
 
 public class FlowStatusTests extends AbstractWireSerializingTestCase<FlowTask.FlowStatus> {
 
@@ -37,27 +36,6 @@ public class FlowStatusTests extends AbstractWireSerializingTestCase<FlowTask.Fl
     @Override
     protected FlowTask.FlowStatus mutateInstance(FlowTask.FlowStatus instance) {
         return randomValueOtherThan(instance, () -> randomFrom(FlowTask.FlowStatus.values()));
-    }
-
-    /**
-     * Nodes before the fix wrote the display string ("Connecting"/"Connected"), which must still be readable in a mixed cluster.
-     */
-    public void testReadsLegacyDisplayString() throws IOException {
-        assertThat(readFromString("Connecting"), is(FlowTask.FlowStatus.CONNECTING));
-        assertThat(readFromString("Connected"), is(FlowTask.FlowStatus.CONNECTED));
-    }
-
-    /**
-     * Nodes before the fix read with {@code FlowStatus.valueOf}, so the value written must be the enum name.
-     */
-    public void testWritesEnumName() throws IOException {
-        var status = createTestInstance();
-        try (var out = new BytesStreamOutput()) {
-            status.writeTo(out);
-            try (var in = out.bytes().streamInput()) {
-                assertThat(FlowTask.FlowStatus.valueOf(in.readString()), is(status));
-            }
-        }
     }
 
     public void testUnknownValueThrows() {

@@ -38,7 +38,7 @@ class FlowTask extends CancellableTask {
         CONNECTED("Connected");
 
         static final String NAME = "streaming_task_manager_flow_status";
-        static final Reader<FlowStatus> STREAM_READER = in -> fromWireValue(in.readString());
+        static final Reader<FlowStatus> STREAM_READER = in -> fromStatus(in.readString());
 
         private final String status;
 
@@ -47,16 +47,15 @@ class FlowTask extends CancellableTask {
         }
 
         /**
-         * Nodes before this fix wrote the display string ("Connecting") rather than the enum name ("CONNECTING"), so accept both to
-         * read task listings from those nodes in a mixed cluster.
+         * Parses the display string ("Connecting"), which is what {@link #writeTo} puts on the wire.
          */
-        static FlowStatus fromWireValue(String value) {
+        private static FlowStatus fromStatus(String status) {
             for (FlowStatus flowStatus : values()) {
-                if (flowStatus.name().equals(value) || flowStatus.status.equals(value)) {
+                if (flowStatus.status.equals(status)) {
                     return flowStatus;
                 }
             }
-            throw new IllegalArgumentException("Unknown flow status [" + value + "]");
+            throw new IllegalArgumentException("Unknown flow status [" + status + "]");
         }
 
         @Override
@@ -66,8 +65,7 @@ class FlowTask extends CancellableTask {
 
         @Override
         public void writeTo(StreamOutput out) throws IOException {
-            // write the enum name, which is what both this reader and the reader on older nodes (FlowStatus.valueOf) expect
-            out.writeString(name());
+            out.writeString(status);
         }
 
         @Override

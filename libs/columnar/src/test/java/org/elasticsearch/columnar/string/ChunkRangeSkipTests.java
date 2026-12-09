@@ -22,6 +22,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.NavigableSet;
+import java.util.TreeSet;
 
 public class ChunkRangeSkipTests extends ESTestCase {
 
@@ -375,11 +377,18 @@ public class ChunkRangeSkipTests extends ESTestCase {
     private PlainSkipQuery randomQuery(BytesRef[] values) {
         final BytesRef a = randomTerm(values);
         final BytesRef b = randomTerm(values);
-        return switch (between(0, 3)) {
+        return switch (between(0, 4)) {
             case 0 -> PlainSkipQuery.range(a, true, a, true);
             case 1 -> PlainSkipQuery.prefix(new BytesRef(a.bytes, a.offset, between(0, a.length)));
             case 2 -> PlainSkipQuery.range(randomBoolean() ? null : a, randomBoolean(), randomBoolean() ? null : b, randomBoolean());
-            default -> PlainSkipQuery.range(a, randomBoolean(), b, randomBoolean());
+            case 3 -> PlainSkipQuery.range(a, randomBoolean(), b, randomBoolean());
+            default -> {
+                final NavigableSet<BytesRef> terms = new TreeSet<>();
+                for (int i = between(1, 5); i > 0; i--) {
+                    terms.add(randomTerm(values));
+                }
+                yield PlainSkipQuery.terms(terms);
+            }
         };
     }
 
@@ -398,6 +407,9 @@ public class ChunkRangeSkipTests extends ESTestCase {
     private static boolean matches(BytesRef value, PlainSkipQuery query) {
         if (value == null) {
             return false;
+        }
+        if (query.terms() != null) {
+            return query.terms().contains(value);
         }
         if (query.prefix() != null) {
             return StringHelper.startsWith(value, query.prefix());

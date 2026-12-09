@@ -10,14 +10,30 @@ package org.elasticsearch.columnar.string;
 
 import org.apache.lucene.util.BytesRef;
 
-/** What a term, range or prefix query asks of a plain column, for a skip region to rule entries out. */
-record PlainSkipQuery(BytesRef lower, boolean includeLower, BytesRef upper, boolean includeUpper, BytesRef prefix) {
+import java.util.NavigableSet;
+
+/**
+ * What a term, range, prefix or term-set query asks of a plain column, for a skip region to rule entries out. The terms
+ * of a term-set query are in {@link BytesRef} order.
+ */
+record PlainSkipQuery(
+    BytesRef lower,
+    boolean includeLower,
+    BytesRef upper,
+    boolean includeUpper,
+    BytesRef prefix,
+    NavigableSet<BytesRef> terms
+) {
 
     static PlainSkipQuery range(BytesRef lower, boolean includeLower, BytesRef upper, boolean includeUpper) {
-        return new PlainSkipQuery(lower, includeLower, upper, includeUpper, null);
+        return new PlainSkipQuery(lower, includeLower, upper, includeUpper, null, null);
     }
 
     static PlainSkipQuery prefix(BytesRef prefix) {
-        return new PlainSkipQuery(null, false, null, false, prefix);
+        return new PlainSkipQuery(null, false, null, false, prefix, null);
+    }
+
+    static PlainSkipQuery terms(NavigableSet<BytesRef> terms) {
+        return new PlainSkipQuery(null, false, null, false, null, terms);
     }
 }

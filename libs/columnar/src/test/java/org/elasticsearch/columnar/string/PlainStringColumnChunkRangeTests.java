@@ -16,6 +16,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.NavigableSet;
+import java.util.TreeSet;
 
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -57,6 +59,34 @@ public class PlainStringColumnChunkRangeTests extends ColumnarStringTestCase {
                 (metadata, reader, skip) -> {
                     final long before = counter.get();
                     assertEquals(StringMatchOracle.expected(docSlots, term::equals), StringMatchOracle.matched(reader.matchTerm(term)));
+                    seeks[index] = counter.get() - before;
+                }
+            );
+        }
+        assertThat("with the bounds " + seeks[0] + ", without " + seeks[1], seeks[1], greaterThan(seeks[0] * 2));
+    }
+
+    public void testChunksRuledOutByAnyOfAreNotReadFromTheDataFile() throws IOException {
+        final BytesRef[] pool = pool();
+        final BytesRef[][] docSlots = clustered(pool, false, false, false);
+        final NavigableSet<BytesRef> terms = new TreeSet<>();
+        for (int i = between(1, 3); i > 0; i--) {
+            terms.add(docSlots[between(0, docSlots.length - 1)][0]);
+        }
+        final long[] seeks = new long[2];
+        for (int arm = 0; arm < 2; arm++) {
+            final Counter counter = new Counter();
+            final int index = arm;
+            withColumnAndSkipIndex(
+                docSlots,
+                adaptive(PlainStringColumnSkipperTests.sizes(128, 1024)).withAdaptivePlainSkipIndex(arm == 0),
+                directory -> new SeekCountingDirectory(directory, counter),
+                (metadata, reader, skip) -> {
+                    final long before = counter.get();
+                    assertEquals(
+                        StringMatchOracle.expected(docSlots, terms::contains),
+                        StringMatchOracle.matched(reader.matchAnyOf(terms, terms))
+                    );
                     seeks[index] = counter.get() - before;
                 }
             );

@@ -15,10 +15,10 @@ import java.io.IOException;
 
 /**
  * A {@code terms} query over a {@code PLAIN} column, with no plain skip index ({@code COLUMNAR_PLAIN}), with
- * separators ({@code COLUMNAR_PLAIN_BOUNDED}) and with the bounds of chunks ({@code COLUMNAR_PLAIN_ADAPTIVE}), which a
- * {@code terms} query does not consult, over the data shapes {@link ColumnarPlainStringRangeSlicingBenchmark}
- * ranges over. Values in ascending term order are bisected by rank, and with the skip index each term is
- * confined to the chunks it can fall in. The other shapes are compared value by value.
+ * separators ({@code COLUMNAR_PLAIN_BOUNDED}) and with the bounds of chunks ({@code COLUMNAR_PLAIN_ADAPTIVE}), over the
+ * data shapes {@link ColumnarPlainStringRangeSlicingBenchmark} ranges over. Values in ascending term order are bisected
+ * by rank, and with the skip index each term is confined to the chunks it can fall in. The other shapes are compared
+ * value by value, except that with the bounds of chunks a chunk is read only when a term can fall in it.
  *
  * <p>Run with:
  * <pre>
@@ -31,7 +31,17 @@ public class ColumnarPlainStringTermsSlicingBenchmark extends AbstractStringTerm
     @Param({ "COLUMNAR_PLAIN", "COLUMNAR_PLAIN_BOUNDED", "COLUMNAR_PLAIN_ADAPTIVE" })
     private StringFormat format;
 
-    @Param({ "SORTED_POD_NAME", "SORTED_HOSTNAME", "DESCENDING_POD_NAME", "SHUFFLED_POD_NAME", "TRACE_ID" })
+    @Param(
+        {
+            "SORTED_POD_NAME",
+            "SORTED_HOSTNAME",
+            "DESCENDING_POD_NAME",
+            "CLUSTERED_POD_NAME",
+            "OUTLIERS_POD_NAME",
+            "UUID_V7",
+            "SHUFFLED_POD_NAME",
+            "TRACE_ID" }
+    )
     private StringData data;
 
     /**

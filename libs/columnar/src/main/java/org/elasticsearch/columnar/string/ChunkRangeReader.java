@@ -31,6 +31,7 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
 
     private final byte[] lower = new byte[ChunkRangeSkip.MAX_BOUND_LENGTH];
     private final byte[] upper = new byte[ChunkRangeSkip.MAX_BOUND_LENGTH];
+    private final BytesRef lowerView = new BytesRef(lower);
     private int lowerLength;
     private int upperLength;
 
@@ -100,6 +101,11 @@ final class ChunkRangeReader implements PlainSkipKind.Reader {
         }
         final boolean upperFinite = flags == 0;
         readBounds(entry, at);
+        if (query.terms() != null) {
+            lowerView.length = lowerLength;
+            final BytesRef first = query.terms().ceiling(lowerView);
+            return first == null || (upperFinite && compare(upper, upperLength, first) < 0);
+        }
         if (query.prefix() != null) {
             final BytesRef prefix = query.prefix();
             if (upperFinite && compare(upper, upperLength, prefix) < 0) {

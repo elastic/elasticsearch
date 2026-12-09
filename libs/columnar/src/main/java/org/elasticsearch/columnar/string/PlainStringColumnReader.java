@@ -385,7 +385,9 @@ public final class PlainStringColumnReader extends StringColumnReader {
 
     @Override
     protected DocIdSetIterator unorderedAnyOfMatches(NavigableSet<BytesRef> terms, Set<BytesRef> membership) throws IOException {
-        final ColumnIterator presence = iterator();
+        final ColumnIterator presence = skipper != null && skipper.kind() == ChunkRangeSkip.ID
+            ? presenceWithin(PlainSkipQuery.terms(terms))
+            : iterator();
         final LastSeen lastSeen = new LastSeen();
         return TwoPhaseIterator.asDocIdSetIterator(new TwoPhaseIterator(presence) {
             @Override

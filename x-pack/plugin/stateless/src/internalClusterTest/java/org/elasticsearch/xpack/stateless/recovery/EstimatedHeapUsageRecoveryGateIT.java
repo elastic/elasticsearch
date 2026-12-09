@@ -514,6 +514,20 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         return internalCluster().getInstance(RecoveryGateMonitor.class, nodeName).evaluate();
     }
 
+    private void setWorkloadMemoryOverheadOverride(String nodeName, long value) {
+        internalCluster().getInstance(StatelessMemoryMetricsService.class, nodeName).setWorkloadMemoryOverheadOverrideForTesting(value);
+    }
+
+    private void setWorkloadMemoryOverheadEverywhere(long bytes) {
+        for (StatelessMemoryMetricsService service : internalCluster().getInstances(StatelessMemoryMetricsService.class)) {
+            service.setWorkloadMemoryOverheadOverrideForTesting(bytes);
+        }
+    }
+
+    private static double getLastDoubleGaugeValue(String name, TestTelemetryPlugin telemetryPlugin) {
+        return telemetryPlugin.getDoubleGaugeMeasurement(name).getLast().getDouble();
+    }
+
     private static void assertCurrentGateHasPendingRecoveries(TestTelemetryPlugin telemetry, boolean expected) {
         for (String metric : List.of(
             RecoveryMetricsCollector.RECOVERY_GATE_BLOCKED_CURRENT_METRIC,
@@ -524,20 +538,6 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
                 telemetry.getLongAsyncGaugeMeasurement(metric).getLast().attributes(),
                 equalTo(Map.of(RecoveryMetricsCollector.RECOVERY_GATE_HAS_PENDING_RECOVERIES_ATTRIBUTE_KEY, expected))
             );
-        }
-    }
-
-    private static double getLastDoubleGaugeValue(String name, TestTelemetryPlugin telemetryPlugin) {
-        return telemetryPlugin.getDoubleGaugeMeasurement(name).getLast().getDouble();
-    }
-
-    private void setWorkloadMemoryOverheadOverride(String nodeName, long value) {
-        internalCluster().getInstance(StatelessMemoryMetricsService.class, nodeName).setWorkloadMemoryOverheadOverrideForTesting(value);
-    }
-
-    private void setWorkloadMemoryOverheadEverywhere(long bytes) {
-        for (StatelessMemoryMetricsService service : internalCluster().getInstances(StatelessMemoryMetricsService.class)) {
-            service.setWorkloadMemoryOverheadOverrideForTesting(bytes);
         }
     }
 

@@ -125,7 +125,8 @@ public final class UnresolvedSourceFunctionRelation extends LeafPlan implements 
     @Override
     public List<Object> nodeProperties() {
         // The arguments are omitted, the map above all: a map argument can carry a credential-bearing setting,
-        // and nodeProperties() reaches EXPLAIN. The name alone is what identifies the leaf to a reader.
+        // and this is what a rendered plan prints for the node. That keeps them out of a logged plan, not out of
+        // the call's own source text, which a plan's JSON form carries for every node as it does for any query.
         return List.of(call.name());
     }
 

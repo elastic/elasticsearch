@@ -624,10 +624,18 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
         // Already-constructed functions, so one that needs a collaborator is handed it here rather than the
         // registry acquiring one on every function's behalf.
+        ViewResolver viewResolver = new ViewResolver(
+            services.threadPool(),
+            services.clusterService(),
+            services.projectResolver(),
+            services.client(),
+            services.crossProjectModeDecider()
+        );
         SourceFunctionResolver sourceFunctionResolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(sourceFunctions(), snapshotSourceFunctions()),
             services.threadPool().executor(ThreadPool.Names.SEARCH),
-            services.threadPool().getThreadContext()
+            services.threadPool().getThreadContext(),
+            viewResolver::viewsNamedIn
         );
         EsqlParser parser = new EsqlParser(new EsqlConfig(functionRegistry));
         capabilities.set(EsqlCapabilities.capabilities(functionRegistry, false));
@@ -769,13 +777,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             blockFactoryProvider,
             dataSourceModule,
             dataSourceCredentials,
-            new ViewResolver(
-                services.threadPool(),
-                services.clusterService(),
-                services.projectResolver(),
-                services.client(),
-                services.crossProjectModeDecider()
-            ),
+            viewResolver,
             viewService,
             new MlAnomaliesView(viewService),
             new FederationLicense(this::getLicenseState),

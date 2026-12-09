@@ -2296,7 +2296,16 @@ public class EsqlSession {
         sourceFunctionResolver.resolveSourceFunctions(
             parsed,
             projectMetadata,
+            QuerySettings.PROJECT_ROUTING.get(configuration.resolvedSettings()),
             planningCpu.meteredCpu(logicalPlanListener.delegateFailureAndWrap((delegate, withFunctionRelations) -> {
+                // The early INTO check read the plan before any call was bound, so a remote pattern a function
+                // returned was invisible to it. Repeated on the bound plan, and only when a call was bound.
+                if (withFunctionRelations != parsed && withFunctionRelations.anyMatch(Into.class::isInstance)) {
+                    VerificationException remoteSource = remoteSourceOfInto(withFunctionRelations);
+                    if (remoteSource != null) {
+                        throw remoteSource;
+                    }
+                }
                 // Declared here rather than above the binds so the span still opens where the rewrite begins.
                 // It measured the rewrite alone before this pass was moved ahead of it and it measures the
                 // rewrite alone now -- the binds are outside it either way, so no profile a query already

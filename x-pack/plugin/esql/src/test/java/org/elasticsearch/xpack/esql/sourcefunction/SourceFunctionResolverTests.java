@@ -10,10 +10,7 @@ package org.elasticsearch.xpack.esql.sourcefunction;
 import org.apache.lucene.util.SetOnce;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
-import org.elasticsearch.cluster.metadata.ProjectId;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.cluster.metadata.View;
-import org.elasticsearch.cluster.metadata.ViewMetadata;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
@@ -43,6 +40,7 @@ import org.elasticsearch.xpack.esql.plan.logical.local.LocalSupplier;
 import org.elasticsearch.xpack.esql.planner.PlannerUtils;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -225,12 +223,13 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(left, right)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            new ThreadContext(Settings.EMPTY)
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
         );
         LogicalPlan plan = new UnionAll(Source.EMPTY, List.of(named("left"), named("right")), List.of());
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
-        resolver.resolveSourceFunctions(plan, null, future);
+        resolver.resolveSourceFunctions(plan, null, null, future);
 
         // Both were asked before either answered, which an implementation binding in sequence could not manage.
         assertThat(left.asked.await(10, TimeUnit.SECONDS), equalTo(true));
@@ -268,11 +267,12 @@ public class SourceFunctionResolverTests extends ESTestCase {
             SourceFunctionResolver resolver = new SourceFunctionResolver(
                 new SourceFunctionRegistry(new ArrayList<SourceFunction>(functions)),
                 EsExecutors.DIRECT_EXECUTOR_SERVICE,
-                new ThreadContext(Settings.EMPTY)
+                new ThreadContext(Settings.EMPTY),
+                SourceFunctionResolver.ViewLookup.NONE
             );
             PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
-            resolver.resolveSourceFunctions(new UnionAll(Source.EMPTY, children, List.of()), null, future);
+            resolver.resolveSourceFunctions(new UnionAll(Source.EMPTY, children, List.of()), null, null, future);
 
             for (Deferred function : functions) {
                 assertThat(function.asked.await(10, TimeUnit.SECONDS), equalTo(true));
@@ -296,11 +296,12 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(failing)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            new ThreadContext(Settings.EMPTY)
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
-        resolver.resolveSourceFunctions(named("left"), null, future);
+        resolver.resolveSourceFunctions(named("left"), null, null, future);
         failing.fail(new IllegalStateException("listing refused"));
 
         IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
@@ -325,11 +326,12 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(function)),
             recording,
-            new ThreadContext(Settings.EMPTY)
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
-        resolver.resolveSourceFunctions(named("left"), null, future);
+        resolver.resolveSourceFunctions(named("left"), null, null, future);
         // Answered from another thread, as a function doing I/O would be.
         Thread elsewhere = new Thread(function::release);
         elsewhere.start();
@@ -349,7 +351,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(function)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            threadContext
+            threadContext,
+            SourceFunctionResolver.ViewLookup.NONE
         );
         AtomicReference<String> seen = new AtomicReference<>();
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
@@ -358,6 +361,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
             threadContext.putHeader("caller", "the-callers-value");
             resolver.resolveSourceFunctions(
                 named("left"),
+                null,
                 null,
                 ActionListener.runBefore(future, () -> seen.set(threadContext.getHeader("caller")))
             );
@@ -398,13 +402,15 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(warning)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            threadContext
+            threadContext,
+            SourceFunctionResolver.ViewLookup.NONE
         );
         AtomicReference<List<String>> seen = new AtomicReference<>();
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
         resolver.resolveSourceFunctions(
             named("left"),
+            null,
             null,
             ActionListener.runBefore(future, () -> seen.set(threadContext.getResponseHeaders().get("Warning")))
         );
@@ -445,7 +451,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(warnsInline, later)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            threadContext
+            threadContext,
+            SourceFunctionResolver.ViewLookup.NONE
         );
         AtomicReference<List<String>> seen = new AtomicReference<>();
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
@@ -453,6 +460,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         try (var ignored = threadContext.stashContext()) {
             resolver.resolveSourceFunctions(
                 new UnionAll(Source.EMPTY, List.of(named("left"), named("right")), List.of()),
+                null,
                 null,
                 ActionListener.runBefore(future, () -> seen.set(threadContext.getResponseHeaders().get("Warning")))
             );
@@ -486,7 +494,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(function)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            threadContext
+            threadContext,
+            SourceFunctionResolver.ViewLookup.NONE
         );
         AtomicReference<List<String>> seen = new AtomicReference<>();
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
@@ -494,6 +503,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
         try (var ignored = threadContext.stashContext()) {
             resolver.resolveSourceFunctions(
                 named("left"),
+                null,
                 null,
                 ActionListener.runBefore(future, () -> seen.set(threadContext.getResponseHeaders().get("Warning")))
             );
@@ -516,7 +526,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of()),
             recording,
-            new ThreadContext(Settings.EMPTY)
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
 
@@ -528,7 +539,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
             IndexMode.STANDARD,
             null
         );
-        resolver.resolveSourceFunctions(plan, null, future);
+        resolver.resolveSourceFunctions(plan, null, null, future);
 
         assertThat(future.actionGet(), equalTo(plan));
         assertThat(forks.get(), equalTo(0));
@@ -716,7 +727,8 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(new Throwing())),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            new ThreadContext(Settings.EMPTY)
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
         );
         Source source = Source.EMPTY;
         UnresolvedSourceFunctionRelation leaf = new UnresolvedSourceFunctionRelation(
@@ -725,7 +737,7 @@ public class SourceFunctionResolverTests extends ESTestCase {
             List.of()
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
-        resolver.resolveSourceFunctions(leaf, null, future);
+        resolver.resolveSourceFunctions(leaf, null, null, future);
 
         IllegalStateException e = expectThrows(IllegalStateException.class, future::actionGet);
         assertThat(e.getMessage(), containsString("cannot say what my columns are"));
@@ -1146,30 +1158,42 @@ public class SourceFunctionResolverTests extends ESTestCase {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(function)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            new ThreadContext(Settings.EMPTY)
+            new ThreadContext(Settings.EMPTY),
+            SourceFunctionResolver.ViewLookup.NONE
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
-        resolver.resolveSourceFunctions(plan, null, future);
+        resolver.resolveSourceFunctions(plan, null, null, future);
         return future.actionGet();
     }
 
-    /** The same, against cluster state, which is what the view check reads. */
-    private static LogicalPlan resolve(SourceFunction function, LogicalPlan plan, ProjectMetadata projectMetadata) {
+    /** The same, with a view lookup of the test's choosing, which is where the view check asks. */
+    private static LogicalPlan resolve(SourceFunction function, LogicalPlan plan, SourceFunctionResolver.ViewLookup views) {
         SourceFunctionResolver resolver = new SourceFunctionResolver(
             new SourceFunctionRegistry(List.of(function)),
             EsExecutors.DIRECT_EXECUTOR_SERVICE,
-            new ThreadContext(Settings.EMPTY)
+            new ThreadContext(Settings.EMPTY),
+            views
         );
         PlainActionFuture<LogicalPlan> future = new PlainActionFuture<>();
-        resolver.resolveSourceFunctions(plan, projectMetadata, future);
+        resolver.resolveSourceFunctions(plan, null, "_alias:linked", future);
         return future.actionGet();
     }
 
-    /** A project holding one view called {@code v}, and no index. */
-    private static ProjectMetadata projectWithAView() {
-        return ProjectMetadata.builder(ProjectId.DEFAULT)
-            .putCustom(ViewMetadata.TYPE, new ViewMetadata(Map.of("v", new View("v", "FROM logs"))))
-            .build();
+    /**
+     * Answers as view resolution would for a project holding one view, {@code v}, that the caller may read: the
+     * name itself and its {@code ::data} form name it. Reading a name and authorizing it are view resolution's,
+     * and tested there; what this stands in for is its answer.
+     */
+    private static SourceFunctionResolver.ViewLookup viewV() {
+        return (patterns, projectRouting, listener) -> {
+            Map<String, String> found = new LinkedHashMap<>();
+            for (String pattern : patterns) {
+                if (pattern.trim().equals("v") || pattern.trim().equals("v::data")) {
+                    found.put(pattern.trim(), "v");
+                }
+            }
+            listener.onResponse(found);
+        };
     }
 
     /** Hands back an index pattern of the test's choosing, which is the shape a view name would arrive in. */
@@ -1216,10 +1240,13 @@ public class SourceFunctionResolverTests extends ESTestCase {
      * both the function and the view.
      */
     public void testAFunctionReturningAViewNameIsRefused() {
-        ParsingException e = expectThrows(
-            ParsingException.class,
-            () -> resolve(new Patterned("v"), named("patterned"), projectWithAView())
-        );
+        ParsingException e = expectThrows(ParsingException.class, () -> resolve(new Patterned("v"), named("patterned"), viewV()));
+        assertThat(e.getMessage(), containsString("source function [patterned] cannot read view [v]"));
+    }
+
+    /** A selector naming the view is refused for the view it names, which is how view resolution reads it. */
+    public void testAFunctionReturningAViewThroughASelectorIsRefusedForTheView() {
+        ParsingException e = expectThrows(ParsingException.class, () -> resolve(new Patterned("v::data"), named("patterned"), viewV()));
         assertThat(e.getMessage(), containsString("source function [patterned] cannot read view [v]"));
     }
 
@@ -1227,32 +1254,52 @@ public class SourceFunctionResolverTests extends ESTestCase {
     public void testAFunctionReturningAListWithAViewInItIsRefused() {
         ParsingException e = expectThrows(
             ParsingException.class,
-            () -> resolve(new Patterned("logs, v ,other"), named("patterned"), projectWithAView())
+            () -> resolve(new Patterned("logs, v ,other"), named("patterned"), viewV())
         );
         assertThat(e.getMessage(), containsString("cannot read view [v]"));
     }
 
     /** An ordinary index name is not refused for a view existing elsewhere in the project, so the check discriminates. */
     public void testAFunctionReturningAnIndexNameIsAllowedWhereAViewExists() {
-        LogicalPlan resolved = resolve(new Patterned("logs"), named("patterned"), projectWithAView());
+        LogicalPlan resolved = resolve(new Patterned("logs"), named("patterned"), viewV());
         assertThat(resolved, instanceOf(UnresolvedRelation.class));
         assertThat(((UnresolvedRelation) resolved).indexPattern().indexPattern(), equalTo("logs"));
     }
 
     /**
-     * And a wildcard that would match the view is allowed. Whether a wildcard matches views at all is the query's
-     * own setting, and a function's pattern is not where that was asked, so refusing it would refuse a pattern on
-     * a setting its author never saw.
+     * Where the lookup reports no view the same return stands. That is the answer for a view the caller may not
+     * read as much as for a name that is no view, so the refusal says nothing about a view the caller could not
+     * have listed: they see the unknown index they would have seen anyway.
      */
-    public void testAFunctionReturningAWildcardThatCouldMatchAViewIsAllowed() {
-        LogicalPlan resolved = resolve(new Patterned("v*"), named("patterned"), projectWithAView());
+    public void testTheSameReturnStandsWhereTheLookupReportsNoView() {
+        LogicalPlan resolved = resolve(new Patterned("v"), named("patterned"), SourceFunctionResolver.ViewLookup.NONE);
         assertThat(resolved, instanceOf(UnresolvedRelation.class));
     }
 
-    /** With no view in the project the same return stands, so the refusal is about the view and not about the shape. */
-    public void testTheSameReturnStandsWhereNoViewExists() {
-        LogicalPlan resolved = resolve(new Patterned("v"), named("patterned"), ProjectMetadata.builder(ProjectId.DEFAULT).build());
-        assertThat(resolved, instanceOf(UnresolvedRelation.class));
+    /** The lookup is asked about every returned name, under the query's own project routing. */
+    public void testTheLookupIsAskedAboutEveryReturnedNameUnderTheQuerysRouting() {
+        List<String> asked = new ArrayList<>();
+        AtomicReference<String> routing = new AtomicReference<>();
+        resolve(new Patterned("logs,other"), named("patterned"), (patterns, projectRouting, listener) -> {
+            asked.addAll(List.of(patterns));
+            routing.set(projectRouting);
+            listener.onResponse(Map.of());
+        });
+        assertThat(asked, equalTo(List.of("logs", "other")));
+        assertThat(routing.get(), equalTo("_alias:linked"));
+    }
+
+    /** A failed lookup fails the query rather than letting a pattern through unchecked. */
+    public void testAFailedLookupFailsTheQuery() {
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> resolve(
+                new Patterned("v"),
+                named("patterned"),
+                (patterns, projectRouting, listener) -> listener.onFailure(new IllegalStateException("lookup failed"))
+            )
+        );
+        assertThat(e.getMessage(), equalTo("lookup failed"));
     }
 
 }

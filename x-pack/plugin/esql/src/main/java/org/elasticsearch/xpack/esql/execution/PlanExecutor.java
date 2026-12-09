@@ -134,7 +134,8 @@ public class PlanExecutor {
             new SourceFunctionResolver(
                 new SourceFunctionRegistry(List.of()),
                 EsExecutors.DIRECT_EXECUTOR_SERVICE,
-                new ThreadContext(Settings.EMPTY)
+                new ThreadContext(Settings.EMPTY),
+                SourceFunctionResolver.ViewLookup.NONE
             )
         );
     }

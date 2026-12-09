@@ -1086,7 +1086,8 @@ public class PlanExecutorMetricsTests extends ESTestCase {
             new SourceFunctionResolver(
                 new SourceFunctionRegistry(List.of(new OneRow())),
                 EsExecutors.DIRECT_EXECUTOR_SERVICE,
-                new ThreadContext(Settings.EMPTY)
+                new ThreadContext(Settings.EMPTY),
+                SourceFunctionResolver.ViewLookup.NONE
             )
         );
     }

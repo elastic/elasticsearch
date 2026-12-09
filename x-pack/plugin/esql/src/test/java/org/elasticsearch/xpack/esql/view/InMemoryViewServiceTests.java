@@ -1626,6 +1626,42 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
         );
     }
 
+    /**
+     * The lookup a source function's returned pattern is checked through reads a name as view resolution does: a {@code ::data}
+     * selector reads the view itself, so it names the view, and the answer maps the pattern as written to the view it names.
+     */
+    public void testViewsNamedInReadsADataSelectorAsTheView() {
+        addView("v", "FROM emp");
+        assertThat(viewsNamedIn("emp", "v::data"), equalTo(Map.of("v::data", "v")));
+    }
+
+    /** A {@code ::failures} selector reads no view, and an exclusion names none. */
+    public void testViewsNamedInSkipsFailureSelectorsAndExclusions() {
+        addView("v", "FROM emp");
+        assertThat(viewsNamedIn("v::failures"), equalTo(Map.of()));
+        assertThat(viewsNamedIn("emp", "-v"), equalTo(Map.of()));
+    }
+
+    /** Date math is evaluated before matching, so a view named through it counts as named. */
+    public void testViewsNamedInResolvesDateMath() {
+        var date = LocalDate.ofInstant(Instant.now(), ZoneOffset.UTC);
+        var resolvedName = DateTimeFormatter.ofPattern("'view-'yyyy.MM.dd", Locale.ROOT).format(date);
+        addView(resolvedName, "FROM emp");
+        try {
+            assertThat(viewsNamedIn("<view-{now/d{yyyy.MM.dd}}>"), equalTo(Map.of("<view-{now/d{yyyy.MM.dd}}>", resolvedName)));
+        } catch (AssertionError e) {
+            assumeTrue("Date must stay the same during the test", Objects.equals(date, LocalDate.ofInstant(Instant.now(), ZoneOffset.UTC)));
+            throw e;
+        }
+    }
+
+    /** A wildcard is left out: whether one matches views is the query's choice, not the caller's. */
+    public void testViewsNamedInLeavesWildcardsOut() {
+        addView("v", "FROM emp");
+        assertThat(viewsNamedIn("v*"), equalTo(Map.of()));
+        assertThat(viewsNamedIn("emp"), equalTo(Map.of()));
+    }
+
     public void testViewAsEqlTargetInViewBodyIsRejected() {
         assumeTrue("requires EQL command support", EsqlCapabilities.Cap.EQL_COMMAND.isEnabled());
         addView("inner_view", "FROM emp");
@@ -3636,6 +3672,12 @@ public class InMemoryViewServiceTests extends AbstractStatementParserTests {
      * the warnings the resolver adds before completing land in that thread's context; they are moved to the test thread, where
      * {@link #assertWarnings} and the end-of-test check read them.
      */
+    private Map<String, String> viewsNamedIn(String... patterns) {
+        PlainActionFuture<Map<String, String>> future = new PlainActionFuture<>();
+        viewResolver.viewsNamedIn(patterns, null, future);
+        return future.actionGet();
+    }
+
     private ViewResolver.ViewResolutionResult resolve(Consumer<ActionListener<ViewResolver.ViewResolutionResult>> resolution) {
         PlainActionFuture<Tuple<ViewResolver.ViewResolutionResult, List<String>>> future = new PlainActionFuture<>();
         resolution.accept(future.map(result -> {

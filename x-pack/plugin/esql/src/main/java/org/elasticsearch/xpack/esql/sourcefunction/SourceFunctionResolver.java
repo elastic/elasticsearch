@@ -11,7 +11,6 @@ import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.support.ThreadedActionListener;
 import org.elasticsearch.cluster.metadata.ProjectMetadata;
-import org.elasticsearch.cluster.metadata.ViewMetadata;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.xpack.esql.action.PlanningCpuTracker;
@@ -27,6 +26,7 @@ import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
@@ -74,6 +74,20 @@ public class SourceFunctionResolver {
     private final SourceFunctionRegistry registry;
     private final Executor executor;
     private final ThreadContext threadContext;
+    private final ViewLookup views;
+
+    /**
+     * Which of some index patterns name a view the caller may see, each mapped to that view. View resolution owns
+     * the question, through the authorized lookup it also uses to refuse a view as the EQL command's target, so a
+     * view the caller cannot read is answered as absent rather than disclosed.
+     */
+    @FunctionalInterface
+    public interface ViewLookup {
+        /** For a caller with no views to find. */
+        ViewLookup NONE = (patterns, projectRouting, listener) -> listener.onResponse(Map.of());
+
+        void viewsNamedIn(String[] patterns, String projectRouting, ActionListener<Map<String, String>> listener);
+    }
 
     /**
      * @param executor the pool planning continues on. A function may complete its listener from anywhere - a
@@ -84,18 +98,25 @@ public class SourceFunctionResolver {
      * @param threadContext the request's context, for the same reason: a function completing on a thread that never
      *                 had it, such as a storage client's I/O thread, would otherwise resume planning without the
      *                 caller's authentication and headers.
+     * @param views    where a returned pattern is checked for naming a view; see {@link #refuseViews}.
      */
-    public SourceFunctionResolver(SourceFunctionRegistry registry, Executor executor, ThreadContext threadContext) {
+    public SourceFunctionResolver(SourceFunctionRegistry registry, Executor executor, ThreadContext threadContext, ViewLookup views) {
         this.registry = registry;
         this.executor = executor;
         this.threadContext = threadContext;
+        this.views = views;
     }
 
     /**
      * Completes {@code listener} with the plan whose source functions have become reading leaves, or with the plan
      * untouched when it has none — which costs one walk and nothing else, so an ordinary query pays almost nothing.
      */
-    public void resolveSourceFunctions(LogicalPlan parsed, ProjectMetadata projectMetadata, ActionListener<LogicalPlan> listener) {
+    public void resolveSourceFunctions(
+        LogicalPlan parsed,
+        ProjectMetadata projectMetadata,
+        String projectRouting,
+        ActionListener<LogicalPlan> listener
+    ) {
         List<UnresolvedSourceFunctionRelation> leaves = new ArrayList<>();
         // Every place a call appears, not every call written: FORK and LET reach one leaf from several parents, and
         // each place is asked on its own, as SourceFunction#toRelation explains.
@@ -163,9 +184,10 @@ public class SourceFunctionResolver {
             executor,
             new ContextPreservingActionListener<>(
                 threadContext.newRestorableContext(true),
-                PlanningCpuTracker.inheritMeteredCpu(listener.map(ignored -> {
+                PlanningCpuTracker.inheritMeteredCpu(listener.delegateFailureAndWrap((l, ignored) -> {
                     raised.forEach(this::addResponseHeaders);
-                    return substitute(parsed, leaves, functions, relations, projectMetadata);
+                    checkShapes(leaves, functions, relations);
+                    refuseViews(functions, relations, projectRouting, l.map(none -> substitute(parsed, leaves, functions, relations)));
                 }))
             )
         );
@@ -191,6 +213,9 @@ public class SourceFunctionResolver {
                 ActionListener.run(bind, l -> function.toRelation(leaf.call(), leaf.metadataFields(), projectMetadata, l));
             }
             raised.set(leaves.size(), threadContext.getResponseHeaders());
+            // This thread's measurement commits only when it closes, and closing refs can hand planning to another
+            // thread that runs on to finish() first; GlobExpander checkpoints before its hand-off for the same reason.
+            PlanningCpuTracker.checkpointCurrentThread();
         }
     }
 
@@ -200,13 +225,7 @@ public class SourceFunctionResolver {
         }
     }
 
-    private static LogicalPlan substitute(
-        LogicalPlan parsed,
-        List<UnresolvedSourceFunctionRelation> leaves,
-        List<SourceFunction> functions,
-        LeafPlan[] relations,
-        ProjectMetadata projectMetadata
-    ) {
+    private static void checkShapes(List<UnresolvedSourceFunctionRelation> leaves, List<SourceFunction> functions, LeafPlan[] relations) {
         for (int i = 0; i < leaves.size(); i++) {
             // First, because everything after it dereferences the relation. A function that completes with
             // nothing is an author's mistake, and one worth naming here rather than as a null somewhere later.
@@ -216,8 +235,15 @@ public class SourceFunctionResolver {
             if (relations[i] instanceof UnresolvedSourceFunctionRelation) {
                 throw new IllegalStateException("[" + leaves.get(i).call().name() + "] returned another source function call");
             }
-            checkNoViewIsNamed(functions.get(i), relations[i], projectMetadata);
         }
+    }
+
+    private static LogicalPlan substitute(
+        LogicalPlan parsed,
+        List<UnresolvedSourceFunctionRelation> leaves,
+        List<SourceFunction> functions,
+        LeafPlan[] relations
+    ) {
         // Each place a call appears needs its own relation, for the reasons on SourceFunction#toRelation. Refused
         // rather than repaired: freshening ids is the function's business. Keyed by identity, because two calls
         // from one view body carry equal Sources and could compare equal, and collapsing them would install the
@@ -284,44 +310,45 @@ public class SourceFunctionResolver {
      * This expires. Views are to become plan nodes rather than spliced text, and a node can carry the identity and
      * the authorization context a spliced body cannot, at which point the case stops being special.
      * <p>
-     * Only an exact name is refused. A wildcard matches views only when the query asked it to, and a function's
-     * pattern is not where that was asked -- so a pattern that merely could have matched one is left alone rather
-     * than refused on a setting its author never saw.
+     * Only an exact name is refused, read as view resolution reads one (a selector stripped, date math resolved),
+     * and only a view the caller may see: the lookup is the authorized one view resolution uses, so the refusal
+     * tells nobody about a view they could not have listed. A wildcard matches views only when the query asked it
+     * to, and a function's pattern is not where that was asked -- so a pattern that merely could have matched one is
+     * left alone rather than refused on a setting its author never saw.
      */
-    private static void checkNoViewIsNamed(SourceFunction function, LeafPlan relation, ProjectMetadata projectMetadata) {
-        // Null where a caller has no cluster state to offer. Every test driving the facility on its own passes
-        // null, and so does EsqlSession wherever its own project metadata is absent -- which it treats as a real
-        // possibility elsewhere -- so this is not a test-only arm. With no metadata there are no views to find,
-        // and that is not the same as having looked and found none: a function naming a view would go on to
-        // index resolution and reach the user as an unknown index, which is the outcome this check exists to
-        // prevent.
-        if (projectMetadata == null) {
+    private void refuseViews(List<SourceFunction> functions, LeafPlan[] relations, String projectRouting, ActionListener<Void> listener) {
+        List<String> patterns = new ArrayList<>();
+        for (LeafPlan relation : relations) {
+            if (relation instanceof UnresolvedRelation unresolved) {
+                patterns.addAll(Arrays.asList(unresolved.indexPattern().indexPattern().split(",")));
+            }
+        }
+        if (patterns.isEmpty()) {
+            listener.onResponse(null);
             return;
         }
-        if (relation instanceof UnresolvedRelation unresolved) {
-            ViewMetadata views = projectMetadata.custom(ViewMetadata.TYPE, ViewMetadata.EMPTY);
-            if (views.views().isEmpty()) {
-                return;
-            }
-            // Split because one pattern can be a comma-separated list, which is how a function returning several
-            // names returns them -- a list with a view in it is as unserveable as a view on its own.
-            for (String named : unresolved.indexPattern().indexPattern().split(",")) {
-                String name = named.trim();
-                if (views.getView(name) != null) {
-                    // A ParsingException rather than an IllegalStateException, because a user reaches this: the
-                    // shape this facility recommends for an ENGINE function is to hand its argument back as the
-                    // pattern, and every test function here does exactly that, so naming a view in the query is
-                    // enough. Raised against the relation's own source, which for such a function is the call.
-                    throw new ParsingException(
-                        relation.source(),
-                        "source function [{}] cannot read view [{}]: nothing after this point expands a view, so a"
-                            + " function returns the relation it wants read rather than a view standing for one",
-                        function.name(),
-                        name
-                    );
+        views.viewsNamedIn(patterns.toArray(String[]::new), projectRouting, listener.delegateFailureAndWrap((l, found) -> {
+            for (int i = 0; i < relations.length && found.isEmpty() == false; i++) {
+                if (relations[i] instanceof UnresolvedRelation unresolved) {
+                    for (String pattern : unresolved.indexPattern().indexPattern().split(",")) {
+                        String view = found.get(pattern.trim());
+                        if (view != null) {
+                            // A ParsingException rather than an IllegalStateException, because a user reaches this: a
+                            // function that hands its argument back as the pattern is refused for the name the user
+                            // wrote. Raised against the relation's own source, which for such a function is the call.
+                            throw new ParsingException(
+                                relations[i].source(),
+                                "source function [{}] cannot read view [{}]: nothing after this point expands a view,"
+                                    + " so a function returns the relation it wants read rather than a view standing for one",
+                                functions.get(i).name(),
+                                view
+                            );
+                        }
+                    }
                 }
             }
-        }
+            l.onResponse(null);
+        }));
     }
 
     /**

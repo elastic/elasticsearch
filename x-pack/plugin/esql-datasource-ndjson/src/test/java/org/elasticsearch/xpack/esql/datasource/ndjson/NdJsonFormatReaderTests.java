@@ -393,7 +393,8 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Close drains the ranged prefix. It must not read the rest of the object.
+     * A small read of a large ranged prefix must not download the rest of that prefix, or the object.
+     * The leftover is past the pool threshold, so close drops it.
      */
     public void testOpenForSchemaInferenceDoesNotDrainStream() throws IOException {
         StringBuilder ndjson = new StringBuilder();
@@ -406,14 +407,14 @@ public class NdJsonFormatReaderTests extends ESTestCase {
         DrainSimulatingStorageObject.Tracking tracking = new DrainSimulatingStorageObject.Tracking();
         StorageObject object = DrainSimulatingStorageObject.create(bytes, tracking);
 
-        // Open a bounded prefix, read a little, close. The rest of that prefix is drained; the object is not.
+        // Open a bounded prefix, read a little, close. The unused tail is dropped; the object is not read.
         try (InputStream stream = NdJsonFormatReader.openForSchemaInference(object, false, 256 * 1024)) {
             byte[] sample = new byte[4096];
             // noinspection ResultOfMethodCallIgnored
             stream.read(sample);
         }
 
-        assertFalse("close drains the range instead of aborting it", tracking.aborted.get());
+        assertTrue("a leftover larger than the pool threshold is dropped", tracking.aborted.get());
         assertThat(
             "openForSchemaInference close() must not read the rest of the object; consumed "
                 + tracking.bytesConsumed.get()
@@ -426,7 +427,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * Same bound when the first partial line is skipped: close drains the prefix and stops there.
+     * Same bound when the first partial line is skipped: the unused tail of the prefix is dropped.
      */
     public void testOpenForSchemaInferenceWithSkipFirstLineDoesNotDrainStream() throws IOException {
         StringBuilder ndjson = new StringBuilder("incomplete-first-record\n");
@@ -445,7 +446,7 @@ public class NdJsonFormatReaderTests extends ESTestCase {
             stream.read(sample);
         }
 
-        assertFalse("close drains the range instead of aborting it", tracking.aborted.get());
+        assertTrue("a leftover larger than the pool threshold is dropped", tracking.aborted.get());
         assertThat(
             "openForSchemaInference(skipFirstLine=true) close() must not read the rest of the object; consumed "
                 + tracking.bytesConsumed.get()

@@ -448,7 +448,8 @@ public class NdJsonFormatReader implements SegmentableFormatReader {
     /**
      * Opens a ranged prefix for schema inference, skipping the first partial line when the underlying
      * range does not start at a record boundary (non-first splits). {@code maxBytes} is the sample
-     * byte budget. Close drains that prefix; {@link SchemaSampleStream#abort} drops it.
+     * byte budget. Close drains at most the pool threshold of that prefix; a larger leftover is dropped.
+     * {@link SchemaSampleStream#abort} drops it without reading.
      */
     static InputStream openForSchemaInference(StorageObject object, boolean skipFirstLine, long maxBytes) throws IOException {
         InputStream raw = SchemaSampleStream.open(object, maxBytes);

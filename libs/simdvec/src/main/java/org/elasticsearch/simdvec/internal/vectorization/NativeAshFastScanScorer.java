@@ -14,7 +14,6 @@ import org.elasticsearch.lucene.store.IndexInputUtils;
 import org.elasticsearch.lucene.store.SegmentBufferScratch;
 import org.elasticsearch.simdvec.AshBlockScorer;
 import org.elasticsearch.simdvec.AshFastScan;
-import org.elasticsearch.simdvec.BulkMask;
 import org.elasticsearch.simdvec.ScoringQuery;
 import org.elasticsearch.simdvec.SimdVecLibrary;
 import org.elasticsearch.simdvec.internal.HeapBufferScratch;
@@ -88,12 +87,5 @@ public final class NativeAshFastScanScorer implements AshBlockScorer {
             MemorySegment.copy(packed, p * blockSize, spread, ValueLayout.JAVA_BYTE, (long) p * AshFastScan.BLOCK_SIZE, blockSize);
         }
         DISTANCE_FUNCS.ashFastScanBulk(spread, tables, pairs, blockSize, scoresSegment);
-    }
-
-    @Override
-    public void scoreBulkMasked(ScoringQuery query, int mask, float[] scores, int blockSize) throws IOException {
-        assert BulkMask.validate(mask, blockSize);
-        // the vectors of a block are interleaved, so the kernel scores the whole block
-        scoreBulk(query, blockSize, scores);
     }
 }

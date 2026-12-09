@@ -12,50 +12,83 @@ package org.elasticsearch.simdvec;
 /**
  * FastScan encoding and scoring of 1 and 2 bit ASH document codes: a query is turned into small per-query lookup tables,
  * and a block of up to {@link #BLOCK_SIZE} vectors is scored by table lookups ({@code pshufb} on x86, {@code tbl} on ARM).
- * The query keeps about 7 bits of precision per table entry; the scoring cost does not depend on that precision.
  *
- * <h2>Terms</h2>
- * <ul>
- *   <li><b>level</b>: the quantized value of one dimension, an unsigned integer in {@code [0, 2^bitsPerDim)}.</li>
- *   <li><b>code</b>: the packed bytes that store the levels of a vector.</li>
- *   <li><b>group</b>: the levels of the {@code dimsPerGroup = 4 / bitsPerDim} consecutive dimensions that fill one nibble
- *       of a code. Group {@code m} holds dimensions {@code m * dimsPerGroup} to {@code (m + 1) * dimsPerGroup - 1}, the
- *       level of dimension {@code s} of the group in bits {@code s * bitsPerDim} of the nibble.</li>
- *   <li><b>pair</b>: groups {@code 2p} and {@code 2p + 1}, which make byte {@code p} of a code, group {@code 2p} in the low
- *       nibble. A code is {@link #pairs} bytes.</li>
- *   <li><b>block</b>: up to {@link #BLOCK_SIZE} vectors whose codes are interleaved pair by pair.</li>
- *   <li><b>table</b>: the 16 entries the query has for a group. Entry {@code e} is the group's contribution to the dot
- *       product when the group's nibble is {@code e}.</li>
- *   <li><b>raw score</b>: the integer sum of the table entries a vector's nibbles select, which {@link AshPreparedQuery}
- *       maps to the dot product.</li>
- * </ul>
- * The number of groups is rounded up to an even number, padding with groups whose nibble is always 0, as are the bits of the
- * missing dimensions of a partial group.
- *
- * <h2>Document layout</h2>
- * A block of {@code n} vectors stores pair {@code 0} of every vector, in vector order, then pair {@code 1} of every
- * vector, and so on: byte {@code p} of vector {@code i}'s code is at {@code p * n + i}. A block is therefore
- * {@code n * pairs} bytes, the same as its codes one after the other, and the layout does not depend on the CPU it is
- * scored on. The last block of a posting list is usually not full: it is stored with a stride of its own size rather than
- * padded to {@link #BLOCK_SIZE}, which saves the codes of up to 31 vectors per posting list, at the cost of having to score
- * it with the count it was packed with.
+ * <h2>Principles</h2>
+ * The key principle here is to <em>pre-calculate</em> all possible dot product values of a document with a specific query
+ * vector; this means the actual dot-product calculation is a series of simple table lookups that can use specific SIMD instructions.
  * <p>
- * For example, with 2 bits per dimension and 8 dimensions:
- * <pre>
- * levels         3  0 |  1  2 |  2  1 |  0  3
- * group nibbles     3 |     9 |     6 |    12    (level of dimension 2m in bits 0-1, of 2m + 1 in bits 2-3)
- * code           0x93 (pair 0: nibbles 3, 9), 0xC6 (pair 1: nibbles 6, 12)
- * block of 3     v0 pair 0, v1 pair 0, v2 pair 0, v0 pair 1, v1 pair 1, v2 pair 1
- * raw score      T0[3] + T1[9] + T2[6] + T3[12], where Tm is the table of group m
- * </pre>
+ * The basics: dot-product is adding together the product of each consecutive dimension of the query and document dimensions:<br/>
+ * {@code q0*d0 + q1*d1 + q2*d2 + q3*d3 + ...}<br/>
+ * ASH has already spherical-quantized the document vectors to a small number of bits - this implementation
+ * works with 1 or 2 bit quantization.
+ * <p>
+ * The input to this algorithm is the ASH projected query as <em>floats</em>.
+ * The documents that will be scored against it are <em>1 or 2 bits</em>,
+ * representing the spherically quantized values shifted by +0.5 or +1.5 to get the values all positive (the level).
+ * <p>
+ * To compute this naively, the dot product is {@code float0*(level0 - center) + float1*(level1 - center) + ...}.
+ * Notice, however, that the total number of bit configurations for each dimension is actually very small -
+ * each {@code bitsN} value is only 1 or 2 bits, and so each multiplication will only have either 2 (1 bit)
+ * or 4 (2 bit) possible results.
+ * If we were to concatenate groups of bit dimensions together into a 4-bit nibble, there's only 16 possible outcomes
+ * of that subsection of the calculation. That's small enough to do a table lookup on.
  *
- * <h2>Tables</h2>
- * For a projected query {@code q}, entry {@code e} of the table of group {@code m} approximates
- * {@code sum_s q[m * dimsPerGroup + s] * (level_s(e) - center)}, where {@code level_s(e)} is the level of dimension
- * {@code s} of the group in nibble {@code e} and {@code center = (2^bitsPerDim - 1) / 2} centers the levels. Entries are
- * quantized to {@code [0, }{@link #MAX_ENTRY}{@code ]} with a per-group minimum and one scale per query, so the raw score
- * {@code raw} of a vector gives {@code <q, levels - center> ~= raw * scale + bias}, see {@link AshPreparedQuery}. The
- * tables of a pair are stored next to each other, group {@code 2p} first, 32 bytes per pair.
+ * <h2>The tables</h2>
+ * Each set of 4 (1-bit) or 2 (2-bit) consecutive dimensions are concatenated together into a group of 4 bits.
+ * Each of the 16 possible bit patterns is used to pre-calculate the dot-product subsection result for that bit pattern,
+ * based on the float query values, and recorded for each group. For example, for 1-bit document vectors,
+ * where each bit represents either -0.5 or +0.5:
+ *
+ * <h3>Group 0</h3>
+ * <ul>
+ *     <li>{@code 0000 -> float0*-0.5 + float1*-0.5 + ...}</li>
+ *     <li>{@code 0001 -> float0*+0.5 + float1*-0.5 + ...}</li>
+ *     <li>{@code 0010 -> float0*-0.5 + float1*+0.5 + ...}</li>
+ *     <li>{@code 0011 -> float0*+0.5 + float1*+0.5 + ...}</li>
+ *     <li>...</li>
+ *     <li>{@code 1101 -> float0*+0.5 + float1*-0.5 + float2*+0.5 + float3*+0.5}</li>
+ *     <li>...</li>
+ *     <li>{@code 1111 -> float0*+0.5 + float1*+0.5 + float2*+0.5 + float3*+0.5}</li>
+ * </ul>
+ * <h3>Group 1</h3>
+ * <ul>
+ *     <li>...</li>
+ *     <li>{@code 1001 -> float4*+0.5 + float5*-0.5 + float6*-0.5 + float7*+0.5}</li>
+ *     <li>...</li>
+ * </ul>
+ *
+ * This could be stored directly on-disk simply as an array of floats. However...
+ *
+ * <h2>Table quantization</h2>
+ * The SIMD table lookup commands operate on 16-byte registers. So, rather than storing the group tables as floats,
+ * we quantize the values to 7 bits first (so adding results from a pair together doesn't overflow a byte).
+ * To keep the math at the end consistent, the tables are quantized <em>across the whole query:</em>
+ * <ol>
+ *     <li>Each group has a <em>bias</em> added to make every value positive, based on the lowest value in that group's table.</li>
+ *     <li>
+ *         The values are scaled to int7 values using the <em>maximum single group span across all groups</em>.
+ *         This is the <em>tableScale</em>.
+ *     </li>
+ * </ol>
+ *
+ * The group biases are then summed together to produce an overall bias, meaning the final ASH score can be calculated as
+ * <p>
+ * {@code int raw = tbl0[bits0-3] + tbl1[bits4-7] + tbl2[bits8-11] + ...}<br/>
+ * {@code float score = raw / tableScale + bias}.
+ * <p>
+ * This score is then used as the ASH code score for the vector.
+ *
+ * <h2>Storage</h2>
+ * To aid with group lookup, the document bits need to be stored in a format that corresponds with the group format,
+ * allowing for fast sequential bulk scoring.
+ * <ul>
+ *     <li>Each group is 4 document bits (either 4 or 2 document dimensions)</li>
+ *     <li>The document bits for consecutive pairs of groups are concatenated together into a single byte</li>
+ *     <li>Any remaining tail bits are set to zero</li>
+ *     <li>The pairs for a block of 32 document vectors (or whatever is left in the tail) are striped and concatenated.</li>
+ * </ul>
+ * The SIMD operations can then load 16 bytes into a single register, split them into 2 sets of nibbles, and do a single table lookup
+ * on each set of nibbles at once, as each nibble is part of the same group, with the same lookup table.
  */
 public final class AshFastScan {
 

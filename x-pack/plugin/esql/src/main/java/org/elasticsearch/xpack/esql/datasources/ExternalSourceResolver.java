@@ -3950,19 +3950,6 @@ public class ExternalSourceResolver {
         return harvest;
     }
 
-    /**
-     * True when {@link #alignHarvestWithAnchorTypes} would rewrite, encode, or poison some column.
-     * Independent of the harvest: a flagged column is written even when the harvest lacks it.
-     */
-    static boolean anchorAlignmentRequired(
-        @Nullable Map<String, DataType> fileTypes,
-        @Nullable Map<String, DataType> plannerTypes,
-        boolean implicitNullsForAbsentColumn,
-        @Nullable Set<String> declaredTypeColumns
-    ) {
-        return classifyAnchorAlignment(fileTypes, plannerTypes, implicitNullsForAbsentColumn, declaredTypeColumns) != null;
-    }
-
     @Nullable
     private static AnchorAlignment classifyAnchorAlignment(
         @Nullable Map<String, DataType> fileTypes,

@@ -169,6 +169,15 @@ public final class UsageReportingMetrics implements Releasable {
         return new Totals(sentRecords.get(), sentMillis.get(), droppedRecords.get(), lastCycle, recordedNanos / 1_000_000L);
     }
 
+    /** One request is being made that has no body to measure, as a call to the local usage store. */
+    public void recordRequest() {
+        try {
+            requestsTotal.incrementBy(1);
+        } catch (Exception e) {
+            logger.trace("telemetry: recordRequest failed", e);
+        }
+    }
+
     /** One request is being sent, with a body of {@code bytes}. */
     public void recordRequest(long bytes) {
         try {

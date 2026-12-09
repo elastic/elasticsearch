@@ -157,6 +157,7 @@ public class PolicyCheckerImplTests extends ESTestCase {
         PathLookup pathLookup = emptyPathLookup();
         var policyManager = new TestPolicyManager(
             createEmptyTestServerPolicy(),
+            List.of(),
             Map.of("testComponent", new Policy("testPolicy", List.of(new Scope("testModule", List.of(entitlements))))),
             c -> PolicyManager.PolicyScope.plugin("testComponent", "testModule"),
             pathLookup,

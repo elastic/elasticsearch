@@ -387,16 +387,15 @@ Quantization will continue to keep the raw float vector values on disk for reran
 When indexing `float` or `bfloat16` vectors, the default index type is `bbq_disk`
 when available under the current license.
 :::
-:::{applies-item} stack: ga 9.0
-When indexing `float` vectors, the default index type is `int8_hnsw`.
-:::
-
 :::{applies-item} stack: ga 9.1+
 When indexing `float` vectors, the default index type is:
 
 - `bbq_hnsw` for vectors with greater than or equal to 384 dimensions
 - `int8_hnsw` for vectors with less than 384 dimensions
 
+:::
+:::{applies-item} stack: ga =9.0
+When indexing `float` vectors, the default index type is `int8_hnsw`.
 :::
 ::::
 

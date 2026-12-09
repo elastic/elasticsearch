@@ -688,32 +688,34 @@ class GoogleCloudStorageBlobStore implements BlobStore {
             createRequestBuilder.storageClass(storageClass);
         }
 
+        final String uploadId;
         try (var storageRef = client()) {
-            final String uploadId = storageRef.storage().meteredCreateMultipartUpload(purpose, createRequestBuilder.build()).uploadId();
+            uploadId = storageRef.storage().meteredCreateMultipartUpload(purpose, createRequestBuilder.build()).uploadId();
+        }
 
-            boolean succeeded = false;
-            try {
-                final CompletedPart[] completedParts = new CompletedPart[nbParts];
-                ConcurrentMultipartHelper.runConcurrentParts(
-                    blobSize,
-                    multipartUploadChunkSize,
-                    executor,
-                    (partNum, offset, partSize, lastPart) -> {
-                        final var partRequest = UploadPartRequest.builder()
-                            .bucket(bucketName)
-                            .key(blobName)
-                            .uploadId(uploadId)
-                            .partNumber(partNum + 1)
-                            .build();
-                        try (var stream = provider.apply(offset, partSize)) {
-                            final byte[] partBytes = stream.readNBytes(Math.toIntExact(partSize));
-                            final var partResponse = storageRef.storage()
-                                .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
-                            completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
-                        }
+        boolean succeeded = false;
+        try {
+            final CompletedPart[] completedParts = new CompletedPart[nbParts];
+            ConcurrentMultipartHelper.runConcurrentParts(
+                blobSize,
+                multipartUploadChunkSize,
+                executor,
+                (partNum, offset, partSize, lastPart) -> {
+                    final var partRequest = UploadPartRequest.builder()
+                        .bucket(bucketName)
+                        .key(blobName)
+                        .uploadId(uploadId)
+                        .partNumber(partNum + 1)
+                        .build();
+                    try (var stream = provider.apply(offset, partSize); var storageRef = client()) {
+                        final byte[] partBytes = stream.readNBytes(Math.toIntExact(partSize));
+                        final var partResponse = storageRef.storage()
+                            .meteredUploadPart(purpose, partRequest, RequestBody.of(ByteBuffer.wrap(partBytes)));
+                        completedParts[partNum] = CompletedPart.builder().partNumber(partNum + 1).eTag(partResponse.eTag()).build();
                     }
-                );
-
+                }
+            );
+            try (var storageRef = client()) {
                 storageRef.storage()
                     .meteredCompleteMultipartUpload(
                         purpose,
@@ -724,18 +726,18 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                             .multipartUpload(CompletedMultipartUpload.builder().parts(List.of(completedParts)).build())
                             .build()
                     );
-                succeeded = true;
-            } finally {
-                if (succeeded == false) {
-                    try {
-                        storageRef.storage()
-                            .meteredAbortMultipartUpload(
-                                purpose,
-                                AbortMultipartUploadRequest.builder().bucket(bucketName).key(blobName).uploadId(uploadId).build()
-                            );
-                    } catch (Exception e) {
-                        logger.warn(() -> format("Failed to abort multipart upload [%s] for blob [%s]", uploadId, blobName), e);
-                    }
+            }
+            succeeded = true;
+        } finally {
+            if (succeeded == false) {
+                try (var storageRef = client()) {
+                    storageRef.storage()
+                        .meteredAbortMultipartUpload(
+                            purpose,
+                            AbortMultipartUploadRequest.builder().bucket(bucketName).key(blobName).uploadId(uploadId).build()
+                        );
+                } catch (Exception e) {
+                    logger.warn(() -> format("Failed to abort multipart upload [%s] for blob [%s]", uploadId, blobName), e);
                 }
             }
         }
@@ -769,7 +771,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
                         bytesDeleted.addAndGet(next.getSize());
                         return next.getName();
                     }
-                }, storageRef);
+                });
                 deleteResult = deleteResult.add(blobsDeleted.get(), bytesDeleted.get());
                 meteredPage = meteredPage.getNextPage();
             } while (meteredPage != null);
@@ -954,7 +956,7 @@ class GoogleCloudStorageBlobStore implements BlobStore {
      *
      * @param blobNames names of the blobs to delete
      */
-    void deleteBlobs(OperationPurpose purpose, Iterator<String> blobNames, @Nullable StorageReference storageRef) throws IOException {
+    void deleteBlobs(OperationPurpose purpose, Iterator<String> blobNames) throws IOException {
         if (blobNames.hasNext() == false) {
             return;
         }
@@ -979,12 +981,8 @@ class GoogleCloudStorageBlobStore implements BlobStore {
         final var batchResults = new ArrayList<DeleteResult>(MAX_DELETES_PER_BATCH);
         final var batchFailures = new ArrayList<DeleteFailure>(MAX_DELETES_PER_BATCH);
 
-        StorageReference toRelease = storageRef == null ? client() : null;
-        if (storageRef == null) {
-            storageRef = toRelease;
-        }
-        try (toRelease) {
-            while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
+        while (blobNames.hasNext() || batchFailures.isEmpty() == false) {
+            try (var storageRef = client()) {
                 // create a new batch from failed and new items, failed first
                 final var batch = storageRef.storage().batch();
                 for (var failure : batchFailures) {

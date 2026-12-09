@@ -304,7 +304,39 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
         }
     }
 
-    public void testProjectClientsHolderIsClosedWhenRemoved() {
+    public void testProjectClientsHolderIsClosedWhenProjectUpdated() {
+        final ProjectId projectId = randomUniqueProjectId();
+        final String clientName = randomFrom(clientNames);
+
+        var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+                return httpTransport;
+            }
+        };
+
+        try (
+            var clientsManager = new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.allProjects().supportsMultipleProjects()
+            )
+        ) {
+            clientsManager.start();
+            updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
+
+            try (var clientRef = clientsManager.client(projectId, clientName, repoNameForClient(clientName), statsCollector)) {
+                assertNotNull(clientRef);
+            }
+
+            updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
+            assertTrue(httpTransport.shutdown);
+        }
+    }
+
+    public void testProjectClientsHolderIsClosedWhenProjectRemoved() {
         final ProjectId projectId = randomUniqueProjectId();
         final String clientName = randomFrom(clientNames);
 
@@ -336,7 +368,76 @@ public class GoogleCloudStorageClientsManagerTests extends ESTestCase {
         }
     }
 
+    public void testProjectClientIsClosedOnExplicitClose() {
+        final ProjectId projectId = randomUniqueProjectId();
+        final String clientName = randomFrom(clientNames);
+
+        var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+                return httpTransport;
+            }
+        };
+
+        try (
+            var clientsManager = new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.allProjects().supportsMultipleProjects()
+            )
+        ) {
+            clientsManager.start();
+            updateProjectInClusterState(projectId, newProjectClientsSecrets(projectId, clientName));
+
+            try (var clusterClientRef = clientsManager.client(projectId, clientName, repoNameForClient(clientName), statsCollector)) {
+                assertNotNull(clusterClientRef);
+            }
+
+            clientsManager.closeRepositoryClients(projectId, repoNameForClient(clientName));
+            assertTrue(httpTransport.shutdown);
+        }
+    }
+
     public void testClusterClientIsClosedWhenSettingsAreUpdated() {
+        final String clientName = randomFrom(clientNames);
+
+        var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();
+        var clientBuilder = new GoogleCloudStorageClientBuilder() {
+            @Override
+            public HttpTransport createHttpTransport(GoogleCloudStorageClientSettings gcsClientSettings) throws IOException {
+                return httpTransport;
+            }
+        };
+
+        try (
+            var clientsManager = new GoogleCloudStorageClientsManager(
+                clusterService,
+                clientBuilder,
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                TestProjectResolvers.allProjects().supportsMultipleProjects()
+            )
+        ) {
+            clientsManager.refreshAndClearCacheForClusterClients(clusterClientsSettings);
+
+            try (
+                var clusterClientRef = clientsManager.client(
+                    projectIdForClusterClient(),
+                    clientName,
+                    repoNameForClient(clientName),
+                    statsCollector
+                )
+            ) {
+                assertNotNull(clusterClientRef);
+            }
+
+            clientsManager.refreshAndClearCacheForClusterClients(clusterClientsSettings);
+            assertTrue(httpTransport.shutdown);
+        }
+    }
+
+    public void testClusterClientIsClosedOnExplicitClose() {
         final String clientName = randomFrom(clientNames);
 
         var httpTransport = new RefCountedStorageTests.ShutdownTrackingHttpTransport();

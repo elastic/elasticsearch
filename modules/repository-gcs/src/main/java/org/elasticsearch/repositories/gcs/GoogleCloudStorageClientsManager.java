@@ -149,11 +149,13 @@ public class GoogleCloudStorageClientsManager extends AbstractLifecycleComponent
         }
 
         // Close outside the cluster applier thread to not block it.
-        closeExecutor.execute(() -> {
-            for (var holder : toClose) {
-                holder.close();
-            }
-        });
+        if (toClose.isEmpty() == false) {
+            closeExecutor.execute(() -> {
+                for (var holder : toClose) {
+                    holder.close();
+                }
+            });
+        }
     }
 
     void refreshAndClearCacheForClusterClients(Map<String, GoogleCloudStorageClientSettings> clientsSettings) {

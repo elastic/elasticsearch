@@ -843,6 +843,10 @@ abstract class DataNodeRequestSender {
      * target could not be reached if that reason is a {@link ConnectTransportException}. A coordinator that is itself closing fails
      * its pending requests inside the same wrapper, around a {@link NodeClosedException} of its own, which says nothing about the
      * target; unwrapped, it would look like a refusal.
+     * <p>
+     * These exact shapes are load-bearing: do not unwrap further or match more loosely. A refusal reuses {@link NodeClosedException}
+     * from a node that is still up, so only where that exception sits tells a refusal by the target from one raised by another node
+     * or by a coordinator that is closing itself.
      */
     static NodeFailure classifyNodeFailure(Exception e) {
         if (e instanceof RemoteTransportException) {

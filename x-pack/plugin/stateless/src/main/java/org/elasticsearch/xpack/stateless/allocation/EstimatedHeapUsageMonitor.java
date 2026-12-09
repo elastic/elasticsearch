@@ -132,7 +132,23 @@ public class EstimatedHeapUsageMonitor {
             // Reroute on every refresh while any node stays above the high watermark, not only when it first crosses it.
             // A node's estimate can dip below the high watermark and come back above it between two refreshes. This monitor
             // would not see that as a new crossing, so an edge-triggered reroute would never fire again.
-            if (nodeIdsExceedingHighWatermark.isEmpty() == false) {
+            //
+            // A reroute can only move shards to a node at or below the low watermark. If every node exceeds it, skip the reroute.
+            final boolean anyNodeBelowLowWatermark = nodeIdsExceedingLowWatermark.size() < usagesByNode.size();
+            if (nodeIdsExceedingHighWatermark.isEmpty() == false && anyNodeBelowLowWatermark == false) {
+                if (logger.isDebugEnabled()) {
+                    logger.debug(
+                        Strings.format(
+                            "%s usages exceeded the high watermark [%.2f] for nodes %s, but every node exceeds the low watermark "
+                                + "[%.2f], skipping reroute",
+                            description,
+                            highWatermark.getAsPercent(),
+                            nodeIdsExceedingHighWatermark,
+                            lowWatermark.getAsPercent()
+                        )
+                    );
+                }
+            } else if (nodeIdsExceedingHighWatermark.isEmpty() == false) {
                 if (logger.isDebugEnabled()) {
                     logger.debug(
                         Strings.format(

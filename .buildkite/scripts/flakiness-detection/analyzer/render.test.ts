@@ -185,7 +185,7 @@ describe("renderMarkdown / severity with non-blocking failures", () => {
     totals: { iterations: 0, realFailures, exemptedFailures, suiteTimeoutMarkers, tempDirExhaustedMarkers: 0, successfulCases: 0 },
   });
 
-  test("a report without exempted failures renders exactly as before", () => {
+  test("a report with only real failures renders the full expected layout", () => {
     expect(renderMarkdown({ ...report([row("y", 1)], 1, 0), totals: { ...report([], 1, 0).totals, iterations: 2, successfulCases: 1 } })).toBe(
       [
         "## Flakiness summary",

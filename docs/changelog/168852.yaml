@@ -2,4 +2,4 @@ area: Distributed
 issues: []
 pr: 168852
 summary: Do not render source maps in generation errors
-type: "bug, enhancement"
+type: bug

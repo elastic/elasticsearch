@@ -658,6 +658,42 @@ public class AbstractCoordinatorTestCase extends ESTestCase {
                     }
                 }
             }
+            assertMasterNotBehindAppliedStates();
+        }
+
+        /// A master's [Coordinator#getLatestCommittedState] is never older than a state another node applied from it.
+        private void assertMasterNotBehindAppliedStates() {
+            for (final ClusterNode clusterNode : clusterNodes) {
+                final ClusterState applierState = clusterNode.coordinator.getApplierState();
+                final DiscoveryNode master = applierState.nodes().getMasterNode();
+                if (master == null) {
+                    continue;
+                }
+                for (final ClusterNode masterNode : clusterNodes) {
+                    // equals() compares ephemeral IDs, so a restarted master is skipped
+                    if (masterNode.getLocalNode().equals(master)) {
+                        final ClusterState masterLatestCommitted = masterNode.coordinator.getLatestCommittedState();
+                        assertFalse(
+                            clusterNode.getId()
+                                + " applied "
+                                + describe(applierState)
+                                + " but master "
+                                + masterNode.getId()
+                                + " reports "
+                                + describe(masterLatestCommitted),
+                            isNewer(applierState, masterLatestCommitted)
+                        );
+                    }
+                }
+            }
+        }
+
+        private static boolean isNewer(ClusterState state, ClusterState other) {
+            return state.term() > other.term() || (state.term() == other.term() && state.version() > other.version());
+        }
+
+        private static String describe(ClusterState state) {
+            return state.term() + "/" + state.version();
         }
 
         /**

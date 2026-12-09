@@ -8,20 +8,25 @@
 package org.elasticsearch.xpack.stateless.objectstore.gc;
 
 import org.elasticsearch.action.index.IndexRequest;
+import org.elasticsearch.action.support.PlainActionFuture;
+import org.elasticsearch.cluster.ClusterStateApplier;
 import org.elasticsearch.cluster.coordination.Coordinator;
 import org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService;
 import org.elasticsearch.cluster.health.ClusterHealthStatus;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.cluster.metadata.ProjectId;
+import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.CheckedSupplier;
 import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.blobstore.BlobContainer;
 import org.elasticsearch.common.blobstore.DeleteResult;
 import org.elasticsearch.common.blobstore.OperationPurpose;
+import org.elasticsearch.common.bytes.BytesArray;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.CollectionUtils;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.index.Index;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.persistent.PersistentTasksCustomMetadata;
 import org.elasticsearch.plugins.Plugin;
@@ -29,6 +34,7 @@ import org.elasticsearch.test.ESIntegTestCase;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.disruption.BlockClusterStateProcessing;
 import org.elasticsearch.test.disruption.NetworkDisruption;
+import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryPlugin;
 import org.elasticsearch.xpack.stateless.StatelessMockRepositoryStrategy;
@@ -51,6 +57,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 import static org.elasticsearch.cluster.coordination.FollowersChecker.FOLLOWER_CHECK_INTERVAL_SETTING;
@@ -415,6 +422,67 @@ public class StaleIndicesGCIT extends AbstractStatelessPluginIntegTestCase {
 
         assertIndexExistsInObjectStore(masterNode, indexUUIDs);
         disruption.stopDisrupting();
+    }
+
+    /// The state that creates an index can also assign its primary, so the node running the GC can start writing into the new index's
+    /// directory before it finishes applying that state. The master applies a state only after every node applied it, so at that point
+    /// the master's applied state lacks the new index too. The GC must wait for the creating state instead of deleting the directory.
+    /// See https://github.com/elastic/elasticsearch/issues/168587.
+    public void testGCDoesNotDeleteIndexCreatedInStateBeingApplied() throws Exception {
+        internalCluster().setBootstrapMasterNodeIndex(0);
+        final var gcDisabled = Settings.builder().put(ObjectStoreGCTask.STALE_INDICES_GC_ENABLED_SETTING.getKey(), false).build();
+        final var masterNode = startMasterNode(gcDisabled);
+        final var indexNode = startIndexNode(gcDisabled);
+        ensureStableCluster(2);
+
+        final var indexName = randomIdentifier();
+        final var newIndex = new AtomicReference<Index>();
+        final var applying = new CountDownLatch(1);
+        final var release = new CountDownLatch(1);
+        final var indexNodeClusterService = internalCluster().getInstance(ClusterService.class, indexNode);
+        final ClusterStateApplier blockingApplier = event -> {
+            final var index = event.state().metadata().getProject().index(indexName);
+            if (index != null && event.previousState().metadata().getProject().hasIndex(indexName) == false) {
+                newIndex.set(index.getIndex());
+                applying.countDown();
+                safeAwait(release, TimeValue.timeValueSeconds(60));
+            }
+        };
+        indexNodeClusterService.addLowPriorityApplier(blockingApplier);
+
+        final var createFuture = client(masterNode).admin().indices().prepareCreate(indexName).setSettings(indexSettings(1, 0)).execute();
+        safeAwait(applying);
+        try {
+            final var masterClusterService = internalCluster().getInstance(ClusterService.class, masterNode);
+            assertFalse(indexNodeClusterService.state().metadata().getProject().hasIndex(indexName));
+            assertFalse(masterClusterService.state().metadata().getProject().hasIndex(indexName));
+
+            // Stands in for the new primary writing its first blob while the node is still applying the creating state.
+            final var objectStore = getObjectStoreService(indexNode);
+            final var blobContainer = objectStore.getProjectBlobContainer(new ShardId(newIndex.get(), 0), 1);
+            final var blobName = randomAlphaOfLength(10);
+            blobContainer.writeBlob(OperationPurpose.INDICES, blobName, new BytesArray(randomByteArrayOfLength(between(1, 100))), true);
+
+            final var gcService = new StaleIndicesGCService(
+                () -> objectStore,
+                indexNodeClusterService,
+                internalCluster().getInstance(ThreadPool.class, indexNode),
+                client(indexNode)
+            );
+            final var gcFuture = new PlainActionFuture<Void>();
+            gcService.cleanStaleIndices(gcFuture);
+            // Without the fix the GC completes almost immediately, so give it a chance to do so before checking that it waited.
+            assertFalse("GC completed while the creating state was being applied", waitUntil(gcFuture::isDone, 2, TimeUnit.SECONDS));
+            assertTrue(blobContainer.blobExists(OperationPurpose.INDICES, blobName));
+
+            release.countDown();
+            safeGet(gcFuture);
+            safeGet(createFuture);
+            assertTrue(blobContainer.blobExists(OperationPurpose.INDICES, blobName));
+        } finally {
+            release.countDown();
+            indexNodeClusterService.removeApplier(blockingApplier);
+        }
     }
 
     public void testIndexDeletionAndGCConcurrentDeletes() throws Exception {

@@ -11,8 +11,10 @@ package org.elasticsearch.cluster.coordination;
 
 import org.apache.logging.log4j.Level;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.action.support.ContextPreservingActionListener;
 import org.elasticsearch.cluster.ClusterName;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.cluster.coordination.AbstractCoordinatorTestCase.Cluster.ClusterNode;
 import org.elasticsearch.cluster.coordination.stateless.AtomicRegisterPreVoteCollector;
 import org.elasticsearch.cluster.coordination.stateless.DisruptibleHeartbeatStore;
 import org.elasticsearch.cluster.coordination.stateless.Heartbeat;
@@ -25,14 +27,18 @@ import org.elasticsearch.common.Strings;
 import org.elasticsearch.common.io.stream.NamedWriteableRegistry;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.gateway.ClusterStateUpdaters;
+import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.junit.annotations.TestLogging;
 import org.elasticsearch.threadpool.ThreadPool;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -41,10 +47,17 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.UnaryOperator;
 
 import static org.elasticsearch.cluster.coordination.CoordinationStateTests.clusterState;
 import static org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService.HEARTBEAT_FREQUENCY;
 import static org.elasticsearch.cluster.coordination.stateless.StoreHeartbeatService.MAX_MISSED_HEARTBEATS;
+import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.greaterThan;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.lessThan;
+import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.sameInstance;
 
 /**
  * Tests that the Coordinator code runs correctly relying on atomic register compare-and-swap. Stateless will use implementations of atomic
@@ -107,6 +120,109 @@ public class AtomicRegisterCoordinatorTests extends CoordinatorTests {
     public void testAckListenerReceivesNacksIfPublicationTimesOut() {
         // The leader still has access to the register, therefore it acknowledges the state update
         testAckListenerReceivesNacksIfPublicationTimesOut(true);
+    }
+
+    @Nullable // null unless a test is holding commit checks
+    private List<Runnable> heldCommitChecks;
+
+    /// While a test is holding commit checks, captures a successful commit check instead of delivering it.
+    protected ActionListener<Void> maybeHoldCommitCheck(ThreadPool threadPool, ActionListener<Void> listener) {
+        final var held = heldCommitChecks;
+        if (held == null) {
+            return listener;
+        }
+        // deliver the held success later in the publication's (system) thread context
+        final var contextPreserving = ContextPreservingActionListener.wrapPreservingContext(listener, threadPool.getThreadContext());
+        return contextPreserving.delegateFailure((l, ignored) -> held.add(() -> l.onResponse(null)));
+    }
+
+    /// A commit check that succeeds only after the leader lost its term must not move the latest committed state backwards.
+    public void testLateCommitCheckDoesNotMoveLatestCommittedStateBackwards() {
+        final Settings settings = Settings.builder()
+            .put(MAX_MISSED_HEARTBEATS.getKey(), 1)
+            .put(HEARTBEAT_FREQUENCY.getKey(), TimeValue.timeValueSeconds(1))
+            .put(FollowersChecker.FOLLOWER_CHECK_RETRY_COUNT_SETTING.getKey(), 1000)
+            .build();
+        try (Cluster cluster = new Cluster(3, true, settings)) {
+            cluster.runRandomly();
+            cluster.stabilise();
+            final ClusterNode oldLeader = cluster.getAnyLeader();
+            final ClusterNode follower0 = cluster.getAnyNodeExcept(oldLeader);
+            final ClusterNode follower1 = cluster.getAnyNodeExcept(oldLeader, follower0);
+            final long oldTerm = oldLeader.coordinator.getCurrentTerm();
+            final ClusterState stateBefore = oldLeader.coordinator.getApplierState();
+            assertThat(oldLeader.coordinator.getLatestCommittedState(), sameInstance(stateBefore));
+
+            // the commit check passed, but its result is held back
+            final List<Runnable> held = new ArrayList<>();
+            heldCommitChecks = held;
+            oldLeader.submitValue(randomValueOtherThan(value(stateBefore), ESTestCase::randomLong));
+            cluster.runFor(DEFAULT_CLUSTER_STATE_UPDATE_DELAY, "publishing value");
+            heldCommitChecks = null;
+            assertThat(held, hasSize(1));
+            assertThat(oldLeader.coordinator.getLastAcceptedState().version(), greaterThan(stateBefore.version()));
+            assertThat(oldLeader.coordinator.getLatestCommittedState(), sameInstance(stateBefore));
+            for (final ClusterNode node : cluster.clusterNodes) {
+                assertThat(node.coordinator.getApplierState().version(), equalTo(stateBefore.version()));
+            }
+            assertTrue(oldLeader.coordinator.publicationInProgress());
+
+            // fail over while the old leader's publication is still open
+            oldLeader.blackhole();
+            follower0.onDisconnectEventFrom(oldLeader);
+            follower1.onDisconnectEventFrom(oldLeader);
+            runUntil(cluster, () -> leaderOtherThan(cluster, oldLeader) != null, "electing a new leader");
+            oldLeader.heal();
+            // tell the old leader about the new term directly, with the check the new leader sends to its followers
+            final ClusterNode newLeader = leaderOtherThan(cluster, oldLeader);
+            oldLeader.onNode(
+                () -> oldLeader.coordinator.onFollowerCheckRequest(
+                    new FollowersChecker.FollowerCheckRequest(newLeader.coordinator.getCurrentTerm(), newLeader.getLocalNode())
+                )
+            ).run();
+            assertThat(oldLeader.coordinator.getMode(), not(equalTo(Coordinator.Mode.LEADER)));
+            // the new leader's first publication may have missed the old leader, a second one reaches it
+            newLeader.submitValue(randomLong());
+            runUntil(
+                cluster,
+                () -> oldLeader.coordinator.getApplierState().term() > oldTerm,
+                "old leader applying a state from the new leader"
+            );
+
+            assertThat(oldLeader.coordinator.getMode(), not(equalTo(Coordinator.Mode.LEADER)));
+            assertTrue(oldLeader.coordinator.publicationInProgress());
+            assertThat(oldLeader.coordinator.getLatestCommittedState(), sameInstance(oldLeader.coordinator.getApplierState()));
+
+            // the held success arrives late and sets the retained state again, to a state older than the applier state
+            oldLeader.onNode(() -> held.forEach(Runnable::run)).run();
+            assertThat(oldLeader.coordinator.getLatestCommittedState(), sameInstance(oldLeader.coordinator.getApplierState()));
+            assertThat(oldLeader.coordinator.getLatestCommittedState().term(), greaterThan(oldTerm));
+
+            cluster.runFor(DEFAULT_CLUSTER_STATE_UPDATE_DELAY, "failing the old publication");
+            assertFalse(oldLeader.coordinator.publicationInProgress());
+            cluster.stabilise();
+        }
+    }
+
+    @Nullable
+    private static ClusterNode leaderOtherThan(Cluster cluster, ClusterNode excluded) {
+        ClusterNode result = null;
+        for (final ClusterNode node : cluster.clusterNodes) {
+            if (node != excluded
+                && node.coordinator.getMode() == Coordinator.Mode.LEADER
+                && (result == null || node.coordinator.getCurrentTerm() > result.coordinator.getCurrentTerm())) {
+                result = node;
+            }
+        }
+        return result;
+    }
+
+    private static void runUntil(Cluster cluster, BooleanSupplier condition, String description) {
+        final long deadline = cluster.deterministicTaskQueue.getCurrentTimeMillis() + DEFAULT_STABILISATION_TIME;
+        while (condition.getAsBoolean() == false) {
+            assertThat("timed out " + description, cluster.deterministicTaskQueue.getCurrentTimeMillis(), lessThan(deadline));
+            cluster.runFor(Cluster.DEFAULT_DELAY_VARIABILITY, description);
+        }
     }
 
     @Override
@@ -253,7 +369,12 @@ public class AtomicRegisterCoordinatorTests extends CoordinatorTests {
                 listener -> atomicRegister.readCurrentTerm(listener.map(OptionalLong::of))
             );
             var reconfigurator = new SingleNodeReconfigurator(settings, clusterSettings);
-            var electionStrategy = new AtomicRegisterElectionStrategy(atomicRegister, () -> disruptElections, () -> disruptPublications);
+            var electionStrategy = new AtomicRegisterElectionStrategy(
+                atomicRegister,
+                () -> disruptElections,
+                () -> disruptPublications,
+                l -> maybeHoldCommitCheck(threadPool, l)
+            );
             return new CoordinationServices() {
                 @Override
                 public ElectionStrategy getElectionStrategy() {
@@ -318,15 +439,18 @@ public class AtomicRegisterCoordinatorTests extends CoordinatorTests {
         private final AtomicRegister register;
         private final BooleanSupplier disruptElectionsSupplier;
         private final BooleanSupplier disruptPublicationsSupplier;
+        private final UnaryOperator<ActionListener<Void>> commitCheckWrapper;
 
         AtomicRegisterElectionStrategy(
             AtomicRegister register,
             BooleanSupplier disruptElectionsSupplier,
-            BooleanSupplier disruptPublicationsSupplier
+            BooleanSupplier disruptPublicationsSupplier,
+            UnaryOperator<ActionListener<Void>> commitCheckWrapper
         ) {
             this.register = register;
             this.disruptElectionsSupplier = disruptElectionsSupplier;
             this.disruptPublicationsSupplier = disruptPublicationsSupplier;
+            this.commitCheckWrapper = commitCheckWrapper;
         }
 
         @Override
@@ -413,7 +537,8 @@ public class AtomicRegisterCoordinatorTests extends CoordinatorTests {
                 return;
             }
 
-            register.readCurrentTerm(listener.delegateFailure((l, currentTerm) -> ActionListener.completeWith(l, () -> {
+            final var wrappedListener = commitCheckWrapper.apply(listener);
+            register.readCurrentTerm(wrappedListener.delegateFailure((l, currentTerm) -> ActionListener.completeWith(l, () -> {
                 if (currentTerm == term) {
                     return null;
                 } else {

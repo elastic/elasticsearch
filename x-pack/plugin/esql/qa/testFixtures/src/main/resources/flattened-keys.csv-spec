@@ -258,8 +258,9 @@ a
 k
 ;
 
-// [attributes.env] is a key of the flattened [attributes] in every branch, but the subquery drops it with its KEEP: the outer
-// KEEP still reads it from the main branch and null-fills it in the subquery, whatever the mode of unmapped fields.
+// [attributes.env] is a key of the flattened [attributes] in every branch, but the subquery drops the map with its KEEP: the
+// outer EVAL reads the key from the [attributes] of the union, which is null in the rows of the subquery, whatever the mode of
+// unmapped fields.
 
 keyOnlyNamedAboveSubquery
 required_capability: flattened_keys
@@ -983,8 +984,8 @@ f1         | L
 f2         | null
 ;
 
-// Removed: nullifyKeepsItsMeaningWhenAKeyDoesNotTypeCheck. Under nullify a key is a keyword, so [COALESCE(attributes.host, 0)] is a
-// verification error. The null of the null type that it was before is treated as a bug. See 269_flattened_keys_lookup.yml.
+// Under nullify a key is a keyword, so [COALESCE(attributes.host, 0)] is a verification error, not a null of the null type.
+// See 269_flattened_keys_lookup.yml.
 
 // The same name where a keyword fits is the key
 nullifyReadsAKeyThatTypeChecks

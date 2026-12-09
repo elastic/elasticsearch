@@ -1,5 +1,5 @@
-// A flattened field is a map, and the columns of a query form a tree. See MapKeys for the contract; each test
-// names the rule it follows from.
+// A flattened field is a map, and the columns of a query form a tree. See ResolveMapValueReads for the contract; each
+// test names the rule it follows from.
 //
 // flattened_paths_mapped:  [attributes] flattened, keys host (a, c) and env; [meta.labels] flattened, key team
 // flattened_paths_keyword: [attributes.host] keyword (k)
@@ -19,8 +19,8 @@ id:keyword
 f1
 ;
 
-// Rule 2: KEEP takes a column, so the key becomes one
-keepMakesTheKeyAColumn
+// Rule 2: KEEP takes a column, and an EVAL makes the key one
+evalMakesTheKeyAColumnForKeep
 required_capability: map_value_reads
 
 FROM flattened_paths_mapped
@@ -50,7 +50,7 @@ f1         | prod
 ;
 
 // Rule 3 and 5: the child column [attributes.host] of one index is renamed with the map of the other
-// Changed from the earlier drafts: a name under a renamed or copied map is read from its value. An index that maps the name as a
+// A name under a renamed or copied map is read from its value. An index that maps the name as a
 // field has no map, so its rows are null. The original name still has the values of both.
 childColumnsFollowARenamedMap
 required_capability: map_value_reads
@@ -285,7 +285,7 @@ k1         | L
 ;
 
 // Rule 3: a copy of a map has the children of the original, here the keyword field [attributes.host] of the other index
-// Changed from the earlier drafts: a name under a renamed or copied map is read from its value. An index that maps the name as a
+// A name under a renamed or copied map is read from its value. An index that maps the name as a
 // field has no map, so its rows are null. The original name still has the values of both.
 copyOfAMapHasItsChildColumns
 required_capability: map_value_reads

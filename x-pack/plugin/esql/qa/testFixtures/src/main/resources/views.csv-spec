@@ -4052,7 +4052,8 @@ f1         | a
 f2         | c
 ;
 
-// The view outputs the flattened columns [attrs] and [attrs.sub]. A name under both is read, per row, from the nearest one the row has.
+// The view outputs the flattened columns [attrs] and [attrs.sub]. A name under both is read from the most specific one, which is
+// decided once, when the query is planned: [attrs.sub.team] is read from [attrs.sub] and [attrs.host] from [attrs].
 flattenedKeyOfViewColumnsAtTwoLevels
 required_capability: flattened_keys
 required_capability: map_value_reads

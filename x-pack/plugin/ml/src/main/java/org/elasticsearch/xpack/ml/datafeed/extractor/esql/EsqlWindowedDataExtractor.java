@@ -203,7 +203,10 @@ final class EsqlWindowedDataExtractor implements DataExtractor {
         DataSummary ahead;
         try {
             ahead = queries.getSummary(emptyWindow.endMs(), context.end());
-        } catch (CircuitBreakingException e) {
+        } catch (Exception e) {
+            if (ExceptionsHelper.unwrapCause(e) instanceof CircuitBreakingException == false) {
+                throw e;
+            }
             LOGGER.debug(() -> "[" + context.jobId() + "] the gap probe tripped a circuit breaker, reading windows without it", e);
             gapProbesDisabled = true;
             return;

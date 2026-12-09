@@ -92,6 +92,32 @@ public class ExternalPlanningReservationTests extends ESTestCase {
         }
     }
 
+    public void testTwoLivePagesFitWhenCapCoversBoth() {
+        CountingBreaker breaker = new CountingBreaker(7000);
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker)) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            Releasable page1 = run.reservePage(3000);
+            Releasable page2 = run.reservePage(3000);
+            assertEquals("low-water overlap holds two pages", 6000, breaker.outstanding.get());
+            page1.close();
+            page2.close();
+            assertEquals(0, breaker.outstanding.get());
+        }
+    }
+
+    public void testTwoLivePagesTripWhenCapCoversOnlyOne() {
+        CountingBreaker breaker = new CountingBreaker(5000);
+        try (ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker)) {
+            ExternalPlanningReservation.Run run = reservation.openRun();
+            Releasable page1 = run.reservePage(3000);
+            expectThrows(CircuitBreakingException.class, () -> run.reservePage(3000));
+            page1.close();
+            Releasable page2 = run.reservePage(3000);
+            page2.close();
+            assertEquals(0, breaker.outstanding.get());
+        }
+    }
+
     public void testEveryChargeIsReturnedOnClose() {
         CountingBreaker breaker = new CountingBreaker();
         ExternalPlanningReservation reservation = new ExternalPlanningReservation(breaker);

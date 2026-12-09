@@ -325,7 +325,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals(2, first.splits().size());
             Exception e = expectThrows(Exception.class, () -> provider.discoverSplits(ctx.withResume(first.resume())));
             assertTrue(e.getMessage().contains("esql.external.max_listed_objects"));
-            assertTrue(e.getMessage().contains("Partial work was done before [esql.external.max_listed_objects] tripped."));
+            assertTrue(e.getMessage().contains("Listing had already started when [esql.external.max_listed_objects] tripped."));
         }
     }
 
@@ -375,7 +375,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             assertEquals(2, first.splits().size());
             Exception e = expectThrows(Exception.class, () -> provider.listListingPage(ctx.withResume(first.resume()), 2));
             assertTrue(e.getMessage().contains("esql.external.max_discovered_files"));
-            assertTrue(e.getMessage().contains("Partial work was done before [esql.external.max_discovered_files] tripped."));
+            assertTrue(e.getMessage().contains("Listing had already started when [esql.external.max_discovered_files] tripped."));
         }
     }
 
@@ -390,7 +390,7 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             SplitDiscoveryContext ctx = new SplitDiscoveryContext(metadata(), prefix, FFW, PartitionMetadata.EMPTY, List.of());
             Exception e = expectThrows(Exception.class, () -> provider.discoverSplits(ctx));
             assertTrue(e.getMessage().contains("esql.external.max_discovered_files"));
-            assertFalse(e.getMessage().contains("Partial work was done"));
+            assertFalse(e.getMessage().contains("Listing had already started"));
         }
     }
 

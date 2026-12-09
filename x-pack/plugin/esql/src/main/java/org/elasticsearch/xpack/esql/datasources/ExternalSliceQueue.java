@@ -20,8 +20,10 @@ import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
@@ -37,8 +39,9 @@ import java.util.function.Predicate;
  * After a refill of a non-final page, at most one {@link #setPrefetch prefetch} LIST+filter
  * of the next page runs in a slot distinct from waiter {@code inFlight}. The prefetched
  * page is planned only when a later refill consumes it. Reducing scans set {@code lowWater}
- * to driver count: {@link #nextSplit()} starts that refill when pending drops to the
- * watermark, without a waiter. LIMIT keeps {@code lowWater = 0} and the prefetch overlap.
+ * to driver count: {@link #nextSplit()} starts that plan when pending drops to the
+ * watermark, without a waiter. Prefetch still LISTs so the watermark does not wait on
+ * the round-trip. LIMIT keeps {@code lowWater = 0} and the same prefetch overlap.
  */
 public final class ExternalSliceQueue {
 
@@ -94,7 +97,13 @@ public final class ExternalSliceQueue {
     private final int coalesceFloor;
     private final ArrayDeque<PageLease> pageLeases;
     private int residentFiles;
-    private volatile BooleanSupplier liveCancelled = () -> prefetchDropped;
+    /**
+     * Task-level cancel for fire-and-forget low-water kicks. First writer wins so a later
+     * waiter {@link #refill(BooleanSupplier)} cannot wrap this supplier or swap in a
+     * per-driver {@code buffer::readCancelled}.
+     */
+    @Nullable
+    private volatile BooleanSupplier cancelSignal;
     /** Set by {@link #failRefill}; {@link #refill} surfaces it after pending drains. */
     @Nullable
     private volatile Exception failure;
@@ -246,6 +255,30 @@ public final class ExternalSliceQueue {
     }
 
     /**
+     * LIST+filter of page 2 while page 1 is still being read. Reducing scans only
+     * ({@code lowWater > 0}): LIMIT must not issue a second LIST before page 1 can
+     * satisfy the query. No-op when prefetch is not wired or already in flight.
+     */
+    public void kickPrefetch() {
+        if (lock == null || lowWater == 0) {
+            return;
+        }
+        final ListingContinuation cont;
+        final Prefetch loader;
+        final SubscribableListener<Void> started;
+        synchronized (lock) {
+            if (canStartPrefetchLocked() == false) {
+                return;
+            }
+            started = new SubscribableListener<>();
+            prefetchInFlight = started;
+            cont = continuation;
+            loader = prefetch;
+        }
+        startPrefetch(cont, this::cancelledNow, started, loader);
+    }
+
+    /**
      * Live TopN skip predicate, evaluated at claim time so the threshold can tighten while
      * splits wait. {@code null} disables skip. First writer wins so shared-queue drivers
      * keep one predicate.
@@ -326,7 +359,6 @@ public final class ExternalSliceQueue {
         if (lock == null) {
             return SubscribableListener.nullSuccess();
         }
-        liveCancelled = () -> isCancelled.getAsBoolean() || prefetchDropped || closed;
         final SubscribableListener<Void> listener;
         final ListingContinuation cont;
         final Refill loader;
@@ -421,14 +453,21 @@ public final class ExternalSliceQueue {
     }
 
     /**
-     * Live cancel observed by a fire-and-forget low-water kick. Without this, the first
-     * {@link #nextSplit()} uses {@code prefetchDropped} only and ignores task cancel.
+     * Task-level cancel for fire-and-forget low-water kicks. First writer wins. Do not
+     * pass a per-driver buffer flag: one driver's hard-cut must not fail the shared refill.
      */
     public void setCancelled(BooleanSupplier cancelled) {
         if (lock == null || cancelled == null) {
             return;
         }
-        liveCancelled = () -> cancelled.getAsBoolean() || prefetchDropped || closed;
+        if (cancelSignal == null) {
+            cancelSignal = cancelled;
+        }
+    }
+
+    private boolean cancelledNow() {
+        BooleanSupplier signal = cancelSignal;
+        return prefetchDropped || closed || (signal != null && signal.getAsBoolean());
     }
 
     public int lowWater() {
@@ -439,7 +478,12 @@ public final class ExternalSliceQueue {
         return coalesceFloor;
     }
 
-    /** Files still unclaimed (page N remainder, plus an in-flight refill page once appended). */
+    /**
+     * Files still unclaimed: remainder of each held page (decremented per claim) plus a
+     * page that has been appended and not yet drained. Low-water overlap can hold two
+     * planned pages; a streamed {@code max_discovered_files} near one LIST page may trip
+     * on the refill LIST that still sees page N's remainder.
+     */
     public int residentFiles() {
         if (lock == null) {
             return 0;
@@ -615,8 +659,7 @@ public final class ExternalSliceQueue {
     }
 
     private boolean canStartPrefetchLocked() {
-        return lowWater == 0
-            && prefetchDropped == false
+        return prefetchDropped == false
             && skipPlan() == false
             && prefetch != null
             && continuation != null
@@ -805,7 +848,7 @@ public final class ExternalSliceQueue {
                     kick = shouldKickLowWaterLocked();
                     break;
                 }
-                refunds = collectRefund(refunds, onPolledLocked());
+                refunds = collectRefund(refunds, onPolledLocked(split));
                 if (skipDominated(split)) {
                     continue;
                 }
@@ -817,7 +860,7 @@ public final class ExternalSliceQueue {
         }
         closeRefunds(refunds);
         if (kick) {
-            refill(liveCancelled);
+            refill(this::cancelledNow);
         }
         return claimedSplit;
     }
@@ -944,7 +987,7 @@ public final class ExternalSliceQueue {
                 taken = new ArrayList<>(Math.min(max, pending.size()));
                 while (taken.size() < max && pending.isEmpty() == false) {
                     ExternalSplit split = pending.poll();
-                    refunds = collectRefund(refunds, onPolledLocked());
+                    refunds = collectRefund(refunds, onPolledLocked(split));
                     if (skipDominated(split) == false) {
                         taken.add(split);
                     }
@@ -956,7 +999,7 @@ public final class ExternalSliceQueue {
         }
         closeRefunds(refunds);
         if (kick) {
-            refill(liveCancelled);
+            refill(this::cancelledNow);
         }
         return taken;
     }
@@ -965,12 +1008,12 @@ public final class ExternalSliceQueue {
         return lowWater > 0 && continuation != null && pending.size() <= lowWater && (inFlight == null || inFlight.isDone());
     }
 
-    private Releasable onPolledLocked() {
+    private Releasable onPolledLocked(ExternalSplit split) {
         PageLease lease = pageLeases.peekFirst();
         if (lease == null) {
             return null;
         }
-        Releasable refund = lease.onPolled(this);
+        Releasable refund = lease.onPolled(this, fileCount(split));
         if (lease.remaining == 0) {
             pageLeases.pollFirst();
         }
@@ -1008,11 +1051,29 @@ public final class ExternalSliceQueue {
     }
 
     private static int fileCount(List<ExternalSplit> splits) {
-        int files = 0;
+        Set<String> paths = new HashSet<>();
         for (ExternalSplit split : splits) {
-            files += split instanceof CoalescedSplit coalesced ? coalesced.children().size() : 1;
+            collectFilePaths(split, paths);
         }
-        return files;
+        return paths.size();
+    }
+
+    private static int fileCount(ExternalSplit split) {
+        Set<String> paths = new HashSet<>();
+        collectFilePaths(split, paths);
+        return Math.max(1, paths.size());
+    }
+
+    private static void collectFilePaths(ExternalSplit split, Set<String> paths) {
+        if (split instanceof CoalescedSplit coalesced) {
+            for (ExternalSplit child : coalesced.children()) {
+                collectFilePaths(child, paths);
+            }
+        } else if (split instanceof FileSplit file) {
+            paths.add(file.path().toString());
+        } else {
+            paths.add(split.getClass().getName() + '@' + System.identityHashCode(split));
+        }
     }
 
     private static final class PageLease {
@@ -1027,10 +1088,13 @@ public final class ExternalSliceQueue {
             this.reservation = reservation == null ? () -> {} : reservation;
         }
 
-        Releasable onPolled(ExternalSliceQueue queue) {
+        Releasable onPolled(ExternalSliceQueue queue, int splitFiles) {
             if (remaining > 0) {
                 remaining--;
             }
+            int delta = Math.min(files, Math.max(0, splitFiles));
+            files -= delta;
+            queue.residentFiles = Math.max(0, queue.residentFiles - delta);
             if (remaining == 0) {
                 return takeRelease(queue);
             }

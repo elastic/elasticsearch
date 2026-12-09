@@ -591,6 +591,61 @@ public class ExternalSliceQueueTests extends ESTestCase {
         assertEquals(1, loads.get());
     }
 
+    public void testLowWaterPrefetchListsThenPlans() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv"), fileSplit("s3://bucket/b.csv")),
+            continuation("tok-1"),
+            1,
+            0
+        );
+        AtomicInteger loads = new AtomicInteger();
+        AtomicInteger prefetches = new AtomicInteger();
+        AtomicInteger plans = new AtomicInteger();
+        queue.setRefill((cont, cancelled, listener) -> {
+            loads.incrementAndGet();
+            listener.onResponse(pageOf("s3://bucket/c.csv", "tok-2"));
+        });
+        queue.setPrefetch((cont, cancelled, listener) -> {
+            prefetches.incrementAndGet();
+            listener.onResponse(prefetched("tok-3"));
+        });
+        queue.setPlanPage((page, cont, cancelled, listener) -> {
+            plans.incrementAndGet();
+            listener.onResponse(pageOf("s3://bucket/d.csv", null));
+        });
+        assertNotNull(queue.nextSplit());
+        assertEquals("watermark refill LISTs once", 1, loads.get());
+        assertEquals("non-final refill starts LIST+filter prefetch", 1, prefetches.get());
+        assertEquals(0, plans.get());
+        assertNotNull(queue.nextSplit());
+        assertNotNull(queue.nextSplit());
+        assertEquals("later claim plans the prefetched page without another LIST", 1, loads.get());
+        assertEquals(1, prefetches.get());
+        assertEquals(1, plans.get());
+        assertEquals("s3://bucket/d.csv", ((FileSplit) queue.nextSplit()).path().toString());
+        assertNull(queue.nextSplit());
+    }
+
+    public void testReducerKickPrefetchListsPageTwoBeforeFirstRefill() {
+        ExternalSliceQueue queue = new ExternalSliceQueue(
+            List.of(fileSplit("s3://bucket/a.csv"), fileSplit("s3://bucket/b.csv")),
+            continuation("tok-1"),
+            1,
+            0
+        );
+        AtomicInteger prefetches = new AtomicInteger();
+        queue.setPrefetch((cont, cancelled, listener) -> {
+            prefetches.incrementAndGet();
+            listener.onResponse(prefetched("tok-2", "tok-1"));
+        });
+        queue.setPlanPage((page, cont, cancelled, listener) -> fail("kickPrefetch must not plan"));
+        queue.kickPrefetch();
+        assertEquals(1, prefetches.get());
+        assertTrue(queue.hasPrefetchedPage());
+        queue.kickPrefetch();
+        assertEquals("second kick is a no-op while a page is stored", 1, prefetches.get());
+    }
+
     public void testNoRefillWithoutContinuation() {
         ExternalSliceQueue queue = new ExternalSliceQueue(List.of(fileSplit("s3://bucket/a.csv")), continuation("tok-1"), 1, 0);
         AtomicInteger loads = new AtomicInteger();
@@ -653,7 +708,18 @@ public class ExternalSliceQueueTests extends ESTestCase {
         );
         assertEquals(2, queue.residentFiles());
         assertNotNull(queue.nextSplit());
-        assertEquals(2, queue.residentFiles());
+        assertEquals("claim decrements resident files of that split", 1, queue.residentFiles());
+        assertNotNull(queue.nextSplit());
+        assertEquals(0, queue.residentFiles());
+    }
+
+    public void testPageOneResidentFilesCountsUniquePaths() {
+        FileSplit first = new FileSplit("test", StoragePath.of("s3://bucket/big.csv"), 0, 512, "csv", Map.of(), Map.of());
+        FileSplit second = new FileSplit("test", StoragePath.of("s3://bucket/big.csv"), 512, 512, "csv", Map.of(), Map.of());
+        ExternalSliceQueue queue = new ExternalSliceQueue(List.of(first, second), continuation("tok-1"));
+        assertEquals("two byte-ranges of one file count as one resident file", 1, queue.residentFiles());
+        assertNotNull(queue.nextSplit());
+        assertEquals(0, queue.residentFiles());
         assertNotNull(queue.nextSplit());
         assertEquals(0, queue.residentFiles());
     }

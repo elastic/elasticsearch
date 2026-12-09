@@ -806,10 +806,9 @@ final class FileSourceFactory implements ExternalSourceFactory {
         }));
         if (provider instanceof FileSplitProvider files) {
             queue.setPrefetch((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                FileSplitProvider.ListedPage listed = files.listListingPage(
-                    cont.refillContext(cancelled, cont.seed().listingMemory()),
-                    discoveredCapPrior(queue)
-                );
+                // Prefetch is LIST+filter only. Those files are not resident until planned, so the
+                // streamed discovered-files cap is this page alone (prior 0), not page N + N+1.
+                FileSplitProvider.ListedPage listed = files.listListingPage(cont.refillContext(cancelled, cont.seed().listingMemory()), 0);
                 listener.onResponse(listed.toPrefetch(cont.resume()));
             }));
             queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
@@ -820,6 +819,7 @@ final class FileSourceFactory implements ExternalSourceFactory {
                     )
                 );
             }));
+            queue.kickPrefetch();
         }
     }
 

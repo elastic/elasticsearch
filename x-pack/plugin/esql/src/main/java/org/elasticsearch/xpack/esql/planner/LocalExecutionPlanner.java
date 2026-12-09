@@ -2663,9 +2663,17 @@ public class LocalExecutionPlanner {
         // not either, pushedLimit == NO_LIMIT), keeps the existing driver count.
         int lowWater = 0;
         int coalesceFloor = 0;
-        if (listingContinuation != null && pushedLimit == FormatReader.NO_LIMIT && context.reducingExternalScan()) {
+        // The scan fragment often has no AggregateExec/TopNExec (those sit above the exchange),
+        // so reducingExternalScan is false there. The pragma is the coordinator-time gate that
+        // this listing is a paged reducer; LIMIT paging does not set it.
+        if (listingContinuation != null
+            && pushedLimit == FormatReader.NO_LIMIT
+            && (context.reducingExternalScan() || context.queryPragmas().externalPagedReducers())) {
             instanceCount = Math.max(1, taskConcurrency);
             lowWater = instanceCount;
+            // Page 1 was coalesced with ComputeService.externalCoalesceFloor (task_concurrency
+            // times eligible workers). Refill pages use this node's instanceCount. Coordinator-only
+            // and single-node scans are the same value; a later multi-node hop is Step 3.
             coalesceFloor = instanceCount;
         }
         if (useSliceQueue) {

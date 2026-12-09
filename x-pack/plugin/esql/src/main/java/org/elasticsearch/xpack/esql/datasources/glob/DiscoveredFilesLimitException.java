@@ -36,7 +36,7 @@ public final class DiscoveredFilesLimitException extends IllegalArgumentExceptio
             maxDiscoveredFiles
         );
         if (midStream) {
-            message += " Partial work was done before [esql.external.max_discovered_files] tripped.";
+            message += " Listing had already started when [esql.external.max_discovered_files] tripped.";
         }
         return walk == null ? message : walk.appendTo(message);
     }

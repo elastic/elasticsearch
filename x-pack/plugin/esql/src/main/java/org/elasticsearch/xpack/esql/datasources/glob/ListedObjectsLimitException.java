@@ -36,7 +36,7 @@ public final class ListedObjectsLimitException extends IllegalArgumentException 
             maxListedObjects
         );
         if (midStream) {
-            message += " Partial work was done before [esql.external.max_listed_objects] tripped.";
+            message += " Listing had already started when [esql.external.max_listed_objects] tripped.";
         }
         return walk == null ? message : walk.appendTo(message);
     }

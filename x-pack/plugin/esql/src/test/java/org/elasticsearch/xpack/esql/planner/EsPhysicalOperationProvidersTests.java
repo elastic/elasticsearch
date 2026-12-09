@@ -51,6 +51,8 @@ import org.elasticsearch.index.mapper.flattened.KeyedFlattenedDocValuesBlockLoad
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
 import org.elasticsearch.index.query.MatchAllQueryBuilder;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
+import org.elasticsearch.index.query.MatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.RangeQueryBuilder;
 import org.elasticsearch.index.query.SearchExecutionContext;
@@ -63,6 +65,7 @@ import org.elasticsearch.test.IndexSettingsModule;
 import org.elasticsearch.transport.RemoteClusterAware;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentType;
+import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
@@ -71,12 +74,15 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.core.type.PotentiallyUnmappedKeywordEsField;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
+import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 import org.elasticsearch.xpack.esql.optimizer.SemanticChunksRelation;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsAttribute;
 import org.elasticsearch.xpack.esql.plan.logical.UnmappedFieldsPattern;
 import org.elasticsearch.xpack.esql.plan.physical.EsQueryExec;
 import org.elasticsearch.xpack.esql.plan.physical.FieldExtractExec;
 import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
+import org.elasticsearch.xpack.esql.session.Configuration;
 import org.mockito.Mockito;
 
 import java.io.IOException;
@@ -92,10 +98,13 @@ import java.util.function.Function;
 
 import static java.util.Collections.emptyMap;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_CFG;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.configuration;
+import static org.elasticsearch.xpack.esql.SerializationTestUtils.serializeDeserialize;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasToString;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.nullValue;
+import static org.hamcrest.Matchers.sameInstance;
 
 public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
 
@@ -672,16 +681,51 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         );
     }
 
+    /** The coordinator embeds the query of only the chunk columns that are evaluated and marks the rest, which load nulls. */
+    public void testSemanticChunksMarkedUnevaluatedLoadNulls() {
+        ChunksFieldType fieldType = new ChunksFieldType("body", true);
+        var config = withQueryBuilder(SemanticChunksRelation.create().config(), new MatchNoneQueryBuilder("unevaluated"));
+        assertThat(chunksBlockLoader(chunksShardContext(null, fieldType), "body", config), equalTo(ConstantNull.INSTANCE));
+        assertThat("the field's own loader is not built", fieldType.loadedWith.get(), nullValue());
+    }
+
+    /** A column that reaches the data node with neither its embedded query nor the marker was missed, and must not load nulls. */
+    public void testSemanticChunksWithoutAQueryFail() {
+        ChunksFieldType fieldType = new ChunksFieldType("body", true);
+        var config = withQueryBuilder(SemanticChunksRelation.create().config(), null);
+        IllegalStateException e = expectThrows(
+            IllegalStateException.class,
+            () -> chunksBlockLoader(chunksShardContext(null, fieldType), "body", config)
+        );
+        assertThat(e.getMessage(), equalTo("the coordinator did not embed the query of the semantic chunks of [body]"));
+        assertThat(fieldType.loadedWith.get(), nullValue());
+    }
+
+    private static BlockLoaderFunctionConfig.SemanticChunks withQueryBuilder(
+        BlockLoaderFunctionConfig.SemanticChunks config,
+        QueryBuilder queryBuilder
+    ) {
+        return new BlockLoaderFunctionConfig.SemanticChunks(
+            config.fieldName(),
+            config.numChunks(),
+            config.scoreOrder(),
+            config.numWords(),
+            config.queryText(),
+            queryBuilder,
+            config.clusterAlias()
+        );
+    }
+
     /** The plan cannot know the shard's cluster alias, so it is set into the config the field type sees. */
     public void testSemanticChunksLoaderSeesTheShardsClusterAlias() {
         ChunksFieldType fieldType = new ChunksFieldType("body", true);
         var config = SemanticChunksRelation.create().config();
         assertThat(config.clusterAlias(), nullValue());
 
-        chunksBlockLoader(chunksShardContext(null, fieldType), "body");
+        chunksBlockLoader(chunksShardContext(null, fieldType), "body", config);
         assertThat(fieldType.loadedWith.get(), equalTo(config.withClusterAlias(RemoteClusterAware.LOCAL_CLUSTER_GROUP_KEY)));
 
-        chunksBlockLoader(chunksShardContext("remote", fieldType), "body");
+        chunksBlockLoader(chunksShardContext("remote", fieldType), "body", config);
         assertThat(fieldType.loadedWith.get(), equalTo(config.withClusterAlias("remote")));
     }
 
@@ -694,6 +738,38 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
         fieldInfo.buildLoader().build(driverContext, 0);
         assertThat(fieldType.loadedWith.get(), equalTo(relation.config().withClusterAlias("remote")));
+    }
+
+    public void testSemanticChunksWarningKeepsTheCallLocationAfterTheWire() {
+        String call = "TOP_SNIPPETS(body, \"dragons\")";
+        Configuration config = configuration("FROM test\n| EVAL c = " + call);
+        var field = SemanticChunksRelation.create().chunks().field();
+        SemanticChunksEsField chunksField = new SemanticChunksEsField(
+            ((SemanticChunksEsField) field).getExactField(),
+            3,
+            true,
+            0,
+            "dragons",
+            new MatchQueryBuilder("body", "dragons"),
+            new Source(2, 11, call)
+        );
+        FieldAttribute column = new FieldAttribute(chunksField.source(), null, null, "$$body$chunks", chunksField, true);
+
+        Attribute onDataNode = serializeDeserialize(
+            column,
+            PlanStreamOutput::writeNamedWriteable,
+            in -> in.readNamedWriteable(Attribute.class),
+            config
+        );
+        assertThat("FieldAttribute does not serialize its source", onDataNode.source(), sameInstance(Source.EMPTY));
+
+        ChunksFieldType fieldType = new ChunksFieldType("body", true);
+        fieldType.warning = "hidden";
+        var provider = chunksProvider(chunksShardContext(null, fieldType));
+        DriverContext driverContext = new DriverContext(BigArrays.NON_RECYCLING_INSTANCE, TestBlockFactory.getNonBreakingInstance(), null);
+        provider.extractFields(chunksExtract(null, (FieldAttribute) onDataNode)).getFirst().buildLoader().build(driverContext, 0);
+        driverContext.finish();
+        assertThat(driverContext.warnings(), equalTo(List.of("Line 2:12 [" + call + "]: hidden")));
     }
 
     /** {@code WHERE body IS NOT NULL} says nothing about the chunk column; a pushed {@code LENGTH(message)} is still null-filtered. */
@@ -731,6 +807,8 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
     private static class ChunksFieldType extends NumberFieldMapper.NumberFieldType {
         private final boolean supportsChunks;
         final AtomicReference<BlockLoaderFunctionConfig> loadedWith = new AtomicReference<>();
+        /** Registered when the loader is built, as the real loader does when security hides chunks. */
+        String warning;
 
         ChunksFieldType(String name, boolean supportsChunks) {
             super(name, NumberFieldMapper.NumberType.LONG);
@@ -745,6 +823,9 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
         @Override
         public BlockLoader blockLoader(BlockLoaderContext blContext) {
             loadedWith.set(blContext.blockLoaderFunctionConfig());
+            if (warning != null) {
+                blContext.warnings().registerWarning(warning);
+            }
             return ConstantNull.INSTANCE;
         }
     }
@@ -755,11 +836,19 @@ public class EsPhysicalOperationProvidersTests extends MapperServiceTestCase {
     }
 
     private static BlockLoader chunksBlockLoader(EsPhysicalOperationProviders.DefaultShardContext shardContext, String name) {
+        return chunksBlockLoader(shardContext, name, SemanticChunksRelation.create().config());
+    }
+
+    private static BlockLoader chunksBlockLoader(
+        EsPhysicalOperationProviders.DefaultShardContext shardContext,
+        String name,
+        BlockLoaderFunctionConfig.SemanticChunks config
+    ) {
         return shardContext.blockLoader(
             name,
             false,
             MappedFieldType.FieldExtractPreference.NONE,
-            SemanticChunksRelation.create().config(),
+            config,
             null,
             ByteSizeValue.ofKb(100),
             ByteSizeValue.ofKb(300)

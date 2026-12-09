@@ -11,16 +11,23 @@ import org.elasticsearch.Build;
 import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
+import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 
 import java.util.List;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils.loadMappingWithSemanticText;
 import static org.hamcrest.Matchers.containsString;
 
 /**
- * Verification of the {@code type} option of {@code TOP_SNIPPETS}: snapshot builds accept {@code auto} and {@code lexical} and reject
- * {@code semantic} as not available yet, and release builds reject the option like any unknown one.
+ * Verification of the {@code type} option of {@code TOP_SNIPPETS}: snapshot builds accept {@code auto} and {@code lexical} on any
+ * text field and {@code semantic} only where stored chunks exist (see {@link AnalyzerTopSnippetsChunksTests}), and release builds
+ * reject the option like any unknown one and never return chunks.
  */
 public class AnalyzerTopSnippetsTypeTests extends AnalyzerTestCase {
     public AnalyzerTopSnippetsTypeTests(VersionMode versionMode) {
@@ -39,12 +46,13 @@ public class AnalyzerTopSnippetsTypeTests extends AnalyzerTestCase {
         }
     }
 
-    public void testSemanticIsNotAvailableYet() {
+    public void testSemanticRequiresASemanticTextField() {
         assumeSemanticChunksCapability();
         books().error(
             "FROM books | EVAL s = TOP_SNIPPETS(description, \"dragons\", {\"type\": \"semantic\"})",
             containsString(
-                "'type' option value 'semantic' of [TOP_SNIPPETS(description, \"dragons\", {\"type\": \"semantic\"})] is not available yet"
+                "line 1:23: [TOP_SNIPPETS] with \"type\": \"semantic\" cannot return the stored chunks of [description]: "
+                    + "it is not a semantic_text field."
             )
         );
     }
@@ -83,6 +91,19 @@ public class AnalyzerTopSnippetsTypeTests extends AnalyzerTestCase {
                 )
             );
         }
+    }
+
+    public void testSemanticTextKeepsLexicalSnippetsOnRelease() {
+        assumeTrue("release builds only", Build.current().isSnapshot() == false);
+        LogicalPlan plan = analyzer().addIndex(loadMappingWithSemanticText("mapping-semantic_chunks.json", "semantic_chunks"))
+            .query("FROM semantic_chunks | EVAL s = TOP_SNIPPETS(body, \"dragons\")");
+        assertFalse(
+            plan.anyMatch(
+                p -> p instanceof EsRelation r
+                    && r.output().stream().anyMatch(a -> a instanceof FieldAttribute f && f.field() instanceof SemanticChunksEsField)
+            )
+        );
+        assertTrue(plan.anyMatch(p -> p.expressions().stream().anyMatch(e -> e.anyMatch(TopSnippets.class::isInstance))));
     }
 
     private static void assumeSemanticChunksCapability() {

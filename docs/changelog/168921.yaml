@@ -1,0 +1,5 @@
+area: ES|QL
+issues: []
+pr: 168921
+summary: "TOP_SNIPPETS returns the stored chunks of semantic_text fields on snapshot builds"
+type: enhancement

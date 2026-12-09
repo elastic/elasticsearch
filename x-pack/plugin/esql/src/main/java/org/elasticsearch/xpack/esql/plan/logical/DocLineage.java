@@ -80,8 +80,15 @@ public final class DocLineage {
      * @param relation  the relation that outputs {@code field}, for {@link Kind#FIELD} only
      * @param stoppedAt the node that ended the trace, for every kind but {@link Kind#FIELD}. It is {@code null} when the
      *                  column is a computed alias of the call's own {@code Eval}, which is not part of the traced plan.
+     * @param traced    the column as the trace last saw it, past every rename: what {@code stoppedAt} outputs, or {@code field}
      */
-    public record Result(Kind kind, @Nullable FieldAttribute field, @Nullable EsRelation relation, @Nullable LogicalPlan stoppedAt) {}
+    public record Result(
+        Kind kind,
+        @Nullable FieldAttribute field,
+        @Nullable EsRelation relation,
+        @Nullable LogicalPlan stoppedAt,
+        @Nullable Attribute traced
+    ) {}
 
     /**
      * Follows {@code column} down from {@code input} to the field it holds, by attribute id.
@@ -98,7 +105,7 @@ public final class DocLineage {
             if (alias.child() instanceof Attribute source) {
                 traced = source;
             } else {
-                return new Result(Kind.COMPUTED, null, null, null);
+                return new Result(Kind.COMPUTED, null, null, null, traced);
             }
         }
 
@@ -114,28 +121,28 @@ public final class DocLineage {
                     if (alias.child() instanceof Attribute source) {
                         traced = source;
                     } else {
-                        return new Result(Kind.COMPUTED, null, null, node);
+                        return new Result(Kind.COMPUTED, null, null, node, traced);
                     }
                 }
                 node = ((UnaryPlan) node).child();
             } else if (node instanceof MvExpand mvExpand && mvExpand.expanded().id().equals(traced.id())) {
-                return new Result(Kind.MV_EXPANDED, null, null, node);
+                return new Result(Kind.MV_EXPANDED, null, null, node, traced);
             } else if (node instanceof FillNull fillNull) {
                 // FILLNULL keeps every row, so it is not a break. But a column it fills keeps the field's id until the optimizer
                 // expands it, so the id alone would send the trace to the field below. Only a filled column stops here.
                 if (fillNull.fills(traced)) {
-                    return new Result(Kind.COMPUTED, null, null, node);
+                    return new Result(Kind.COMPUTED, null, null, node, traced);
                 }
                 node = fillNull.child();
             } else if (node instanceof DocPreserving docPreserving) {
                 LogicalPlan next = docPreserving.preservingInput();
                 // A command that adds the column, such as an INLINE STATS aggregate or an ENRICH output, computes it.
                 if (outputs(next, traced) == false) {
-                    return new Result(Kind.COMPUTED, null, null, node);
+                    return new Result(Kind.COMPUTED, null, null, node, traced);
                 }
                 node = next;
             } else {
-                return new Result(Kind.BROKEN, null, null, node);
+                return new Result(Kind.BROKEN, null, null, node, traced);
             }
         }
     }
@@ -145,12 +152,12 @@ public final class DocLineage {
             if (attribute.id().equals(traced.id())) {
                 // Synthetic columns, such as union-type conversions, and metadata are not stored fields of the document.
                 if (attribute instanceof FieldAttribute field && field.synthetic() == false) {
-                    return new Result(Kind.FIELD, field, relation, null);
+                    return new Result(Kind.FIELD, field, relation, null, traced);
                 }
-                return new Result(Kind.COMPUTED, null, null, relation);
+                return new Result(Kind.COMPUTED, null, null, relation, traced);
             }
         }
-        return new Result(Kind.BROKEN, null, null, relation);
+        return new Result(Kind.BROKEN, null, null, relation, traced);
     }
 
     private static boolean outputs(LogicalPlan plan, Attribute traced) {

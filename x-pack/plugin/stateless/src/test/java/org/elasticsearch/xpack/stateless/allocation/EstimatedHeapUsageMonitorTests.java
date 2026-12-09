@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.IntSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -287,7 +288,7 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         verifyNoMoreInteractions(rerouteService);
     }
 
-    public void testRerouteNotCalledWhileEveryIndexNodeExceedsLowWatermark() {
+    public void testRerouteNotRetriedWhileEveryIndexNodeExceedsLowWatermark() {
         final int highWatermarkPercentage = between(2, 97);
         final int lowWatermarkPercentage = between(1, highWatermarkPercentage - 1);
 
@@ -317,32 +318,18 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
             () -> clusterState
         );
 
-        try (MockLog mockLog = MockLog.capture(EstimatedHeapUsageMonitor.class)) {
-            mockLog.addExpectation(
-                new MockLog.SeenEventExpectation(
-                    "skip the reroute while every index node exceeds the low watermark",
-                    EstimatedHeapUsageMonitor.class.getCanonicalName(),
-                    Level.DEBUG,
-                    "estimated heap usages exceeded the high watermark * but every node exceeds the low watermark * skipping reroute"
-                )
-            );
-            mockLog.addExpectation(
-                new MockLog.UnseenEventExpectation(
-                    "no reroute while every index node exceeds the low watermark",
-                    EstimatedHeapUsageMonitor.class.getCanonicalName(),
-                    Level.DEBUG,
-                    "*triggering reroute"
-                )
-            );
-            final int refreshes = between(1, 3);
-            for (int i = 0; i < refreshes; i++) {
-                monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
-            }
-            mockLog.assertAllExpectationsMatched();
-        }
-        verifyNoInteractions(rerouteService);
+        // Nodes newly exceeding the high watermark always trigger a reroute.
+        monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        verify(rerouteService).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
 
-        // The new index node's heap metrics arrive with room to spare, as on a scale up, so the monitor reroutes.
+        // While they stay above it, the monitor does not retry, since no node has room for their shards.
+        final int refreshes = between(1, 3);
+        for (int i = 0; i < refreshes; i++) {
+            monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
+        }
+        verifyNoMoreInteractions(rerouteService);
+
+        // The new index node's heap metrics arrive with room to spare, as on a scale up, so the monitor reroutes again.
         usages.put(
             newNodeId,
             new NodeHeapMetrics(
@@ -352,7 +339,7 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
             )
         );
         monitor.onNewInfo(ClusterInfo.builder().nodeHeapMetrics(usages).build());
-        verify(rerouteService).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
+        verify(rerouteService, times(2)).reroute(eq("estimated heap usages exceeded high watermark"), eq(Priority.NORMAL), any());
         verifyNoMoreInteractions(rerouteService);
     }
 
@@ -520,7 +507,7 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
         return IntStream.range(0, n).mapToObj(id -> "other-node-" + id).toList();
     }
 
-    private Map<String, NodeHeapMetrics> heapMetricsAtPercent(List<String> nodeIds, Supplier<Integer> usagePercent) {
+    private Map<String, NodeHeapMetrics> heapMetricsAtPercent(List<String> nodeIds, IntSupplier usagePercent) {
         return nodeIds.stream()
             .collect(
                 Collectors.toUnmodifiableMap(
@@ -528,7 +515,7 @@ public class EstimatedHeapUsageMonitorTests extends ESTestCase {
                     nodeId -> new NodeHeapMetrics(
                         nodeId,
                         totalBytesPerNode,
-                        validHeapEstimate(totalBytesPerNode * usagePercent.get() / 100)
+                        validHeapEstimate(totalBytesPerNode * usagePercent.getAsInt() / 100)
                     )
                 )
             );

@@ -259,14 +259,14 @@ public class EstimatedHeapUsageAllocationDeciderIT extends AbstractStatelessPlug
         );
 
         // Inject large heap memory usages to push all nodes above the 80% high watermark.
-        // Every node is then above the 70% low watermark too, so no node can take a shard and the monitor skips the reroute.
+        // The monitor should detect the new nodes exceeding the high watermark and trigger a reroute.
         try (MockLog mockLog = MockLog.capture(EstimatedHeapUsageMonitor.class)) {
             mockLog.addExpectation(
                 new MockLog.SeenEventExpectation(
-                    "skip the reroute while every node exceeds the low watermark",
+                    "reroute due to heap usages exceeded high watermark",
                     EstimatedHeapUsageMonitor.class.getCanonicalName(),
                     Level.DEBUG,
-                    "estimated heap usages exceeded the high watermark * but every node exceeds the low watermark * skipping reroute"
+                    "estimated heap usages exceeded the high watermark * triggering reroute"
                 )
             );
 

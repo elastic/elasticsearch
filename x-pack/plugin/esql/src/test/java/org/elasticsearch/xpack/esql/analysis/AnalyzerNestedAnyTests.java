@@ -16,13 +16,11 @@ import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.NestedScopeField;
 import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
-import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -31,7 +29,6 @@ import org.junit.Before;
 import java.util.ArrayList;
 import java.util.List;
 
-import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
@@ -440,89 +437,35 @@ public class AnalyzerNestedAnyTests extends AnalyzerTestCase {
         );
     }
 
-    public void testRuntimeFieldAndNestedChildAreReadPerIndex() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1) | KEEP id");
-        List<Or> found = new ArrayList<>();
-        plan.forEachExpressionDown(Or.class, found::add);
-        assertThat(found, hasSize(1));
-        assertThat(found.getFirst().right(), instanceOf(NestedPredicate.class));
-        NestedPredicate predicate = (NestedPredicate) found.getFirst().right();
-        assertThat(predicate.path(), equalTo("items"));
-        assertThat(predicate.relativePaths(), equalTo(List.of("calc")));
-        List<FieldAttribute> parent = new ArrayList<>();
-        found.getFirst().left().forEachDown(FieldAttribute.class, parent::add);
-        assertThat(parent, hasSize(1));
-        assertThat(parent.getFirst().name(), equalTo("items.calc"));
-        assertThat(parent.getFirst().field(), not(instanceOf(NestedScopeField.class)));
-    }
-
-    public void testRuntimeFieldOfTheParentOnlyCountsWhereTheParentHasAChild() {
-        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1) | KEEP id");
-        List<Or> found = new ArrayList<>();
-        plan.forEachExpressionDown(Or.class, found::add);
-        And onRuntimeField = as(found.getFirst().left(), And.class);
-        NestedPredicate hasChild = as(onRuntimeField.right(), NestedPredicate.class);
-        assertThat(hasChild.path(), equalTo("items"));
-        assertThat(hasChild.body(), equalTo(Literal.TRUE));
-        assertThat(hasChild.inputs(), is(empty()));
-    }
-
-    public void testPredicateThatIsTrueForANullRuntimeFieldIsRejected() {
-        for (String body : List.of("items.calc IS NULL", "COALESCE(items.calc, 0) == 0")) {
-            nestedAnalyzer().error(
-                "FROM ne_rt_mix | WHERE NESTED_ANY(" + body + ") | KEEP id",
-                containsString("the predicate is true when the field is null")
-            );
-        }
-    }
-
-    public void testPredicateThatIsNullForANullRuntimeFieldIsAccepted() {
-        nestedAnalyzer().query("FROM ne_rt_mix | WHERE NESTED_ANY(NOT (items.calc > 1)) | KEEP id");
-    }
-
-    public void testRuntimeFieldAndNestedChildOfDifferentTypesIsRejected() {
-        nestedAnalyzer().error(
-            "FROM ne_rt_types | WHERE NESTED_ANY(items.calc == \"a\")",
-            containsString(
-                "NESTED_ANY cannot read [items.calc]: it is a runtime field of type [long] in some indices and a field of "
-                    + "nested [items] of type [keyword] in others"
-            )
-        );
-    }
-
-    public void testCastOfConflictingChildrenThatIsAlsoARuntimeFieldIsRejected() {
-        for (String body : List.of("TO_LONG(items.calc) == 1", "TO_STRING(items.calc) == \"1\"")) {
-            nestedAnalyzer().error(
-                "FROM ne_rt_cast | WHERE NESTED_ANY(" + body + ") | KEEP id",
-                containsString(
-                    "NESTED_ANY cannot read [items.calc]: it is a runtime field of type [long] in some indices and a field of "
-                        + "nested [items] of several types in others"
-                )
-            );
-        }
-    }
-
-    public void testRuntimeFieldCannotShareAPredicateWithAnotherChild() {
-        nestedAnalyzer().error(
-            "FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1 AND items.sku == \"a\")",
-            containsString("NESTED_ANY cannot read [items.calc], a runtime field in some indices, together with [items.sku]")
-        );
-    }
-
-    public void testTwoNamesThatAreRuntimeFieldsInSomeIndicesCannotShareAPredicate() {
+    public void testNameThatIsARuntimeFieldInSomeIndicesIsRejected() {
         for (String query : List.of(
-            "FROM ne_rt_cross | WHERE NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id",
-            "FROM ne_rt_cross | EVAL hit = NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id, hit"
+            "FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1) | KEEP id",
+            "FROM ne_rt_mix | EVAL hit = NESTED_ANY(items.calc == 1) | KEEP id, hit",
+            "FROM ne_rt_mix | WHERE NESTED_ANY(items.calc IS NULL) | KEEP id",
+            "FROM ne_rt_mix | WHERE NESTED_ANY(NOT (items.calc > 1)) | KEEP id",
+            "FROM ne_rt_mix | WHERE NESTED_ANY(items.calc > 1 AND items.calc < 5) | KEEP id",
+            "FROM ne_rt_mix | WHERE NESTED_ANY(items.calc == 1 AND items.sku == \"a\") | KEEP id",
+            "FROM ne_rt_types | WHERE NESTED_ANY(items.calc == \"a\") | KEEP id",
+            "FROM ne_rt_cast | WHERE NESTED_ANY(TO_LONG(items.calc) == 1) | KEEP id",
+            "FROM ne_rt_cast | WHERE NESTED_ANY(TO_STRING(items.calc) == \"1\") | KEEP id"
         )) {
-            nestedAnalyzer().error(
-                query,
-                containsString("NESTED_ANY cannot read [items.a], a runtime field in some indices, together with [items.b]")
-            );
+            nestedAnalyzer().error(query, containsString("NESTED_ANY cannot read [items.calc]: it is a runtime field in some indices"));
         }
     }
 
-    public void testOneNameThatIsARuntimeFieldInSomeIndicesCanBeReadTwice() {
-        nestedAnalyzer().query("FROM ne_rt_cross | WHERE NESTED_ANY(items.a > 1 AND items.a < 5) | KEEP id");
+    public void testTwoNamesThatAreRuntimeFieldsInSomeIndicesAreRejected() {
+        nestedAnalyzer().error(
+            "FROM ne_rt_cross | WHERE NESTED_ANY(items.a == 1 AND items.b == 2) | KEEP id",
+            containsString("NESTED_ANY cannot read [items.a]: it is a runtime field in some indices")
+        );
+    }
+
+    public void testChildBesideANameThatIsARuntimeFieldInSomeIndicesIsRead() {
+        LogicalPlan plan = nestedAnalyzer().query("FROM ne_rt_mix | WHERE NESTED_ANY(items.sku == \"a\") | KEEP id");
+        assertThat(predicate(plan).relativePaths(), equalTo(List.of("sku")));
+        List<Or> disjunctions = new ArrayList<>();
+        plan.forEachExpressionDown(Or.class, disjunctions::add);
+        assertThat(disjunctions, is(empty()));
     }
 
     public void testEvalStillReplacesANameThatIsAlsoARuntimeField() {

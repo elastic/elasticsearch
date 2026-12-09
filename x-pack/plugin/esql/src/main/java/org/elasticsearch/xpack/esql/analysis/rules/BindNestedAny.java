@@ -15,8 +15,6 @@ import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
-import org.elasticsearch.xpack.esql.core.expression.FoldContext;
-import org.elasticsearch.xpack.esql.core.expression.Literal;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.UnresolvedAttribute;
@@ -29,9 +27,6 @@ import org.elasticsearch.xpack.esql.core.type.UnionTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.UnsupportedEsField;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedAny;
 import org.elasticsearch.xpack.esql.expression.function.scalar.nested.NestedPredicate;
-import org.elasticsearch.xpack.esql.expression.function.scalar.nulls.Coalesce;
-import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
-import org.elasticsearch.xpack.esql.expression.predicate.logical.Or;
 import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
@@ -127,6 +122,7 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         if (schema.paths().stream().anyMatch(path -> reads.path().startsWith(path + "."))) {
             throw error(nested, "NESTED_ANY supports one nesting level");
         }
+        rejectRuntimeFields(nested, reads, schema, input);
         Inputs inputs = inputs(nested, input, reads, schema);
         Expression bound = body.transformUp(Attribute.class, attribute -> inputs.replacement().getOrDefault(attribute.id(), attribute));
         NestedPredicate predicate = new NestedPredicate(
@@ -138,89 +134,20 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
             null,
             configuration
         );
-        return orRuntimeParents(nested, body, reads, schema, input, predicate);
+        return predicate;
     }
 
     /**
-     * A name that one index defines as a runtime field and another maps as a child has a value on every shard, but only one of
-     * the two. The parent comparison is null where the field is a child, and the nested predicate is false where it is a runtime
-     * field, so their disjunction reads whichever owner the shard has. A body that also reads another nested name cannot be
-     * split that way: an index can own the two names differently, so neither side would see both values.
+     * A name that one index maps as a child and another defines as a runtime field is not a nested field in every index. The
+     * runtime field holds one value per parent document, not one per nested document, so the predicate cannot read it.
      */
-    private static Expression orRuntimeParents(
-        NestedAny nested,
-        Expression body,
-        Reads reads,
-        Schema schema,
-        LogicalPlan input,
-        NestedPredicate predicate
-    ) {
-        Map<NameId, FieldAttribute> parents = new LinkedHashMap<>();
-        List<String> onlyChildren = new ArrayList<>();
+    private static void rejectRuntimeFields(NestedAny nested, Reads reads, Schema schema, LogicalPlan input) {
         for (Attribute attribute : reads.children().values()) {
-            FieldAttribute child = (FieldAttribute) attribute;
-            String name = publicName(schemaOf(child, schema.byName()));
-            FieldAttribute parent = runtimeParent(input, name);
-            if (parent == null) {
-                onlyChildren.add(name);
-                continue;
+            String name = publicName(schemaOf((FieldAttribute) attribute, schema.byName()));
+            if (runtimeParent(input, name) != null) {
+                throw error(nested, "NESTED_ANY cannot read [" + name + "]: it is a runtime field in some indices");
             }
-            boolean castOfSeveralTypes = child.field() instanceof UnionTypeEsField;
-            if (castOfSeveralTypes || parent.dataType() != child.dataType()) {
-                throw error(
-                    nested,
-                    "NESTED_ANY cannot read ["
-                        + name
-                        + "]: it is a runtime field of type ["
-                        + parent.dataType().typeName()
-                        + "] in some indices and a field of nested ["
-                        + reads.path()
-                        + "] of "
-                        + (castOfSeveralTypes ? "several types" : "type [" + child.dataType().typeName() + "]")
-                        + " in others"
-                );
-            }
-            parents.put(child.id(), parent);
         }
-        if (parents.isEmpty()) {
-            return predicate;
-        }
-        if (parents.size() + onlyChildren.size() > 1) {
-            List<String> twins = parents.values().stream().map(FieldAttribute::name).toList();
-            String other = twins.size() > 1 ? twins.get(1) : onlyChildren.getFirst();
-            throw error(
-                nested,
-                "NESTED_ANY cannot read [" + twins.getFirst() + "], a runtime field in some indices, together with [" + other + "]"
-            );
-        }
-        Expression onParent = body.transformUp(Attribute.class, attribute -> {
-            FieldAttribute parent = parents.get(attribute.id());
-            return parent == null ? attribute : parent;
-        });
-        Expression whereMissing = body.transformUp(
-            Attribute.class,
-            attribute -> new Literal(attribute.source(), null, attribute.dataType())
-        );
-        if (whereMissing.foldable() && Boolean.TRUE.equals(whereMissing.fold(FoldContext.small()))) {
-            throw error(
-                nested,
-                "NESTED_ANY cannot read ["
-                    + parents.values().iterator().next().name()
-                    + "], a runtime field in some indices: the predicate is true when the field is null, which cannot be told apart"
-                    + " from an index that does not have it"
-            );
-        }
-        NestedPredicate hasChild = new NestedPredicate(
-            nested.source(),
-            reads.path(),
-            Literal.TRUE,
-            List.of(),
-            List.of(),
-            null,
-            predicate.configuration()
-        );
-        Expression onRuntimeField = new And(nested.source(), new Coalesce(nested.source(), onParent, List.of(Literal.FALSE)), hasChild);
-        return new Or(nested.source(), onRuntimeField, predicate);
     }
 
     /**

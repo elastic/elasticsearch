@@ -11,6 +11,7 @@ import org.apache.lucene.index.DocValuesSkipper;
 import org.apache.lucene.index.DocValuesType;
 import org.apache.lucene.index.FieldInfo;
 import org.apache.lucene.index.FieldInfos;
+import org.apache.lucene.index.FilterDirectoryReader;
 import org.apache.lucene.index.IndexOptions;
 import org.apache.lucene.index.IndexReader;
 import org.apache.lucene.index.LeafReader;
@@ -18,12 +19,16 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.PointValues;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.index.Terms;
+import org.apache.lucene.index.TermsEnum;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.NumericUtils;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.common.lucene.DocValuesSkippers;
 import org.elasticsearch.common.util.Maps;
 import org.elasticsearch.compute.lucene.ShardContext;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.codec.tsdb.PartitionedDocValues;
+import org.elasticsearch.index.mapper.AbstractGeometryFieldMapper;
 import org.elasticsearch.index.mapper.AbstractScriptFieldType;
 import org.elasticsearch.index.mapper.ConstantFieldType;
 import org.elasticsearch.index.mapper.DocCountFieldMapper.DocCountFieldType;
@@ -38,6 +43,7 @@ import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.index.query.SearchExecutionContext;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.xpack.core.security.authz.accesscontrol.DocumentSubsetReader;
 import org.elasticsearch.xpack.esql.EsqlIllegalArgumentException;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute.FieldName;
@@ -47,10 +53,12 @@ import org.elasticsearch.xpack.esql.plugin.EsqlSearchExecutionContext;
 import org.elasticsearch.xpack.esql.type.EsqlDataTypeRegistry;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 
 import static org.elasticsearch.index.mapper.DataStreamTimestampFieldMapper.TimestampFieldType;
 import static org.elasticsearch.index.mapper.DateFieldMapper.DateFieldType;
@@ -243,6 +251,21 @@ public class SearchContextStats implements SearchStats {
     @Override
     public boolean hasDocValues(FieldName field) {
         return cache.computeIfAbsent(field.string(), this::makeFieldStats).config.hasDocValues;
+    }
+
+    @Override
+    public boolean hasDocValuesOrBKD(FieldName field) {
+        boolean mapped = false;
+        for (SearchExecutionContext context : contexts) {
+            if (context.isMappedField(field.string())) {
+                MappedFieldType type = context.getFieldType(field.string());
+                if (type.hasDocValues() == false && type.indexType().hasPoints() == false) {
+                    return false;
+                }
+                mapped = true;
+            }
+        }
+        return mapped;
     }
 
     @Override
@@ -457,6 +480,82 @@ public class SearchContextStats implements SearchStats {
         return count;
     }
 
+    private static final BytesRef EMPTY_STRING = new BytesRef();
+
+    @Override
+    public List<BytesRef> distinctKeywordValues(FieldName field, int limit) {
+        if (shardFilters) {
+            // The terms include the values of the documents that a filter hides, which must not show in a plan
+            return null;
+        }
+        String name = field.string();
+        TreeSet<BytesRef> values = new TreeSet<>();
+        boolean emptyStringReadsAsNull = false;
+        try {
+            for (SearchExecutionContext context : contexts) {
+                MappedFieldType fieldType = context.getFieldType(name);
+                if (fieldType == null) {
+                    // No document of this shard holds a value
+                    continue;
+                }
+                // The terms of the index are the values that are read only for a plain keyword: a normalizer indexes other terms
+                // than the values. The values that ignore_above skips are neither indexed nor read from the doc values.
+                if (isExtractableMappedField(context, name) == false
+                    || fieldType instanceof KeywordFieldType == false
+                    || isQueryable(context, name, DataType.KEYWORD, true) == false) {
+                    return null;
+                }
+                KeywordFieldType keyword = (KeywordFieldType) fieldType;
+                if (keyword.indexType().hasTerms() == false || keyword.hasDocValues() == false) {
+                    return null;
+                }
+                if (hidesDocuments(context.searcher().getIndexReader())) {
+                    return null;
+                }
+                emptyStringReadsAsNull |= keyword.emptyStringReadsAsNull();
+                for (LeafReaderContext leafContext : context.searcher().getLeafContexts()) {
+                    Terms terms = leafContext.reader().terms(keyword.name());
+                    if (terms == null) {
+                        continue;
+                    }
+                    if (terms.size() > limit) {
+                        return null;
+                    }
+                    TermsEnum termsEnum = terms.iterator();
+                    for (BytesRef term = termsEnum.next(); term != null; term = termsEnum.next()) {
+                        if (values.contains(term) == false) {
+                            if (values.size() == limit) {
+                                return null;
+                            }
+                            values.add(BytesRef.deepCopyOf(term));
+                        }
+                    }
+                }
+            }
+        } catch (IOException ex) {
+            throw new UncheckedIOException(ex);
+        }
+        if (emptyStringReadsAsNull && values.contains(EMPTY_STRING)) {
+            // A term query for the empty string of one shard matches the documents with no value of a shard that reads it as null
+            return null;
+        }
+        return new ArrayList<>(values);
+    }
+
+    /**
+     * Whether document level security hides documents of this reader from the user. The terms of the index still include the
+     * values of the hidden documents, which the user must not see, not even as the keys of counts that turn out to be zero.
+     */
+    private static boolean hidesDocuments(IndexReader reader) {
+        while (reader instanceof FilterDirectoryReader filter) {
+            if (filter instanceof DocumentSubsetReader.DocumentSubsetDirectoryReader) {
+                return true;
+            }
+            reader = filter.getDelegate();
+        }
+        return false;
+    }
+
     @Override
     public Object min(FieldName field) {
         final var stat = cache.computeIfAbsent(field.string(), this::makeFieldStats);
@@ -535,7 +634,7 @@ public class SearchContextStats implements SearchStats {
                     return null;
                 }
                 var indexType = type.indexType();
-                if (indexType.hasDocValuesSkipper() == false && indexType.hasPoints() == false) {
+                if (indexType.hasSkipIndex() == false && indexType.hasPoints() == false) {
                     return null;
                 }
                 if (dataType == null) {
@@ -550,7 +649,7 @@ public class SearchContextStats implements SearchStats {
                         return null;
                     }
                     // the segments hold the field under its own name, which differs from the one asked for when that is an alias
-                    long[] leafBounds = leafBounds(indexType.hasDocValuesSkipper(), reader, type.name());
+                    long[] leafBounds = leafBounds(indexType.hasSkipIndex(), reader, type.name());
                     if (leafBounds == null) {
                         return null;
                     }
@@ -594,7 +693,7 @@ public class SearchContextStats implements SearchStats {
     private static long[] leafBounds(boolean skipper, LeafReader reader, String name) throws IOException {
         final long[] noValues = new long[0];
         if (skipper) {
-            DocValuesSkipper docValuesSkipper = reader.getDocValuesSkipper(name);
+            DocValuesSkipper docValuesSkipper = DocValuesSkippers.get(reader, name);
             if (docValuesSkipper == null) {
                 return reader.getFieldInfos().fieldInfo(name) == null ? noValues : null;
             }
@@ -688,9 +787,10 @@ public class SearchContextStats implements SearchStats {
                 final PointValues values = reader.getPointValues(name);
                 return values == null || values.size() == values.getDocCount();
             }
-            if (fieldType.indexType().hasDocValuesSkipper()) {
-                final DocValuesSkipper skipper = reader.getDocValuesSkipper(name);
-                return skipper == null || skipper.maxValueCount() == 1;
+            if (fieldType.indexType().hasSkipIndex()) {
+                final DocValuesSkipper skipper = DocValuesSkippers.get(reader, name);
+                // Without a skipper, the segment is only known to have no values if it doesn't have the field
+                return skipper == null ? reader.getFieldInfos().fieldInfo(name) == null : skipper.maxValueCount() == 1;
             }
             return false;
         }
@@ -714,6 +814,30 @@ public class SearchContextStats implements SearchStats {
 
         // unsupported type - default to MV
         return false;
+    }
+
+    @Override
+    public boolean holdsValuesAsTerms(FieldName field) {
+        for (SearchExecutionContext context : contexts) {
+            if (holdsValuesAsTerms(context.getFieldType(field.string())) == false) {
+                return false;
+            }
+        }
+        return contexts.isEmpty() == false;
+    }
+
+    /**
+     * Whether seeking a value under the name of {@code fieldType} in the terms dictionary finds the documents a term query
+     * for it would: an indexed {@code keyword} with no normalizer. A runtime field or a {@code keyword} with
+     * {@code index: false} has no terms, and a normalizer changes the value before indexing it.
+     * <p>
+     * A normalized {@code keyword} without doc values counts too, although only values that are already normalized are
+     * found: the lookup can't run term queries on it, because it needs doc values to leave out multivalued keys.
+     */
+    public static boolean holdsValuesAsTerms(@Nullable MappedFieldType fieldType) {
+        return fieldType instanceof KeywordFieldMapper.KeywordFieldType keyword
+            && keyword.indexType().hasTerms()
+            && (keyword.hasNormalizer() == false || keyword.hasDocValues() == false);
     }
 
     @Override
@@ -811,6 +935,23 @@ public class SearchContextStats implements SearchStats {
     @Override
     public MappedFieldType fieldType(FieldName field) {
         return cache.computeIfAbsent(field.string(), this::makeFieldStats).config.fieldType;
+    }
+
+    /**
+     * Returns true if any shard supports reconstruction, since each shard's block loader falls back to loading from
+     * source when its own doc-values cannot reconstruct the geometry, for example in indices created before the V2
+     * doc-values format.
+     */
+    @Override
+    public boolean supportsGeometryDocValueReconstruction(FieldName field) {
+        for (SearchExecutionContext context : contexts) {
+            if (isExtractableMappedField(context, field.string())
+                && context.getFieldType(field.string()) instanceof AbstractGeometryFieldMapper.AbstractGeometryFieldType<?> geoFieldType
+                && geoFieldType.supportsGeometryDocValueReconstruction()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     //

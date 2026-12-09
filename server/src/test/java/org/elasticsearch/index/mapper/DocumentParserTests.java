@@ -22,10 +22,13 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersion;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.plugins.MapperPlugin;
 import org.elasticsearch.plugins.Plugin;
 import org.elasticsearch.script.CompositeFieldScript;
 import org.elasticsearch.search.lookup.SearchLookup;
+import org.elasticsearch.test.index.IndexVersionUtils;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentFactory;
 import org.elasticsearch.xcontent.XContentParser;
@@ -39,6 +42,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -55,6 +59,11 @@ import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.sameInstance;
 
 public class DocumentParserTests extends MapperServiceTestCase {
+
+    /** The last index version whose strict columnar indices accept {@code dynamic: false}. */
+    private static final IndexVersion BEFORE_COLUMNAR_IGNORES_DYNAMIC_FALSE = IndexVersionUtils.getPreviousVersion(
+        IndexVersions.COLUMNAR_IGNORES_DYNAMIC_FALSE
+    );
 
     @Override
     protected Collection<? extends Plugin> getPlugins() {
@@ -976,10 +985,13 @@ public class DocumentParserTests extends MapperServiceTestCase {
         assertEquals(0, doc.rootDoc().getFields("bar").size());
     }
 
-    // In columnar mode, unmapped fields with dynamic:false must be dropped entirely rather than
-    // stored in _ignored_source (documented data loss, not a bug).
+    // In columnar indices created before dynamic:false was ignored, unmapped fields with dynamic:false must be dropped entirely
+    // rather than stored in _ignored_source (documented data loss, not a bug).
     public void testColumnarDynamicFalseValueDropped() throws Exception {
-        DocumentMapper mapper = createColumnarModeDocumentMapper(topMapping(b -> b.field("dynamic", "false")));
+        DocumentMapper mapper = createColumnarModeDocumentMapper(
+            BEFORE_COLUMNAR_IGNORES_DYNAMIC_FALSE,
+            topMapping(b -> b.field("dynamic", "false"))
+        );
         ParsedDocument doc = mapper.parse(source(b -> b.field("unmapped_field", "some_value")));
         assertEquals(0, doc.rootDoc().getFields("unmapped_field").size());
         assertNull(
@@ -989,7 +1001,10 @@ public class DocumentParserTests extends MapperServiceTestCase {
     }
 
     public void testColumnarDynamicFalseObjectDropped() throws Exception {
-        DocumentMapper mapper = createColumnarModeDocumentMapper(topMapping(b -> b.field("dynamic", "false")));
+        DocumentMapper mapper = createColumnarModeDocumentMapper(
+            BEFORE_COLUMNAR_IGNORES_DYNAMIC_FALSE,
+            topMapping(b -> b.field("dynamic", "false"))
+        );
         ParsedDocument doc = mapper.parse(source(b -> b.startObject("unmapped_obj").field("key", "value").endObject()));
         assertEquals(0, doc.rootDoc().getFields("unmapped_obj.key").size());
         assertNull(
@@ -999,13 +1014,50 @@ public class DocumentParserTests extends MapperServiceTestCase {
     }
 
     public void testColumnarDynamicFalseArrayDropped() throws Exception {
-        DocumentMapper mapper = createColumnarModeDocumentMapper(topMapping(b -> b.field("dynamic", "false")));
+        DocumentMapper mapper = createColumnarModeDocumentMapper(
+            BEFORE_COLUMNAR_IGNORES_DYNAMIC_FALSE,
+            topMapping(b -> b.field("dynamic", "false"))
+        );
         ParsedDocument doc = mapper.parse(source(b -> b.startArray("unmapped_arr").value(1).value(2).endArray()));
         assertEquals(0, doc.rootDoc().getFields("unmapped_arr").size());
         assertNull(
             "unmapped dynamic:false array must not be stored in _ignored_source in columnar mode",
             doc.rootDoc().getField(IgnoredSourceFieldMapper.NAME)
         );
+    }
+
+    /**
+     * Strict columnar indices created since {@link IndexVersions#COLUMNAR_IGNORES_DYNAMIC_FALSE} ignore {@code dynamic: false}, so an
+     * object setting it inherits its parent's setting.
+     */
+    public void testColumnarDynamicFalseInheritsParentDynamic() throws Exception {
+        IndexMode indexMode = randomFrom(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR);
+        String object = "object_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        String field = "field_" + randomAlphaOfLength(5).toLowerCase(Locale.ROOT);
+        String value = randomAlphaOfLength(10);
+        boolean strictRoot = randomBoolean();
+        Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
+        DocumentMapper mapper = createMapperService(settings, topMapping(b -> {
+            if (strictRoot) {
+                b.field("dynamic", "strict");
+            }
+            b.startObject("properties");
+            // LOGSDB_COLUMNAR is a data-stream mode that requires @timestamp to be mapped.
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject(object).field("dynamic", false);
+            b.startObject("properties").startObject("host").field("type", "keyword").endObject().endObject();
+            b.endObject();
+            b.endObject();
+        })).documentMapper();
+        assertWarnings(RootObjectMapperTests.dynamicFalseIgnoredWarning(object));
+
+        SourceToParse source = columnarSource(b -> b.startObject(object).field(field, value).endObject());
+        if (strictRoot) {
+            StrictDynamicMappingException e = expectThrows(StrictDynamicMappingException.class, () -> mapper.parse(source));
+            assertThat(e.getMessage(), containsString("[" + object + "." + field + "]"));
+        } else {
+            assertFalse(mapper.parse(source).rootDoc().getFields(object + "." + field).isEmpty());
+        }
     }
 
     // Per-prefix dynamic resolution in strict columnar mode.
@@ -1018,7 +1070,9 @@ public class DocumentParserTests extends MapperServiceTestCase {
         String leafType
     ) throws Exception {
         Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-        return createMapperService(settings, mapping(b -> {
+        // dynamic: false is only honored on indices created before it was ignored
+        IndexVersion version = prefixDynamic.equals("false") ? BEFORE_COLUMNAR_IGNORES_DYNAMIC_FALSE : IndexVersion.current();
+        return createMapperService(version, settings, mapping(b -> {
             // LOGSDB_COLUMNAR is a data-stream mode that requires @timestamp to be mapped.
             b.startObject("@timestamp").field("type", "date").endObject();
             b.startObject(prefix);
@@ -1041,6 +1095,79 @@ public class DocumentParserTests extends MapperServiceTestCase {
             b.field("@timestamp", "2021-04-28T00:01:00Z");
             build.accept(b);
         });
+    }
+
+    private DocumentMapper createColumnarMapperWithFullFieldLimit(IndexMode indexMode, Boolean ignoreDynamicBeyondLimit)
+        throws IOException {
+        Settings.Builder settings = Settings.builder()
+            .put(IndexSettings.MODE.getKey(), indexMode.getName())
+            .put("index.mapping.total_fields.limit", 2);
+        if (ignoreDynamicBeyondLimit != null) {
+            settings.put("index.mapping.total_fields.ignore_dynamic_beyond_limit", ignoreDynamicBeyondLimit);
+        }
+        return createMapperService(settings.build(), mapping(b -> {
+            b.startObject("@timestamp").field("type", "date").endObject();
+            b.startObject("known").field("type", "keyword").endObject();
+        })).documentMapper();
+    }
+
+    private static List<String> ignoredFieldNames(ParsedDocument doc) {
+        return doc.rootDoc()
+            .getFields(IgnoredFieldMapper.NAME)
+            .stream()
+            .filter(f -> f.stringValue() != null)
+            .map(IndexableField::stringValue)
+            .toList();
+    }
+
+    public void testColumnarDynamicFieldBeyondLimitIsIgnored() throws Exception {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(indexMode, true);
+            ParsedDocument doc = mapper.parse(columnarSource(b -> b.field("known", "value").field("beyond_limit", 42)));
+            assertFalse("mapped field must still be indexed", doc.rootDoc().getFields("known").isEmpty());
+            assertTrue("field beyond the limit must not be indexed", doc.rootDoc().getFields("beyond_limit").isEmpty());
+            assertNull("field beyond the limit must not be mapped", doc.dynamicMappingsUpdate());
+            assertNull("columnar modes must not keep the value in _ignored_source", doc.rootDoc().getField(IgnoredSourceFieldMapper.NAME));
+            assertThat(ignoredFieldNames(doc), containsInAnyOrder("beyond_limit"));
+        }
+    }
+
+    public void testColumnarDynamicObjectsAndArraysBeyondLimitAreIgnored() throws Exception {
+        for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
+            DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(indexMode, true);
+            ParsedDocument doc = mapper.parse(columnarSource(b -> {
+                b.field("known", "value");
+                b.startObject("obj").field("a", 1).field("b", 2).endObject();
+                b.array("arr", 1, 2, 3);
+                b.startArray("obj_arr").startObject().field("c", 1).endObject().endArray();
+            }));
+            assertFalse("mapped field must still be indexed", doc.rootDoc().getFields("known").isEmpty());
+            assertNull("fields beyond the limit must not be mapped", doc.dynamicMappingsUpdate());
+            assertNull("columnar modes must not keep the value in _ignored_source", doc.rootDoc().getField(IgnoredSourceFieldMapper.NAME));
+            assertThat(ignoredFieldNames(doc), containsInAnyOrder("obj.a", "obj.b", "arr", "obj_arr", "obj_arr.c"));
+        }
+    }
+
+    public void testLogsdbColumnarIgnoresDynamicFieldBeyondLimitByDefault() throws Exception {
+        DocumentMapper mapper = createColumnarMapperWithFullFieldLimit(IndexMode.LOGSDB_COLUMNAR, null);
+        ParsedDocument doc = mapper.parse(columnarSource(b -> b.field("known", "value").field("beyond_limit", 42)));
+        assertTrue(doc.rootDoc().getFields("beyond_limit").isEmpty());
+        assertThat(ignoredFieldNames(doc), containsInAnyOrder("beyond_limit"));
+    }
+
+    public void testColumnarDynamicFieldBeyondLimitIsRejectedWithoutIgnoreSetting() throws Exception {
+        List<DocumentMapper> mappers = List.of(
+            createColumnarMapperWithFullFieldLimit(IndexMode.COLUMNAR, null),
+            createColumnarMapperWithFullFieldLimit(IndexMode.COLUMNAR, false),
+            createColumnarMapperWithFullFieldLimit(IndexMode.LOGSDB_COLUMNAR, false)
+        );
+        for (DocumentMapper mapper : mappers) {
+            DocumentParsingException e = expectThrows(
+                DocumentParsingException.class,
+                () -> mapper.parse(columnarSource(b -> b.field("known", "value").field("beyond_limit", 42)))
+            );
+            assertThat(e.getMessage(), containsString("Limit of total fields [2] has been exceeded"));
+        }
     }
 
     public void testColumnarPerPrefixDynamicFalseDropsLeafDottedNotation() throws Exception {
@@ -1117,7 +1244,7 @@ public class DocumentParserTests extends MapperServiceTestCase {
         for (IndexMode indexMode : List.of(IndexMode.COLUMNAR, IndexMode.LOGSDB_COLUMNAR)) {
             // foo dynamic=false, foo.bar dynamic=true — longer prefix wins
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            DocumentMapper mapper = createMapperService(settings, mapping(b -> {
+            DocumentMapper mapper = createMapperService(BEFORE_COLUMNAR_IGNORES_DYNAMIC_FALSE, settings, mapping(b -> {
                 // LOGSDB_COLUMNAR is a data-stream mode that requires @timestamp to be mapped.
                 b.startObject("@timestamp").field("type", "date").endObject();
                 b.startObject("foo");
@@ -2457,6 +2584,47 @@ public class DocumentParserTests extends MapperServiceTestCase {
         assertNoSubobjects(doc);
     }
 
+    public void testSubobjectsFalseRootDottedKeyIntoNestedStrictColumnar() throws Exception {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build(),
+            mapping(b -> {
+                b.startObject("n").field("type", "nested");
+                b.startObject("properties").startObject("k").field("type", "keyword").endObject().endObject();
+                b.endObject();
+            })
+        );
+        DocumentMapper mapper = mapperService.documentMapper();
+        // object notation keeps working
+        ParsedDocument doc = mapper.parse(source("{\"n\": {\"k\": \"a\"}}"));
+        assertEquals(2, doc.docs().size());
+
+        DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source("{\"n.k\": \"a\"}")));
+        assertThat(e.getMessage(), containsString("field [n.k] can not be indexed as a leaf field"));
+    }
+
+    public void testSubobjectsFalseRootDottedKeyIntoNestedFlattenedStrictColumnar() throws Exception {
+        MapperService mapperService = createMapperService(
+            Settings.builder().put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName()).build(),
+            mapping(b -> {
+                b.startObject("n").field("type", "nested").startObject("properties");
+                b.startObject("f").field("type", "flattened").endObject();
+                b.endObject().endObject();
+            })
+        );
+        DocumentMapper mapper = mapperService.documentMapper();
+        // object notation keeps working
+        ParsedDocument doc = mapper.parse(source("{\"n\": {\"f\": {\"key\": \"a\"}}}"));
+        assertEquals(2, doc.docs().size());
+        // the flattened value ends up in the nested document, not in the root document
+        assertNotNull(doc.docs().get(0).getField("n.f._keyed"));
+        assertNull(doc.rootDoc().getField("n.f._keyed"));
+
+        for (String json : List.of("{\"n.f.key\": \"a\"}", "{\"n.f\": {\"key\": \"a\"}}")) {
+            DocumentParsingException e = expectThrows(DocumentParsingException.class, () -> mapper.parse(source(json)));
+            assertThat(json, e.getMessage(), containsString("field [n.f.key] can not be indexed as a leaf field"));
+        }
+    }
+
     public void testSubobjectsFalseFlatPaths() throws Exception {
         DocumentMapper mapper = createDocumentMapper(
             mapping(b -> b.startObject("metrics.service").field("type", "object").field("subobjects", false).endObject())
@@ -3174,9 +3342,10 @@ public class DocumentParserTests extends MapperServiceTestCase {
      */
     public void testSubobjectsFalseArrayOfObjectsUnderMappedPrefixNonDynamic() throws Exception {
         String dynamic = randomFrom("false", "strict");
+        IndexVersion version = dynamic.equals("false") ? BEFORE_COLUMNAR_IGNORES_DYNAMIC_FALSE : IndexVersion.current();
         for (IndexMode indexMode : List.of(IndexMode.STANDARD, IndexMode.LOGSDB_COLUMNAR)) {
             Settings settings = Settings.builder().put(IndexSettings.MODE.getKey(), indexMode.getName()).build();
-            DocumentMapper mapper = createMapperService(settings, topMapping(b -> {
+            DocumentMapper mapper = createMapperService(version, settings, topMapping(b -> {
                 b.field("dynamic", dynamic);
                 if (indexMode == IndexMode.STANDARD) {
                     b.field("subobjects", false);

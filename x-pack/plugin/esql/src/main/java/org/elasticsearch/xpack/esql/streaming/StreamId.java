@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.streaming;
 
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.UUIDs;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.ByteBufferStreamInput;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
@@ -26,7 +27,7 @@ import java.util.Objects;
  * The task id leads to the node and the task of a stream that is still being written, without reading the storage. The random key makes
  * the id unique, because task numbers start again when a node restarts.
  * <p>
- * An id has exactly one {@link #encoded()} form, which is the key of the stream in the {@link StreamStorage}.
+ * An id has exactly one {@link #encoded()} form, which is the key of the stream in the stream system index.
  */
 public final class StreamId {
 
@@ -38,6 +39,10 @@ public final class StreamId {
     private final TaskId taskId;
     private final String streamKey;
     private final String encoded;
+
+    public static StreamId newStreamId(TaskId taskId) {
+        return new StreamId(taskId, UUIDs.randomBase64UUID());
+    }
 
     /**
      * @param taskId    the task that writes the results of a stream query to the stream system index
@@ -73,7 +78,7 @@ public final class StreamId {
         return streamKey;
     }
 
-    /** The string that clients see and that the {@link StreamStorage} is keyed by. */
+    /** The string that clients see and that the stream system index is keyed by. */
     public String encoded() {
         return encoded;
     }

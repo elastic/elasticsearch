@@ -70,6 +70,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Top;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.UnaryAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.VarianceOverTime;
+import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.plan.logical.BinaryPlan;
 import org.elasticsearch.xpack.esql.plan.logical.CompoundOutputEval;
 import org.elasticsearch.xpack.esql.plan.logical.Dedup;
@@ -94,6 +95,7 @@ import org.elasticsearch.xpack.esql.plan.logical.PackDims;
 import org.elasticsearch.xpack.esql.plan.logical.ParameterizedQuery;
 import org.elasticsearch.xpack.esql.plan.logical.Rename;
 import org.elasticsearch.xpack.esql.plan.logical.Row;
+import org.elasticsearch.xpack.esql.plan.logical.SampledTimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.SparklineGenerateEmptyBuckets;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesAggregate;
 import org.elasticsearch.xpack.esql.plan.logical.TimeSeriesCollapse;
@@ -257,8 +259,9 @@ public class ApproximationSupportTests extends ESTestCase {
         // internals
         Fetch.class,
         PackDims.class,
-        UnpackDims.class,
-        TopNPreFilter.class
+        SampledTimeSeriesAggregate.class,
+        TopNPreFilter.class,
+        UnpackDims.class
     );
 
     private static final Set<Class<? extends AggregateFunction>> UNSUPPORTED_AGGS = Set.of(
@@ -372,7 +375,7 @@ public class ApproximationSupportTests extends ESTestCase {
     }
 
     public void testIntoQueryIsRejectedByApproximationVerifier() {
-        assumeTrue("INTO is only enabled in snapshot builds", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        assumeTrue("INTO command required", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
         Row row = new Row(Source.EMPTY, List.of());
         // Wrap with Aggregate so the "must have STATS" check passes, then Into triggers the INTO-specific rejection.
         org.elasticsearch.xpack.esql.plan.logical.Aggregate agg = new org.elasticsearch.xpack.esql.plan.logical.Aggregate(
@@ -381,7 +384,7 @@ public class ApproximationSupportTests extends ESTestCase {
             List.of(),
             List.of()
         );
-        Into into = new Into(Source.EMPTY, agg, "dst");
+        Into into = new Into(Source.EMPTY, agg, "dst", IntoOptions.DEFAULT);
         VerificationException e = expectThrows(
             VerificationException.class,
             () -> ApproximationVerifier.verifyPlanOrThrow(into, TransportVersion.current())

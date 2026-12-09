@@ -17,8 +17,10 @@ import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.logging.Level;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -27,9 +29,12 @@ import org.elasticsearch.xpack.stateless.cache.reader.CacheBlobReader;
 import org.elasticsearch.xpack.stateless.cache.reader.SequentialRangeMissingHandler;
 import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.Blob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
 import org.elasticsearch.xpack.stateless.commits.BlobLocation;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
+import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.engine.NewCommitNotification;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.FileCacheKey;
@@ -42,6 +47,7 @@ import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 
 import static org.elasticsearch.blobcache.shared.SharedBytes.MAX_BYTES_PER_WRITE;
 import static org.elasticsearch.xpack.stateless.StatelessThreadPools.PREWARM_THREAD_POOL;
@@ -102,7 +108,9 @@ public class SearchCommitPrefetcher {
     private final boolean prefetchNonUploadedCommits;
     private final long maxBytesToFetchFromIndexingNode;
     private final boolean forcePrefetch;
+    // TODO(merge-blobs) rename to totalPrefetchedCommitBytes, to distinguish from totalPrefetchedMergeBlobBytes
     private final AtomicLong totalPrefetchedBytes = new AtomicLong();
+    private final AtomicLong totalPrefetchedMergeBlobBytes = new AtomicLong();
 
     private final AtomicReference<BCCPreFetchedOffset> maxPrefetchedOffset = new AtomicReference<>(BCCPreFetchedOffset.ZERO);
     private final SearchCommitPrefetcherDynamicSettings prefetcherDynamicSettings;
@@ -193,14 +201,16 @@ public class SearchCommitPrefetcher {
             // searches in the system and the indices are not idle anymore) we can prefetch the latest commit only (without downloading what
             // could be very large historical commits).
             BlobLocation maxOffsetInCurrentTerm = statelessCompoundCommit.getMaxInternalFilesOffsetInCurrentGeneration();
-            maxPrefetchedOffset.accumulateAndGet(
-                // update the max prefetched marker at the end of the current generation
-                new BCCPreFetchedOffset(
-                    maxOffsetInCurrentTerm.getBatchedCompoundCommitTermAndGeneration(),
-                    maxOffsetInCurrentTerm.offset() + maxOffsetInCurrentTerm.fileLength()
-                ),
-                (original, candidate) -> original.compareTo(candidate) < 0 ? candidate : original
-            );
+            if (maxOffsetInCurrentTerm.blob() instanceof BccBlob maxOffsetBccBlob) {
+                maxPrefetchedOffset.accumulateAndGet(
+                    // update the max prefetched marker at the end of the current generation
+                    new BCCPreFetchedOffset(
+                        maxOffsetBccBlob.termAndGeneration(),
+                        maxOffsetInCurrentTerm.offset() + maxOffsetInCurrentTerm.fileLength()
+                    ),
+                    (original, candidate) -> original.compareTo(candidate) < 0 ? candidate : original
+                );
+            }
             resultListener.onResponse(enabled ? PrefetchResult.IDLING : PrefetchResult.DISABLED);
             return;
         }
@@ -209,15 +219,14 @@ public class SearchCommitPrefetcher {
             // if this is the first commit notification we receive, we want to avoid downloading all historical data, and instead just
             // prefetch the data added in the current term.
             BlobLocation minOffsetInCurrentTerm = notification.compoundCommit().getMinInternalFilesOffsetInCurrentGeneration();
-            maxPrefetchedOffset.accumulateAndGet(
-                // set the max prefetched marker at the beginning of the current generation, so we download the current generation only,
-                // and completely
-                new BCCPreFetchedOffset(
-                    minOffsetInCurrentTerm.getBatchedCompoundCommitTermAndGeneration(),
-                    minOffsetInCurrentTerm.offset()
-                ),
-                (original, candidate) -> original.compareTo(candidate) < 0 ? candidate : original
-            );
+            if (minOffsetInCurrentTerm.blob() instanceof BccBlob minOffsetBccBlob) {
+                maxPrefetchedOffset.accumulateAndGet(
+                    // set the max prefetched marker at the beginning of the current generation, so we download the current generation only,
+                    // and completely
+                    new BCCPreFetchedOffset(minOffsetBccBlob.termAndGeneration(), minOffsetInCurrentTerm.offset()),
+                    (original, candidate) -> original.compareTo(candidate) < 0 ? candidate : original
+                );
+            }
         }
 
         // New commits might be served from the indexing nodes, in such cases it might be undesirable to fetch the
@@ -280,12 +289,13 @@ public class SearchCommitPrefetcher {
 
             logger.debug("[{}] Missing ranges [{}] for new commit [{}]", shardId, bccRangesToPrefetch, notification);
 
-            Map<BccBlob, Long> timestampPerBlob = computeTimestampPerBlob(
+            Map<Blob, Long> timestampPerBlob = computeTimestampPerBlob(
                 compoundCommit,
-                bccRangesToPrefetch.keySet(),
+                bccRangesToPrefetch::containsKey,
                 fileTimestampResolver,
                 regionTimestampResolver
             );
+            assert timestampPerBlob.keySet().containsAll(bccRangesToPrefetch.keySet());
 
             for (Map.Entry<BccBlob, ByteRange> bccRangeToPrefetch : bccRangesToPrefetch.entrySet()) {
                 var blobFile = bccRangeToPrefetch.getKey();
@@ -403,6 +413,95 @@ public class SearchCommitPrefetcher {
         }
     }
 
+    /// Prefetches an uploaded [MergeBlob] from the object store into the cache, so that searches do not hit a cold merged segment
+    /// once the shard refreshes onto the commit that contains it.
+    public void prefetchMergeBlob(
+        MergeBlob mergeBlob,
+        long mergeBlobLengthBytes,
+        @Nullable TimestampFieldValueRange timestampFieldValueRange,
+        ActionListener<Void> listener
+    ) {
+        assert mergeBlobLengthBytes > 0L : mergeBlobLengthBytes;
+        // TODO(merge-blobs) Remaining work (elasticsearch-team#5709):
+        // - skip when prefetching is disabled or the shard is search-idle (elasticsearch-team#5711)
+        // - decide how merge prefetches share the prefetch executor with commit prefetches (prioritization scheme?)
+        // - add metrics for merge blob prefetching (count, duration, bytes) (note: make sure `CachePopulationReason` is correct)
+        // - cancel if shard moves, and/or any scenario where we should abandon warming (make sure logging on cancel is handled)
+        // - add a merge blob specific equivalent of FORCE_PREFETCH_SETTING instead of reusing the commit one
+        // - rename and refactor this class, it no longer prefetches commits only (maybe split out merge blob prefetching)
+
+        final long prefetchingStarted = threadPool.relativeTimeInMillis();
+        // fork, because we might be here on a transport thread, and if the cache needs to evict regions, it acquires a lock
+        threadPool.generic().execute(ActionRunnable.wrap(ActionListener.assertOnce(listener), l -> {
+            final var prefetchedBytes = new AtomicLong();
+            final var cacheKey = new FileCacheKey(shardId, mergeBlob);
+            final var rangeToPrefetch = ByteRange.of(0L, mergeBlobLengthBytes);
+            final long timestampMillis = regionTimestampResolver.resolveRegionTimestampMillis(
+                BlobFileRanges.midpointMillisOrUnknownForCache(timestampFieldValueRange)
+            );
+            // merge blobs are always uploaded in object store
+            final var cacheBlobReader = cacheBlobReaderSupplier.getCacheBlobReaderForPreFetching(mergeBlob, true);
+
+            logger.debug(
+                "{} prefetching merge blob [{}] of length [{}], timestamp range [{}], region timestamp [{}]",
+                shardId,
+                mergeBlob,
+                mergeBlobLengthBytes,
+                timestampFieldValueRange,
+                timestampMillis
+            );
+            cacheService.fetchRange(
+                cacheKey,
+                rangeToPrefetch,
+                cacheBlobReader,
+                this,
+                writeBuffer::get,
+                prefetchedBytes::addAndGet,
+                executor,
+                StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE,
+                forcePrefetch,
+                timestampMillis,
+                true,
+                new ActionListener<>() {
+                    @Override
+                    public void onResponse(Void ignored) {
+                        onCompletion(null);
+                        l.onResponse(null);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        onCompletion(e);
+                        l.onFailure(e);
+                    }
+
+                    private void onCompletion(@Nullable Exception e) {
+                        // must not throw, so that the listener is always completed
+                        try {
+                            totalPrefetchedMergeBlobBytes.addAndGet(prefetchedBytes.get());
+                            logger.log(
+                                e == null ? Level.DEBUG : Level.INFO,
+                                () -> Strings.format(
+                                    "%s %s merge blob [%s] of length [%d], took [%d ms] and fetched [%s]",
+                                    shardId,
+                                    e == null ? "prefetched" : "failed to prefetch",
+                                    mergeBlob,
+                                    mergeBlobLengthBytes,
+                                    threadPool.relativeTimeInMillis() - prefetchingStarted,
+                                    ByteSizeValue.ofBytes(prefetchedBytes.get())
+                                ),
+                                e
+                            );
+                        } catch (Exception unexpected) {
+                            assert false : unexpected;
+                            logger.warn("unexpected exception thrown, ignoring", unexpected);
+                        }
+                    }
+                }
+            );
+        }));
+    }
+
     private void recordPrefetchResult(PrefetchResult result, boolean uploaded) {
         if (prefetcherDynamicSettings.prefetchMetricsEnabled()) {
             metrics.recordPrefetchResult(result, uploaded);
@@ -456,6 +555,11 @@ public class SearchCommitPrefetcher {
     }
 
     // visible for testing
+    public long getTotalPrefetchedMergeBlobBytes() {
+        return totalPrefetchedMergeBlobBytes.get();
+    }
+
+    // visible for testing
     public BCCPreFetchedOffset getMaxPrefetchedOffset() {
         return maxPrefetchedOffset.get();
     }
@@ -467,22 +571,26 @@ public class SearchCommitPrefetcher {
     ) {
         Map<BccBlob, ByteRange> bccRangesToPrefetch = new HashMap<>();
         for (var blobLocation : commitFiles) {
-            long blobLocationOffset = blobLocation.offset();
-            var bccTermAndGen = blobLocation.getBatchedCompoundCommitTermAndGeneration();
-            if (currentMaxPrefetchedOffset.precedesOrAt(bccTermAndGen, blobLocationOffset)
-                && bccTermAndGen.generation() <= maxBCCTermAndGenToPrefetch) {
-                var blobFile = blobLocation.bccBlob();
-                bccRangesToPrefetch.compute(blobFile, (unused, range) -> {
-                    long blobLocationEnd = blobLocationOffset + blobLocation.fileLength();
-                    if (range == null) {
-                        boolean isNewBCC = bccTermAndGen.compareTo(currentMaxPrefetchedOffset.bccTermAndGen()) > 0;
-                        var rangeStart = isNewBCC ? 0 : Math.min(currentMaxPrefetchedOffset.offset(), blobLocationOffset);
-                        return ByteRange.of(rangeStart, blobLocationEnd);
-                    }
-                    var extendedRange = ByteRange.of(Math.min(range.start(), blobLocationOffset), Math.max(blobLocationEnd, range.end()));
-                    assert range.isSubRangeOf(extendedRange);
-                    return extendedRange;
-                });
+            if (blobLocation.blob() instanceof BccBlob bccBlob) {
+                long blobLocationOffset = blobLocation.offset();
+                var bccTermAndGen = bccBlob.termAndGeneration();
+                if (currentMaxPrefetchedOffset.precedesOrAt(bccTermAndGen, blobLocationOffset)
+                    && bccTermAndGen.generation() <= maxBCCTermAndGenToPrefetch) {
+                    bccRangesToPrefetch.compute(bccBlob, (unused, range) -> {
+                        long blobLocationEnd = blobLocationOffset + blobLocation.fileLength();
+                        if (range == null) {
+                            boolean isNewBCC = bccTermAndGen.compareTo(currentMaxPrefetchedOffset.bccTermAndGen()) > 0;
+                            var rangeStart = isNewBCC ? 0 : Math.min(currentMaxPrefetchedOffset.offset(), blobLocationOffset);
+                            return ByteRange.of(rangeStart, blobLocationEnd);
+                        }
+                        var extendedRange = ByteRange.of(
+                            Math.min(range.start(), blobLocationOffset),
+                            Math.max(blobLocationEnd, range.end())
+                        );
+                        assert range.isSubRangeOf(extendedRange);
+                        return extendedRange;
+                    });
+                }
             }
         }
         return bccRangesToPrefetch;
@@ -494,9 +602,9 @@ public class SearchCommitPrefetcher {
      * known to the search directory metadata. When a blob holds files from multiple commits, the most recent known timestamp is used as an
      * approximation.
      */
-    static Map<BccBlob, Long> computeTimestampPerBlob(
+    static Map<Blob, Long> computeTimestampPerBlob(
         StatelessCompoundCommit compoundCommit,
-        Set<BccBlob> bccBlobsToPrefetches,
+        Predicate<Blob> shouldPrefetchBlob,
         FileTimestampResolver fileTimestampResolver,
         RegionTimestampResolver regionTimestampResolver
     ) {
@@ -504,19 +612,19 @@ public class SearchCommitPrefetcher {
             compoundCommit.getTimestampFieldValueRange()
         );
         final Set<String> internalFiles = compoundCommit.internalFiles();
-        final Map<BccBlob, Long> timestampPerBlob = new HashMap<>();
+        final Map<Blob, Long> timestampPerBlob = new HashMap<>();
         for (Map.Entry<String, BlobLocation> commitFile : compoundCommit.commitFiles().entrySet()) {
-            String fileName = commitFile.getKey();
-            BccBlob bccBlob = commitFile.getValue().bccBlob();
-            if (bccBlobsToPrefetches.contains(bccBlob) == false) {
+            Blob blob = commitFile.getValue().blob();
+            if (shouldPrefetchBlob.test(blob) == false) {
                 continue;
             }
             // This call to fileTimestampResolver has a benign race with searchDirectory. It is possible that the directory is updated
             // midway through iteration.
+            String fileName = commitFile.getKey();
             long fileTimestamp = internalFiles.contains(fileName)
                 ? notificationCommitTimestamp
                 : fileTimestampResolver.getTimestampMillis(fileName);
-            timestampPerBlob.merge(bccBlob, fileTimestamp, BlobFileRanges::mostRecentKnownTimestamp);
+            timestampPerBlob.merge(blob, fileTimestamp, BlobFileRanges::mostRecentKnownTimestamp);
         }
         // When a blob has no known timestamp of its own, prefer this (triggering) commit's timestamp, then resolve the raw value to a
         // stampable region timestamp.
@@ -525,7 +633,6 @@ public class SearchCommitPrefetcher {
                 BlobFileRanges.firstKnownTimestamp(rawMillis, notificationCommitTimestamp)
             )
         );
-        assert timestampPerBlob.keySet().containsAll(bccBlobsToPrefetches);
         return timestampPerBlob;
     }
 
@@ -578,11 +685,11 @@ public class SearchCommitPrefetcher {
 
     public interface CacheBlobReaderSupplier {
         /**
-         * @param bccBlob   the file to prefetch
+         * @param blob      the blob containing the file to prefetch
          * @param isUploaded {@code true} when the notification already confirms this file's BCC generation is uploaded; the caller should
          *                   pass this from the notification rather than relying on the upload tracker, which may not yet be updated
          */
-        CacheBlobReader getCacheBlobReaderForPreFetching(BccBlob bccBlob, boolean isUploaded);
+        CacheBlobReader getCacheBlobReaderForPreFetching(Blob blob, boolean isUploaded);
     }
 
     /**

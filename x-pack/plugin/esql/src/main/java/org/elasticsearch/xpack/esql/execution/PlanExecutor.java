@@ -11,15 +11,16 @@ import org.elasticsearch.Build;
 import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.TransportVersion;
 import org.elasticsearch.action.ActionListener;
+import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.ThreadContext;
-import org.elasticsearch.compute.data.BlockFactory;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.indices.IndicesExpressionGrouper;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.search.crossproject.CrossProjectModeDecider;
+import org.elasticsearch.tasks.CancellableTask;
 import org.elasticsearch.tasks.Task;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.telemetry.metric.MeterRegistry;
@@ -58,10 +59,11 @@ import org.elasticsearch.xpack.esql.session.Versioned;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetry;
 import org.elasticsearch.xpack.esql.telemetry.PlanTelemetryManager;
-import org.elasticsearch.xpack.esql.telemetry.QueryMetric;
+import org.elasticsearch.xpack.esql.telemetry.RestOrigin;
 import org.elasticsearch.xpack.esql.view.ViewResolver;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
@@ -306,8 +308,9 @@ public class PlanExecutor {
      *                               {@code snapshot_meta} shape, capped at 100): footer reads are async (the pool
      *                               thread is released across the network round-trip), so the bound caps concurrent
      *                               in-flight reads rather than pinning that many threads.
-     * @param cancellation consulted before each per-file footer read so a wide-glob discovery aborts promptly when
-     *                               the originating query is cancelled.
+     * @param queryTask the originating query task, used to cancel planning work such as external source discovery.
+     * @param planningBreaker the breaker the query's external planning charges: the query's own breaker on this node,
+     *                               so planning memory counts towards the query like the memory of its computes.
      */
     public void esql(
         EsqlQueryRequest request,
@@ -323,7 +326,8 @@ public class PlanExecutor {
         TransportActionServices services,
         Executor externalSourceExecutor,
         int externalSourceConcurrency,
-        BooleanSupplier cancellation,
+        CancellableTask queryTask,
+        CircuitBreaker planningBreaker,
         ActionListener<Versioned<Result>> listener
     ) {
         final PlanTelemetry planTelemetry = new PlanTelemetry(functionRegistry, applicableSettings);
@@ -331,6 +335,7 @@ public class PlanExecutor {
         // query (success, failure, cancellation) is attributed to the same client.
         final ThreadContext threadContext = services.transportService().getThreadPool().getThreadContext();
         final String client = clientOf(threadContext);
+        final RestOrigin restOrigin = RestOrigin.of(threadContext);
         // Resolution (glob expansion, footer reads, schema reconciliation) runs on the caller-supplied
         // executor rather than the SEARCH pool, so a wildcard external query cannot starve regular ES
         // searches or other ES|QL queries. The per-query multi-file metadata fan-out is bounded by
@@ -346,7 +351,7 @@ public class PlanExecutor {
             dataSourceModule,
             services.clusterService().getSettings(),
             cacheService,
-            cancellation,
+            queryTask::isCancelled,
             externalSourceConcurrency,
             threadContext,
             maxDiscoveredFiles,
@@ -378,7 +383,7 @@ public class PlanExecutor {
             services
         );
         ActionListener<Versioned<Result>> releasingListener = bindPlanningReservation(
-            services,
+            planningBreaker,
             executionInfo,
             externalSourceResolver,
             listener
@@ -386,8 +391,7 @@ public class PlanExecutor {
         ActionListener<Versioned<Result>> executeListener = releasingListener;
 
         if (request.analyzeOnly() == false) {
-            QueryMetric clientId = QueryMetric.fromString("rest");
-            metrics.total(clientId);
+            metrics.total(restOrigin);
             var begin = System.nanoTime();
             executeListener = wrap(
                 x -> onQuerySuccess(request, releasingListener, x, planTelemetry, services.usageService(), executionInfo, begin, client),
@@ -396,7 +400,7 @@ public class PlanExecutor {
                     session.planSnapshot().settings(),
                     releasingListener,
                     ex,
-                    clientId,
+                    restOrigin,
                     planTelemetry,
                     executionInfo,
                     begin,
@@ -408,31 +412,35 @@ public class PlanExecutor {
 
         // Wrap it in a listener so that if we have any exceptions during execution, the listener picks it up
         // and all the metrics are properly updated
-        ActionListener.run(executeListener, l -> session.execute(request, executionInfo, planRunner, cancellation, l));
+        ActionListener.run(executeListener, l -> session.execute(request, executionInfo, planRunner, queryTask, l));
     }
 
     /**
-     * Creates the query's external-planning reservation, which charges listings, schema maps and split shells to the
-     * request breaker, and returns {@code listener} wrapped to close it. Creating and closing it here, around the whole
+     * Creates the query's external-planning reservation, which charges listings, schema maps and split shells to
+     * {@code breaker}, and returns {@code listener} wrapped to close it. Creating and closing it here, around the whole
      * session, releases it for every caller whether the session succeeds, fails, or throws synchronously out of
      * {@code session.execute}. The release runs after this class's telemetry in {@link #onQuerySuccess} and
      * {@link #onQueryFailure} and before {@code listener}, so callers must not use the reservation once notified.
-     * Without a breaker there is nothing to charge and {@code listener} is returned as is.
      */
     private static ActionListener<Versioned<Result>> bindPlanningReservation(
-        TransportActionServices services,
+        CircuitBreaker breaker,
         EsqlExecutionInfo executionInfo,
         ExternalSourceResolver externalSourceResolver,
         ActionListener<Versioned<Result>> listener
     ) {
-        BlockFactory blockFactory = services.blockFactoryProvider().blockFactory();
-        if (blockFactory == null || blockFactory.breaker() == null) {
-            return listener;
-        }
-        ExternalPlanningReservation reservation = new ExternalPlanningReservation(blockFactory.breaker());
+        ExternalPlanningReservation reservation = new ExternalPlanningReservation(Objects.requireNonNull(breaker, "planning breaker"));
         executionInfo.externalPlanning(reservation);
         externalSourceResolver.planning(reservation);
         return ActionListener.releaseBefore(reservation, listener);
+    }
+
+    private void recordQuery(
+        EsqlQueryRequest request,
+        PlanTelemetry planTelemetry,
+        EsqlExecutionInfo executionInfo,
+        QueryMetricsListener.Outcome outcome
+    ) {
+        planTelemetryManager.recordQuery(planTelemetry, request.requestedTimeRange(), outcome, executionInfo.tookOrElapsed());
     }
 
     private void onQuerySuccess(
@@ -445,7 +453,9 @@ public class PlanExecutor {
         long begin,
         String client
     ) {
+        metrics.incSourceCommandSucceeded(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, true);
+        recordQuery(request, planTelemetry, executionInfo, QueryMetricsListener.Outcome.SUCCESS);
         boolean partial = result != null && result.inner().completionInfo().partial();
         recordExternalSourceQuery(
             dataSourceModule.externalSourceMetrics(),
@@ -471,18 +481,20 @@ public class PlanExecutor {
         ResolvedSettings settings,
         ActionListener<Versioned<Result>> listener,
         Exception ex,
-        QueryMetric clientId,
+        RestOrigin restOrigin,
         PlanTelemetry planTelemetry,
         EsqlExecutionInfo executionInfo,
         long begin,
         String client,
         ExternalSourceResolver externalSourceResolver
     ) {
-        // The general ES|QL counters (metrics.total / metrics.failed, keyed by QueryMetric) deliberately stay on "rest": changing
+        // The general ES|QL counters (metrics.total / metrics.failed) deliberately keep counting every query as "rest": changing
         // them would alter dashboards outside the datasource telemetry. The external-source metrics split by client from the
-        // X-elastic-product-origin header instead (see clientOf), so the two families can differ for the same query.
-        metrics.failed(clientId);
+        // X-elastic-product-origin header with their own labels (see clientOf), so the two families can differ for the same query.
+        metrics.failed(restOrigin);
+        metrics.incSourceCommandFailed(planTelemetry.sourceCommand());
         planTelemetryManager.publish(planTelemetry, false);
+        recordQuery(request, planTelemetry, executionInfo, outcomeOf(ex));
         recordExternalSourceQuery(
             dataSourceModule.externalSourceMetrics(),
             queryLabels(client, planTelemetry),

@@ -72,6 +72,7 @@ import org.elasticsearch.xpack.stateless.action.NewCommitNotificationResponse;
 import org.elasticsearch.xpack.stateless.action.TransportFetchShardCommitsInUseAction;
 import org.elasticsearch.xpack.stateless.action.TransportNewCommitNotificationAction;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessClusterConsistencyService;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexBlobStoreCacheDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
@@ -2945,6 +2946,14 @@ public class StatelessCommitServiceTests extends ESTestCase {
             final var commitService = testHarness.commitService;
             final var commit = uploadSingleCommit(testHarness);
             commitService.closeShard(shardId);
+            if (randomBoolean()) {
+                // Index removal: IndicesService#removeIndex deregisters the IndexService before closing its shards
+                when(testHarness.indicesService.indexService(shardId.getIndex())).thenReturn(null);
+            } else {
+                // Shard removal: IndexService#removeShard deregisters the shard before closing it
+                final var indexService = testHarness.indicesService.indexService(shardId.getIndex());
+                when(indexService.getShardOrNull(shardId.id())).thenReturn(null);
+            }
 
             final var uploadBoundListener = new SubscribableListener<Long>();
             when(testHarness.indexShard.getActiveOperationsCount()).thenReturn(IndexShard.OPERATIONS_BLOCKED);
@@ -2959,6 +2968,39 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 AlreadyClosedException.class,
                 () -> commitService.markRelocating(shardId, commit.getGeneration(), new PlainActionFuture<>())
             );
+            assertThat(commitService.getMaxGenerationToUpload(shardId), equalTo(Long.MAX_VALUE));
+        }
+    }
+
+    public void testInstallUploadBoundListenerOnDeregisteredShardBeforeClose() throws Exception {
+        try (var testHarness = new FakeStatelessNode(this::newEnvironment, this::newNodeEnvironment, xContentRegistry(), primaryTerm)) {
+            final var shardId = testHarness.shardId;
+            final var commitService = testHarness.commitService;
+            final var commit = uploadSingleCommit(testHarness);
+            // The shard is deregistered but not yet closed, so the commit state is still running
+            if (randomBoolean()) {
+                // Index removal: IndicesService#removeIndex deregisters the IndexService before closing its shards
+                when(testHarness.indicesService.indexService(shardId.getIndex())).thenReturn(null);
+            } else {
+                // Shard removal: IndexService#removeShard deregisters the shard before closing it
+                final var indexService = testHarness.indicesService.indexService(shardId.getIndex());
+                when(indexService.getShardOrNull(shardId.id())).thenReturn(null);
+            }
+
+            final var uploadBoundListener = new SubscribableListener<Long>();
+            when(testHarness.indexShard.getActiveOperationsCount()).thenReturn(IndexShard.OPERATIONS_BLOCKED);
+            commitService.installUploadBoundListener(testHarness.indexShard, uploadBoundListener);
+            assertTrue(commitService.relocationUploadBoundIsInstalled(shardId));
+            assertFalse(uploadBoundListener.isDone());
+
+            // The removal then closes the shard, so markRelocating throws and the relocation source fails the listener
+            commitService.closeShard(shardId);
+            final var closed = expectThrows(
+                AlreadyClosedException.class,
+                () -> commitService.markRelocating(shardId, commit.getGeneration(), new PlainActionFuture<>())
+            );
+            uploadBoundListener.onFailure(closed);
+            assertFalse(commitService.relocationUploadBoundIsInstalled(shardId));
             assertThat(commitService.getMaxGenerationToUpload(shardId), equalTo(Long.MAX_VALUE));
         }
     }
@@ -3329,6 +3371,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
             // Reference that we use to know the size of the uploaded commit.
             var referenceVbcc = new VirtualBatchedCompoundCommit(
                 testHarness.shardId,
+                testHarness.indexingStore.directory(),
                 "node-id",
                 primaryTerm,
                 commitsWithGenerationalFiles.getLast().getGeneration() + 1,
@@ -3350,7 +3393,7 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 referenceVbcc.appendCommit(
                     commitRef,
                     testHarness.commitService.useReplicatedRanges(),
-                    new StatelessCompoundCommit.TimestampFieldValueRange(100, 200)
+                    new LuceneSegmentsMetadata(new TimestampFieldValueRange(100, 200), Map.of())
                 );
                 testHarness.commitService.onCommitCreation(commitRef);
             } while (testHarness.commitService.getCurrentVirtualBcc(testHarness.shardId) != null);
@@ -3653,7 +3696,8 @@ public class StatelessCommitServiceTests extends ESTestCase {
                 sameInstance(expectedException)
             );
             final var virtualBcc = testHarness.commitService.getCurrentVirtualBcc(testHarness.shardId);
-            assertThat(virtualBcc.getLastPendingCompoundCommit().getCommitReference(), sameInstance(commitRef));
+            assertThat(virtualBcc.getLastPendingCompoundCommit().getGeneration(), equalTo(commitRef.getGeneration()));
+            assertThat(virtualBcc.getDirectory(), sameInstance(commitRef.getDirectory()));
             verify(commitRef, never()).close();
         }
     }

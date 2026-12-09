@@ -148,10 +148,12 @@ public class S3Configuration extends FileDataSourceConfiguration {
         return DATA_SOURCE_FIELDS.keySet();
     }
 
+    /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static S3Configuration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new S3Configuration(raw);
     }
 
+    /** For validating a data source PUT: empty input is not special-cased, so a config with no resolvable auth is rejected. */
     public static S3Configuration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
         return new S3Configuration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }

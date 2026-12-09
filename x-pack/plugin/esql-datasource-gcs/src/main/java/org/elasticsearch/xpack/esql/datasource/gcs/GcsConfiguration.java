@@ -84,10 +84,12 @@ public class GcsConfiguration extends FileDataSourceConfiguration {
         return secretFieldNamesFrom(FIELDS);
     }
 
+    /** For callers building from a plain map, such as {@code fromFields}: returns {@code null} for null or empty input. */
     public static GcsConfiguration fromMap(Map<String, Object> raw) {
         return raw == null || raw.isEmpty() ? null : new GcsConfiguration(raw);
     }
 
+    /** For validating a data source PUT: empty input is not special-cased, so a config with no resolvable auth is rejected. */
     public static GcsConfiguration fromMap(Map<String, Object> raw, Set<String> preexistingSecretKeys) {
         return new GcsConfiguration(raw == null ? Map.of() : raw, preexistingSecretKeys);
     }

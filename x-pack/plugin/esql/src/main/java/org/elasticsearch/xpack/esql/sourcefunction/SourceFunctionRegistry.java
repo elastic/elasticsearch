@@ -119,12 +119,10 @@ public final class SourceFunctionRegistry {
      *
      * @throws ParsingException if no function has that name
      */
-    public SourceFunction resolve(Source source, String name) {
+    SourceFunction resolve(Source source, String name) {
         SourceFunction function = byName.get(name);
         if (function == null) {
-            // Its own arm when nothing is registered: "expected one of []" reads as a bug in the engine rather
-            // than as the answer to what the user asked, and on a build with no function registered it is the
-            // only message this method can produce.
+            // Its own arm, because "expected one of []" reads as a bug in the engine.
             if (byName.isEmpty()) {
                 throw new ParsingException(source, "no source functions are registered, so [{}] cannot be used here", name);
             }

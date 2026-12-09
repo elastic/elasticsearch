@@ -56,12 +56,7 @@ public record SourceFunctionSignature(List<Argument> arguments) {
         /** A {@code {...}} of named values. */
         NAMED_VALUES("a {...}");
 
-        // Adding a kind here is not only a constant and a switch arm. A payload's values are whitelisted by type
-        // in LogicalPlanBuilder.SOURCE_FUNCTION_VALUE_TYPES for reasons that apply just as much to a positional
-        // constant -- UNSIGNED_LONG's stored long is a biased representation, and a time duration folds to a
-        // java.time.Period -- and nothing filters a positional one, because no kind here admits a number today.
-        // Whoever adds one inherits that, and should read that whitelist before deciding what the new kind lets
-        // through.
+        // A new kind must also decide which value types it admits: read LogicalPlanBuilder.SOURCE_FUNCTION_VALUE_TYPES.
 
         private final String describedAs;
 

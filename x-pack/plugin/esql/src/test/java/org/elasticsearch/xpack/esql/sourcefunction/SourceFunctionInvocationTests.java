@@ -61,5 +61,12 @@ public class SourceFunctionInvocationTests extends ESTestCase {
         assertThat(call.namedValues(2), nullValue());
         assertThat(call.string(-1), nullValue());
         assertThat(call.namedValues(-1), nullValue());
+
+        SourceFunctionInvocation number = new SourceFunctionInvocation(
+            Source.EMPTY,
+            "f",
+            List.of(new SourceFunctionArgument.Value(Source.EMPTY, DataType.INTEGER, 1))
+        );
+        assertThat(number.string(0), nullValue());
     }
 }

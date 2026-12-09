@@ -46,9 +46,10 @@ public record SourceFunctionInvocation(Source source, String name, List<SourceFu
      * takes whichever answers.
      */
     public String string(int i) {
-        return i >= 0 && i < arguments.size() && arguments.get(i) instanceof SourceFunctionArgument.Value value
-            ? (String) value.value()
-            : null;
+        return i >= 0
+            && i < arguments.size()
+            && arguments.get(i) instanceof SourceFunctionArgument.Value value
+            && value.value() instanceof String s ? s : null;
     }
 
     /**

@@ -238,6 +238,18 @@ public class SourceFunctionFacilityIT extends AbstractEsqlIntegTestCase {
         }
     }
 
+    /** LET splices its bound plan in by reference, so a call inside it is reached from each reference and asked at each. */
+    public void testACallUnderEveryLetReferenceIsAskedPerReference() {
+        try (EsqlQueryResponse response = run("""
+            LET l = (FROM letters("abc"));
+            FROM l, (FROM l | WHERE letter == "a")
+            | STATS c = COUNT(*)
+            """)) {
+            assertThat(getValuesList(response), hasSize(1));
+            assertThat(getValuesList(response).get(0).get(0), equalTo(4L));
+        }
+    }
+
     /** An unknown name is answered by the facility, at the call, rather than read as a missing index. */
     public void testAnUnknownFunctionNamesTheOnesThatExist() {
         var e = expectThrows(ParsingException.class, () -> run("FROM nosuchfunction(\"a\")").close());

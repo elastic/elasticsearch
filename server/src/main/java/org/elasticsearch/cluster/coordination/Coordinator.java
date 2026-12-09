@@ -58,6 +58,7 @@ import org.elasticsearch.common.transport.TransportAddress;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.xcontent.ChunkedToXContent;
 import org.elasticsearch.common.xcontent.XContentHelper;
+import org.elasticsearch.core.Assertions;
 import org.elasticsearch.core.FixForMultiProject;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -159,6 +160,7 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
     final Object mutex = new Object(); // package-private to allow tests to call methods that assert that the mutex is held
     private final SetOnce<CoordinationState> coordinationState = new SetOnce<>(); // initialized on start-up (see doStart)
     private volatile ClusterState applierState; // the state that should be exposed to the cluster state applier
+    private volatile @Nullable ClusterState latestStateCommittedAsMaster;
 
     private final PeerFinder peerFinder;
     private final PreVoteCollector preVoteCollector;
@@ -452,6 +454,12 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
                 // master node applies the committed state at the end of the publication process, not here.
                 applyListener.onResponse(null);
             } else {
+                if (Assertions.ENABLED) {
+                    final var latestCommitted = latestStateCommittedAsMaster;
+                    // the lock-free getter relies on applierState moving past the retained state before it is cleared
+                    assert latestCommitted == null || isNewerState(applierState, latestCommitted) : applierState + " vs " + latestCommitted;
+                }
+                latestStateCommittedAsMaster = null; // another master makes this stale, free the CS/memory
                 clusterApplier.onNewClusterState(applyCommitRequest.toString(), () -> applierState, applyListener.map(r -> {
                     onClusterStateApplied();
                     return r;
@@ -1585,6 +1593,36 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         }
     }
 
+    /// The latest committed state this node knows of.
+    /// It may not be applied yet, here or anywhere else, but every node that stays in the cluster eventually applies it or a newer state.
+    ///
+    /// A master commits a state, then tells every node including itself to apply it, and [#applierState] only moves once the master
+    /// handles its own copy of that message. Until then (or for good, if handling it fails) other nodes can be applying a state newer
+    /// than the master's [#applierState]. The state returned here is never older than what this node told others to apply.
+    public ClusterState getLatestCommittedState() {
+        // Read the field before applierState: it is only cleared after applierState has moved past it.
+        final ClusterState published = latestStateCommittedAsMaster;
+        final ClusterState applier = applierState;
+        // published can still be the older one: in stateless a late commit callback can set it again after it's cleared.
+        return published != null && isNewerState(published, applier) ? published : applier;
+    }
+
+    /// Called on the master once a publication is committed, before any node is told to apply the state.
+    private void onPublicationCommitted(ClusterState state) {
+        synchronized (mutex) {
+            if (Assertions.ENABLED) {
+                final var latestCommitted = latestStateCommittedAsMaster;
+                // Publications from one node never overlap, so this only moves forwards.
+                assert latestCommitted == null || isNewerState(state, latestCommitted) : state + " vs " + latestCommitted;
+            }
+            latestStateCommittedAsMaster = hideStateIfNotRecovered(state); // same view as applierState
+        }
+    }
+
+    private static boolean isNewerState(ClusterState state, ClusterState other) {
+        return state.term() > other.term() || (state.term() == other.term() && state.version() > other.version());
+    }
+
     private void getLatestStoredStateAfterWinningAnElection(ActionListener<ClusterState> listener, long joiningTerm) {
         // using a SubscribableListener to stay on the current thread if (and only if) nothing async happened
         final var latestStoredStateListener = new SubscribableListener<ClusterState>();
@@ -2233,7 +2271,10 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
             assert getCurrentTerm() >= publishResponse.getTerm();
             return coordinationState.get().handlePublishResponse(sourceNode, publishResponse).map(applyCommitRequest -> {
                 final var future = new SubscribableListener<ApplyCommitRequest>();
-                beforeCommit(applyCommitRequest.getTerm(), applyCommitRequest.getVersion(), future.map(ignored -> applyCommitRequest));
+                beforeCommit(applyCommitRequest.getTerm(), applyCommitRequest.getVersion(), future.map(ignored -> {
+                    onPublicationCommitted(publishRequest.getAcceptedState());
+                    return applyCommitRequest;
+                }));
                 future.addListener(new ActionListener<>() {
                     @Override
                     public void onResponse(ApplyCommitRequest applyCommitRequest) {}
@@ -2302,6 +2343,9 @@ public class Coordinator extends AbstractLifecycleComponent implements ClusterSt
         ) {
             assert transportService.getThreadPool().getThreadContext().isSystemContext();
             assert Thread.holdsLock(mutex) : "Coordinator mutex not held";
+            // nodes are only told to apply a state the getter already reports
+            assert isNewerState(publishRequest.getAcceptedState(), getLatestCommittedState()) == false
+                : publishRequest.getAcceptedState().term() + "/" + publishRequest.getAcceptedState().version();
             try {
                 transportService.sendRequest(
                     destination,

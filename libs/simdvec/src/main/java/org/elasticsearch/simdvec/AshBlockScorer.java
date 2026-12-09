@@ -27,7 +27,11 @@ public interface AshBlockScorer {
     /**
      * Scores the next {@code blockSize} vectors whose bit is set in {@code mask} (see {@link BulkMask}) into the corresponding
      * entries of {@code scores[0..blockSize)}, advancing the input past all of them so a block can be consumed whole even
-     * when most of it is filtered out.
+     * when most of it is filtered out. The entries of the vectors that are not selected are unspecified: a layout that
+     * interleaves the vectors of a block may score them too. By default the whole block is scored.
      */
-    void scoreBulkMasked(ScoringQuery query, int mask, float[] scores, int blockSize) throws IOException;
+    default void scoreBulkMasked(ScoringQuery query, int mask, float[] scores, int blockSize) throws IOException {
+        assert BulkMask.validate(mask, blockSize);
+        scoreBulk(query, blockSize, scores);
+    }
 }

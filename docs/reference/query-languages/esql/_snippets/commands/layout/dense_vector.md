@@ -69,6 +69,9 @@ which runs an exact search on vectors that aren't backed by an index. Refer to
 `DENSE_VECTOR` embeds at most `esql.command.dense_vector.limit` rows, 1,000 by
 default. Rows past the limit are dropped from the results before the command
 runs, so a search on the generated vectors only considers the rows that remain.
+A `LIMIT` in the query can lower this cap but can't raise it. For example,
+`FROM books | DENSE_VECTOR v = title | LIMIT 5000` still embeds and returns at
+most 1,000 rows. To embed more rows, raise `esql.command.dense_vector.limit`.
 To control which rows are embedded, filter, sort, or
 [`SAMPLE`](/reference/query-languages/esql/commands/sample.md) the rows before
 `DENSE_VECTOR`. Refer to [Resource controls](#resource-controls).

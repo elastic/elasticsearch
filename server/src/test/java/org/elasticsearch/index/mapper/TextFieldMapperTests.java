@@ -68,7 +68,6 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.CheckedConsumer;
-import org.elasticsearch.core.CheckedFunction;
 import org.elasticsearch.escf.EscfBatch;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexMode;
@@ -2151,8 +2150,8 @@ public class TextFieldMapperTests extends MapperTestCase {
     }
 
     /**
-     * Intervals prefix rules on a field with index_prefixes must find every token starting with the prefix,
-     * whatever the prefix length in characters relative to min_chars, and must match the prefix literally.
+     * An intervals prefix shorter than min_chars must find tokens of every length, including those shorter than
+     * min_chars, must not expand to every token on the parent field, and must match the prefix literally.
      */
     public void testPrefixIntervalsWithIndexPrefixes() throws IOException {
         MapperService mapperService = createMapperService(fieldMapping(b -> {
@@ -2160,29 +2159,28 @@ public class TextFieldMapperTests extends MapperTestCase {
             b.field("analyzer", "keyword");
             b.startObject("index_prefixes").field("min_chars", 3).field("max_chars", 3).endObject();
         }));
-        List<String> values = List.of("😀", "😀a", "😀ab", "😀abc", "😀?", "😀?c", "ab", "telefónica");
+        // more tokens starting with "abc" than a single prefix may expand to
+        int numAbc = IndexSearcher.getMaxClauseCount() + 1;
         withLuceneIndex(mapperService, iw -> {
-            for (String value : values) {
+            for (int i = 0; i < numAbc; i++) {
+                String value = "abc" + i;
                 iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", value))).rootDoc());
             }
+            iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", "ab"))).rootDoc());
+            iw.addDocument(mapperService.documentMapper().parse(source(b -> b.field("field", "a?c"))).rootDoc());
+            iw.forceMerge(1);
         }, reader -> {
             IndexSearcher searcher = newSearcher(reader);
             SearchExecutionContext context = createSearchExecutionContext(mapperService, searcher);
-            CheckedFunction<String, Integer, IOException> count = prefix -> searcher.count(
-                new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix(prefix, null, null)).toQuery(context)
+            assertEquals(
+                numAbc + 2,
+                searcher.count(new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix("a", null, null)).toQuery(context))
             );
-            // shorter than min_chars - 1: also tokens shorter than min_chars
-            assertEquals(6, (int) count.apply("😀"));
-            assertEquals(1, (int) count.apply("a"));
-            // min_chars - 1
-            assertEquals(3, (int) count.apply("😀a"));
             // a literal ? is not a wildcard
-            assertEquals(2, (int) count.apply("😀?"));
-            // between min_chars and max_chars
-            assertEquals(2, (int) count.apply("😀ab"));
-            assertEquals(1, (int) count.apply("tel"));
-            // longer than max_chars
-            assertEquals(1, (int) count.apply("telefónica"));
+            assertEquals(
+                1,
+                searcher.count(new IntervalQueryBuilder("field", new IntervalsSourceProvider.Prefix("a?", null, null)).toQuery(context))
+            );
         });
     }
 

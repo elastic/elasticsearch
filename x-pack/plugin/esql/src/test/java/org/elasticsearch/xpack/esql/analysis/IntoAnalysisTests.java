@@ -16,6 +16,7 @@ import org.elasticsearch.xpack.esql.TestAnalyzer;
 import org.elasticsearch.xpack.esql.VersionMode;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
+import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
 import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
@@ -27,6 +28,7 @@ import org.junit.Before;
 
 import java.util.List;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.analyzer;
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
 import static org.hamcrest.Matchers.containsString;
@@ -35,6 +37,8 @@ import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.hasSize;
 
 public class IntoAnalysisTests extends AnalyzerTestCase {
+    private static final String UNBOUNDED_SORT_PREFIX = "INTO cannot be preceded by an unbounded SORT [SORT language_name]";
+
     public IntoAnalysisTests(VersionMode versionMode) {
         super(versionMode);
     }
@@ -93,6 +97,19 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         analyzer().addEmployees().error("FROM employees | SORT emp_no | KEEP emp_no | INTO dst", containsString(error));
         analyzer().addEmployees().error("FROM employees | SORT emp_no | LIMIT 5 | SORT emp_no | INTO dst", containsString(error));
         analyzer().error("ROW a = 1 | SORT a | INTO dst", containsString("INTO cannot be preceded by an unbounded SORT [SORT a]"));
+    }
+
+    /** The join reads its subquery into a hash table, so a SORT there is redundant and {@code PruneRedundantOrderBy} drops it. */
+    public void testSortInAJoinSubqueryIsAnEligibleSource() {
+        assumeTrue("LEFT OUTER JOIN requires snapshot builds", new EsqlConfig(TEST_FUNCTION_REGISTRY).isDevVersion());
+        String join = """
+            FROM employees
+            | EVAL language_code = languages
+            | LEFT OUTER JOIN (FROM languages | SORT language_name) ON language_code
+            """;
+        as(analyzer().addEmployees().addLanguages().query(join + "| INTO dst"), Into.class);
+        // The SORT of the main query is not redundant.
+        analyzer().addEmployees().addLanguages().error(join + "| SORT language_name | INTO dst", containsString(UNBOUNDED_SORT_PREFIX));
     }
 
     public void testSortThatAnAggregationMakesRedundantIsAnEligibleSource() {

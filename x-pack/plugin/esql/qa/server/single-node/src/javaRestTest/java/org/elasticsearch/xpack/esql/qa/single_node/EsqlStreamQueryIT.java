@@ -589,6 +589,27 @@ public class EsqlStreamQueryIT extends ESRestTestCase {
         );
     }
 
+    /**
+     * A SORT in the subquery of a LEFT OUTER JOIN is redundant, as the join reads the subquery into a hash table, and
+     * {@code PruneRedundantOrderBy} drops it, so the query is accepted as it is by {@code _query}.
+     */
+    public void testStoreNoneAcceptsASortInAJoinSubquery() throws IOException {
+        String esql = "FROM stream-test | LEFT OUTER JOIN (FROM stream-test | EVAL d2 = description | KEEP value, d2 | SORT value) "
+            + "ON value";
+        Streamed streamed = stream(streamBody(esql));
+        assertThat(streamed.rows(), hasSize(4));
+        assertThat(streamed.footer().get("complete"), equalTo(true));
+        assertStreamAgreesWithQueryIgnoringRowOrder(esql);
+    }
+
+    /** A SORT in an IN subquery is not made redundant, so it is rejected as it is by {@code _query}. */
+    public void testStoreNoneRejectsAnUnboundedSortInAnInSubquery() {
+        assertStreamRejected(
+            "{\"query\": \"FROM stream-test | WHERE value IN (FROM stream-test | SORT value | KEEP value)\"}",
+            "cannot yet have an unbounded SORT [SORT value]"
+        );
+    }
+
     /** A SORT whose input is capped by a LIMIT is bounded by it, so it is accepted as it is by {@code _query}. */
     public void testStoreNoneAcceptsASortBoundedByALimit() throws IOException {
         Streamed streamed = stream("{\"query\": \"FROM stream-test | LIMIT 2 | SORT value | KEEP value\"}");

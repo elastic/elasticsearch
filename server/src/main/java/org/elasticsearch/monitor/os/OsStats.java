@@ -202,6 +202,14 @@ public class OsStats implements Writeable, ToXContentFragment {
         public Swap(long total, long free) {
             assert total >= 0 : "expected total swap to be positive, got: " + total;
             assert free >= 0 : "expected free swap to be positive, got: " + free;
+            if (total < 0) {  
+                logger.error("negative total swap [{}] found in swap stats", total);
+                total = 0;
+            } 
+            if (free < 0) {
+                logger.error("negative free swap [{}] found in swap stats", free);
+                free = 0;
+            }
             this.total = total;
             this.free = free;
         }

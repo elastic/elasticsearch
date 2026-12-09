@@ -1416,6 +1416,16 @@ public class NumberColumnTransformTests extends ESTestCase {
         final BytesRefRecycler recycler = BytesRefRecycler.NON_RECYCLING_INSTANCE;
         for (float nonFinite : new float[] { Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY }) {
             for (NumberType type : NumberType.values()) {
+                final boolean integral = type != NumberType.FLOAT && type != NumberType.DOUBLE && type != NumberType.HALF_FLOAT;
+                if (integral && Float.isNaN(nonFinite)) {
+                    // The row path reads a numeric NaN as 0 for an integral type when coercing, so it is not rejected here either.
+                    try (
+                        EscfColumnData data = NumberColumnTransform.toSortableLongColumn(longAndFloatUnion(nonFinite), type, true, recycler)
+                    ) {
+                        assertNotNull(nonFinite + " into " + type, data);
+                    }
+                    continue;
+                }
                 expectThrows(
                     IllegalArgumentException.class,
                     nonFinite + " into " + type,
@@ -1606,10 +1616,14 @@ public class NumberColumnTransformTests extends ESTestCase {
         }
     }
 
-    /** JSON cannot say NaN, but other formats, and {@code 1e400}, can; the converters reject a non-finite double. */
+    /**
+     * JSON cannot say NaN, but other formats, and {@code 1e400}, can; the converters reject a non-finite double. The exception is a NaN
+     * for an integral type, which the row path reads as 0 when coercing, as Jackson's int and long casts do.
+     */
     public void testSkipping_nonFinite() {
         for (double bad : new double[] { Double.NaN, Double.POSITIVE_INFINITY }) {
             for (NumberType type : new NumberType[] { NumberType.DOUBLE, NumberType.INTEGER, NumberType.LONG }) {
+                final boolean readAsZero = Double.isNaN(bad) && type != NumberType.DOUBLE;
                 try (
                     EscfColumnBuilder builder = new EscfColumnBuilder(
                         EscfColumnBuilder.CollisionPolicy.MERGE,
@@ -1620,6 +1634,17 @@ public class NumberColumnTransformTests extends ESTestCase {
                     builder.setDouble(0, bad);
                     try (EscfColumnData data = builder.finish(1)) {
                         EscfColumn column = EscfColumn.from(data);
+                        if (readAsZero) {
+                            Converted coerced = convert(column, type, true, new MalformedSink());
+                            assertArrayEquals(bad + " " + type, new int[0], coerced.malformed());
+                            assertArrayEquals(bad + " " + type, new long[] { 0L }, coerced.values());
+                            assertArrayEquals(
+                                bad + " " + type + " without coerce",
+                                new int[] { 0 },
+                                convert(column, type, false, new MalformedSink()).malformed()
+                            );
+                            continue;
+                        }
                         expectThrows(
                             IllegalArgumentException.class,
                             bad + " " + type,

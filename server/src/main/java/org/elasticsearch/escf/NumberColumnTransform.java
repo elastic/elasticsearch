@@ -293,6 +293,14 @@ public final class NumberColumnTransform {
      *     through an int; an integer or a long is judged as the double it is
      */
     private static long narrowedDouble(double d, double min, double max, String typeName, boolean coerce, boolean truncateFirst) {
+        if (Double.isNaN(d)) {
+            // The row path reads a numeric NaN as 0 when coercing, as Jackson's (int) and (long) casts do, and rejects it otherwise
+            // as a lossy conversion. The range check below would reject it in both cases.
+            if (coerce) {
+                return 0L;
+            }
+            throw new IllegalArgumentException("Value [" + d + "] has a decimal part");
+        }
         final double judged = truncateFirst ? (d < 0 ? Math.ceil(d) : Math.floor(d)) : d;
         if (fitsRange(judged, min, max) == false) {
             throw new IllegalArgumentException("Value [" + d + "] is out of range for " + typeName);

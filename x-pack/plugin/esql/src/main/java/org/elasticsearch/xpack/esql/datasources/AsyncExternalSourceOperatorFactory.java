@@ -246,15 +246,17 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
      * {@code task_concurrency}; this ramps start inside {@link #startSliceQueueRead}. A
      * match on the first split must not open one reader per driver. The cap doubles when a
      * unit finishes or after {@link FilteredLimitReaderRamp#PROGRESS_PAGES} processed pages,
-     * while the LIMIT (observed or pushed) still has remaining rows, so a filter that matches
-     * nothing early still reaches full parallelism. A pushed LIMIT behind a pushed filter starts
+     * while the LIMIT (observed or pushed) still has remaining rows. Two widenings that accept
+     * no new hits start the parked producers together, so a needle is not scanned in doubling
+     * waves. A hit keeps the doubling. A pushed LIMIT behind a pushed filter starts
      * at the readers the same LIMIT would start without the filter (see
      * {@link Builder#filteredLimitRampStart}), never below this.
      */
     static final int FILTERED_LIMIT_READER_RAMP = 1;
     private final FilteredLimitReaderRamp<ParkedProducer> readerRamp = new FilteredLimitReaderRamp<>(
         this::noFurtherCandidates,
-        parked -> parked.state().buffer.noMoreInputs()
+        parked -> parked.state().buffer.noMoreInputs(),
+        this::activeRampLimiter
     );
     /**
      * Live operator buffers for this factory. Observed-LIMIT refill waits until every buffer is
@@ -496,6 +498,13 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         this.readConfigFingerprinter = readConfigFingerprinter == null ? schema -> "" : readConfigFingerprinter;
         this.unifiedReadSchema = unifiedReadSchema;
         this.sliceQueue = sliceQueue;
+        if (this.sliceQueue != null) {
+            this.sliceQueue.setThresholdSkip(split -> {
+                DynamicThreshold live = dynamicThreshold();
+                return live != null && SplitThresholdSkip.dominated(split, live, thresholdColumnName);
+            });
+            this.sliceQueue.setSkipPlan(this::noFurtherCandidates);
+        }
         this.errorPolicy = errorPolicy != null ? errorPolicy : formatReader.defaultErrorPolicy();
         this.parsingParallelism = Math.max(1, parsingParallelism);
         this.statsStripeSize = statsStripeSize;
@@ -1749,7 +1758,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                 return true;
             }
         }
-        Limiter limiter = sourceLimiter != null ? sourceLimiter : observedLimiter;
+        Limiter limiter = activeRampLimiter();
         return limiter != null && limiter.remaining() == 0;
     }
 
@@ -1879,14 +1888,24 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     /**
      * A unit finished and the LIMIT (observed, or pushed behind a pushed filter) still wants rows,
      * so open more of the parked drivers. Doubling (rather than +1) is what lets a selective filter reach
-     * {@code task_concurrency} without waiting out one split per extra reader.
+     * {@code task_concurrency} without waiting out one split per extra reader. Two such widenings that
+     * accept no new hits start the rest at once.
      */
-    private void maybeRampAfterUnit() {
+    private void maybeRampAfterUnit(ProducerState state) {
         if (filteredLimitRamp() == false || noFurtherCandidates()) {
             return;
         }
-        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.doubleCap();
+        // A pushed LIMIT is charged in deliverPage. An observed one is not until LimitOperator sees the page:
+        // read size() before outstandingEmitted, as pollPage raises the latter before dropping the former.
+        boolean uncharged = sourceLimiter == null && (state.buffer.size() > 0 || outstandingEmitted.get() > 0);
+        FilteredLimitReaderRamp.Drain<ParkedProducer> drain = readerRamp.onUnitEof(uncharged);
         dispatchParked(drain.toStart(), drain.toSkip());
+    }
+
+    /** Limiter the ramp watches. Pushed LIMIT wins over the downstream observed one. */
+    @Nullable
+    private Limiter activeRampLimiter() {
+        return sourceLimiter != null ? sourceLimiter : observedLimiter;
     }
 
     private void onPageEmitted() {
@@ -2330,7 +2349,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
                     snapshotFormatReaderStatus(state);
                     state.buffer.incSplitsProcessed();
                     closeCurrentIteratorAndFinishBytes(state);
-                    maybeRampAfterUnit();
+                    maybeRampAfterUnit(state);
                     runProducerLoop(state, completionListener);
                 }
                 case BLOCKED -> {
@@ -3767,6 +3786,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
 
     private void releaseOperator() {
         if (operatorRefCount.decrementAndGet() == 0) {
+            if (sliceQueue != null) {
+                sliceQueue.dropPrefetch();
+            }
             closeDynamicThreshold();
             FormatReaders.closeDistinctFrom(formatReader, registryPrototype);
             if (onClose != null) {
@@ -4163,6 +4185,9 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         } else {
             asyncMode = "sync-wrapper";
         }
+        String skipped = sliceQueue != null && sliceQueue.skippedByThreshold() > 0
+            ? ", splits_skipped_by_threshold=" + sliceQueue.skippedByThreshold()
+            : "";
         return "ExternalDataSourceOperator["
             + "storage="
             + storageProvider.getClass().getSimpleName()
@@ -4176,6 +4201,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
             + batchSize
             + ", maxBufferBytes="
             + ((long) maxBufferSize * Operator.TARGET_PAGE_SIZE)
+            + skipped
             + "]";
     }
 

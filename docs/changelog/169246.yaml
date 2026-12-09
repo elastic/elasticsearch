@@ -1,0 +1,5 @@
+area: Reindex
+issues: []
+pr: 169246
+summary: Add `bulk_max_size` to paginated search requests
+type: enhancement

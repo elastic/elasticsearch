@@ -118,6 +118,37 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         assertMatchesDsl(mapperService, doc, FIELD, denseResults(1, 1, 2, 3), 4);
     }
 
+    public void testFlatDenseByte() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("byte", "flat")));
+        BytesReference doc = smallDoc("byte", """
+            { "start_offset": 0, "end_offset": 3, "embeddings": [1, 2, 3, 4] },
+            { "start_offset": 4, "end_offset": 7, "embeddings": [4, 3, 2, 1] },
+            { "start_offset": 8, "end_offset": 13, "embeddings": [-3, 4, -1, 2] },
+            { "start_offset": 14, "end_offset": 18, "embeddings": [0, 0, 5, 5] }""");
+
+        assertMatchesDsl(mapperService, doc, FIELD, denseResults(1, 1, 2, 3), 4);
+    }
+
+    /**
+     * The chunks are 0, 1, 3 and 13 bits from the query {@code [1, 3]}, for chunks 3, 1, 0 and 2. Lucene's default codec scores by
+     * byte-wise Euclidean distance, not Hamming, so the chunks are chosen to give this order under both.
+     */
+    public void testFlatDenseBit() throws IOException {
+        var mapperService = createMapperService(false, mapping(denseField("bit", "flat")));
+        BytesReference doc = smallDoc("bit", """
+            { "start_offset": 0, "end_offset": 3, "embeddings": [0, 0] },
+            { "start_offset": 4, "end_offset": 7, "embeddings": [1, 2] },
+            { "start_offset": 8, "end_offset": 13, "embeddings": [-1, -1] },
+            { "start_offset": 14, "end_offset": 18, "embeddings": [1, 3] }""");
+        var results = denseResults(1, 3);
+
+        assertMatchesDsl(mapperService, doc, FIELD, results, 4);
+        withIndexedDocs(mapperService, doc, NUM_DOCS, indexed -> {
+            var expected = List.of("four", "two", "one", "three");
+            assertThat(load(mapperService, indexed, results, 4, true), equalTo(List.of(expected, expected)));
+        });
+    }
+
     /** Chunks with equal scores come back in the order they have in the text, whichever {@code order} asks for. */
     public void testChunksWithEqualScoresKeepTheirPosition() throws IOException {
         var mapperService = createMapperService(false, mapping(denseField("float", null)));
@@ -152,13 +183,24 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         });
     }
 
-    /** Where the DSL has no scoring query it returns no snippets, so the row is null instead of holding unscored chunks. */
+    /**
+     * Where the DSL has no scoring query it returns no snippets, so the row is null instead of holding unscored chunks. Here pruning is
+     * on and the shard has no sparse tokens.
+     */
     public void testNoScoringQueryGivesNull() throws IOException {
-        var mapperService = createMapperService(false, mapping(denseField("byte", "flat")));
-        BytesReference doc = smallDoc("byte", """
-            { "start_offset": 0, "end_offset": 3, "embeddings": [1, 2, 3, 4] },
-            { "start_offset": 4, "end_offset": 7, "embeddings": [4, 3, 2, 1] }""");
-        var results = denseResults(1, 1, 2, 3);
+        Map<String, Object> sparse = new LinkedHashMap<>(sparseField());
+        sparse.put(
+            "index_options",
+            Map.of(
+                "sparse_vector",
+                Map.of("prune", true, "pruning_config", Map.of("tokens_freq_ratio_threshold", 1, "tokens_weight_threshold", 0.5))
+            )
+        );
+        var mapperService = createMapperService(false, mapping(sparse));
+        BytesReference doc = doc(FIELD, FIELD, ".elser-2-elasticsearch", "{ \"task_type\": \"sparse_embedding\" }", """
+            { "start_offset": 0, "end_offset": 3, "embeddings": {} },
+            { "start_offset": 4, "end_offset": 7, "embeddings": {} }""");
+        var results = new TextExpansionResults(DEFAULT_RESULTS_FIELD, List.of(new WeightedToken("anchor", 1f)), false);
 
         withIndexedDocs(mapperService, doc, NUM_DOCS, indexed -> {
             assertThat(dslLeafQueries(indexed.context(), semanticFieldType(mapperService, FIELD), results), empty());
@@ -1466,7 +1508,16 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
         field.put("inference_id", elementType + "-endpoint");
         field.put(
             "model_settings",
-            Map.of("task_type", "text_embedding", "dimensions", 4, "similarity", "cosine", "element_type", elementType)
+            Map.of(
+                "task_type",
+                "text_embedding",
+                "dimensions",
+                dims(elementType),
+                "similarity",
+                similarity(elementType),
+                "element_type",
+                elementType
+            )
         );
         if (indexOptionsType != null) {
             field.put("index_options", Map.of("dense_vector", Map.of("type", indexOptionsType)));
@@ -1484,8 +1535,23 @@ public class SemanticChunksBlockLoaderTests extends ChunkScoringTestCase {
     }
 
     private static String denseModelSettings(String elementType) {
-        return Strings.format("""
-            { "task_type": "text_embedding", "dimensions": 4, "similarity": "cosine", "element_type": "%s" }""", elementType);
+        return Strings.format(
+            """
+                { "task_type": "text_embedding", "dimensions": %d, "similarity": "%s", "element_type": "%s" }""",
+            dims(elementType),
+            similarity(elementType),
+            elementType
+        );
+    }
+
+    /** Two bytes make 16 {@code bit} dimensions; the other element types have 4. */
+    private static int dims(String elementType) {
+        return elementType.equals("bit") ? 16 : 4;
+    }
+
+    /** A {@code bit} vector only supports {@code l2_norm}. */
+    private static String similarity(String elementType) {
+        return elementType.equals("bit") ? "l2_norm" : "cosine";
     }
 
     /** The four chunks of {@link #TEXT}, in which only the one at {@code best} points the way {@code [1, 0, 0, 0]} does. */

@@ -14,6 +14,8 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.SourceStatisticsSerializer;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
@@ -26,6 +28,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+
+import static org.hamcrest.Matchers.greaterThan;
 
 public class SchemaCacheEntryTests extends ESTestCase {
 
@@ -172,6 +176,38 @@ public class SchemaCacheEntryTests extends ESTestCase {
         assertFalse(rebuilt.get(0).synthetic());
         assertEquals(Nullability.FALSE, rebuilt.get(1).nullable());
         assertTrue(rebuilt.get(1).synthetic());
+    }
+
+    /** A warm resolve gives the element of a list of structs that the cold one did, and carries it in the weight. */
+    public void testToAttributesPreservesElementFields() {
+        EsField element = ElementFields.element(
+            "items",
+            Map.of(
+                "sku",
+                ElementFields.value("sku", DataType.KEYWORD),
+                "dims",
+                ElementFields.struct("dims", Map.of("w", ElementFields.value("w", DataType.DOUBLE)))
+            )
+        );
+        List<Attribute> schema = List.of(
+            new ReferenceAttribute(Source.EMPTY, null, "id", DataType.LONG, Nullability.TRUE, null, false),
+            new ReferenceAttribute(Source.EMPTY, null, "items", DataType.UNSUPPORTED, Nullability.TRUE, null, false, null, element)
+        );
+        SchemaCacheEntry withElement = SchemaCacheEntry.from(schema, "parquet", "p", Map.of(), Map.of());
+        SchemaCacheEntry flat = SchemaCacheEntry.from(
+            List.of(schema.get(0), attr("items", DataType.UNSUPPORTED)),
+            "parquet",
+            "p",
+            Map.of(),
+            Map.of()
+        );
+
+        List<Attribute> rebuilt = withElement.toAttributes();
+        assertNull(((ReferenceAttribute) rebuilt.get(0)).elementField());
+        assertEquals(element, ((ReferenceAttribute) rebuilt.get(1)).elementField());
+        assertNull("no column carries an element", flat.columnElements());
+        assertThat(withElement.estimatedBytes(), greaterThan(flat.estimatedBytes()));
+        assertEquals(element, ((ReferenceAttribute) withElement.withSafeMetadata(Map.of()).toAttributes().get(1)).elementField());
     }
 
     public void testFromPrimitivesRejectsMismatchedColumnArrays() {

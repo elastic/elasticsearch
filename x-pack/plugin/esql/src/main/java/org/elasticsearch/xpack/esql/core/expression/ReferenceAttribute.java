@@ -14,6 +14,7 @@ import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.tree.NodeInfo;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamOutput;
 
@@ -34,6 +35,8 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
     private static final TransportVersion ESQL_TO_TEXT_VALUES_ANALYZER = TransportVersion.fromName("esql_to_text_values_analyzer");
 
     private final String valuesAnalyzer;
+    @Nullable
+    private final EsField elementField;
 
     @Deprecated
     /**
@@ -75,14 +78,43 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
         boolean synthetic,
         @Nullable String valuesAnalyzer
     ) {
+        this(source, qualifier, name, dataType, nullability, id, synthetic, valuesAnalyzer, null);
+    }
+
+    /**
+     * @param elementField what one element of a dataset's list of structs holds, as {@code ElementFields} builds it, or
+     *                     {@code null} for every other column. It is discovered with the schema and is not sent to other
+     *                     nodes: nothing after analysis reads it.
+     */
+    public ReferenceAttribute(
+        Source source,
+        @Nullable String qualifier,
+        String name,
+        DataType dataType,
+        Nullability nullability,
+        @Nullable NameId id,
+        boolean synthetic,
+        @Nullable String valuesAnalyzer,
+        @Nullable EsField elementField
+    ) {
         super(source, qualifier, name, dataType, nullability, id, synthetic);
         this.valuesAnalyzer = valuesAnalyzer;
+        this.elementField = elementField;
     }
 
     @Override
     @Nullable
     public String valuesAnalyzer() {
         return valuesAnalyzer;
+    }
+
+    /**
+     * What one element of this list of structs holds, as discovered with a dataset's schema. {@code null} for every other column,
+     * and also wherever the description was not kept: after a copy from another node, or where the column was rebuilt.
+     */
+    @Nullable
+    public EsField elementField() {
+        return elementField;
     }
 
     @Override
@@ -153,9 +185,9 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
         NameId id,
         boolean synthetic
     ) {
-        // clone's signature is fixed by Attribute, so the values analyzer is always carried over from this instance;
-        // the withName/withId/... helpers routing through clone cannot silently drop it.
-        return new ReferenceAttribute(source, qualifier, name, dataType, nullability, id, synthetic, valuesAnalyzer);
+        // clone's signature is fixed by Attribute, so the values analyzer and the element field are always carried over from
+        // this instance; the withName/withId/... helpers routing through clone cannot silently drop them.
+        return new ReferenceAttribute(source, qualifier, name, dataType, nullability, id, synthetic, valuesAnalyzer, elementField);
     }
 
     @Override
@@ -169,19 +201,22 @@ public final class ReferenceAttribute extends TypedAttribute implements Analyzed
             nullable(),
             id(),
             synthetic(),
-            valuesAnalyzer
+            valuesAnalyzer,
+            elementField
         );
     }
 
     @Override
     protected int innerHashCode(boolean ignoreIds) {
-        return Objects.hash(super.innerHashCode(ignoreIds), valuesAnalyzer);
+        return Objects.hash(super.innerHashCode(ignoreIds), valuesAnalyzer, elementField);
     }
 
     @Override
     protected boolean innerEquals(Object o, boolean ignoreIds) {
         var other = (ReferenceAttribute) o;
-        return super.innerEquals(other, ignoreIds) && Objects.equals(valuesAnalyzer, other.valuesAnalyzer);
+        return super.innerEquals(other, ignoreIds)
+            && Objects.equals(valuesAnalyzer, other.valuesAnalyzer)
+            && Objects.equals(elementField, other.elementField);
     }
 
     @Override

@@ -13,6 +13,8 @@ import org.elasticsearch.xpack.esql.core.expression.Nullability;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalClientException;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.SkipWarnings;
@@ -465,6 +467,39 @@ public final class SchemaReconciliation {
                     + STRICT_MISMATCH_FIX
             );
         }
+        // What one element of a list of structs holds is part of the column, so strict compares it too.
+        EsField refElement = ElementFields.of(refAttr);
+        EsField fileElement = ElementFields.of(fileAttr);
+        if (Objects.equals(refElement, fileElement) == false) {
+            throw new IllegalArgumentException(
+                "["
+                    + label.apply(filePath)
+                    + "]: column ["
+                    + fileAttr.name()
+                    + "] is "
+                    + describeElement(fileElement, refElement)
+                    + ", in ["
+                    + label.apply(refPath)
+                    + "] it is "
+                    + describeElement(refElement, fileElement)
+                    + STRICT_MISMATCH_FIX
+            );
+        }
+    }
+
+    /** {@code element} as a strict mismatch names it: the fields where it differs from {@code other}, or all of them when there is none. */
+    private static String describeElement(@Nullable EsField element, @Nullable EsField other) {
+        if (element == null) {
+            return "not a list of structs";
+        }
+        if (other == null) {
+            return "a list of structs of [" + ElementFields.describe(element) + "]";
+        }
+        String differing = ElementFields.describeDifference(element, other);
+        // Strict pairs columns by name, so two unequal elements cannot both be a subset of the other.
+        return differing.isEmpty()
+            ? "a list of structs without [" + ElementFields.describeDifference(other, element) + "]"
+            : "a list of structs with [" + differing + "]";
     }
 
     /**
@@ -508,12 +543,13 @@ public final class SchemaReconciliation {
 
     /**
      * Same as {@link #reconcileUnionByName(Map, Consumer, SchemaInterner)}, refusing once the merged schema has more
-     * than {@code maxFields} columns. Each file is already held to the schema cap by its reader, but files whose
-     * columns diverge merge into a schema that is the sum of their distinct names, so the per-file cap does not bound
-     * it. The check runs as columns are added, so a merge that is too wide stops before the rest of it is built. It
-     * also bounds the merge scratch below, which has one entry per merged column.
+     * than {@code maxFields} columns and element fields. Each file is already held to the schema cap by its reader, but
+     * files whose columns diverge merge into a schema that is the sum of their distinct names, so the per-file cap does
+     * not bound it. Columns are checked as they are added, so a merge that is too wide stops before the rest of it is
+     * built, and that also bounds the merge scratch below, which has one entry per merged column. The fields of the
+     * merged elements are counted once every file is merged.
      *
-     * @param maxFields the most columns the merged schema may have
+     * @param maxFields the most columns and element fields the merged schema may have
      * @throws ExternalClientException (400) when the merged schema exceeds {@code maxFields}
      */
     public static Result reconcileUnionByName(
@@ -549,25 +585,30 @@ public final class SchemaReconciliation {
                 MergeEntry existing = unified.get(name);
                 if (existing == null) {
                     boolean attrNullable = attr.nullable() == Nullability.TRUE;
-                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath));
+                    unified.put(name, new MergeEntry(attr.dataType(), attrNullable, filePath, ElementFields.of(attr)));
                     if (unified.size() > maxFields) {
-                        throw ExternalClientException.schemaTooWide(
-                            "the union of the files' columns has more than [" + maxFields + "] columns; "
-                            // At the ceiling raising the cap is rejected too, so point at declaring the columns.
-                                + (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
-                                    ? "declare the dataset's columns with [dynamic: false] to skip inference"
-                                    : "raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields] "
-                                        + "to merge a wider schema")
-                        );
+                        throw ExternalClientException.schemaTooWide(unionTooWideMessage(maxFields));
                     }
                 } else {
                     if (existing.type != attr.dataType()) {
                         existing.type = widenToCommonOrKeyword(existing.type, attr.dataType());
                     }
+                    existing.mergeElement(ElementFields.of(attr));
                     boolean fileIsNullable = attr.nullable() == Nullability.TRUE;
                     existing.nullable = existing.nullable || fileIsNullable;
                 }
             }
+        }
+
+        // The fields of the merged elements count toward the cap as columns do, as they did when each file was read. They are
+        // counted once every file is merged: a later file can drop a column's element, so a running count would make the refusal
+        // depend on the order the files are listed in.
+        int width = unified.size();
+        for (MergeEntry entry : unified.values()) {
+            width += entry.element() == null ? 0 : ElementFields.fieldCount(entry.element());
+        }
+        if (width > maxFields) {
+            throw ExternalClientException.schemaTooWide(unionTooWideMessage(maxFields));
         }
 
         emitKeywordFallbackWarnings(unified, contributions, warningSink, label);
@@ -591,7 +632,7 @@ public final class SchemaReconciliation {
             String name = e.getKey();
             MergeEntry me = e.getValue();
             Nullability nullability = me.nullable ? Nullability.TRUE : Nullability.FALSE;
-            unifiedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, me.type, nullability, null, false));
+            unifiedSchema.add(new ReferenceAttribute(Source.EMPTY, null, name, me.type, nullability, null, false, null, me.element()));
         }
 
         Map<StoragePath, FileSchemaInfo> perFileInfo = new LinkedHashMap<>();
@@ -627,6 +668,14 @@ public final class SchemaReconciliation {
         }
 
         return new Result(new ExternalSchema(unifiedSchema), Map.copyOf(perFileInfo));
+    }
+
+    private static String unionTooWideMessage(int maxFields) {
+        return "the union of the files' columns has more than [" + maxFields + "] columns; "
+        // At the ceiling raising the cap is rejected too, so point at declaring the columns.
+            + (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS
+                ? "declare the dataset's columns with [dynamic: false] to skip inference"
+                : "raise [esql.external.schema_max_fields] or the dataset's [schema_max_fields] to merge a wider schema");
     }
 
     static ColumnMapping computeMapping(List<Attribute> unifiedSchema, List<Attribute> fileSchema) {
@@ -817,10 +866,38 @@ public final class SchemaReconciliation {
         boolean nullable;
         final StoragePath firstSeenIn;
 
-        MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn) {
+        /** What one element holds while every file seen so far has the column as a list of structs; see {@link #mergeElement}. */
+        @Nullable
+        private EsField element;
+        private boolean elementLost;
+
+        MergeEntry(DataType type, boolean nullable, StoragePath firstSeenIn, @Nullable EsField element) {
             this.type = type;
             this.nullable = nullable;
             this.firstSeenIn = firstSeenIn;
+            this.element = element;
+            this.elementLost = element == null;
+        }
+
+        /**
+         * Merges another file's element into this column's, field by field with the rule for the column's own type. A file whose
+         * column is no list of structs leaves the column without element fields, as a type no other widening reaches does.
+         */
+        void mergeElement(@Nullable EsField other) {
+            if (elementLost) {
+                return;
+            }
+            if (other == null) {
+                element = null;
+                elementLost = true;
+                return;
+            }
+            element = ElementFields.union(element, other, SchemaReconciliation::widenToCommonOrKeyword);
+        }
+
+        @Nullable
+        EsField element() {
+            return element;
         }
     }
 

@@ -85,6 +85,8 @@ import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.predicate.regex.WildcardPattern;
 import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.DataType;
+import org.elasticsearch.xpack.esql.core.type.ElementFields;
+import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.util.StringUtils;
 import org.elasticsearch.xpack.esql.datasources.ExternalIoExecutors;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
@@ -746,6 +748,216 @@ public class ParquetFormatReaderTests extends ESTestCase {
         assertFalse("no stats for the list-of-map column", cols.containsKey("ml"));
         assertTrue(cols.containsKey("id"));
         assertEquals(OptionalLong.of(0L), cols.get("id").nullCount());
+    }
+
+    /**
+     * A list of structs stays one unsupported column, and carries what one element holds. Each field of the element has the type
+     * the same Parquet type has as a top-level column.
+     */
+    public void testListOfStructsDescribesItsElement() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional binary top_sku (UTF8);
+              optional int32 top_qty;
+              optional int64 top_at (TIMESTAMP(MICROS,true));
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary sku (UTF8);
+                    optional int32 qty;
+                    optional int64 at (TIMESTAMP(MICROS,true));
+                  }
+                }
+              }
+            }
+            """);
+        Map<String, Attribute> columns = byName(schemaOf(schema));
+
+        Attribute items = columns.get("items");
+        assertEquals(DataType.UNSUPPORTED, items.dataType());
+        EsField element = ((ReferenceAttribute) items).elementField();
+        assertNotNull(element);
+        assertEquals("at:date_nanos, qty:integer, sku:keyword", ElementFields.describe(element));
+        assertEquals(columns.get("top_sku").dataType(), element.getProperties().get("sku").getDataType());
+        assertEquals(columns.get("top_qty").dataType(), element.getProperties().get("qty").getDataType());
+        assertEquals(columns.get("top_at").dataType(), element.getProperties().get("at").getDataType());
+        assertNull("an ordinary column carries no element", ((ReferenceAttribute) columns.get("id")).elementField());
+    }
+
+    /** A struct inside the element is an object of its fields; a list of structs inside it carries its own element. */
+    public void testElementWithStructAndInnerListOfStructs() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional group dims {
+                      optional double w;
+                      optional double h;
+                    }
+                    optional group parts (LIST) {
+                      repeated group list {
+                        optional group element {
+                          optional binary name (UTF8);
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            """);
+        EsField element = ((ReferenceAttribute) byName(schemaOf(schema)).get("items")).elementField();
+        assertNotNull(element);
+        assertEquals("dims.h:double, dims.w:double, parts:nested[name:keyword]", ElementFields.describe(element));
+        EsField parts = element.getProperties().get("parts");
+        assertTrue(ElementFields.isCollection(parts));
+        assertEquals(DataType.KEYWORD, parts.getProperties().get("name").getDataType());
+    }
+
+    /** Lists of primitives, lists of maps and the legacy two-level list of a primitive describe no element. */
+    public void testOtherListsDescribeNoElement() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group ints (LIST) {
+                repeated group list {
+                  optional int32 element;
+                }
+              }
+              optional group ml (LIST) {
+                repeated group list {
+                  optional group element (MAP) {
+                    repeated group key_value {
+                      required binary key (UTF8);
+                      optional int64 value;
+                    }
+                  }
+                }
+              }
+              optional group legacy (LIST) {
+                repeated int32 array;
+              }
+            }
+            """);
+        Map<String, Attribute> columns = byName(schemaOf(schema));
+        assertEquals(DataType.INTEGER, columns.get("ints").dataType());
+        for (String name : List.of("ints", "ml", "legacy")) {
+            assertNull(name, ((ReferenceAttribute) columns.get(name)).elementField());
+        }
+    }
+
+    /** The fields of an element count toward the schema's width cap as columns do, and over it the schema is refused as on main. */
+    public void testElementFieldsCountTowardTheWidthCap() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary sku (UTF8);
+                    optional int32 qty;
+                    optional double price;
+                  }
+                }
+              }
+            }
+            """);
+        byte[] parquetData = createParquetFile(schema, factory -> List.of());
+        // id, items and three element fields
+        assertEquals(
+            2,
+            new ParquetFormatReader(blockFactory).withSchemaMaxFields(5).metadata(createStorageObject(parquetData)).schema().size()
+        );
+        ExternalClientException e = expectThrows(
+            ExternalClientException.class,
+            () -> new ParquetFormatReader(blockFactory).withSchemaMaxFields(4).metadata(createStorageObject(parquetData))
+        );
+        assertThat(e.getMessage(), endsWith(ParquetFormatReader.schemaWidthMessage(4)));
+    }
+
+    /**
+     * Split discovery types a file by its columns alone: a file whose element fields alone push it past the cap still has its
+     * statistics typed, as it did before elements were described.
+     */
+    public void testSplitColumnTypesDoNotCountElementFields() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              required int64 id;
+              optional group items (LIST) {
+                repeated group list {
+                  optional group element {
+                    optional binary sku (UTF8);
+                    optional int32 qty;
+                    optional double price;
+                  }
+                }
+              }
+            }
+            """);
+        byte[] parquetData = createParquetFile(schema, factory -> {
+            Group row = factory.newGroup();
+            row.add("id", 1L);
+            return List.of(row);
+        });
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withSchemaMaxFields(4);
+        List<RangeAwareFormatReader.SplitRange> ranges = reader.discoverSplitRanges(createStorageObject(parquetData));
+        assertFalse(ranges.isEmpty());
+        for (RangeAwareFormatReader.SplitRange range : ranges) {
+            assertEquals(Map.of("id", DataType.LONG, "items", DataType.UNSUPPORTED), range.fileColumnTypes());
+        }
+    }
+
+    /** A field name with a dot in it is one field of the element, as a column of that name is one column. */
+    public void testElementFieldNamedWithADotIsOneField() throws Exception {
+        MessageType schema = Types.buildMessage()
+            .optionalGroup()
+            .as(LogicalTypeAnnotation.listType())
+            .repeatedGroup()
+            .optionalGroup()
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("a")
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named("a.b")
+            .optional(PrimitiveType.PrimitiveTypeName.INT64)
+            .named(".")
+            .named("element")
+            .named("list")
+            .named("items")
+            .named("test_schema");
+        EsField element = ((ReferenceAttribute) byName(schemaOf(schema)).get("items")).elementField();
+        assertNotNull(element);
+        assertEquals(List.of(".", "a", "a.b"), List.copyOf(element.getProperties().keySet()));
+    }
+
+    /** The legacy two-level list, whose repeated group is the element, describes its element as the standard list does. */
+    public void testLegacyTwoLevelListOfStructsDescribesItsElement() throws Exception {
+        MessageType schema = MessageTypeParser.parseMessageType("""
+            message test_schema {
+              optional group items (LIST) {
+                repeated group array {
+                  optional binary sku (UTF8);
+                  optional int32 qty;
+                }
+              }
+            }
+            """);
+        EsField element = ((ReferenceAttribute) byName(schemaOf(schema)).get("items")).elementField();
+        assertNotNull(element);
+        assertEquals("qty:integer, sku:keyword", ElementFields.describe(element));
+    }
+
+    private List<Attribute> schemaOf(MessageType schema) throws IOException {
+        byte[] parquetData = createParquetFile(schema, factory -> List.of());
+        return new ParquetFormatReader(blockFactory).metadata(createStorageObject(parquetData)).schema();
+    }
+
+    private static Map<String, Attribute> byName(List<Attribute> schema) {
+        Map<String, Attribute> byName = new HashMap<>();
+        for (Attribute attribute : schema) {
+            byName.put(attribute.name(), attribute);
+        }
+        return byName;
     }
 
     /**

@@ -299,6 +299,53 @@ public class TextFieldTypeTests extends FieldTypeTestCase {
         assertEquals(Intervals.fixField("field._index_prefix", Intervals.term(new BytesRef("foo"))), prefixIntervals);
     }
 
+    /**
+     * min_chars and max_chars count characters, so a non-ASCII prefix whose UTF-8 encoding is longer
+     * than max_chars bytes must still be answered from the prefix subfield.
+     */
+    public void testPrefixIntervalsWithIndexedPrefixesNonAscii() {
+        TextFieldType ft = createFieldType();
+        ft.setIndexPrefixes(3, 10);
+
+        // 10 chars, 11 bytes
+        BytesRef telefonica = new BytesRef("telefónica");
+        assertEquals(Intervals.fixField("field._index_prefix", Intervals.term(telefonica)), ft.prefixIntervals(telefonica, MOCK_CONTEXT));
+
+        // 6 chars, 12 bytes
+        BytesRef cyrillic = new BytesRef("распро");
+        assertEquals(Intervals.fixField("field._index_prefix", Intervals.term(cyrillic)), ft.prefixIntervals(cyrillic, MOCK_CONTEXT));
+
+        // 11 chars is still longer than max_chars
+        BytesRef tooLong = new BytesRef("telefónicas");
+        assertEquals(Intervals.prefix(tooLong), ft.prefixIntervals(tooLong, MOCK_CONTEXT));
+
+        // 2 chars, 4 bytes: shorter than min_chars, so it must not be looked up as a single prefix term
+        BytesRef shortPrefix = new BytesRef("ра");
+        assertEquals(
+            Intervals.or(
+                Intervals.fixField("field._index_prefix", Intervals.wildcard(new BytesRef("ра?"), IndexSearcher.getMaxClauseCount())),
+                Intervals.term(shortPrefix)
+            ),
+            ft.prefixIntervals(shortPrefix, MOCK_CONTEXT)
+        );
+
+        // a supplementary character is 1 code point, but 2 UTF-16 chars and 4 bytes
+        ft.setIndexPrefixes(2, 2);
+        BytesRef emoji = new BytesRef("😀");
+        assertEquals(
+            Intervals.or(
+                Intervals.fixField("field._index_prefix", Intervals.wildcard(new BytesRef("😀?"), IndexSearcher.getMaxClauseCount())),
+                Intervals.term(emoji)
+            ),
+            ft.prefixIntervals(emoji, MOCK_CONTEXT)
+        );
+        BytesRef emojiTwoCodePoints = new BytesRef("😀a");
+        assertEquals(
+            Intervals.fixField("field._index_prefix", Intervals.term(emojiTwoCodePoints)),
+            ft.prefixIntervals(emojiTwoCodePoints, MOCK_CONTEXT)
+        );
+    }
+
     public void testWildcardIntervalsWithIndexedPrefixes() {
         TextFieldType ft = createFieldType();
         ft.setIndexPrefixes(1, 4);

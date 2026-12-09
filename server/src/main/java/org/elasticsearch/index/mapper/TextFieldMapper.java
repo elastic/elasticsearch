@@ -807,13 +807,16 @@ public final class TextFieldMapper extends FieldMapper {
             if (getTextSearchInfo().hasPositions() == false) {
                 throw new IllegalArgumentException("Cannot create intervals over a field [" + name() + "] without indexed positions");
             }
-            if (term.length > maxChars) {
+            // similar to how the prefix subfield is built, count characters (code points)
+            String prefix = term.utf8ToString();
+            int length = prefix.codePointCount(0, prefix.length());
+            if (length > maxChars) {
                 return Intervals.prefix(term);
             }
-            if (term.length >= minChars) {
+            if (length >= minChars) {
                 return Intervals.fixField(name(), Intervals.term(term));
             }
-            String wildcardTerm = term.utf8ToString() + "?".repeat(Math.max(0, minChars - term.length));
+            String wildcardTerm = prefix + "?".repeat(Math.max(0, minChars - length));
             return Intervals.or(
                 Intervals.fixField(name(), Intervals.wildcard(new BytesRef(wildcardTerm), IndexSearcher.getMaxClauseCount())),
                 Intervals.term(term)

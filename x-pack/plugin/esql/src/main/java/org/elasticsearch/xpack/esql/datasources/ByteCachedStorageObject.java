@@ -318,6 +318,22 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         throws IOException {
         boolean filled = fillOnThisThread(key, rangeToWrite, owner);
         (filled ? cache.counters().blockingMisses : cache.counters().blockingHits).increment();
+        return readFromCache(key, rangeToRead, rangeToWrite, target, owner, blockingFill(rangeToWrite.start(), owner), false);
+    }
+
+    /**
+     * Reads {@code rangeToRead} into {@code target}, leaving what is missing of {@code rangeToWrite} to {@code writer} and waiting only
+     * for the bytes of {@code rangeToRead}.
+     */
+    private int readFromCache(
+        ByteCacheKey key,
+        ByteRange rangeToRead,
+        ByteRange rangeToWrite,
+        ByteBuffer target,
+        Waits owner,
+        SharedBlobCacheService.RangeMissingHandler writer,
+        boolean streamCounters
+    ) throws IOException {
 
         int length = Math.toIntExact(rangeToRead.length());
         ByteBuffer window = target.duplicate();
@@ -327,14 +343,17 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
         int n = 0;
         try {
             owner.track(read);
-            cacheFile(key).populate(
+            long absent = cacheFile(key).populate(
                 rangeToWrite,
                 rangeToRead,
                 (channel, channelPos, relativePos, len) -> SharedBytes.readCacheFile(channel, channelPos, relativePos, len, scope),
-                blockingFill(rangeToWrite.start(), owner),
+                writer,
                 delegate.path().toString(),
                 ActionListener.wrap(read::complete, read::completeExceptionally)
             );
+            if (streamCounters) {
+                (absent > 0 ? cache.counters().streamMisses : cache.counters().streamHits).increment();
+            }
             n = await(read, owner);
             return n;
         } finally {
@@ -384,8 +403,9 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
     }
 
     /**
-     * Fills a gap a blocking read claimed: streams it from this object's delegate into the cache file on the current thread. The
-     * provider stream is registered with {@code owner}, so closing the reader's stream or object aborts the fetch.
+     * Fills a gap a blocking read or a stream claimed: streams it from this object's delegate into the cache file, on the thread the
+     * blob cache runs it on (the reader's own for a blocking read, the fill pool for a stream). The provider stream is registered with
+     * {@code owner}, so closing the reader's stream or object aborts the fetch.
      */
     private SharedBlobCacheService.RangeMissingHandler blockingFill(long writeStart, Waits owner) {
         return (channel, channelPos, streamFactory, relativePos, len, progressUpdater, completion) -> ActionListener.completeWith(
@@ -486,12 +506,16 @@ final class ByteCachedStorageObject implements StorageObject, ResumeBypassingSto
             );
             buffer.clear();
             try {
-                int n = readThroughCache(
+                int n = readFromCache(
                     key,
                     ByteRange.of(position, readEnd),
                     ByteRange.of(writeStart, writeEnd),
                     buffer,
-                    waitsOfThisStream
+                    waitsOfThisStream,
+                    // Not claimed on this thread first: the blob cache fills the gap on the fill pool and reports progress as the
+                    // bytes land, so this read returns once its own bytes are in while the rest of the region is still arriving.
+                    blockingFill(writeStart, waitsOfThisStream),
+                    true
                 );
                 buffer.flip();
                 position += n;

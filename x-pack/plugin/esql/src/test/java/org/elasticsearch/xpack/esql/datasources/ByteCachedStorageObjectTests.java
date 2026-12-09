@@ -56,6 +56,8 @@ import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
 public class ByteCachedStorageObjectTests extends ESTestCase {
 
     private static final int REGION_SIZE = 64 * 1024;
+    /** Smaller than a region, so a fill reports progress several times per region. */
+    private static final int COPY_BUFFER_SIZE = 8 * 1024;
     private static final int CACHE_SIZE = 16 * REGION_SIZE;
     private static final DirectBufferFactory HEAP = length -> new DirectReadBuffer(ByteBuffer.allocate(length), () -> {});
 
@@ -69,11 +71,18 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
     }
 
     private void startCache(Executor fillExecutor, long maxFillHeap) throws IOException {
+        startCache(fillExecutor, maxFillHeap, REGION_SIZE);
+    }
+
+    private void startCache(Executor fillExecutor, long maxFillHeap, int regionSize) throws IOException {
         Settings settings = Settings.builder()
             .put(NODE_NAME_SETTING.getKey(), "node")
-            .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(CACHE_SIZE).getStringRep())
-            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(REGION_SIZE).getStringRep())
-            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(REGION_SIZE).getStringRep())
+            .put(
+                SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(),
+                ByteSizeValue.ofBytes((long) CACHE_SIZE / REGION_SIZE * regionSize).getStringRep()
+            )
+            .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
+            .put(SharedBlobCacheService.SHARED_CACHE_RANGE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(regionSize).getStringRep())
             .put("path.home", createTempDir())
             .build();
         taskQueue = new DeterministicTaskQueue();
@@ -88,7 +97,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             new DefaultEvictionPolicy<>(),
             DatasetByteCache.CACHE_FILE_NAME
         );
-        cache = new DatasetByteCache(service, fillExecutor, DatasetByteCache.FILL_THREAD_POOL, null, maxFillHeap);
+        cache = new DatasetByteCache(service, fillExecutor, DatasetByteCache.FILL_THREAD_POOL, null, maxFillHeap, COPY_BUFFER_SIZE);
     }
 
     @After
@@ -239,6 +248,37 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertTrue(failure.get() instanceof IOException);
     }
 
+    /**
+     * A cold stream reads the start of a region while the rest of the region is still arriving, so decoding overlaps the download
+     * as it does without the cache.
+     */
+    public void testColdStreamReadsWhileTheRegionIsStillArriving() throws Exception {
+        // A region larger than a stream's buffer, so the first read needs only the start of the region.
+        int regionSize = 4 * ByteCachedStorageObject.STREAM_BUFFER_SIZE;
+        startCache(r -> new Thread(r, "fill").start(), Long.MAX_VALUE, regionSize);
+        FakeStore store = new FakeStore();
+        byte[] content = store.put("s3://bucket/m.csv.gz", regionSize, "v1");
+        store.gateAt = 2L * ByteCachedStorageObject.STREAM_BUFFER_SIZE;
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/m.csv.gz"));
+        try {
+            InputStream stream = object.newStream(0, regionSize);
+            PlainActionFuture<byte[]> first = new PlainActionFuture<>();
+            Thread reader = new Thread(() -> ActionListener.completeWith(first, () -> stream.readNBytes(100)));
+            reader.start();
+            assertArrayEquals(
+                "the first bytes arrive before the rest of the region",
+                slice(content, 0, 100),
+                first.get(10, TimeUnit.SECONDS)
+            );
+            store.gate.countDown();
+            assertArrayEquals(slice(content, 100, regionSize - 100), stream.readAllBytes());
+            reader.join();
+            stream.close();
+        } finally {
+            store.gate.countDown();
+        }
+    }
+
     /** Closing a stream aborts the fill it is running on its own thread, as closing an uncached stream aborts its request. */
     public void testClosingAStreamAbortsItsOwnFill() throws Exception {
         startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
@@ -384,6 +424,9 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         final CountDownLatch streamParked = new CountDownLatch(1);
         volatile boolean parkAsync;
         volatile boolean blockStreams;
+        /** When not negative, streams deliver the bytes before this file offset and then wait for {@link #gate}. */
+        volatile long gateAt = -1;
+        final CountDownLatch gate = new CountDownLatch(1);
 
         byte[] put(String path, int size, String version) {
             byte[] bytes = randomByteArrayOfLength(size);
@@ -455,6 +498,47 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         public void close() {}
     }
 
+    /** Delivers the bytes before the store's gate offset at once, as a download whose first part has arrived, and the rest later. */
+    private static final class GatedStream extends InputStream {
+        private final FakeStore store;
+        private final byte[] content;
+        private final int end;
+        private int position;
+
+        GatedStream(FakeStore store, byte[] content, int position, int end) {
+            this.store = store;
+            this.content = content;
+            this.position = position;
+            this.end = end;
+        }
+
+        @Override
+        public int read() throws IOException {
+            byte[] one = new byte[1];
+            return read(one, 0, 1) <= 0 ? -1 : one[0] & 0xFF;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            if (position >= end) {
+                return -1;
+            }
+            if (position >= store.gateAt) {
+                try {
+                    store.gate.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(e);
+                }
+            }
+            int limit = position < store.gateAt ? (int) Math.min(end, store.gateAt) : end;
+            int n = Math.min(len, limit - position);
+            System.arraycopy(content, position, b, off, n);
+            position += n;
+            return n;
+        }
+    }
+
     private static final class FakeObject implements StorageObject {
         private final FakeStore store;
         private final StoragePath path;
@@ -498,6 +582,9 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
                         streamClosed.countDown();
                     }
                 };
+            }
+            if (store.gateAt >= 0) {
+                return new GatedStream(store, content, (int) position, end);
             }
             return new ByteArrayInputStream(content, (int) position, end - (int) position);
         }

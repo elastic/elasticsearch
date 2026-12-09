@@ -2712,6 +2712,27 @@ public class FileSplitProvider implements SplitProvider {
 
     private PlanResult planResultFromCachedRanges(ResolvedFile file, List<SplitRange> ranges) {
         if (ranges.isEmpty()) {
+            // A parsed footer with no row groups. A harvest that says 0 rows has to stay on the split;
+            // the whole-file fallback carries no count, so a partition aggregate would scan the file.
+            ExternalSplit empty = zeroRowSplit(
+                file.filePath(),
+                file.fileLength(),
+                file.format(),
+                file.config(),
+                file.partitionValues(),
+                file.columnMapping(),
+                file.readSchema(),
+                file.reconciledTypes(),
+                file.declaredReadSpec(),
+                file.inferredFileTypes(),
+                file.statistics(),
+                file.foldedSourceMetadata(),
+                implicitNullsFor(file),
+                file.unknownNativeTypes()
+            );
+            if (empty != null) {
+                return new PlanResult.Splits(List.of(empty));
+            }
             return new PlanResult.Splits(
                 List.of(
                     wholeFileSplit(
@@ -4244,13 +4265,58 @@ public class FileSplitProvider implements SplitProvider {
                 return true;
             }
 
+            // The harvest already says this file has no rows. Emitting that split skips a footer open
+            // whose only result would be an empty range list.
+            ExternalSplit knownEmpty = zeroRowSplit(
+                filePath,
+                fileLength,
+                format,
+                config,
+                partitionValues,
+                columnMapping,
+                readSchema,
+                reconciledTypes,
+                declaredReadSpec,
+                inferredFileTypes,
+                fileStatistics,
+                foldedSourceMetadata,
+                implicitNullsFor(reader),
+                unknownNativeTypes
+            );
+            if (knownEmpty != null) {
+                splits.add(knownEmpty);
+                return true;
+            }
+
             try {
                 StorageProvider provider = resolveProvider(filePath, config, hoistedProvider);
                 StorageObject object = newObject(provider, filePath, fileLength, 0L, fileVersion(config));
 
                 List<SplitRange> ranges = rangeReader.discoverSplitRanges(object);
                 if (ranges.isEmpty()) {
-                    return false;
+                    // No row groups, and the harvest did not already say 0. Keep a footer row count of 0
+                    // when one exists; otherwise the whole-file fallback has no count and this split is scanned.
+                    ExternalSplit empty = zeroRowSplit(
+                        filePath,
+                        fileLength,
+                        format,
+                        config,
+                        partitionValues,
+                        columnMapping,
+                        readSchema,
+                        reconciledTypes,
+                        declaredReadSpec,
+                        inferredFileTypes,
+                        fileStatistics,
+                        foldedSourceMetadata,
+                        implicitNullsFor(reader),
+                        unknownNativeTypes
+                    );
+                    if (empty == null) {
+                        return false;
+                    }
+                    splits.add(empty);
+                    return true;
                 }
                 addRangeAwareSplits(
                     filePath,
@@ -4277,6 +4343,55 @@ public class FileSplitProvider implements SplitProvider {
         } finally {
             FormatReaders.closeDistinctFrom(reader, base);
         }
+    }
+
+    /**
+     * A file whose footer has no row groups but reports row count 0. Range discovery returns nothing for it,
+     * so without this the file becomes a stat-less whole-file split and a partition aggregate cannot tell
+     * that the value does not occur.
+     */
+    @Nullable
+    private static ExternalSplit zeroRowSplit(
+        StoragePath filePath,
+        long fileLength,
+        String format,
+        Map<String, Object> config,
+        Map<String, Object> partitionValues,
+        @Nullable ColumnMapping columnMapping,
+        @Nullable List<Attribute> readSchema,
+        @Nullable Map<String, DataType> reconciledTypes,
+        DeclaredReadSpec declaredReadSpec,
+        @Nullable Map<String, DataType> inferredFileTypes,
+        @Nullable SourceStatistics fileStatistics,
+        @Nullable Map<String, Object> foldedSourceMetadata,
+        boolean implicitNulls,
+        boolean unknownNativeTypes
+    ) {
+        if (fileStatistics == null || fileStatistics.rowCount().orElse(-1L) != 0L) {
+            return null;
+        }
+        Map<String, Object> stats = normalizeSplitStats(
+            SourceStatisticsSerializer.embedStatistics(Map.of(), fileStatistics),
+            readSchema,
+            reconciledTypes,
+            declaredReadSpec,
+            inferredFileTypes,
+            foldedSourceMetadata,
+            implicitNulls,
+            unknownNativeTypes
+        );
+        return FileSplit.withStatisticsAndReadSchema(
+            "file",
+            filePath,
+            0,
+            fileLength,
+            format,
+            wholeFileSplitConfig(config),
+            partitionValues,
+            columnMapping,
+            stats,
+            readSchema
+        );
     }
 
     /** A one-unit harvest can skip a second footer open only when it still carries column stats. */
@@ -4316,13 +4431,49 @@ public class FileSplitProvider implements SplitProvider {
             return;
         }
         RangeAwareFormatReader rangeReader = (RangeAwareFormatReader) reader;
+        ExternalSplit knownEmpty = zeroRowSplit(
+            task.filePath(),
+            task.fileLength(),
+            task.format(),
+            task.config(),
+            task.partitionValues(),
+            task.columnMapping(),
+            task.readSchema(),
+            task.reconciledTypes(),
+            task.declaredReadSpec(),
+            task.inferredFileTypes(),
+            task.statistics(),
+            task.foldedSourceMetadata(),
+            implicitNullsFor(reader),
+            task.unknownNativeTypes()
+        );
+        if (knownEmpty != null) {
+            closing.onResponse(List.of(knownEmpty));
+            return;
+        }
         try {
             StorageProvider provider = resolveProvider(task.filePath(), task.config(), hoistedProvider);
             StorageObject object = newObject(provider, task.filePath(), task.fileLength(), 0L, fileVersion(task.config()));
             rangeReader.discoverSplitRangesAsync(object, fanOut, ActionListener.wrap(ranges -> {
                 runRecordingDiscoveryCpu(() -> {
                     if (ranges == null || ranges.isEmpty()) {
-                        closing.onResponse(null);
+                        ExternalSplit empty = zeroRowSplit(
+                            task.filePath(),
+                            task.fileLength(),
+                            task.format(),
+                            task.config(),
+                            task.partitionValues(),
+                            task.columnMapping(),
+                            task.readSchema(),
+                            task.reconciledTypes(),
+                            task.declaredReadSpec(),
+                            task.inferredFileTypes(),
+                            task.statistics(),
+                            task.foldedSourceMetadata(),
+                            implicitNullsFor(reader),
+                            task.unknownNativeTypes()
+                        );
+                        closing.onResponse(empty == null ? null : List.of(empty));
                         return;
                     }
                     try {
@@ -5351,6 +5502,15 @@ public class FileSplitProvider implements SplitProvider {
 
     static Boolean evaluateFilter(Expression filter, Map<String, Object> partitionValues) {
         return evaluateFilter(filter, partitionValues, new IdentityHashMap<>());
+    }
+
+    /**
+     * Three-valued match of {@code filter} against one file's partition values.
+     * {@code true} keeps the file, {@code false} drops it, {@code null} is undecidable.
+     */
+    @Nullable
+    public static Boolean partitionFilterMatches(Expression filter, Map<String, Object> partitionValues) {
+        return evaluateFilter(filter, partitionValues);
     }
 
     private static Boolean evaluateFilter(

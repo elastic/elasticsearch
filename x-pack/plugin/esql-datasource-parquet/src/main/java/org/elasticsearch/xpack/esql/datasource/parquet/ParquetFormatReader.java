@@ -2136,10 +2136,7 @@ public class ParquetFormatReader implements RangeAwareFormatReader, ColumnExtrac
         MessageType parquetSchema,
         ParsedParquetFooter.BoundExactness exactness
     ) {
-        if (rowGroups.isEmpty()) {
-            return null;
-        }
-
+        // No row groups is a real row count of 0, not a missing footer.
         long totalRows = 0;
         long totalSize = 0;
         Map<String, long[]> nullCounts = new HashMap<>();

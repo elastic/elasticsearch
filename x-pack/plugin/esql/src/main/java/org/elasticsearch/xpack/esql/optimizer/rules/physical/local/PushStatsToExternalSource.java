@@ -82,6 +82,10 @@ import java.util.Set;
  * are decoded to ESQL's epoch-millisecond representation at stat-publication time by the format
  * reader (see {@code ParquetColumnDecoding#decodeTemporalStat}), so the pushed values already match
  * the scan path.
+ * <p>
+ * {@link PartitionAggregateFold} answers MIN/MAX/COUNT_DISTINCT of a partition column, and
+ * {@code COUNT(*) BY} partition columns, from the listing values and footer row counts. That fold
+ * does not use column statistics, so it is not gated on {@code canPushAggregates}.
  */
 public class PushStatsToExternalSource extends PhysicalOptimizerRules.ParameterizedOptimizerRule<
     AggregateExec,
@@ -120,10 +124,6 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        if (aggregateExec.groupings().isEmpty() == false) {
-            return aggregateExec;
-        }
-
         // Footer COUNT is the whole split. A source LIMIT would make MATCH rowCount over-count.
         // LimitExec between STATS and the source already fails extractExternalSource (null above);
         // the live gate is a LIMIT pushed by PushLimitToExternalSource.
@@ -144,6 +144,14 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             if (child instanceof AggregateFunction af && af.hasFilter()) {
                 return aggregateExec;
             }
+        }
+
+        // Grouped stats over data columns never fold here. Returning before the scan-only check
+        // keeps that path from logging once per data node. Partition groupings stay, so the fold
+        // still sees a scan-only predicate.
+        if (aggregateExec.groupings().isEmpty() == false
+            && PartitionAggregateFold.onlyPartitionGroupings(aggregateExec, externalExec, aliasReplacedBy) == false) {
+            return aggregateExec;
         }
 
         // Row counts describe whole splits before scan-time predicates. Bail unless every pushed
@@ -173,18 +181,34 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             return aggregateExec;
         }
 
-        // SplitFilterClassifier reasons from file-level stats and treats columns physically absent from
-        // the file as "all null" (columnNullCount == rowCount). Partition columns live in the directory
-        // path, not the payload, so they are absent from every file's stats and would misclassify
-        // IS NULL / IS NOT NULL on a partition column as MATCH/MISS for every split. A footer statistic
-        // also never describes an engine-materialised column (MetadataAttribute or VirtualAttribute),
-        // so those conjuncts take the same bail. The scan path evaluates them against the
-        // VirtualColumnIterator's constant or per-row block.
-        // Read the partition set from serialized sourceMetadata (not the coordinator-only fileList): on a data node
-        // externalExec.fileList() is UNRESOLVED, so COUNT(partition_col) would otherwise fold to 0 there.
+        // A footer statistic never describes an engine-materialised column. The scan evaluates it
+        // against the VirtualColumnIterator.
+        if (filterForClassification != null && referencesVirtualColumn(filterForClassification)) {
+            return aggregateExec;
+        }
+
+        // Partition MIN/MAX/COUNT_DISTINCT and COUNT(*) BY read the listing values and footer row
+        // counts. This runs before the ungrouped footer fold, which safe-misses partition columns.
+        PhysicalPlan partitionFold = PartitionAggregateFold.tryFold(
+            aggregateExec,
+            externalExec,
+            filterForClassification,
+            implicitNullsForAbsentColumn,
+            aliasReplacedBy
+        );
+        if (partitionFold != null) {
+            return partitionFold;
+        }
+
+        if (aggregateExec.groupings().isEmpty() == false) {
+            return aggregateExec;
+        }
+
+        // SplitFilterClassifier treats a column absent from the file as all-null. Partition columns
+        // live in the path, so that would misclassify IS NULL / IS NOT NULL. Read the set from
+        // serialized sourceMetadata: on a data node fileList() is UNRESOLVED.
         Set<String> pathDerivedColumns = externalExec.partitionColumnNames();
-        if (filterForClassification != null
-            && (referencesAnyColumn(filterForClassification, pathDerivedColumns) || referencesVirtualColumn(filterForClassification))) {
+        if (filterForClassification != null && referencesAnyColumn(filterForClassification, pathDerivedColumns)) {
             return aggregateExec;
         }
 

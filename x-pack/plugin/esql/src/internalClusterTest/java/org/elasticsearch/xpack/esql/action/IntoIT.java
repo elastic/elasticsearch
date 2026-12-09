@@ -475,6 +475,15 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertReadBackFrom(dynamic, "KEEP cpu_avg | SORT cpu_avg", List.of(List.of(2.5), List.of(2.5)));
     }
 
+    public void testPromqlOverNoIndicesWritesNothing() {
+        assumeTrue("requires PROMQL command", EsqlCapabilities.Cap.PROMQL_COMMAND_V0.isEnabled());
+        assertIntoTarget(
+            "PROMQL index=nomatch* step=1m start=\"2024-01-01T00:00:00Z\" end=\"2024-01-01T00:05:00Z\" avg(cpu)",
+            createDynamicDestination(),
+            0
+        );
+    }
+
     public void testShowSource() {
         String dynamic = createDynamicDestination();
         assertIntoTarget("SHOW INFO", dynamic, 1);

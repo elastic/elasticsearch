@@ -131,6 +131,13 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
         assertThat(failures.failures().stream().map(Failure::message).toList(), equalTo(List.of(Into.UNSUPPORTED_SOURCE)));
     }
 
+    public void testPromqlThatBecomesALocalRelationIsAnEligibleSource() {
+        assumeTrue("Requires PROMQL_ABSENT capability", EsqlCapabilities.Cap.PROMQL_ABSENT.isEnabled());
+        String range = "start=\"2024-05-10T00:00:00.000Z\" end=\"2024-05-10T00:30:00.000Z\" step=5m";
+        Into into = as(analyzer().addK8s().query("PROMQL index=k8s " + range + " result=(absent(vector(1))) | INTO dst"), Into.class);
+        assertThat(into.child().anyMatch(LocalRelation.class::isInstance), equalTo(true));
+    }
+
     public void testDescribeIsAnEligibleSource() {
         List<String> queries = List.of(
             "ROW a = 1 | DESCRIBE | INTO dst",

@@ -25,6 +25,7 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.into.IntoOptions;
 import org.elasticsearch.xpack.esql.into.IntoStats;
 import org.elasticsearch.xpack.esql.io.stream.PlanStreamInput;
+import org.elasticsearch.xpack.esql.plan.logical.local.LocalRelation;
 import org.elasticsearch.xpack.esql.plan.logical.show.ShowInfo;
 
 import java.io.IOException;
@@ -165,8 +166,9 @@ public class Into extends UnaryPlan
 
     /** An explicit list, so that a source added later is not allowed by default without a test. */
     private static boolean isSupportedSource(LogicalPlan leaf) {
-        return leaf instanceof Row
-            || leaf instanceof ShowInfo
+        return leaf instanceof Row || leaf instanceof ShowInfo
+        // Analysis generates it, for example when a PROMQL expression is constant, so it is not a source the user named.
+            || leaf instanceof LocalRelation
             || (leaf instanceof EsRelation relation && LOCAL_ONLY.containsAll(relation.originalIndices().keySet()));
     }
 

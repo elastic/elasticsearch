@@ -131,6 +131,56 @@
   - match: {batches: 1}
 
 ---
+"Page of only noops without scroll completes":
+  - do:
+      index:
+        index:   twitter
+        id:      "1"
+        body:    { "n": 1 }
+        refresh: true
+
+  # max_docs within the page size makes the search skip the scroll, so the page has no cursor to ask for a next page with
+  - do:
+      update_by_query:
+        index:    twitter
+        max_docs: 1
+        body:
+          script:
+            lang:   painless
+            source: ctx.op = "noop"
+  - match: {updated: 0}
+  - match: {noops: 1}
+  - match: {failures: []}
+
+---
+"Noops among first max_docs hits without scroll keep going to max_docs":
+  - do:
+      bulk:
+        refresh: true
+        body:
+          - '{"index": {"_index": "twitter", "_id": "1"}}'
+          - '{"n": 1}'
+          - '{"index": {"_index": "twitter", "_id": "2"}}'
+          - '{"n": 2}'
+          - '{"index": {"_index": "twitter", "_id": "3"}}'
+          - '{"n": 3}'
+          - '{"index": {"_index": "twitter", "_id": "4"}}'
+          - '{"n": 4}'
+
+  # 2 of 4 hits are noops, so the first 3 hold at least one noop and one update whatever the hit order
+  - do:
+      update_by_query:
+        index:    twitter
+        max_docs: 3
+        body:
+          script:
+            lang:   painless
+            source: if (ctx._source.n % 2 == 0) { ctx.op = "noop" } else { ctx._source.n += 10 }
+  - match: {updated: 2}
+  - match: {noops: 2}
+  - match: {failures: []}
+
+---
 "Setting bogus context is an error":
   - requires:
       cluster_features: ["gte_v8.5.0"]

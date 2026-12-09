@@ -22,7 +22,8 @@ breaking:
     other direction, a dataset that declares its columns is now refused over a file wider than
     `esql.external.schema_max_fields` can be set to (100,000), where the file was previously
     read: a CSV or TSV file whose header has more than 100,000 columns, a headerless CSV or TSV
-    file read in parallel whose sampled rows have more than 100,000 columns, and an NDJSON file
-    compressed with gzip or zstd and read in parallel that has more than 100,000 fields. Affects deployments where
+    file whose sampled rows have more than 100,000 columns and that is parsed in parallel because it
+    is compressed with gzip or zstd or has `multi_value_syntax` set to `brackets`, and an NDJSON file
+    compressed with gzip or zstd and parsed in parallel that has more than 100,000 fields. Affects deployments where
     ES|QL Data Federation is enabled.
   notable: false

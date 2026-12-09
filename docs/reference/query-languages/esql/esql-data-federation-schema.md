@@ -266,13 +266,13 @@ The `schema_max_fields` dataset setting (for [CSV and TSV](esql-data-federation-
 
 The same limit applies to the number of columns a dataset declares with `mappings`, and to the width of the schema merged from all files under `schema_resolution: union_by_name`. With `dynamic: false`, a declared schema is held to the limit by its number of declared columns rather than by the width of the files it reads, since only the declared columns are read. With `dynamic: true`, each file's inferred schema is held to the limit as well.
 
-{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` Under `first_file_wins`, a later file is read with the first file's schema even if it has more columns or fields than the limit.
+{applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` Under `first_file_wins`, a later file is read with the first file's schema even if it has more columns or fields than the limit.
 
 With a declared schema, a Parquet file with more than 100,000 columns, the highest value the limit accepts, can still fail the query whatever the limit is set to, because the planner reads the file's footer to check the declared types.
 
-{applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` CSV, TSV, and NDJSON files wider than 100,000 columns or fields can also fail the query whatever the limit is set to, with or without a declared schema:
+{applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` CSV, TSV, and NDJSON files wider than 100,000 columns or fields can also fail the query whatever the limit is set to, with or without a declared schema:
 
 - **CSV and TSV:** A file whose header names more than 100,000 columns. A file without a header (`header_row: false`) whose sampled rows have more than 100,000 columns also fails when it's parsed in parallel, which applies to a file compressed with gzip or zstd and to an uncompressed file with `multi_value_syntax` set to `brackets`.
 - **NDJSON:** A file compressed with gzip or zstd with more than 100,000 fields, when it's parsed in parallel.
 
-When a file isn't parsed in parallel, the width of its sampled rows isn't checked. That happens, for example, when the query's `LIMIT` is applied while the file is read, or on a node with a single allocated processor.
+When a file read with a fixed schema isn't parsed in parallel, the width of its sampled rows isn't checked. That happens, for example, when the query's `LIMIT` is applied while the file is read, or on a node with a single allocated processor.

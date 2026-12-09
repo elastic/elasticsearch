@@ -550,9 +550,9 @@ $$$csv-schema-max-fields$$$
 
     {applies_to}`stack: preview =9.6` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file.
 
-    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the files, and every file is read with the declared schema. A file with more than 100,000 columns can still fail the query.
+    {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the files, and every file is read with the declared schema. A file with more than 100,000 columns can still fail the query.
 
-    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` With `dynamic: true` and `schema_resolution: first_file_wins`, only the first file is checked against the limit, and later files are read with the first file's schema even if they're wider.
+    {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` With `dynamic: true` and `schema_resolution: first_file_wins`, only the first file is checked against the limit, and later files are read with the first file's schema even if they're wider.
 
 ## NDJSON settings
 
@@ -610,9 +610,9 @@ $$$ndjson-schema-max-fields$$$
 
     {applies_to}`stack: preview =9.6` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the file.
 
-    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the files, and every file is read with the declared schema. A compressed file with more than 100,000 fields can still fail the query. An uncompressed file read with the declared schema isn't sampled, so its width isn't checked against 100,000 or any other limit.
+    {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` With `dynamic: false`, a declared schema is held to the limit by its number of declared columns, not by the width of the files, and every file is read with the declared schema. A compressed file with more than 100,000 fields can still fail the query. An uncompressed file read with the declared schema isn't sampled, so its width isn't checked against 100,000 or any other limit.
 
-    {applies_to}`stack: preview 9.7+` {applies_to}`serverless: preview` With `dynamic: true` and `schema_resolution: first_file_wins`, a later file is read with the first file's schema even if it's wider.
+    {applies_to}`serverless: preview` {applies_to}`stack: preview 9.7+` With `dynamic: true` and `schema_resolution: first_file_wins`, a later file is read with the first file's schema even if it's wider.
 
 ## Parquet settings
 

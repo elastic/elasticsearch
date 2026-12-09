@@ -1525,18 +1525,31 @@ public class WildcardFieldMapperTests extends MapperTestCase {
         }
     }
 
-    public void testUnconstrainedNgramsAreNotChosenFromALongValue() {
+    public void testUnconstrainedNgramsAreNotChosenWhenOthersAreAvailable() {
+        // A set holds each unconstrained ngram once, so there are at most two: partial or not
         LinkedHashSet<QueryNgram> mixed = new LinkedHashSet<>();
-        int count = randomIntBetween(WildcardFieldMapper.MAX_NGRAMS_PER_VALUE + 1, 100);
-        List<QueryNgram> constrained = List.copyOf(ngrams(count, true));
-        for (QueryNgram ngram : constrained) {
-            mixed.add(ngram);
-            mixed.add(new QueryNgram(Set.of(), false));
-        }
+        mixed.add(new QueryNgram(Set.of(), false));
+        List<QueryNgram> constrained = List.copyOf(ngrams(randomIntBetween(1, 100), true));
+        mixed.addAll(constrained);
+        mixed.add(new QueryNgram(Set.of(), true));
 
-        for (QueryNgram selected : WildcardFieldType.selectNgrams(mixed)) {
-            assertThat(selected.forms().isEmpty(), equalTo(false));
+        List<QueryNgram> selected = WildcardFieldType.selectNgrams(mixed);
+
+        assertThat(selected.isEmpty(), equalTo(false));
+        for (QueryNgram ngram : selected) {
+            assertThat(ngram.forms().isEmpty(), equalTo(false));
         }
+        assertThat(selected.getFirst(), equalTo(constrained.getFirst()));
+        assertThat(selected.getLast(), equalTo(constrained.getLast()));
+    }
+
+    public void testOneUnconstrainedNgramIsKeptWhenNothingElseIsLeft() {
+        LinkedHashSet<QueryNgram> unconstrained = new LinkedHashSet<>();
+        unconstrained.add(new QueryNgram(Set.of(), false));
+        unconstrained.add(new QueryNgram(Set.of(), true));
+
+        assertThat(WildcardFieldType.selectNgrams(unconstrained), equalTo(List.of(unconstrained.getFirst())));
+        assertThat(WildcardFieldType.selectNgrams(new LinkedHashSet<>()), equalTo(List.of()));
     }
 
     public void testQueriesForTheSameValueAreEqual() {

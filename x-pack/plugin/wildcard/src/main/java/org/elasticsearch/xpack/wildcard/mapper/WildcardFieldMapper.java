@@ -467,23 +467,22 @@ public class WildcardFieldMapper extends FieldMapper {
          * Picks the ngrams that a value is looked up by. Every one of them must be present in a
          * matching document, so any subset still finds every match.
          * <p>
-         * Up to {@link #MAX_NGRAMS_PER_VALUE} ngrams are all used. When there are more, they are
-         * spread evenly over the value, always including its first and last. Ngrams that leave their
-         * text unconstrained add nothing to a spread, so they are only used when there is nothing else.
+         * Ngrams that leave their text unconstrained match every document and are never chosen, unless
+         * nothing else is left: then one is kept, so that the caller still sees a pattern it has
+         * understood. Up to {@link #MAX_NGRAMS_PER_VALUE} of the others are all used. When there are
+         * more, they are spread evenly over the value, always including its first and last.
          */
         static List<QueryNgram> selectNgrams(Set<QueryNgram> ngrams) {
-            if (ngrams.size() <= MAX_NGRAMS_PER_VALUE) {
-                return List.copyOf(ngrams);
-            }
             List<QueryNgram> constrained = ngrams.stream().filter(ngram -> ngram.forms().isEmpty() == false).toList();
-            List<QueryNgram> candidates = constrained.isEmpty() ? List.copyOf(ngrams) : constrained;
-            int wanted = MAX_NGRAMS_PER_VALUE;
-            if (candidates.size() <= wanted) {
-                return candidates;
+            if (constrained.isEmpty()) {
+                return ngrams.isEmpty() ? List.of() : List.of(ngrams.iterator().next());
             }
-            List<QueryNgram> selected = new ArrayList<>(wanted);
-            for (int i = 0; i < wanted; i++) {
-                selected.add(candidates.get((int) Math.round((double) i * (candidates.size() - 1) / (wanted - 1))));
+            if (constrained.size() <= MAX_NGRAMS_PER_VALUE) {
+                return constrained;
+            }
+            List<QueryNgram> selected = new ArrayList<>(MAX_NGRAMS_PER_VALUE);
+            for (int i = 0; i < MAX_NGRAMS_PER_VALUE; i++) {
+                selected.add(constrained.get((int) Math.round((double) i * (constrained.size() - 1) / (MAX_NGRAMS_PER_VALUE - 1))));
             }
             return selected;
         }

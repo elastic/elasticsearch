@@ -241,7 +241,7 @@ public class EstimatedHeapUsageAllocationDeciderIT extends AbstractStatelessPlug
                 .put(EstimatedHeapUsageAllocationDecider.CLUSTER_ROUTING_ALLOCATION_ESTIMATED_HEAP_HIGH_WATERMARK.getKey(), "80%")
         );
 
-        // No injection yet — nodes start well below the 80% high watermark.
+        // No injection yet — nodes start below the 70% low watermark.
         final var interceptor = new HeapUsagePublicationInterceptor(
             MockTransportService.getInstance(masterNodeName),
             internalCluster().getInstance(StatelessMemoryMetricsService.class, masterNodeName),
@@ -250,12 +250,12 @@ public class EstimatedHeapUsageAllocationDeciderIT extends AbstractStatelessPlug
         interceptor.waitForNextPublication();
         final ClusterInfo initialClusterInfo = refreshClusterInfo();
         assertTrue(
-            "expected all estimated heap usages to be below the 80% high watermark initially, but got "
+            "expected all estimated heap usages to be below the 70% low watermark initially, but got "
                 + initialClusterInfo.getNodeHeapMetrics(),
             initialClusterInfo.getNodeHeapMetrics()
                 .values()
                 .stream()
-                .allMatch(estimatedHeapUsage -> estimatedHeapUsage.estimatedUsageAsPercentage() < 80.0)
+                .allMatch(estimatedHeapUsage -> estimatedHeapUsage.estimatedUsageAsPercentage() < 70.0)
         );
 
         // Inject large heap memory usages to push all nodes above the 80% high watermark.

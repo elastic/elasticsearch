@@ -117,7 +117,7 @@ public class EstimatedHeapUsageAllocationDecider extends AbstractEstimatedHeapAl
         final DiscoveryNodes nodes = clusterState.nodes();
         return clusterInfo.getNodeHeapMetrics().entrySet().stream().filter(entry -> {
             final DiscoveryNode node = nodes.get(entry.getKey());
-            return node != null && node.getRoles().contains(DiscoveryNodeRole.INDEX_ROLE);
+            return node != null && EstimatedHeapSettings.appliesToNode(node);
         }).collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, entry -> entry.getValue().estimatedUsageAsPercentage()));
     }
 }

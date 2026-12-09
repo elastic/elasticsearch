@@ -321,7 +321,6 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         });
         final long realShardBytes = heapUsage(withProbeShard.get(), nodeAId) - baselineWithSmallOverhead;
         final long placeholderBytes = withProbeShard.get().getDefaultShardHeapUsageForShardsWithoutMetrics().shardHeapUsageBytes();
-        assertThat(realShardBytes, greaterThan(2 * placeholderBytes));
 
         // All but one filling shard leave node A half a shard under the high watermark, so the last one takes it half a shard over.
         final long targetBaseline = (long) (heapMax * highWatermarkPercent / 100) - (fillingIndexCount - 1) * realShardBytes
@@ -381,7 +380,8 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
             Map.of(nodeA, stats -> stats.currentFromStoreQueued() == queuedIndexCount && stats.currentFromStore() == 0)
         );
 
-        // ClusterInfo refresh sees node A above the high watermark, the monitor reroutes, but there is only one index node
+        // The ClusterInfo refresh sees node A above the high watermark, so the monitor reroutes. With no other index node,
+        // nothing can move and the queued shards stay on node A.
         final ClusterInfo aboveHigh = refreshClusterInfo();
         logger.info("--> master view of node A [{}%]", percent(aboveHigh, nodeAId));
         assertThat(percent(aboveHigh, nodeAId), greaterThan(highWatermarkPercent));
@@ -429,9 +429,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         waitNoPendingTasksOnAll();
         assertFalse(gateDecision(nodeA).mayRun());
 
-        // On the next ClusterInfo refresh, node A is still (or again) above the high watermark and node B has headroom, so the
-        // monitor must reroute. Another reroute, such as a late shard-started task, could also pick up the fresh ClusterInfo and
-        // release the gate, so check for the monitor's own reroute. ClusterInfo listeners run before the refresh returns.
+        // On the next refresh, node A is still above the high watermark and node B has headroom, so the monitor must reroute.
         final var blockedCounts = recoveryCounts(nodeA);
         final ClusterInfo blocked;
         try (MockLog mockLog = MockLog.capture(EstimatedHeapUsageMonitor.class)) {

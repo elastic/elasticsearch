@@ -1277,6 +1277,7 @@ public class DataStreamLifecycleServiceTests extends ESTestCase {
                     .settings(
                         Settings.builder()
                             .put(firstGenMetadata.getSettings())
+                            .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY, firstGenIndexName)
                             .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID.getKey(), firstGenIndex.getUUID())
                             .put(IndexMetadata.INDEX_DOWNSAMPLE_STATUS.getKey(), STARTED)
                     )
@@ -1304,6 +1305,7 @@ public class DataStreamLifecycleServiceTests extends ESTestCase {
                         Settings.builder()
                             .put(firstGenMetadata.getSettings())
                             .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_NAME_KEY, firstGenIndexName)
+                            .put(IndexMetadata.INDEX_DOWNSAMPLE_SOURCE_UUID_KEY, firstGenIndex.getUUID())
                             .put(IndexMetadata.INDEX_DOWNSAMPLE_ORIGIN_NAME_KEY, firstGenIndexName)
                             .put(IndexMetadata.INDEX_DOWNSAMPLE_STATUS.getKey(), SUCCESS)
                     )

@@ -54,11 +54,6 @@ tests:
   - :x-pack:plugin:ml:qa:native-multi-node-tests:javaRestTest
   method: testFeatureImportanceValues
   issue: https://github.com/elastic/elasticsearch/issues/155327
-- class: org.elasticsearch.indices.mapping.UpdateMappingIntegrationIT
-  tasks:
-  - :server:internalClusterTest
-  method: testUpdateMappingConcurrently
-  issue: https://github.com/elastic/elasticsearch/issues/161201
 - class: org.elasticsearch.upgrades.MlMappingsUpgradeIT
   method: testMappingsUpgrade {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/159043

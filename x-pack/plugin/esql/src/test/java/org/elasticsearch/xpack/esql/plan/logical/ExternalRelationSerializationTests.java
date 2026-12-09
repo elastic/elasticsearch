@@ -184,4 +184,30 @@ public class ExternalRelationSerializationTests extends AbstractLogicalPlanSeria
         ExternalRelation roundTripped = copyInstance(original, before);
         assertThat(roundTripped.declaredReadSpec(), equalTo(DeclaredReadSpec.NONE));
     }
+
+    /**
+     * The paged-listing flag survives a round trip; the continuation object does not.
+     */
+    public void testPagedListingFlagSurvivesRoundTripWithoutContinuation() throws IOException {
+        ExternalRelation original = randomExternalRelation().withPagedListing(true);
+        ExternalRelation roundTripped = copyInstance(original, TransportVersion.current());
+        assertThat(roundTripped.pagedListing(), equalTo(true));
+        assertThat(roundTripped.listingContinuation(), equalTo(null));
+    }
+
+    public void testPagedListingRejectedForOlderTransportVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_external_paged_listing"));
+        List<Attribute> output = randomFieldAttributes(1, 3, false, before);
+        SimpleSourceMetadata metadata = new SimpleSourceMetadata(output, "csv", "s3://bucket/x.csv", null, null, Map.of(), Map.of());
+        ExternalRelation original = new ExternalRelation(
+            randomSource(),
+            metadata.location(),
+            metadata,
+            output,
+            FileList.UNRESOLVED,
+            Map.of()
+        ).withPagedListing(true);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> copyInstance(original, before));
+        assertThat(e.getMessage(), containsString("paged listing is not supported"));
+    }
 }

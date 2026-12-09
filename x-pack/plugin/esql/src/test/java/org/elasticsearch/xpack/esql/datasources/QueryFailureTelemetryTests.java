@@ -339,12 +339,17 @@ public class QueryFailureTelemetryTests extends ESTestCase {
     }
 
     /**
-     * A data node that refuses a closed dataset throws a status exception with a 400, not {@link DatasetClosedException}: the
-     * handler of a node that is behind reads a 400 status exception as "wait for a newer state". Its class does not survive the
-     * trip back to the coordinator, so the category must be recognized from what does.
+     * An older data node that refuses a closed dataset throws a status exception with a 400, not
+     * {@link DatasetClosedException}. Its class does not survive the trip back to the coordinator, so the category must be
+     * recognized from what does: the metadata entry. Built here as that node builds it.
      */
     public void testClosedDatasetRefusedByADataNodeIsClosedAlsoAfterTheTripToTheCoordinator() throws IOException {
-        ElasticsearchException refusal = DatasetClosedException.refusedByDataNode("logs");
+        ElasticsearchStatusException refusal = new ElasticsearchStatusException(
+            "external dataset [{}] is closed",
+            RestStatus.BAD_REQUEST,
+            "logs"
+        );
+        refusal.addMetadata(DatasetClosedException.DATA_NODE_REFUSAL_METADATA_KEY, "logs");
         assertThat(refusal.status().getStatus(), equalTo(400));
         assertThat(QueryFailureTelemetry.classify(refusal), equalTo(new Failure("closed", "400")));
 

@@ -23,6 +23,7 @@ import org.elasticsearch.entitlement.runtime.policy.entitlements.OutboundNetwork
 import org.elasticsearch.entitlement.runtime.policy.entitlements.ReadJdkImageEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.ReadStoreAttributesEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.SetHttpsConnectionPropertiesEntitlement;
+import org.elasticsearch.entitlement.runtime.policy.entitlements.WriteAllSystemPropertiesEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.WriteSystemPropertiesEntitlement;
 
 import java.io.File;
@@ -354,6 +355,11 @@ public class PolicyCheckerImpl implements PolicyChecker {
     }
 
     @Override
+    public void checkWriteAllSystemProperties(Class<?> callerClass) {
+        checkEntitlementPresent(callerClass, WriteAllSystemPropertiesEntitlement.class);
+    }
+
+    @Override
     public void checkWriteProperty(Class<?> callerClass, String property) {
         var requestingClass = requestingClass(callerClass);
         if (policyManager.isTriviallyAllowed(requestingClass)) {
@@ -361,6 +367,19 @@ public class PolicyCheckerImpl implements PolicyChecker {
         }
 
         ModuleEntitlements entitlements = policyManager.getEntitlements(requestingClass);
+        // code that may write all system properties may write this one
+        if (entitlements.hasEntitlement(WriteAllSystemPropertiesEntitlement.class)) {
+            PolicyManager.generalLogger.debug(
+                () -> Strings.format(
+                    "Entitled: component [%s], module [%s], class [%s], entitlement [write_all_system_properties], property [%s]",
+                    entitlements.componentName(),
+                    entitlements.moduleName(),
+                    requestingClass,
+                    property
+                )
+            );
+            return;
+        }
         if (entitlements.getEntitlements(WriteSystemPropertiesEntitlement.class).anyMatch(e -> e.properties().contains(property))) {
             PolicyManager.generalLogger.debug(
                 () -> Strings.format(

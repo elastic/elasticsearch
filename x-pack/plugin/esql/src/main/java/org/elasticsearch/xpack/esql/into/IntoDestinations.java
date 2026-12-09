@@ -19,9 +19,14 @@ import org.elasticsearch.cluster.metadata.ProjectMetadata;
 public final class IntoDestinations {
     private IntoDestinations() {}
 
+    /** The name the writer writes to: {@code destinationExpression} with any date math resolved. */
+    public static String resolveName(String destinationExpression) {
+        return IndexNameExpressionResolver.resolveDateMathExpression(destinationExpression);
+    }
+
     /** A data stream, an alias of one, one of its backing indices, or a missing name a data stream template matches. */
     public static boolean writesToDataStream(ProjectMetadata project, String destinationExpression) {
-        String destination = IndexNameExpressionResolver.resolveDateMathExpression(destinationExpression);
+        String destination = resolveName(destinationExpression);
         IndexAbstraction abstraction = project.getIndicesLookup().get(destination);
         if (abstraction == null) {
             String template = MetadataIndexTemplateService.findV2Template(project, destination, false);

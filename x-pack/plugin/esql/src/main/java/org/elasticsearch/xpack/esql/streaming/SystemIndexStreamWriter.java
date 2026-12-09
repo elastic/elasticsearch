@@ -22,10 +22,10 @@ import org.elasticsearch.common.breaker.CircuitBreaker;
 import org.elasticsearch.common.bytes.BytesReference;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
 import org.elasticsearch.compute.data.Page;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.EscfBatchBuilder;
 import org.elasticsearch.escf.EscfRowBuffer;
 import org.elasticsearch.rest.RestStatus;
-import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xpack.core.esql.action.ColumnInfo;
@@ -34,16 +34,19 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.INDEX;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.METADATA_SEQ;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_OFFSET_FIELD;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.PAGE_SEQ_FIELD;
@@ -61,15 +64,22 @@ import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescr
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_PAGES;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_TOTAL_ROWS;
 import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_WARNINGS;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.STREAM_ZONE_ID;
+import static org.elasticsearch.xpack.esql.streaming.EsqlStreamResultsIndexDescriptor.pageId;
 
 /**
- * A {@link StoredStreamWriter} that keeps the stream in the system index defined by {@link EsqlStreamResultsIndexDescriptor}:
+ * Stores the pages and the status of one stream so that they can be read later.
+ * <p>
+ * Call {@link #createStarted} once, then {@link #appendPage} for each page to store, then exactly one of
+ * {@link #markComplete}, {@link #markFailed} or {@link #markCanceled}. Once a final status is set, later calls do not change it.
+ * <p>
+ * The stream is kept in the system index defined by {@link EsqlStreamResultsIndexDescriptor}:
  * one metadata document and one document per page. Everything goes through one {@link EscfBulkWriter} with one bulk in flight,
  * so the rows are indexed in the order they are added. Each metadata row starts a new batch, so that a bulk never holds the same
- * document twice. A failed bulk or item fails the writer: it drops the rows it has not sent and passes the failure to the callback
- * once. Use {@link #onCapacity} to wait until more pages may be appended.
+ * document twice. A failed bulk or item fails the writer: it drops the rows it has not sent and passes the failure to the
+ * {@code onFailure} callback once. Use {@link #onCapacity} to wait until more pages may be appended.
  */
-public class SystemIndexStreamWriter implements StoredStreamWriter {
+public class SystemIndexStreamWriter {
 
     private final TransportVersion version;
     private final EscfBulkWriter writer;
@@ -109,23 +119,35 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
         return new EscfBulkWriter.Policy(1, defaultPolicy.targetBulkBytes(), defaultPolicy.maxNodeBytes());
     }
 
-    @Override
+    /**
+     * Registers the new stream under its id, which is the id the task of the query holds.
+     *
+     * @return the encoded id, which is the key of the stream
+     */
     public String createStarted(
-        TaskId taskId,
-        Instant expiration,
+        StreamId streamId,
+        @Nullable Instant expiration,
+        ZoneId zoneId,
         List<ColumnInfo> columns,
         Map<String, String> headers,
         List<String> warnings
     ) {
-        var streamId = StreamId.newStreamId(taskId).encoded();
+        var encodedStreamId = Objects.requireNonNull(streamId, "a stored stream needs an id").encoded();
         synchronized (this) {
-            started = StreamMetadata.started(streamId, taskId, expiration, columns, headers, warnings);
+            started = StreamMetadata.started(encodedStreamId, streamId.taskId(), expiration, zoneId, columns, headers, warnings);
             producer.add(new MetadataRow(started), true);
         }
-        return streamId;
+        return encodedStreamId;
     }
 
-    @Override
+    /**
+     * Stores a page of the stream. This does not take over the ownership of the page: the page is serialized into the writer's
+     * internal representation right away, or copied if needed. The caller still owns the page and may release it as soon as this
+     * method returns.
+     *
+     * @param seq    the position of the page in the stream
+     * @param offset the number of rows in the stream before this page
+     */
     public void appendPage(int seq, long offset, Page page) {
         synchronized (this) {
             if (started == null || terminated) {
@@ -135,17 +157,17 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
         }
     }
 
-    @Override
+    /** Ends the stream after all its pages were produced. */
     public void markComplete(boolean partial, long tookMillis, long pages, long rows) {
         terminate(() -> started.complete(partial, tookMillis, pages, rows));
     }
 
-    @Override
+    /** Ends the stream because the query failed. */
     public void markFailed(boolean partial, long tookMillis, Exception e) {
         terminate(() -> started.failed(partial, tookMillis, e));
     }
 
-    @Override
+    /** Ends the stream because the query was canceled. */
     public void markCanceled() {
         terminate(() -> started.canceled());
     }
@@ -227,11 +249,10 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
             String streamId = metadata.streamId();
             EscfRowBuffer row = builder.beginRow();
             stringField(row, STREAM_ID_FIELD, streamId);
-            row.longField(PAGE_SEQ_FIELD, -1);
+            row.longField(PAGE_SEQ_FIELD, METADATA_SEQ);
             stringField(row, STREAM_TASK, metadata.taskId().toString());
-            if (metadata.expiration() != null) {
-                row.longField(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
-            }
+            row.longField(STREAM_EXPIRATION_TIME_FIELD, metadata.expiration().toEpochMilli());
+            stringField(row, STREAM_ZONE_ID, metadata.zoneId().getId());
             stringField(row, STREAM_STATUS, metadata.status().name());
             jsonField(row, STREAM_COLUMNS, json -> {
                 json.startArray();
@@ -330,7 +351,7 @@ public class SystemIndexStreamWriter implements StoredStreamWriter {
 
         @Override
         public IndexRequest request(int row) {
-            return new IndexRequest(INDEX).id(streamId + "_" + seq).routing(streamId).opType(OpType.CREATE);
+            return new IndexRequest(INDEX).id(pageId(streamId, seq)).routing(streamId).opType(OpType.CREATE);
         }
     }
 }

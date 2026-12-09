@@ -438,6 +438,14 @@ Inside `TS ... | STATS ...`, a bare field is implicitly wrapped in `last_over_ti
 ./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateKibanaDefinitionTests
 ```
 
+### Implicit union casts
+
+When a field is mapped as `aggregate_metric_double` in some indices and as a numeric in the others (the shape raw-versus-downsampled indices produce), field discovery reports the column as `unsupported` with both original types, but most aggregations and binary comparisons implicitly convert the field and run anyway; for example `AVG(metric)` reads the field as `double`. The published aggregations are found by running the analyzer over every aggregation, so a new one is published as soon as the analyzer converts it; `earliest`, `first`, `last`, `latest`, `top` and `weighted_avg` convert only after `TS`, where the field is implicitly wrapped in `last_over_time`, so they are not published. The conversions are published for Kibana in [`kibana/generated/x-pack-esql/definition/implicit_union_casts.json`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/kibana/generated/x-pack-esql/definition/implicit_union_casts.json) as entries `{ function, inputType, unionType }`: an entry applies when its function is called on a field whose original types are `inputType` (`aggregate_metric_double`) and one or more numeric types (`byte`, `short`, `integer`, `long`, `unsigned_long`, `half_float`, `float`, `double`, `scaled_float`), and nothing else; the field is then read as `unionType`. To regenerate, run:
+
+```
+./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.analysis.ImplicitUnionCastKibanaDefinitionTests
+```
+
 ### Profile response schema
 
 The generated draft-7 schema for the ES|QL profile response is published for Kibana in
@@ -457,6 +465,16 @@ The reserved-keyword list is generated from identifier-shaped literals in `EsqlB
 ```
 
 The snippet is written to [`_snippets/generated/x-pack-esql/syntax/reserved-keywords.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/syntax/reserved-keywords.md) and included from [Identifiers](esql-syntax.md#esql-identifiers).
+
+### DEDUP unsupported types
+
+The types `DEDUP` rejects are generated from `DataType.isGroupable()` by `DedupUnsupportedTypesDocsTests`. Types that cannot appear as a `DEDUP` column (widened numerics, `unsupported`, `object`, `_doc`, partial aggregates, time-series metadata) are left out. To regenerate:
+
+```
+./gradlew :x-pack:plugin:esql:test --tests org.elasticsearch.xpack.esql.DedupUnsupportedTypesDocsTests
+```
+
+The snippet is written to [`_snippets/generated/x-pack-esql/syntax/dedup-unsupported-types.md`](https://github.com/elastic/elasticsearch/blob/main/docs/reference/query-languages/esql/_snippets/generated/x-pack-esql/syntax/dedup-unsupported-types.md) and included from the [`DEDUP`](commands/dedup.md) limitations.
 
 ## Understand how generated content works
 

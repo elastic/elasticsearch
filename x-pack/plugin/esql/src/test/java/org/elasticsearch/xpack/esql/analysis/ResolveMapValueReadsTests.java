@@ -263,6 +263,33 @@ public class ResolveMapValueReadsTests extends ESTestCase {
         }
     }
 
+    /**
+     * A {@code PROMQL} command is translated to commands that filter and group, and the names in them are resolved like any other.
+     * A label matcher on a name under a map-like column therefore reads the child, where the label was absent before children
+     * existed. A label that is only grouped by is not read.
+     */
+    public void testALabelMatcherInPromqlReadsAChild() {
+        EsIndex metrics = new EsIndex(
+            "metrics",
+            Map.of(
+                "@timestamp",
+                field("@timestamp", DataType.DATETIME),
+                "cpu",
+                new EsField("cpu", DataType.DOUBLE, Map.of(), true, EsField.TimeSeriesFieldType.METRIC),
+                "labels",
+                field("labels", DataType.FLATTENED)
+            ),
+            Map.of("metrics", new IndexProperties(IndexMode.TIME_SERIES, 0)),
+            Map.of(),
+            Map.of()
+        );
+        // PROMQL always runs with nullify
+        String promql = "SET unmapped_fields=\"nullify\"; PROMQL index=metrics step=5m ";
+        LogicalPlan plan = flat().addIndex(metrics).statement(promql + "cpu{labels.zone=\"a\"}");
+        assertThat(mapOf(singleRead(plan)).name(), equalTo("labels"));
+        assertThat(reads(flat().addIndex(metrics).statement(promql + "sum by (labels.zone) (cpu)")), empty());
+    }
+
     public void testNoChildrenWithoutTheSetting() {
         analyzer().addIndex(flatIndex())
             .minimumTransportVersion(TransportVersion.current())

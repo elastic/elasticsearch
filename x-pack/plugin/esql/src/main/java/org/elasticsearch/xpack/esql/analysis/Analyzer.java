@@ -741,8 +741,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
     /**
      * The columns of {@code index}: its mapping as attributes, without the names that no index maps as a field. Such a name is a
      * child of a map-like field, which is an expression on that field and not a column, see {@code MapLike}. Every relation over
-     * an index that a query reads rows from gets its columns here, so that a child means the same over an index, a view and a
-     * dataset.
+     * an index that a query reads rows from gets its columns here, so that a child means the same over an index, a view, a
+     * dataset and an {@code EQL} source.
      */
     private static List<Attribute> indexAsAttributes(Source source, EsIndex index) {
         List<Attribute> attributes = mappingAsAttributes(source, index.mapping());
@@ -1249,7 +1249,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 return unresolvedWith(plan, metadataError);
             }
 
-            List<Attribute> mapped = mappingAsAttributes(plan.source(), resolution.get().mapping());
+            List<Attribute> mapped = indexAsAttributes(plan.source(), resolution.get());
             List<Attribute> synthetics = EqlRelation.syntheticColumns(plan.source(), plan.mode());
             Set<String> reserved = new HashSet<>();
             for (Attribute synthetic : synthetics) {

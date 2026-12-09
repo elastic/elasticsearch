@@ -379,7 +379,7 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
      * for the same reason: the read resolves no schema from the footer, so there is no schema for the cap to bound. One
      * named column over a file wider than a cap of one reads, both for a single file and for a glob whose files are all
      * wider than the cap, so the outcome does not depend on which file the planner reads. A file one column over the
-     * default cap reads the same way.
+     * default cap reads the same way, and so does a {@code COUNT(*)} filtered on a declared column.
      */
     public void testDeclaredParquetIsNotHeldToTheFileWidth() throws IOException {
         Map<String, Object> mappings = Map.of("dynamic", "false", "properties", Map.of("emp_no", Map.of("type", "integer")));
@@ -411,6 +411,7 @@ public class ExternalSchemaMaxFieldsRestIT extends ESRestTestCase {
         DatasetRegistry.putDataset(client(), wide, DATA_SOURCE, uri("wide.parquet"), Map.of(), wideMappings);
         datasets.add(wide);
         assertThat(values(esql("FROM " + wide + " | KEEP c5, c1000 | LIMIT 10")), equalTo(List.of(List.of(1, 1))));
+        assertThat(values(esql("FROM " + wide + " | WHERE c5 > 0 | STATS c = COUNT(*)")), equalTo(List.of(List.of(1))));
     }
 
     private void assertRefused(String dataset) throws IOException {

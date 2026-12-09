@@ -2855,6 +2855,60 @@ public class ParquetFormatReaderTests extends ESTestCase {
     }
 
     /**
+     * A declared read over a footer wider than {@code schema_max_fields} is bounded by the schema the planner pins,
+     * not by the footer. A pushed filter with an empty projection, as in a filtered {@code COUNT(*)}, skips the
+     * count-only return and builds a column iterator, so it is the case that relies on the pin: an unpinned read
+     * flattens the footer and is refused. Both {@code read} and {@code readRange} carry the pin.
+     */
+    public void testAPinnedFilteredCountIsNotHeldToTheFileWidth() throws Exception {
+        int columns = 8;
+        Types.MessageTypeBuilder builder = Types.buildMessage();
+        for (int i = 0; i < columns; i++) {
+            builder.optional(PrimitiveType.PrimitiveTypeName.INT64).named("col_" + i);
+        }
+        byte[] data = createParquetFile(builder.named("wide_schema"), factory -> {
+            List<Group> groups = new ArrayList<>();
+            for (long v = 0; v < 10; v++) {
+                Group g = factory.newGroup();
+                g.add("col_0", v);
+                groups.add(g);
+            }
+            return groups;
+        });
+        ReferenceAttribute col0 = new ReferenceAttribute(Source.EMPTY, "col_0", DataType.LONG);
+        List<Attribute> pinned = List.of(col0);
+        Expression atLeastThree = new GreaterThanOrEqual(Source.EMPTY, col0, new Literal(Source.EMPTY, 3L, DataType.LONG), null);
+        ParquetFormatReader reader = new ParquetFormatReader(blockFactory).withSchemaMaxFields(5)
+            .withPushedFilter(new ParquetPushedExpressions(List.of(atLeastThree)));
+
+        FormatReadContext whole = FormatReadContext.builder().readSchema(pinned).projectedColumns(List.of()).batchSize(100).build();
+        assertEquals(7, countRows(reader.read(createStorageObject(data), whole)));
+        RangeReadContext range = new RangeReadContext(List.of(), 100, 0, data.length, pinned, null);
+        assertEquals(7, countRows(reader.readRange(createStorageObject(data), range)));
+
+        // Without the pin the read resolves the footer's schema and is held to the cap.
+        FormatReadContext unpinned = FormatReadContext.builder().readSchema(List.of()).projectedColumns(List.of()).batchSize(100).build();
+        ExternalClientException e = expectThrows(ExternalClientException.class, () -> {
+            try (var ignored = reader.read(createStorageObject(data), unpinned)) {
+                // the flatten throws before any page is produced
+            }
+        });
+        assertThat(e.getMessage(), containsString("more than [5] columns"));
+    }
+
+    private static long countRows(CloseableIterator<Page> it) throws IOException {
+        long rows = 0;
+        try (it) {
+            while (it.hasNext()) {
+                Page page = it.next();
+                rows += page.getPositionCount();
+                page.releaseBlocks();
+            }
+        }
+        return rows;
+    }
+
+    /**
      * The attributes a footer is flattened into are charged to the breaker while they are built and released on return.
      * A breaker that refuses that charge fails the resolution with a 429 and leaves nothing reserved.
      */

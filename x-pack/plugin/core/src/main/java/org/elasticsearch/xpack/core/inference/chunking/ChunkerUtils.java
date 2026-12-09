@@ -19,6 +19,28 @@ public class ChunkerUtils {
         return countWords(0, text.length(), wordIterator);
     }
 
+    /**
+     * Cuts {@code text} after its {@code numWords}-th word, counting words the way {@link #countWords(String)} does, so that
+     * {@code countWords(truncateToWords(text, n))} is the smaller of {@code n} and {@code countWords(text)}. Whatever follows the last
+     * kept word, such as punctuation, is dropped. A text with fewer words is returned whole.
+     *
+     * @throws IllegalArgumentException if {@code numWords} is not positive
+     */
+    public static String truncateToWords(String text, int numWords) {
+        if (numWords <= 0) {
+            throw new IllegalArgumentException("numWords must be positive but was [" + numWords + "]");
+        }
+        BreakIterator wordIterator = BreakIterator.getWordInstance(Locale.ROOT);
+        wordIterator.setText(text);
+        int wordCount = 0;
+        for (int boundary = wordIterator.next(); boundary != BreakIterator.DONE; boundary = wordIterator.next()) {
+            if (wordIterator.getRuleStatus() != BreakIterator.WORD_NONE && ++wordCount == numWords) {
+                return text.substring(0, boundary);
+            }
+        }
+        return text;
+    }
+
     // setText() should be applied before using this function.
     static int countWords(int start, int end, BreakIterator wordIterator) {
         assert start < end;

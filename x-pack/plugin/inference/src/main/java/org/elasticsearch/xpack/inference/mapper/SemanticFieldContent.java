@@ -87,6 +87,20 @@ public class SemanticFieldContent {
         return fetch(fetcher, readerContext, source, docId);
     }
 
+    /**
+     * Same as {@link #load(MappedFieldType, MappedFieldType.BlockLoaderContext, LeafReaderContext, Source, int)}, except that the values
+     * are always read from {@code _source}, also for a semantic field that keeps them in doc values.
+     */
+    static SemanticFieldContent loadFromSource(
+        MappedFieldType fieldType,
+        MappedFieldType.BlockLoaderContext blContext,
+        LeafReaderContext readerContext,
+        Source source,
+        int docId
+    ) throws IOException {
+        return fetch(directFetcher(fieldType, blContext.indexSettings()), readerContext, source, docId);
+    }
+
     private static ValueFetcher directFetcher(MappedFieldType fieldType, IndexSettings indexSettings) {
         return new OriginalValuesSemanticFieldValueFetcher(Set.of(fieldType.name()), indexSettings.getIgnoredSourceFormat());
     }
@@ -174,6 +188,11 @@ public class SemanticFieldContent {
         } else {
             return Collections.unmodifiableMap(mapValue);
         }
+    }
+
+    /** Whether no value was loaded, so that no offset can be resolved. */
+    boolean isEmpty() {
+        return textValues.isEmpty() && mapValues.isEmpty();
     }
 
     private static void parseFieldValues(List<?> fieldValues, List<String> textValues, Map<Integer, Map<?, ?>> mapValues) {

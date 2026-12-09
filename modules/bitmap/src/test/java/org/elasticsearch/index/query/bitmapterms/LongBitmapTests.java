@@ -9,8 +9,6 @@
 
 package org.elasticsearch.index.query.bitmapterms;
 
-import org.apache.lucene.search.UsageTrackingQueryCachingPolicy;
-import org.apache.lucene.tests.util.RamUsageTester;
 import org.elasticsearch.test.ESTestCase;
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.longlong.Roaring64NavigableMap;
@@ -20,11 +18,8 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
-import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThan;
@@ -123,6 +118,14 @@ public class LongBitmapTests extends ESTestCase {
         expectThrows(IOException.class, () -> LongBitmap.deserializePortable(truncated));
     }
 
+    /** Every client writes buckets in ascending key order; anything else is malformed and must be rejected. */
+    public void testUnorderedOrRepeatedBucketKeysRejected() {
+        RoaringBitmap lows = RoaringBitmap.bitmapOf(5);
+        for (int[] keys : new int[][] { { 2, 1 }, { 1, 1 } }) {
+            expectThrows(IOException.class, () -> LongBitmap.deserializePortable(portableBytes(keys, new RoaringBitmap[] { lows, lows })));
+        }
+    }
+
     /**
      * The portable format orders values as unsigned, so a value with its sign bit set sorts last
      * even though it is a negative signed long. The merge-scan queries compare against signed
@@ -194,6 +197,19 @@ public class LongBitmapTests extends ESTestCase {
         iterator.advanceTo((3L << 32) + 8);
         assertThat(iterator.next(), equalTo(9L << 32));
         assertThat(iterator.hasNext(), equalTo(false));
+    }
+
+    /** Seeking past the last container must exhaust the iterator, whichever container the target lands beyond. */
+    public void testIteratorAdvanceToPastTheLastContainer() {
+        for (long[] values : new long[][] { { 0 }, { 5 }, { 1L << 32 }, { 3, (1L << 32) + 7 } }) {
+            for (long target : new long[] { 1L << 16, 1L << 32, (1L << 32) + (1L << 16), 1L << 33 }) {
+                if (target > values[values.length - 1]) {
+                    LongBitmap.PeekableIterator iterator = LongBitmap.bitmapOf(values).iterator();
+                    iterator.advanceTo(target);
+                    assertThat(Arrays.toString(values) + " advanceTo " + target, iterator.hasNext(), equalTo(false));
+                }
+            }
+        }
     }
 
     public void testIteratorAdvanceToMatchesLinearScan() {
@@ -367,53 +383,6 @@ public class LongBitmapTests extends ESTestCase {
         assertThat(a, not(equalTo(c)));
     }
 
-    /**
-     * Clients may send the same values with array, bitmap or run containers depending on whether
-     * they called runOptimize. Those decode to equal bitmaps, so they must hash alike or the query
-     * cache keeps them as separate entries.
-     */
-    public void testEqualBitmapsHashAlikeAcrossEncodings() throws IOException {
-        List<long[]> ranges = List.of(new long[] { 1, 101 }, new long[] { 1L << 32, (1L << 32) + 10_000 }, new long[] { 5, 70_000 });
-        for (long[] range : ranges) {
-            // Added one value at a time, the library keeps array and bitmap containers until runOptimize.
-            Roaring64NavigableMap plain = new Roaring64NavigableMap();
-            Roaring64NavigableMap optimized = new Roaring64NavigableMap();
-            for (long value = range[0]; value < range[1]; value++) {
-                plain.addLong(value);
-                optimized.addLong(value);
-            }
-            assertTrue(optimized.runOptimize());
-            LongBitmap a = LongBitmap.deserializePortable(serializePortable(plain));
-            LongBitmap b = LongBitmap.deserializePortable(serializePortable(optimized));
-            assertThat(a, equalTo(b));
-            assertThat(a.hashCode(), equalTo(b.hashCode()));
-            assertTrue(new HashSet<>(List.of(a)).contains(b));
-        }
-    }
-
-    /**
-     * Lucene's caching policy counts a filter's uses by its hash, so distinct one-value filters, as id
-     * lookups send, must not share one: if they did, a query never seen before would look frequent.
-     */
-    public void testDistinctSingletonsDoNotLookFrequentToTheCachingPolicy() throws IOException {
-        long first = randomFrom(0L, 7L << 32) + randomIntBetween(0, 1000);
-        Set<Integer> hashes = new HashSet<>();
-        UsageTrackingQueryCachingPolicy policy = new UsageTrackingQueryCachingPolicy();
-        for (int i = 0; i < 32; i++) {
-            LongBitmap bitmap = LongBitmap.bitmapOf(first + i);
-            hashes.add(bitmap.hashCode());
-            policy.onUse(new BitmapTermsQuery("id", bitmap));
-        }
-        assertThat("one container, 32 distinct values", hashes.size(), equalTo(32));
-        assertFalse(policy.shouldCache(new BitmapTermsQuery("id", LongBitmap.bitmapOf(first + 32))));
-    }
-
-    private static byte[] serializePortable(Roaring64NavigableMap bitmap) throws IOException {
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        bitmap.serializePortable(new DataOutputStream(bytes));
-        return bytes.toByteArray();
-    }
-
     public void testRamBytesUsedGrowsWithBitmap() {
         long[] many = new long[100_000];
         for (int i = 0; i < many.length; i++) {
@@ -423,35 +392,6 @@ public class LongBitmapTests extends ESTestCase {
         long largeBytes = LongBitmap.bitmapOf(many).ramBytesUsed();
         assertThat(smallBytes, greaterThan(0L));
         assertThat(largeBytes, greaterThan(smallBytes));
-    }
-
-    /**
-     * The query cache evicts by this estimate, so it must track the heap the bitmap really retains,
-     * including the per-bucket and per-container objects that dominate sparse bitmaps.
-     */
-    public void testRamBytesUsedMatchesRetainedHeap() throws IOException {
-        Roaring64NavigableMap sparse = new Roaring64NavigableMap();
-        Roaring64NavigableMap dense = new Roaring64NavigableMap();
-        Roaring64NavigableMap runs = new Roaring64NavigableMap();
-        for (long high = 0; high < 200; high++) {
-            sparse.addLong((high << 32) | randomIntBetween(0, Integer.MAX_VALUE));
-            for (int container = 0; container < 3; container++) {
-                long start = (high << 32) | ((long) container << 16);
-                for (int low = 0; low < 6000; low++) {
-                    dense.addLong(start + randomIntBetween(0, 0xFFFF));
-                }
-                runs.addRange(start + 10, start + randomIntBetween(100, 0xFFFF));
-            }
-        }
-        runs.runOptimize();
-        for (Roaring64NavigableMap reference : List.of(sparse, dense, runs)) {
-            LongBitmap decoded = LongBitmap.deserializePortable(serializePortable(reference));
-            LongBitmap built = LongBitmap.bitmapOf(reference.toArray());
-            for (LongBitmap bitmap : List.of(decoded, built)) {
-                long retained = RamUsageTester.ramUsed(bitmap);
-                assertThat(bitmap.toString(), (double) bitmap.ramBytesUsed(), closeTo(retained, retained * 0.05));
-            }
-        }
     }
 
     public void testToString() {

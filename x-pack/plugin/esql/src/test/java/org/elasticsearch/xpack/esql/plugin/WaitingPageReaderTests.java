@@ -53,6 +53,7 @@ public class WaitingPageReaderTests extends ESTestCase {
 
     private final ShardId shardId = new ShardId("index", "uuid", 0);
     private final String streamId = "stream";
+    private final AtomicInteger refreshes = new AtomicInteger();
     private ThreadPool threadPool;
     private StreamWriteNotifier notifier;
     private WaitingPageReader reader;
@@ -62,7 +63,12 @@ public class WaitingPageReaderTests extends ESTestCase {
         threadPool = new TestThreadPool(getTestName());
         notifier = new StreamWriteNotifier(threadPool);
         // reads run on the thread that asks, so that a wait is registered when the call returns
-        reader = new WaitingPageReader(threadPool, notifier, new ShardRefresher(threadPool), EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        reader = new WaitingPageReader(
+            threadPool,
+            notifier,
+            new ShardRefresher(threadPool, id -> refreshes.incrementAndGet()),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
     }
 
     @After
@@ -76,14 +82,14 @@ public class WaitingPageReaderTests extends ESTestCase {
     public void testPagesFoundAreAnsweredWithoutRefresh() {
         ScriptedSource source = new ScriptedSource(Read.PAGE);
         assertThat(answer(read(source, randomWait())), equalTo(Answer.PAGE));
-        assertThat(source.refreshes.get(), equalTo(0));
+        assertThat(refreshes.get(), equalTo(0));
         assertThat(source.reads.get(), equalTo(1));
     }
 
     public void testEndedResultIsAnsweredWithoutRefresh() {
         ScriptedSource source = new ScriptedSource(Read.END);
         assertThat(answer(read(source, randomWait())), equalTo(Answer.END));
-        assertThat(source.refreshes.get(), equalTo(0));
+        assertThat(refreshes.get(), equalTo(0));
     }
 
     /**
@@ -92,21 +98,21 @@ public class WaitingPageReaderTests extends ESTestCase {
     public void testZeroWaitRefreshesOnceAndReadsAgain() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.PAGE);
         assertThat(answer(read(source, TimeValue.ZERO)), equalTo(Answer.PAGE));
-        assertThat(source.refreshes.get(), equalTo(1));
+        assertThat(refreshes.get(), equalTo(1));
         assertThat(source.reads.get(), equalTo(2));
     }
 
     public void testZeroWaitAnswersNothingAfterRefresh() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING);
         assertThat(answer(read(source, TimeValue.ZERO)), equalTo(Answer.NOTHING));
-        assertThat(source.refreshes.get(), equalTo(1));
+        assertThat(refreshes.get(), equalTo(1));
         assertThat(source.reads.get(), equalTo(2));
     }
 
     public void testRefreshBeforeWaitFindsUnrefreshedPages() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.PAGE);
         assertThat(answer(read(source, LONG_WAIT)), equalTo(Answer.PAGE));
-        assertThat(source.refreshes.get(), equalTo(1));
+        assertThat(refreshes.get(), equalTo(1));
         assertThat(source.reads.get(), equalTo(2));
     }
 
@@ -120,7 +126,7 @@ public class WaitingPageReaderTests extends ESTestCase {
 
         notifier.streamWritten("another stream");
         assertFalse(future.isDone());
-        assertThat(source.refreshes.get(), equalTo(1));
+        assertThat(refreshes.get(), equalTo(1));
 
         // the reader registers after its second read, so write until it answers
         assertBusy(() -> {
@@ -128,7 +134,7 @@ public class WaitingPageReaderTests extends ESTestCase {
             assertTrue(future.isDone());
         });
         assertThat(answer(future), equalTo(Answer.PAGE));
-        assertThat(source.refreshes.get(), equalTo(2));
+        assertThat(refreshes.get(), equalTo(2));
     }
 
     /**
@@ -143,7 +149,7 @@ public class WaitingPageReaderTests extends ESTestCase {
             assertTrue(future.isDone());
         });
         assertThat(answer(future), equalTo(Answer.PAGE));
-        assertThat(source.refreshes.get(), greaterThanOrEqualTo(3));
+        assertThat(refreshes.get(), greaterThanOrEqualTo(3));
     }
 
     public void testWriteThatEndsResultAnswersEnd() throws Exception {
@@ -162,7 +168,7 @@ public class WaitingPageReaderTests extends ESTestCase {
     public void testTimeoutAnswersWhatItFindsWithoutAnotherRefresh() {
         ScriptedSource source = new ScriptedSource(Read.NOTHING, Read.NOTHING, Read.NOTHING);
         assertThat(answer(read(source, TimeValue.timeValueMillis(between(1, 50)))), equalTo(Answer.NOTHING));
-        assertThat(source.refreshes.get(), equalTo(1));
+        assertThat(refreshes.get(), equalTo(1));
         assertThat(source.reads.get(), greaterThanOrEqualTo(2));
     }
 
@@ -174,22 +180,13 @@ public class WaitingPageReaderTests extends ESTestCase {
             assertTrue(future.isDone());
         });
         expectThrows(IndexShardClosedException.class, containsString("Closed"), future::actionGet);
-        assertThat(source.refreshes.get(), equalTo(1));
+        assertThat(refreshes.get(), equalTo(1));
     }
 
     public void testReadFailureFailsRead() {
-        WaitingPageReader.Source failing = new WaitingPageReader.Source() {
-            @Override
-            public Response read() {
-                throw new IllegalStateException("boom");
-            }
-
-            @Override
-            public void refresh() {
-                fail("nothing was read");
-            }
-        };
+        WaitingPageReader.Source failing = () -> { throw new IllegalStateException("boom"); };
         expectThrows(IllegalStateException.class, equalTo("boom"), () -> read(failing, randomWait()).actionGet());
+        assertThat(refreshes.get(), equalTo(0));
     }
 
     private PlainActionFuture<Response> read(WaitingPageReader.Source source, TimeValue wait) {
@@ -214,7 +211,6 @@ public class WaitingPageReaderTests extends ESTestCase {
     private static class ScriptedSource implements WaitingPageReader.Source {
         private final List<Read> script;
         final AtomicInteger reads = new AtomicInteger();
-        final AtomicInteger refreshes = new AtomicInteger();
 
         ScriptedSource(Read... script) {
             this.script = List.of(script);
@@ -232,11 +228,6 @@ public class WaitingPageReaderTests extends ESTestCase {
                     () -> {}
                 );
             };
-        }
-
-        @Override
-        public void refresh() {
-            refreshes.incrementAndGet();
         }
     }
 }

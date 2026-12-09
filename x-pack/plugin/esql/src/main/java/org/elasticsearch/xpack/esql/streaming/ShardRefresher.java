@@ -11,7 +11,7 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.SingleResultDeduplicator;
 import org.elasticsearch.common.settings.Settings;
-import org.elasticsearch.core.CheckedRunnable;
+import org.elasticsearch.core.CheckedConsumer;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.shard.IndexEventListener;
 import org.elasticsearch.index.shard.IndexShard;
@@ -31,20 +31,24 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class ShardRefresher implements IndexEventListener {
 
     private final ThreadPool threadPool;
+    private final CheckedConsumer<ShardId, Exception> refresh;
     private final Map<ShardId, SingleResultDeduplicator<Void>> deduplicators = new ConcurrentHashMap<>();
 
-    public ShardRefresher(ThreadPool threadPool) {
+    /**
+     * @param refresh refreshes the shard with the given id. It looks the shard up on every call, so that a refresh never runs on a shard
+     *                instance that has closed.
+     */
+    public ShardRefresher(ThreadPool threadPool, CheckedConsumer<ShardId, Exception> refresh) {
         this.threadPool = threadPool;
+        this.refresh = refresh;
     }
 
     /**
-     * Completes {@code listener} after a refresh that started after this call. {@code refresh} does the refresh, on the
-     * {@link ThreadPool.Names#REFRESH} thread pool. The first one passed for a shard is kept for all later refreshes of it, until the
-     * shard closes, so every caller must pass a refresh of that same shard.
+     * Completes {@code listener} after a refresh that started after this call, run on the {@link ThreadPool.Names#REFRESH} thread pool.
      */
-    public void refresh(ShardId shardId, CheckedRunnable<Exception> refresh, ActionListener<Void> listener) {
+    public void refresh(ShardId shardId, ActionListener<Void> listener) {
         deduplicators.computeIfAbsent(shardId, id -> new SingleResultDeduplicator<>(threadPool.getThreadContext(), l -> {
-            threadPool.executor(ThreadPool.Names.REFRESH).execute(ActionRunnable.run(l, refresh));
+            threadPool.executor(ThreadPool.Names.REFRESH).execute(ActionRunnable.run(l, () -> refresh.accept(id)));
         })).execute(listener);
     }
 

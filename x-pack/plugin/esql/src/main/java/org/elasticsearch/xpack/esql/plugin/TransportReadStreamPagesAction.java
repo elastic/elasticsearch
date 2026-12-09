@@ -192,18 +192,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
 
     @Override
     protected void asyncShardOperation(Request request, ShardId shardId, ActionListener<Response> listener) {
-        IndexShard shard = indicesService.indexServiceSafe(shardId.getIndex()).getShard(shardId.id());
-        waitingReader.read(shardId, request.streamId, request.waitTimeout, new WaitingPageReader.Source() {
-            @Override
-            public Response read() throws IOException {
-                return shardOperation(request, shardId);
-            }
-
-            @Override
-            public void refresh() {
-                shard.refresh("esql_stream_results");
-            }
-        }, listener);
+        waitingReader.read(shardId, request.streamId, request.waitTimeout, () -> shardOperation(request, shardId), listener);
     }
 
     /**

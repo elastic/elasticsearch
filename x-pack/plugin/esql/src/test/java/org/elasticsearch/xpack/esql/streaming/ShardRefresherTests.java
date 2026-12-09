@@ -19,18 +19,17 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.hamcrest.Matchers.equalTo;
 
 public class ShardRefresherTests extends ESTestCase {
 
     private ThreadPool threadPool;
-    private ShardRefresher refresher;
 
     @Before
-    public void createRefresher() {
+    public void createThreadPool() {
         threadPool = new TestThreadPool(getTestName());
-        refresher = new ShardRefresher(threadPool);
     }
 
     @After
@@ -46,19 +45,21 @@ public class ShardRefresherTests extends ESTestCase {
         AtomicInteger refreshes = new AtomicInteger();
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
+        ShardRefresher refresher = new ShardRefresher(threadPool, id -> {
+            if (refreshes.incrementAndGet() == 1) {
+                started.countDown();
+                safeAwait(release);
+            }
+        });
 
         PlainActionFuture<Void> running = new PlainActionFuture<>();
-        refresher.refresh(shardId, () -> {
-            refreshes.incrementAndGet();
-            started.countDown();
-            safeAwait(release);
-        }, running);
+        refresher.refresh(shardId, running);
         safeAwait(started);
 
         List<PlainActionFuture<Void>> waiting = new ArrayList<>();
         for (int i = 0; i < between(2, 10); i++) {
             PlainActionFuture<Void> future = new PlainActionFuture<>();
-            refresher.refresh(shardId, refreshes::incrementAndGet, future);
+            refresher.refresh(shardId, future);
             waiting.add(future);
         }
         assertFalse(running.isDone());
@@ -73,15 +74,18 @@ public class ShardRefresherTests extends ESTestCase {
     public void testRefreshesOfOtherShardsAreNotShared() throws Exception {
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
+        ShardRefresher refresher = new ShardRefresher(threadPool, id -> {
+            if (id.id() == 0) {
+                started.countDown();
+                safeAwait(release);
+            }
+        });
         PlainActionFuture<Void> blocked = new PlainActionFuture<>();
-        refresher.refresh(new ShardId("index", "uuid", 0), () -> {
-            started.countDown();
-            safeAwait(release);
-        }, blocked);
+        refresher.refresh(new ShardId("index", "uuid", 0), blocked);
         safeAwait(started);
 
         PlainActionFuture<Void> other = new PlainActionFuture<>();
-        refresher.refresh(new ShardId("index", "uuid", 1), () -> {}, other);
+        refresher.refresh(new ShardId("index", "uuid", 1), other);
         other.actionGet();
         assertFalse(blocked.isDone());
 
@@ -90,8 +94,29 @@ public class ShardRefresherTests extends ESTestCase {
     }
 
     public void testFailureIsReported() {
+        ShardRefresher refresher = new ShardRefresher(threadPool, id -> { throw new IllegalStateException("boom"); });
         PlainActionFuture<Void> future = new PlainActionFuture<>();
-        refresher.refresh(new ShardId("index", "uuid", 0), () -> { throw new IllegalStateException("boom"); }, future);
+        refresher.refresh(new ShardId("index", "uuid", 0), future);
         expectThrows(IllegalStateException.class, equalTo("boom"), future::actionGet);
+    }
+
+    /**
+     * The shard is looked up by each refresh, so a refresh never runs on an instance that was replaced after the shard closed.
+     */
+    public void testEachRefreshLooksTheShardUp() {
+        ShardId shardId = new ShardId("index", "uuid", 0);
+        AtomicReference<String> shard = new AtomicReference<>("first");
+        List<String> refreshed = new ArrayList<>();
+        ShardRefresher refresher = new ShardRefresher(threadPool, id -> refreshed.add(shard.get()));
+
+        PlainActionFuture<Void> first = new PlainActionFuture<>();
+        refresher.refresh(shardId, first);
+        first.actionGet();
+        shard.set("second");
+        PlainActionFuture<Void> second = new PlainActionFuture<>();
+        refresher.refresh(shardId, second);
+        second.actionGet();
+
+        assertThat(refreshed, equalTo(List.of("first", "second")));
     }
 }

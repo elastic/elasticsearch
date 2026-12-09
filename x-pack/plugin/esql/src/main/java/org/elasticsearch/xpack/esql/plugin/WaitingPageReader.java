@@ -40,11 +40,6 @@ final class WaitingPageReader {
          * Reads the pages of the current view of the shard.
          */
         Response read() throws IOException;
-
-        /**
-         * Makes the writes to the shard visible to {@link #read}.
-         */
-        void refresh() throws Exception;
     }
 
     private final ThreadPool threadPool;
@@ -77,7 +72,7 @@ final class WaitingPageReader {
     }
 
     private void refreshAndRead(ShardId shardId, String streamId, long deadline, Source source, ActionListener<Response> listener) {
-        refresher.refresh(shardId, source::refresh, listener.delegateFailureAndWrap((l, ignored) -> {
+        refresher.refresh(shardId, listener.delegateFailureAndWrap((l, ignored) -> {
             // the refresh ends on its own thread pool
             readExecutor.execute(ActionRunnable.wrap(l, l2 -> {
                 Response response = source.read();

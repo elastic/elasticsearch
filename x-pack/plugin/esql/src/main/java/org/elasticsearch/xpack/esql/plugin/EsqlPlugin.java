@@ -454,7 +454,10 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
         this.storedStreamBreaker.set(services.bigArrays().breakerService().getBreaker(CircuitBreaker.REQUEST));
         this.clusterService.set(services.clusterService());
         StreamWriteNotifier writeNotifier = new StreamWriteNotifier(services.threadPool());
-        ShardRefresher shardRefresher = new ShardRefresher(services.threadPool());
+        ShardRefresher shardRefresher = new ShardRefresher(
+            services.threadPool(),
+            shardId -> services.indicesService().indexServiceSafe(shardId.getIndex()).getShard(shardId.id()).refresh("esql_stream_results")
+        );
         this.streamWriteNotifier.set(writeNotifier);
         this.streamShardRefresher.set(shardRefresher);
         // Streaming is unreleased: where its route is not registered, nothing could record these, so they are not registered either.

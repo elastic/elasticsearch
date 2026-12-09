@@ -565,11 +565,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDeleteAndRecreateIndexDuringReshard
   issue: https://github.com/elastic/elasticsearch/issues/168587
-- class: org.elasticsearch.search.telemetry.SearchCoordinatorPhaseShardBytesMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testCanMatchRecordsNonZeroBytes
-  issue: https://github.com/elastic/elasticsearch/issues/168647
 - class: org.elasticsearch.xpack.downsample.ILMDownsampleDisruptionIT
   tasks:
   - :x-pack:plugin:downsample:internalClusterTest

@@ -1538,10 +1538,7 @@ final class DataNodeComputeHandler implements TransportRequestHandler<DataNodeRe
          * the query, which covers its search contexts.
          */
         private static DriverCompletionInfo batchUsage(QueryLoad batchLoad, QueryScheduler.QueryPart batchPart) {
-            QueryLoad.Charging running = QueryLoad.Charging.running();
-            if (running != null && running.load() == batchLoad) {
-                TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
-            }
+            ComputeService.chargeRunningSoFar(batchLoad);
             return DriverCompletionInfo.excludingProfiles(List.of(), 0L, batchLoad, batchPart.peakMemoryBytes(), false);
         }
 

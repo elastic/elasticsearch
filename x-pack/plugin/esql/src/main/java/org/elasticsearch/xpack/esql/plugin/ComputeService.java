@@ -2675,10 +2675,7 @@ public class ComputeService {
                 waitingLoad
             );
             // includes the task that prepared the compute, such as acquiring search contexts
-            QueryLoad.Charging running = QueryLoad.Charging.running();
-            if (running != null && running.load() == queryLoad) {
-                TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
-            }
+            chargeRunningSoFar(queryLoad);
             driverRunner.executeDrivers(task, drivers, driverExecutor, ActionListener.releaseAfter(driverListener, () -> {
                 if (hookExecInfo != null) {
                     for (BooleanSupplier hook : registeredStopHooks) {
@@ -2690,7 +2687,8 @@ public class ComputeService {
                 }
             }));
         } catch (Exception e) {
-            // no driver ran, but building them may have charged the query's breaker
+            // no driver ran, but preparing them took time and may have charged the query's breaker
+            chargeRunningSoFar(context.queryLoad());
             long peakMemoryBytes = computePart.peakMemoryBytes();
             computePart.close();
             if (context.description().equals(DATA_DESCRIPTION)) {
@@ -2762,6 +2760,16 @@ public class ComputeService {
             onDriversSucceeded::onResponse,
             e -> failWithUsage(listener, e, drivers, planningBytesRead, context.queryLoad(), computePart.peakMemoryBytes(), approximated)
         );
+    }
+
+    /**
+     * Charges the task running on this thread to {@code load} up to now, if it runs for that load.
+     */
+    static void chargeRunningSoFar(QueryLoad load) {
+        QueryLoad.Charging running = QueryLoad.Charging.running();
+        if (running != null && running.load() == load) {
+            TaskLoadAttribution.chargeSoFar(running, System.nanoTime());
+        }
     }
 
     /**

@@ -7,12 +7,12 @@
  * License v3.0 only", or the "Server Side Public License, v 1".
  */
 
+import com.netflix.gradle.plugins.deb.Deb
 import org.elasticsearch.gradle.internal.conventions.filters.ReplaceTokens
 import org.elasticsearch.gradle.OS
 import org.elasticsearch.gradle.internal.distribution.CreateEmptyDirectories
 import org.elasticsearch.gradle.internal.distribution.PackageMetadata
 import org.elasticsearch.gradle.internal.distribution.TokenExpansions
-import com.netflix.gradle.plugins.deb.Deb
 import org.gradle.api.services.BuildService
 import org.gradle.api.services.BuildServiceParameters
 import org.redline_rpm.header.Flags

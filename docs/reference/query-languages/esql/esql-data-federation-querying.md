@@ -225,6 +225,31 @@ The following search functions are available for datasets:
 | [`KNN`](functions-operators/dense-vector-functions/knn.md) on a `dense_vector` column | {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` |
 | `_score` for dataset rows | {applies_to}`stack: preview 9.6+` {applies_to}`serverless: preview` |
 
+## Work with values in CSV and TSV files [csv-tsv-values]
+
+CSV and TSV files store every value as text, and {{es}} infers each column's type from a sample of rows. This affects how you aggregate numbers and how you find missing values.
+
+### Convert numeric columns before you aggregate
+
+A column is inferred as a number only when every sampled value is a number, empty, or `null`. A single other value, such as `-` or `N/A`, makes the whole column `keyword`. Numeric aggregations such as [`SUM`](functions-operators/aggregation-functions/sum.md) and [`AVG`](functions-operators/aggregation-functions/avg.md) don't accept `keyword`, so convert the column first, for example with [`TO_LONG`](functions-operators/type-conversion-functions/to_long.md):
+
+```esql
+FROM my_dataset
+| EVAL bytes = TO_LONG(bytes)
+| STATS total_bytes = SUM(bytes)
+```
+
+Values that can't be converted, such as `-`, become `null` and the response includes a warning. To get the right type in every query, [declare the column's type](esql-data-federation-schema.md#declare-a-schema-explicitly) and set [`null_value`](esql-data-federation-dataset-settings.md#csv-null-value) to the placeholder.
+
+### Match placeholders for missing values
+
+A placeholder for a missing value, such as `-` or `N/A`, reads as that text, so [`IS NULL`](functions-operators/operators.md#esql-is_null) doesn't match it. In a `keyword` column, the text `null` also reads as text. To read a placeholder as null, set the dataset's [`null_value`](esql-data-federation-dataset-settings.md#csv-null-value) setting to it. Otherwise, match the placeholder in the query:
+
+```esql
+FROM my_dataset
+| WHERE status IS NULL OR status == "-"
+```
+
 ## Limitations
 
 The limitations below include operations that require structures available only in an {{es}} index, such as the inverted index, doc values, or time series metadata, as well as unsupported data shapes. Unsupported operations fail with a clear error; representation limitations are described in the table.

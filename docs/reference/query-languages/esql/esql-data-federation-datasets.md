@@ -31,6 +31,8 @@ After defining what the dataset reads and how to interpret it, [create and manag
 
 ## Query a dataset
 
-Reference the dataset by name in the {{esql}} `FROM` command. To learn how queries discover files and reduce the amount of external data read, refer to [Query data with {{esql}} Data Federation](esql-data-federation-querying.md).
+Reference the dataset by name in the {{esql}} [`FROM`](commands/from.md) command. To learn how queries discover files and reduce the amount of external data read, refer to [Query data with {{esql}} Data Federation](esql-data-federation-querying.md).
+
+A dataset isn't an index, so index APIs such as `GET /_cat/indices` and `GET /<index>/_mapping` don't list it. To find datasets, use the [list all datasets](esql-data-federation-manage-datasets-api.md#list-all-datasets) API. To see a dataset's columns and their types, query it with a [`LIMIT`](commands/limit.md) of `1`, as shown in [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
 
 For Amazon VPC Flow Logs, CloudTrail, and Application Load Balancer logs, refer to [](esql-data-federation-aws-logs.md).

@@ -549,6 +549,7 @@ ${cases}
       ["has skipped cases and markers, also as its first cases", ["T D S P S F T D F"], true],
       ["has skipped cases and markers but only one failure", ["P F S T D"], false],
       ["fails first with an error", ["E F F"], false],
+      ["fails first with an error, then passes and fails", ["E P F F"], false],
       ["fails first with a failure without a type", ["O F F"], false],
       ["fails with an error and a failure without a type after the first pass", ["P E O"], true],
       ["has one case per file, as REST and YAML re-runs do", ["P", "F", "F"], false],

@@ -337,8 +337,8 @@ setup:
         - method: POST
           path: /_query
           parameters: []
-          capabilities: [ flattened_keys ]
-      reason: "A name under a flattened field is a field"
+          capabilities: [ flattened_keys, map_value_reads ]
+      reason: "A name under a flattened field is read from the value of the field"
   - do:
       esql.query:
         body:

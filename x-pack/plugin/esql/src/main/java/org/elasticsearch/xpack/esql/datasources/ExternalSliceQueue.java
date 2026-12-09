@@ -10,6 +10,8 @@ package org.elasticsearch.xpack.esql.datasources;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.core.Nullable;
+import org.elasticsearch.core.Releasable;
+import org.elasticsearch.core.Releasables;
 import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
@@ -34,7 +36,9 @@ import java.util.function.Predicate;
  * single-flight {@link #refill(BooleanSupplier)} that appends the next LIST page.
  * After a refill of a non-final page, at most one {@link #setPrefetch prefetch} LIST+filter
  * of the next page runs in a slot distinct from waiter {@code inFlight}. The prefetched
- * page is planned only when a later refill consumes it.
+ * page is planned only when a later refill consumes it. Reducing scans set {@code lowWater}
+ * to driver count: {@link #nextSplit()} starts that refill when pending drops to the
+ * watermark, without a waiter. LIMIT keeps {@code lowWater = 0} and the prefetch overlap.
  */
 public final class ExternalSliceQueue {
 
@@ -84,6 +88,18 @@ public final class ExternalSliceQueue {
     private SubscribableListener<Void> noClaimedFuture;
     private int discovered;
     private final List<String> pageWarnings = new ArrayList<>();
+    /** Start refill when {@code pending.size() <= lowWater}. Zero on LIMIT and the array path. */
+    private final int lowWater;
+    /** Coalesce refill pages to this floor. Zero means leave listing order (paged LIMIT). */
+    private final int coalesceFloor;
+    private final ArrayDeque<PageLease> pageLeases;
+    private int residentFiles;
+    private volatile BooleanSupplier liveCancelled = () -> prefetchDropped;
+    /** Set by {@link #failRefill}; {@link #refill} surfaces it after pending drains. */
+    @Nullable
+    private volatile Exception failure;
+    /** Set by {@link #close()} and {@link #failRefill}; {@link #finishAppend} must not append. */
+    private volatile boolean closed;
 
     /**
      * One LIST+filter page that has not been planned yet. {@code resume} is the token
@@ -107,9 +123,26 @@ public final class ExternalSliceQueue {
     }
 
     public ExternalSliceQueue(List<ExternalSplit> splits, @Nullable ListingContinuation continuation) {
+        this(splits, continuation, 0, 0);
+    }
+
+    /**
+     * Continuation queue with a low-water refill watermark and a coalescing floor for later pages.
+     * {@code lowWater = 0} is the LIMIT path. A reducing scan passes {@code instanceCount} for both.
+     */
+    public ExternalSliceQueue(List<ExternalSplit> splits, @Nullable ListingContinuation continuation, int lowWater, int coalesceFloor) {
         if (splits == null) {
             throw new IllegalArgumentException("splits must not be null");
         }
+        if (lowWater < 0) {
+            throw new IllegalArgumentException("lowWater cannot be negative");
+        }
+        if (coalesceFloor < 0) {
+            throw new IllegalArgumentException("coalesceFloor cannot be negative");
+        }
+        this.lowWater = continuation == null ? 0 : lowWater;
+        this.coalesceFloor = continuation == null ? 0 : coalesceFloor;
+        this.pageLeases = continuation == null ? null : new ArrayDeque<>();
         if (continuation == null) {
             this.splits = splits.toArray(ExternalSplit[]::new);
             this.index = new AtomicInteger(0);
@@ -117,13 +150,24 @@ public final class ExternalSliceQueue {
             this.pending = null;
             this.continuation = null;
             this.discovered = this.splits.length;
+            this.residentFiles = 0;
         } else {
             this.splits = null;
             this.index = null;
             this.lock = new Object();
             this.pending = new ArrayDeque<>(splits);
-            this.continuation = continuation;
+            Releasable firstPage = continuation.planningReservation();
+            this.continuation = firstPage == null
+                ? continuation
+                : new ListingContinuation(continuation.seed(), continuation.resume(), continuation.planningIo());
             this.discovered = splits.size();
+            int files = fileCount(splits);
+            this.residentFiles = files;
+            if (splits.isEmpty() == false) {
+                this.pageLeases.add(new PageLease(splits.size(), files, firstPage));
+            } else {
+                Releasables.close(firstPage);
+            }
         }
     }
 
@@ -269,7 +313,7 @@ public final class ExternalSliceQueue {
             return new ListingState(Math.max(0, splits.length - index.get()), false);
         }
         synchronized (lock) {
-            return new ListingState(pending.size(), pending.isEmpty() && continuation != null);
+            return new ListingState(pending.size(), pending.isEmpty() && (continuation != null || failure != null));
         }
     }
 
@@ -282,6 +326,7 @@ public final class ExternalSliceQueue {
         if (lock == null) {
             return SubscribableListener.nullSuccess();
         }
+        liveCancelled = () -> isCancelled.getAsBoolean() || prefetchDropped || closed;
         final SubscribableListener<Void> listener;
         final ListingContinuation cont;
         final Refill loader;
@@ -292,7 +337,12 @@ public final class ExternalSliceQueue {
             if (inFlight != null && inFlight.isDone() == false) {
                 return inFlight;
             }
-            if (pending.isEmpty() == false || continuation == null) {
+            if (failure != null) {
+                SubscribableListener<Void> failed = new SubscribableListener<>();
+                failed.onFailure(failure);
+                return failed;
+            }
+            if (closed || continuation == null || pending.size() > lowWater) {
                 return SubscribableListener.nullSuccess();
             }
             listener = new SubscribableListener<>();
@@ -349,6 +399,62 @@ public final class ExternalSliceQueue {
         }
         if (inflight != null && inflight.isDone() == false) {
             inflight.onResponse(null);
+        }
+    }
+
+    /**
+     * Drops prefetch and refunds every page reservation still held. Idempotent. The last operator
+     * hold calls this so a cancel or LIMIT stop does not keep page-N split shells on the breaker.
+     */
+    public void close() {
+        dropPrefetch();
+        if (lock == null) {
+            return;
+        }
+        final List<Releasable> refunds;
+        synchronized (lock) {
+            closed = true;
+            continuation = null;
+            refunds = takeAllPageLeasesLocked();
+        }
+        Releasables.close(refunds);
+    }
+
+    /**
+     * Live cancel observed by a fire-and-forget low-water kick. Without this, the first
+     * {@link #nextSplit()} uses {@code prefetchDropped} only and ignores task cancel.
+     */
+    public void setCancelled(BooleanSupplier cancelled) {
+        if (lock == null || cancelled == null) {
+            return;
+        }
+        liveCancelled = () -> cancelled.getAsBoolean() || prefetchDropped || closed;
+    }
+
+    public int lowWater() {
+        return lowWater;
+    }
+
+    public int coalesceFloor() {
+        return coalesceFloor;
+    }
+
+    /** Files still unclaimed (page N remainder, plus an in-flight refill page once appended). */
+    public int residentFiles() {
+        if (lock == null) {
+            return 0;
+        }
+        synchronized (lock) {
+            return residentFiles;
+        }
+    }
+
+    boolean isRefillInFlight() {
+        if (lock == null) {
+            return false;
+        }
+        synchronized (lock) {
+            return inFlight != null && inFlight.isDone() == false;
         }
     }
 
@@ -451,21 +557,56 @@ public final class ExternalSliceQueue {
         final ListingContinuation prefetchCont;
         final Prefetch loader;
         final SubscribableListener<Void> started;
-        synchronized (lock) {
-            if (inFlight == listener) {
-                inFlight = null;
+        final Releasable leftover;
+        final boolean drop;
+        final Exception storedFailure;
+        boolean owned = false;
+        try {
+            synchronized (lock) {
+                if (inFlight == listener) {
+                    inFlight = null;
+                }
+                if (closed) {
+                    leftover = result.planningReservation();
+                    owned = true;
+                    drop = true;
+                    storedFailure = failure;
+                    started = null;
+                    prefetchCont = null;
+                    loader = null;
+                } else {
+                    leftover = appendPage(result);
+                    owned = true;
+                    drop = false;
+                    storedFailure = null;
+                    if (canStartPrefetchLocked()) {
+                        started = new SubscribableListener<>();
+                        prefetchInFlight = started;
+                        prefetchCont = continuation;
+                        loader = prefetch;
+                    } else {
+                        started = null;
+                        prefetchCont = null;
+                        loader = null;
+                    }
+                }
             }
-            appendPage(result);
-            if (canStartPrefetchLocked()) {
-                started = new SubscribableListener<>();
-                prefetchInFlight = started;
-                prefetchCont = continuation;
-                loader = prefetch;
-            } else {
-                started = null;
-                prefetchCont = null;
-                loader = null;
+        } catch (Exception e) {
+            if (owned == false) {
+                Releasables.close(result.planningReservation());
             }
+            throw e;
+        }
+        Releasables.close(leftover);
+        if (drop) {
+            if (listener.isDone() == false) {
+                if (storedFailure != null) {
+                    listener.onFailure(storedFailure);
+                } else {
+                    succeedRefill(listener);
+                }
+            }
+            return;
         }
         if (started != null) {
             startPrefetch(prefetchCont, isCancelled, started, loader);
@@ -474,7 +615,8 @@ public final class ExternalSliceQueue {
     }
 
     private boolean canStartPrefetchLocked() {
-        return prefetchDropped == false
+        return lowWater == 0
+            && prefetchDropped == false
             && skipPlan() == false
             && prefetch != null
             && continuation != null
@@ -529,7 +671,12 @@ public final class ExternalSliceQueue {
 
     private void failRefill(SubscribableListener<Void> listener, Exception e) {
         final SubscribableListener<Void> inflight;
+        final List<Releasable> refunds;
         synchronized (lock) {
+            closed = true;
+            if (failure == null) {
+                failure = e;
+            }
             continuation = null;
             prefetched = null;
             inflight = prefetchInFlight;
@@ -537,11 +684,15 @@ public final class ExternalSliceQueue {
             if (inFlight == listener) {
                 inFlight = null;
             }
+            refunds = takeAllPageLeasesLocked();
         }
+        Releasables.close(refunds);
         if (inflight != null && inflight.isDone() == false) {
             inflight.onFailure(e);
         }
-        listener.onFailure(e);
+        if (listener.isDone() == false) {
+            listener.onFailure(e);
+        }
     }
 
     private void succeedRefill(SubscribableListener<Void> listener) {
@@ -588,17 +739,28 @@ public final class ExternalSliceQueue {
         return new PrefetchedPage(page.files(), page.resume(), page.warnings(), listedFrom);
     }
 
-    private void appendPage(SplitDiscoveryResult result) {
-        for (ExternalSplit split : result.splits()) {
+    private Releasable appendPage(SplitDiscoveryResult result) {
+        List<ExternalSplit> page = result.splits();
+        for (ExternalSplit split : page) {
             pending.add(split);
             discovered++;
         }
         pageWarnings.addAll(result.warnings());
-        if (result.resume() == null) {
+        int files = result.filesScanned() > 0 ? result.filesScanned() : fileCount(page);
+        residentFiles += files;
+        PageLease lease = new PageLease(page.size(), files, result.planningReservation());
+        Releasable emptyRefund = null;
+        if (page.isEmpty()) {
+            emptyRefund = lease.takeRelease(this);
+        } else {
+            pageLeases.add(lease);
+        }
+        if (result.resume() == null || continuation == null) {
             continuation = null;
         } else {
             continuation = new ListingContinuation(continuation.seed(), result.resume(), continuation.planningIo());
         }
+        return emptyRefund;
     }
 
     /**
@@ -633,19 +795,31 @@ public final class ExternalSliceQueue {
                 }
             }
         }
+        ExternalSplit claimedSplit = null;
+        boolean kick = false;
+        List<Releasable> refunds = null;
         synchronized (lock) {
             while (true) {
                 ExternalSplit split = pending.poll();
                 if (split == null) {
-                    return null;
+                    kick = shouldKickLowWaterLocked();
+                    break;
                 }
+                refunds = collectRefund(refunds, onPolledLocked());
                 if (skipDominated(split)) {
                     continue;
                 }
                 claimed++;
-                return split;
+                claimedSplit = split;
+                kick = shouldKickLowWaterLocked();
+                break;
             }
         }
+        closeRefunds(refunds);
+        if (kick) {
+            refill(liveCancelled);
+        }
+        return claimedSplit;
     }
 
     private boolean skipDominated(ExternalSplit split) {
@@ -759,19 +933,118 @@ public final class ExternalSliceQueue {
             }
             return List.copyOf(taken);
         }
+        boolean kick = false;
+        List<ExternalSplit> taken;
+        List<Releasable> refunds = null;
         synchronized (lock) {
             if (pending.isEmpty()) {
-                return List.of();
-            }
-            List<ExternalSplit> taken = new ArrayList<>(Math.min(max, pending.size()));
-            while (taken.size() < max && pending.isEmpty() == false) {
-                ExternalSplit split = pending.poll();
-                if (skipDominated(split) == false) {
-                    taken.add(split);
+                kick = shouldKickLowWaterLocked();
+                taken = List.of();
+            } else {
+                taken = new ArrayList<>(Math.min(max, pending.size()));
+                while (taken.size() < max && pending.isEmpty() == false) {
+                    ExternalSplit split = pending.poll();
+                    refunds = collectRefund(refunds, onPolledLocked());
+                    if (skipDominated(split) == false) {
+                        taken.add(split);
+                    }
                 }
+                claimed += taken.size();
+                taken = List.copyOf(taken);
+                kick = shouldKickLowWaterLocked();
             }
-            claimed += taken.size();
-            return List.copyOf(taken);
+        }
+        closeRefunds(refunds);
+        if (kick) {
+            refill(liveCancelled);
+        }
+        return taken;
+    }
+
+    private boolean shouldKickLowWaterLocked() {
+        return lowWater > 0 && continuation != null && pending.size() <= lowWater && (inFlight == null || inFlight.isDone());
+    }
+
+    private Releasable onPolledLocked() {
+        PageLease lease = pageLeases.peekFirst();
+        if (lease == null) {
+            return null;
+        }
+        Releasable refund = lease.onPolled(this);
+        if (lease.remaining == 0) {
+            pageLeases.pollFirst();
+        }
+        return refund;
+    }
+
+    private List<Releasable> takeAllPageLeasesLocked() {
+        List<Releasable> refunds = new ArrayList<>();
+        PageLease lease;
+        while ((lease = pageLeases.poll()) != null) {
+            Releasable refund = lease.takeRelease(this);
+            if (refund != null) {
+                refunds.add(refund);
+            }
+        }
+        residentFiles = 0;
+        return refunds;
+    }
+
+    private static List<Releasable> collectRefund(List<Releasable> refunds, Releasable refund) {
+        if (refund == null) {
+            return refunds;
+        }
+        if (refunds == null) {
+            refunds = new ArrayList<>(1);
+        }
+        refunds.add(refund);
+        return refunds;
+    }
+
+    private static void closeRefunds(@Nullable List<Releasable> refunds) {
+        if (refunds != null) {
+            Releasables.close(refunds);
+        }
+    }
+
+    private static int fileCount(List<ExternalSplit> splits) {
+        int files = 0;
+        for (ExternalSplit split : splits) {
+            files += split instanceof CoalescedSplit coalesced ? coalesced.children().size() : 1;
+        }
+        return files;
+    }
+
+    private static final class PageLease {
+        int remaining;
+        int files;
+        final Releasable reservation;
+        boolean released;
+
+        PageLease(int remaining, int files, @Nullable Releasable reservation) {
+            this.remaining = remaining;
+            this.files = Math.max(0, files);
+            this.reservation = reservation == null ? () -> {} : reservation;
+        }
+
+        Releasable onPolled(ExternalSliceQueue queue) {
+            if (remaining > 0) {
+                remaining--;
+            }
+            if (remaining == 0) {
+                return takeRelease(queue);
+            }
+            return null;
+        }
+
+        Releasable takeRelease(ExternalSliceQueue queue) {
+            if (released) {
+                return null;
+            }
+            released = true;
+            queue.residentFiles = Math.max(0, queue.residentFiles - files);
+            files = 0;
+            return reservation;
         }
     }
 }

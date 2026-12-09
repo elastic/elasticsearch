@@ -46,6 +46,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.QueryAdmission;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SourceOperatorFactoryProvider;
+import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageObject;
@@ -795,18 +796,50 @@ final class FileSourceFactory implements ExternalSourceFactory {
         ThreadContext threadContext = storageRegistry.threadContext();
         Supplier<ThreadContext.StoredContext> restorable = threadContext == null ? null : threadContext.newRestorableContext(true);
         queue.setRefill((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-            SplitDiscoveryResult result = provider.discoverSplits(cont.refillContext(cancelled, cont.seed().listingMemory()));
-            listener.onResponse(result);
+            SplitDiscoveryContext ctx = cont.refillContext(cancelled, cont.seed().listingMemory());
+            if (provider instanceof FileSplitProvider files) {
+                FileSplitProvider.ListedPage listed = files.listListingPage(ctx, discoveredCapPrior(queue));
+                listener.onResponse(coalesceRefillPage(files.planListedPage(ctx, listed), queue.coalesceFloor()));
+            } else {
+                listener.onResponse(provider.discoverSplits(ctx));
+            }
         }));
         if (provider instanceof FileSplitProvider files) {
             queue.setPrefetch((cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                FileSplitProvider.ListedPage listed = files.listListingPage(cont.refillContext(cancelled, cont.seed().listingMemory()));
+                FileSplitProvider.ListedPage listed = files.listListingPage(
+                    cont.refillContext(cancelled, cont.seed().listingMemory()),
+                    discoveredCapPrior(queue)
+                );
                 listener.onResponse(listed.toPrefetch(cont.resume()));
             }));
             queue.setPlanPage((page, cont, cancelled, listener) -> runPagedIo(io, restorable, cancelled, cont, listener, () -> {
-                listener.onResponse(files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page));
+                listener.onResponse(
+                    coalesceRefillPage(
+                        files.planListedPage(cont.refillContext(cancelled, cont.seed().listingMemory()), page),
+                        queue.coalesceFloor()
+                    )
+                );
             }));
         }
+    }
+
+    /**
+     * Streamed reducers ({@code lowWater > 0}) count resident unclaimed files. Paged LIMIT keeps
+     * the cumulative {@code keptSoFar} counter.
+     */
+    private static int discoveredCapPrior(ExternalSliceQueue queue) {
+        return queue.lowWater() > 0 ? queue.residentFiles() : FileSplitProvider.CUMULATIVE_DISCOVERED_CAP;
+    }
+
+    /**
+     * Per-page coalescing for a reducing scan. Floor is {@code task_concurrency}. Paged LIMIT
+     * keeps {@code floor = 0} so listing order is preserved.
+     */
+    static SplitDiscoveryResult coalesceRefillPage(SplitDiscoveryResult result, int floor) {
+        if (floor < 1 || SplitCoalescer.shouldCoalesce(result.splits().size()) == false) {
+            return result;
+        }
+        return result.withSplits(SplitCoalescer.coalesce(result.splits(), floor));
     }
 
     private static void runPagedIo(

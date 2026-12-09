@@ -454,6 +454,10 @@ public final class ExternalSourceSettings {
      * An explicit value overrides the formula and is not clipped by heap; planning memory for the kept
      * files is charged to the request breaker, so a cap the node cannot hold fails with a
      * circuit-breaking exception instead of exhausting the heap.
+     * <p>
+     * Under streamed reducer paging the cap is resident unclaimed files (the remainder of the
+     * current page plus an in-flight refill page), not the cumulative files listed so far.
+     * {@link #MAX_LISTED_OBJECTS} stays cumulative for every listing.
      */
     public static final Setting<Integer> MAX_DISCOVERED_FILES = Setting.intSetting(
         "esql.external.max_discovered_files",

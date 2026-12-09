@@ -17,20 +17,27 @@ import org.elasticsearch.core.Nullable;
  */
 public final class DiscoveredFilesLimitException extends IllegalArgumentException {
     public DiscoveredFilesLimitException(int discoveredCount, int maxDiscoveredFiles) {
-        this(discoveredCount, maxDiscoveredFiles, null);
+        this(discoveredCount, maxDiscoveredFiles, null, false);
     }
 
     DiscoveredFilesLimitException(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk) {
-        super(limitMessage(discoveredCount, maxDiscoveredFiles, walk));
+        this(discoveredCount, maxDiscoveredFiles, walk, false);
     }
 
-    private static String limitMessage(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk) {
+    DiscoveredFilesLimitException(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk, boolean midStream) {
+        super(limitMessage(discoveredCount, maxDiscoveredFiles, walk, midStream));
+    }
+
+    private static String limitMessage(int discoveredCount, int maxDiscoveredFiles, @Nullable WalkDiagnostics walk, boolean midStream) {
         String message = LoggerMessageFormat.format(
             "Glob pattern discovered too many files ({}, limit {}). Narrow your glob pattern, add partition "
                 + "filters, or increase the [esql.external.max_discovered_files] cluster setting.",
             discoveredCount,
             maxDiscoveredFiles
         );
+        if (midStream) {
+            message += " Partial work was done before [esql.external.max_discovered_files] tripped.";
+        }
         return walk == null ? message : walk.appendTo(message);
     }
 }

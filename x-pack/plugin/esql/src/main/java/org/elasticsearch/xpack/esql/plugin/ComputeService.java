@@ -455,7 +455,7 @@ public class ComputeService {
      * the budget right.
      */
     private static PlanningMemory discoveryMemory(ExternalPlanningReservation.Run run) {
-        return run == null ? PlanningMemory.NONE : run::charge;
+        return run == null ? PlanningMemory.NONE : run;
     }
 
     /**

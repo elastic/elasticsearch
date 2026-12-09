@@ -2933,6 +2933,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         if (state.leaves == null || state.leafIndex >= state.leaves.size()) {
             releaseQueueClaim(state);
+            state.queue.setCancelled(state.buffer::readCancelled);
             ExternalSplit split = state.queue.nextSplit();
             if (split == null) {
                 maybeStartRefill(state);
@@ -3223,6 +3224,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
         }
         int claimSize = Math.max(1, Math.ceilDiv(remaining, parallelism * 2));
         releaseQueueClaim(state);
+        state.queue.setCancelled(state.buffer::readCancelled);
         List<ExternalSplit> claims = state.queue.nextSplits(claimSize);
         if (claims.isEmpty()) {
             maybeStartRefill(state);
@@ -3789,7 +3791,7 @@ public class AsyncExternalSourceOperatorFactory implements SourceOperator.Source
     private void releaseOperator() {
         if (operatorRefCount.decrementAndGet() == 0) {
             if (sliceQueue != null) {
-                sliceQueue.dropPrefetch();
+                sliceQueue.close();
             }
             closeDynamicThreshold();
             FormatReaders.closeDistinctFrom(formatReader, registryPrototype);

@@ -2641,9 +2641,6 @@ public class LocalExecutionPlanner {
          * zero splits: refill may still find survivors. instanceCount stays at least 1 so one driver starts.
          */
         boolean useSliceQueue = splitCount > 0 || listingContinuation != null;
-        if (useSliceQueue) {
-            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation);
-        }
         int taskConcurrency = context.queryPragmas().taskConcurrency(context.settings());
         if (splitCount > 1) {
             instanceCount = limitDriverCount(pushedLimit, splitCount, taskConcurrency);
@@ -2664,8 +2661,15 @@ public class LocalExecutionPlanner {
         // splits. limitDriverCount(splitCount<=1) would start a single driver and refill would feed it
         // alone. LIMIT-only paging, including unpushed WHERE | LIMIT (filter not pushed so LIMIT is
         // not either, pushedLimit == NO_LIMIT), keeps the existing driver count.
+        int lowWater = 0;
+        int coalesceFloor = 0;
         if (listingContinuation != null && pushedLimit == FormatReader.NO_LIMIT && context.reducingExternalScan()) {
             instanceCount = Math.max(1, taskConcurrency);
+            lowWater = instanceCount;
+            coalesceFloor = instanceCount;
+        }
+        if (useSliceQueue) {
+            sliceQueue = new ExternalSliceQueue(externalSource.splits(), listingContinuation, lowWater, coalesceFloor);
         }
         int effectiveBufferSize = externalSourceBufferSize(scanBoundingLimit, instanceCount, pageSize);
         // Hive-style partition column names from the serialized PARTITION_COLUMNS_KEY stamp via the

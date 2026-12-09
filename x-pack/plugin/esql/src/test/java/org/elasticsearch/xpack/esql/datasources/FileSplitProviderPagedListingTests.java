@@ -323,7 +323,74 @@ public class FileSplitProviderPagedListingTests extends ESTestCase {
             SplitDiscoveryContext ctx = pagedContext();
             SplitDiscoveryResult first = provider.discoverSplits(ctx);
             assertEquals(2, first.splits().size());
-            expectThrows(Exception.class, () -> provider.discoverSplits(ctx.withResume(first.resume())));
+            Exception e = expectThrows(Exception.class, () -> provider.discoverSplits(ctx.withResume(first.resume())));
+            assertTrue(e.getMessage().contains("esql.external.max_listed_objects"));
+            assertTrue(e.getMessage().contains("Partial work was done before [esql.external.max_listed_objects] tripped."));
+        }
+    }
+
+    public void testStreamedDiscoveredFilesCapIsResident() throws Exception {
+        Settings settings = Settings.builder().put("esql.external.max_discovered_files", 3).build();
+        ListingWalkHarness harness = new ListingWalkHarness(csvFiles(8), 2);
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(settings)) {
+            registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> harness));
+            FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
+            SplitDiscoveryContext ctx = pagedContext();
+            List<String> paths = new ArrayList<>();
+            // Drain each page (resident = 0) so the cap is per-page, not cumulative keptSoFar.
+            FileSplitProvider.ListedPage listed = provider.listListingPage(ctx, 0);
+            SplitDiscoveryResult result = provider.planListedPage(ctx, listed);
+            collectPaths(result, paths);
+            while (result.resume() != null) {
+                listed = provider.listListingPage(ctx.withResume(result.resume()), 0);
+                result = provider.planListedPage(ctx.withResume(result.resume()), listed);
+                collectPaths(result, paths);
+            }
+            assertEquals(8, paths.size());
+        }
+    }
+
+    public void testSequentialPagedDiscoveredFilesCapIsCumulative() throws Exception {
+        Settings settings = Settings.builder().put("esql.external.max_discovered_files", 3).build();
+        ListingWalkHarness harness = new ListingWalkHarness(csvFiles(8), 2);
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(settings)) {
+            registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> harness));
+            FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
+            SplitDiscoveryContext ctx = pagedContext();
+            SplitDiscoveryResult first = provider.discoverSplits(ctx);
+            assertEquals(2, first.splits().size());
+            Exception e = expectThrows(Exception.class, () -> provider.discoverSplits(ctx.withResume(first.resume())));
+            assertTrue(e.getMessage().contains("esql.external.max_discovered_files"));
+        }
+    }
+
+    public void testStreamedDiscoveredFilesCapCountsResidentUnclaimed() throws Exception {
+        Settings settings = Settings.builder().put("esql.external.max_discovered_files", 3).build();
+        ListingWalkHarness harness = new ListingWalkHarness(csvFiles(8), 2);
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(settings)) {
+            registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> harness));
+            FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
+            SplitDiscoveryContext ctx = pagedContext();
+            SplitDiscoveryResult first = provider.discoverSplits(ctx);
+            assertEquals(2, first.splits().size());
+            Exception e = expectThrows(Exception.class, () -> provider.listListingPage(ctx.withResume(first.resume()), 2));
+            assertTrue(e.getMessage().contains("esql.external.max_discovered_files"));
+            assertTrue(e.getMessage().contains("Partial work was done before [esql.external.max_discovered_files] tripped."));
+        }
+    }
+
+    public void testEagerDiscoveredFilesCapIsCumulative() throws Exception {
+        Settings settings = Settings.builder().put("esql.external.max_discovered_files", 3).build();
+        List<StorageEntry> files = csvFiles(8);
+        ListingWalkHarness harness = new ListingWalkHarness(files, 8);
+        try (StorageProviderRegistry registry = new StorageProviderRegistry(settings)) {
+            registry.registerFactory("s3", StorageProviderFactory.noConfigKeys(() -> harness));
+            FileSplitProvider provider = new FileSplitProvider(FileSplitProvider.DEFAULT_TARGET_SPLIT_SIZE, null, registry, null, settings);
+            FileList prefix = GlobExpander.truncatedFileListOf(List.of(files.get(0)), PATTERN);
+            SplitDiscoveryContext ctx = new SplitDiscoveryContext(metadata(), prefix, FFW, PartitionMetadata.EMPTY, List.of());
+            Exception e = expectThrows(Exception.class, () -> provider.discoverSplits(ctx));
+            assertTrue(e.getMessage().contains("esql.external.max_discovered_files"));
+            assertFalse(e.getMessage().contains("Partial work was done"));
         }
     }
 

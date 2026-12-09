@@ -588,6 +588,10 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             return new Request(streamId, METADATA_SEQ, fromRow, MAX_BATCH_ROWS, MAX_BATCH_BYTES, waitTimeout);
         }
 
+        public Request withMaxBytes(long maxBytes) {
+            return new Request(streamId, fromSeq, fromRow, maxRows, maxBytes, waitTimeout);
+        }
+
         private Request(String streamId, int fromSeq, long fromRow, int maxRows, long maxBytes, TimeValue waitTimeout) {
             super(EsqlStreamResultsIndexDescriptor.INDEX);
             this.streamId = streamId;

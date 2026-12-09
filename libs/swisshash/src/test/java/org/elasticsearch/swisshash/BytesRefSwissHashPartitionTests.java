@@ -12,8 +12,10 @@ package org.elasticsearch.swisshash;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.util.LimitedBreaker;
 import org.elasticsearch.common.util.MockBigArrays;
 import org.elasticsearch.common.util.PageCacheRecycler;
 import org.elasticsearch.common.util.PartitionedHashTable;
@@ -69,6 +71,73 @@ public class BytesRefSwissHashPartitionTests extends PartitionedHashTestCase {
             true
         );
         assertThat(breaker.getUsed(), equalTo(0L));
+    }
+
+    private static final PartitionedHashTable.PartitionSplitter NOOP_SPLITTER = new PartitionedHashTable.PartitionSplitter() {
+        @Override
+        public void split(int firstId, short[] shiftedIds, int batchSize, int[] batchPartitionCounts, int[] partitionOffsets) {}
+
+        @Override
+        public void release(CircuitBreaker breaker) {}
+    };
+
+    /** Flat partitions hold exactly the key bytes and offsets, with no growth slack, and the first-pass bookkeeping is released. */
+    public void testFlatPartitionsAreExactlySized() {
+        for (boolean fixedLength : new boolean[] { false, true }) {
+            var recycler = new BytesRefSwissHashTests.TestRecycler();
+            BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(200))
+                .withCircuitBreaking();
+            CircuitBreaker hashBreaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+            CircuitBreaker partitionBreaker = new LimitedBreaker("partitions", ByteSizeValue.ofMb(100));
+            final int fixed = randomIntBetween(1, 32);
+            try (var hash = new BytesRefSwissHash(recycler, hashBreaker, bigArrays)) {
+                final int numKeys = randomIntBetween(2, 20_000);
+                long keyBytes = 0;
+                for (int i = 0; i < numKeys; i++) {
+                    // The first two variable-length keys differ in length so the keys are never detected as fixed length.
+                    final int len = fixedLength ? fixed : i < 2 ? i + 1 : randomIntBetween(0, 40);
+                    byte[] bytes = new byte[len];
+                    random().nextBytes(bytes);
+                    if (hash.add(new BytesRef(bytes)) >= 0) {
+                        keyBytes += bytes.length;
+                    }
+                }
+                final int distinct = hash.size;
+                var keys = hash.splitPartition(partitionBreaker, NOOP_SPLITTER);
+                assertThat(keys, instanceOf(BytesRefSwissHash.FlatBytesRefPartitionedHashKeys.class));
+                int total = 0;
+                for (int p = 0; p < PartitionedHashTable.NUM_PARTITIONS; p++) {
+                    total += keys.keysInPartition(p);
+                }
+                assertThat(total, equalTo(distinct));
+                long expected = (long) PartitionedHashTable.NUM_PARTITIONS * Integer.BYTES + keyBytes;
+                if (fixedLength == false) {
+                    expected += (long) (distinct + PartitionedHashTable.NUM_PARTITIONS) * Integer.BYTES;
+                }
+                assertThat("fixedLength=" + fixedLength, partitionBreaker.getUsed(), equalTo(expected));
+                keys.releaseAll(partitionBreaker);
+                assertThat(partitionBreaker.getUsed(), equalTo(0L));
+            }
+        }
+    }
+
+    /** A breaker that trips while sizing the partitions leaves nothing charged. */
+    public void testFlatPartitionBreakerTripLeavesNothingCharged() {
+        var recycler = new BytesRefSwissHashTests.TestRecycler();
+        BigArrays bigArrays = new MockBigArrays(PageCacheRecycler.NON_RECYCLING_INSTANCE, ByteSizeValue.ofMb(200)).withCircuitBreaking();
+        CircuitBreaker hashBreaker = bigArrays.breakerService().getBreaker(CircuitBreaker.REQUEST);
+        for (long limit : new long[] { 100, 20_000, 100_000 }) {
+            CircuitBreaker partitionBreaker = new LimitedBreaker("partitions", ByteSizeValue.ofBytes(limit));
+            try (var hash = new BytesRefSwissHash(recycler, hashBreaker, bigArrays)) {
+                for (int i = 0; i < 10_000; i++) {
+                    byte[] bytes = new byte[randomIntBetween(1, 40)];
+                    random().nextBytes(bytes);
+                    hash.add(new BytesRef(bytes));
+                }
+                expectThrows(CircuitBreakingException.class, () -> hash.splitPartition(partitionBreaker, NOOP_SPLITTER));
+                assertThat("limit=" + limit, partitionBreaker.getUsed(), equalTo(0L));
+            }
+        }
     }
 
     public void testPartitionPaged() {

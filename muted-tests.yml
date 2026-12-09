@@ -560,11 +560,6 @@ tests:
   - :x-pack:plugin:stateless:internalClusterTest
   method: testDeleteAndRecreateIndexDuringReshard
   issue: https://github.com/elastic/elasticsearch/issues/168587
-- class: org.elasticsearch.search.telemetry.SearchCoordinatorPhaseShardBytesMetricsIT
-  tasks:
-  - :server:internalClusterTest
-  method: testCanMatchRecordsNonZeroBytes
-  issue: https://github.com/elastic/elasticsearch/issues/168647
 - class: org.elasticsearch.xpack.downsample.ILMDownsampleDisruptionIT
   tasks:
   - :x-pack:plugin:downsample:internalClusterTest
@@ -580,11 +575,6 @@ tests:
   - :x-pack:plugin:downsample:internalClusterTest
   method: testDataStreamLifecycleMultiRoundDownsampleNodeRestart
   issue: https://github.com/elastic/elasticsearch/issues/168818
-- class: org.elasticsearch.xpack.esql.streaming.TransportReadStreamPagesActionIT
-  tasks:
-  - :x-pack:plugin:esql:internalClusterTest
-  method: testReadChargesRequestBreaker
-  issue: https://github.com/elastic/elasticsearch/issues/168834
 - class: org.elasticsearch.backwards.MixedClusterClientYamlTestSuiteIT
   tasks:
   - :qa:mixed-cluster:v9.5.8#yamlRestTest
@@ -730,3 +720,8 @@ tests:
   - :qa:rolling-upgrade:v9.5.8#bwcTest
   method: testNullElements {upgradedNodes=3}
   issue: https://github.com/elastic/elasticsearch/issues/169327
+- class: org.elasticsearch.columnar.string.PlainStringColumnSkipperTests
+  tasks:
+  - :libs:columnar:test
+  method: testQueryKindsAgreeWhereTheyDescribeTheSameSet
+  issue: https://github.com/elastic/elasticsearch/issues/169358

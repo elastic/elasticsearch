@@ -38,7 +38,8 @@ public class EstimatedHeapUsageMonitor {
      * @param lowWatermarkSetting low watermark setting
      * @param highWatermarkEnabledSetting setting that enables the high watermark
      * @param highWatermarkSetting high watermark setting
-     * @param nodeUsagePercentages extracts the resource usage percentage for each node from cluster information and state
+     * @param nodeUsagePercentages extracts the resource usage percentage from cluster information and state, for each node
+     *                             the corresponding allocation decider applies to
      */
     public record Configuration(
         String description,
@@ -134,8 +135,8 @@ public class EstimatedHeapUsageMonitor {
             // would not see that as a new crossing, so an edge-triggered reroute would never fire again.
             //
             // A reroute can only move shards to a node at or below the low watermark. If every node exceeds it, skip the reroute.
-            final boolean anyNodeBelowLowWatermark = nodeIdsExceedingLowWatermark.size() < usagesByNode.size();
-            if (nodeIdsExceedingHighWatermark.isEmpty() == false && anyNodeBelowLowWatermark == false) {
+            final boolean anyNodeNotExceedingLowWatermark = nodeIdsExceedingLowWatermark.size() < usagesByNode.size();
+            if (nodeIdsExceedingHighWatermark.isEmpty() == false && anyNodeNotExceedingLowWatermark == false) {
                 if (logger.isDebugEnabled()) {
                     logger.debug(
                         Strings.format(

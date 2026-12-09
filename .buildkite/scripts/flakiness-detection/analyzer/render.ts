@@ -28,11 +28,6 @@ function summarizeKinds(kinds: FailureKind[]): string {
   return [...counts.entries()].map(([k, n]) => (n > 1 ? `${k} x${n}` : k)).join(", ");
 }
 
-// Free text in a table cell: a `|` would start a new column and a line break would end the row.
-function tableCell(text: string): string {
-  return text.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|");
-}
-
 export function renderMarkdown(report: FlakinessReport, buildFailed = false, inputProblems: string[] = []): string {
   const { totals } = report;
   const lines: string[] = [];
@@ -109,7 +104,7 @@ export function renderMarkdown(report: FlakinessReport, buildFailed = false, inp
     lines.push("| Class | Method | Pass | Fail | Reason |");
     lines.push("| --- | --- | ---: | ---: | --- |");
     for (const t of exemptedRows) {
-      lines.push(`| ${t.className} | ${t.method} | ${t.passes} | ${t.failures} | ${tableCell(t.exemptReason ?? "")} |`);
+      lines.push(`| ${t.className} | ${t.method} | ${t.passes} | ${t.failures} | ${t.exemptReason} |`);
     }
     if (exempted.length > exemptedRows.length) {
       lines.push("");

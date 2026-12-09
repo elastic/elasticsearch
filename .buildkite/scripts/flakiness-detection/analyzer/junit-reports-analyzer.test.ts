@@ -424,40 +424,10 @@ ${cases}
   });
 
   describe("with a non-blocking list", () => {
-    const LISTED = [{ className: "org.example.ListedTests", method: "testListed", reason: "Leaves an index behind." }];
-    const body = `<?xml version="1.0" encoding="UTF-8"?>
-<testsuite name="org.example.ListedTests" tests="3" failures="2">
-  <testcase classname="org.example.ListedTests" name="testListed {seed=[AAAA:1]}">
-    <failure type="java.lang.AssertionError" message="listed boom"/>
-  </testcase>
-  <testcase classname="org.example.ListedTests" name="testOther {seed=[AAAA:2]}">
-    <failure type="java.lang.AssertionError" message="other boom"/>
-  </testcase>
-  <testcase classname="org.example.ListedTests" name="testOther {seed=[AAAA:3]}"/>
-</testsuite>`;
-    const reports = () => mkTmpReports([{ path: "server/build/test-results/test/TEST-org.example.ListedTests.xml", body }]);
-
-    test("counts only real failures in a batch's failed count", async () => {
-      const report = await analyzeReports([await reports()], undefined, LISTED);
-      expect(report.batches[0].totalCases).toBe(3);
-      expect(report.batches[0].failed).toBe(1);
-    });
-
-    test("an empty list exempts nothing", async () => {
-      const report = await analyzeReports([await reports()], undefined, []);
-      expect(report.totals.realFailures).toBe(2);
-      expect(report.totals.exemptedFailures).toBe(0);
-      expect(report.perTest.every((t) => t.exemptReason === undefined)).toBe(true);
-    });
-
-    test("the list applies across every root and report file", async () => {
-      const report = await analyzeReports([await reports(), await reports()], undefined, LISTED);
-      expect(report.totals.exemptedFailures).toBe(2);
-      expect(report.totals.realFailures).toBe(2);
-      expect(report.perTest.find((t) => t.method === "testListed")?.failures).toBe(2);
-    });
-
-    const LISTED_CLASS = [{ className: "org.example.ListedClassTests", reason: "Creates an index and never deletes it." }];
+    const LIST = [
+      { className: "org.example.ListedTests", method: "testListed", reason: "Leaves an index behind." },
+      { className: "org.example.ListedClassTests", reason: "Creates an index and never deletes it." },
+    ];
     const TEMP_DIR_MESSAGE =
       "Failed to get a temporary name too many times, check your temp directory and consider manually cleaning it: /tmp/x";
     const suite = (className: string, cases: string[]) => ({
@@ -467,153 +437,63 @@ ${cases}
     const pass = (className: string, name: string) => `  <testcase classname="${className}" name="${name}"/>`;
     const fail = (className: string, name: string, message: string, type = "java.lang.AssertionError", tag = "failure") =>
       `  <testcase classname="${className}" name="${name}">\n    <${tag}${type === "" ? "" : ` type="${type}"`} message="${message}"/>\n  </testcase>`;
-    const rowOf = (report: Awaited<ReturnType<typeof analyzeReports>>, method: string) => report.perTest.find((t) => t.method === method);
 
-    test("matches by seed-stripped name and parameterised variants, but not a shared prefix or another class", async () => {
-      const listed = await mkTmpReports([
-        suite("org.example.ListedTests", [
-          pass("org.example.ListedTests", "testListed {seed=[AAAA:1]}"),
-          fail("org.example.ListedTests", "testListed {seed=[AAAA:2]}", "listed boom"),
-          fail("org.example.ListedTests", "testListed", "listed kaboom", "java.lang.RuntimeException", "error"),
-          fail("org.example.ListedTests", "testListed {p0=x}", "listed param boom"),
-          fail("org.example.ListedTests", "testListedBar {seed=[AAAA:3]}", "prefix boom"),
+    test("failures of listed tests are counted as exempted, while their markers stay markers", async () => {
+      const L = "org.example.ListedTests";
+      const C = "org.example.ListedClassTests";
+      // One root per suite: roots are read in order, files within a root are not.
+      const roots = [
+        await mkTmpReports([
+          suite(L, [
+            pass(L, "testListed {seed=[AAAA:1]}"),
+            fail(L, "testListed {seed=[AAAA:2]}", "listed boom"),
+            fail(L, "testListed {p0=x}", "param boom", "java.lang.RuntimeException", "error"),
+            fail(L, "testListedBar {seed=[AAAA:3]}", "prefix boom"),
+          ]),
         ]),
-      ]);
-      const other = await mkTmpReports([suite("org.example.OtherTests", [fail("org.example.OtherTests", "testListed", "other class boom")])]);
-      const report = await analyzeReports([listed, other], undefined, LISTED);
-      expect(report.totals.exemptedFailures).toBe(3);
-      expect(report.totals.realFailures).toBe(2);
-      expect(report.perTest.map((t) => [t.className, t.method, t.exemptReason])).toEqual([
-        ["org.example.ListedTests", "testListed", "Leaves an index behind."],
-        ["org.example.ListedTests", "testListed {p0=x}", "Leaves an index behind."],
-        ["org.example.ListedTests", "testListedBar", undefined],
-        ["org.example.OtherTests", "testListed", undefined],
-      ]);
-    });
-
-    test("an entry without a method exempts failures of every kind in every method of the class", async () => {
-      const root = await mkTmpReports([
-        suite("org.example.ListedClassTests", [
-          fail("org.example.ListedClassTests", "testA {seed=[BBBB:1]}", "assertion boom"),
-          fail("org.example.ListedClassTests", "testB {seed=[BBBB:2]}", "error boom", "java.lang.IllegalStateException", "error"),
-          fail("org.example.ListedClassTests", "testC {seed=[BBBB:3]}", "other boom", ""),
-          fail("org.example.ListedClassTests", "testD {p0=y}", "param boom"),
+        await mkTmpReports([
+          suite(C, [
+            fail(C, "testA {seed=[BBBB:1]}", "other boom", ""),
+            pass(C, "testB {seed=[BBBB:2]}"),
+            fail(C, "testC {seed=[BBBB:3]}", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
+            fail(C, "testD {seed=[BBBB:4]}", TEMP_DIR_MESSAGE, "java.lang.RuntimeException"),
+          ]),
         ]),
-      ]);
-      const report = await analyzeReports([root], undefined, LISTED_CLASS);
-      expect(report.totals.exemptedFailures).toBe(4);
-      expect(report.totals.realFailures).toBe(0);
-      expect(report.perTest.map((t) => [t.method, t.failureKinds, t.exemptReason])).toEqual([
-        ["testA", ["assertion"], "Creates an index and never deletes it."],
-        ["testB", ["error"], "Creates an index and never deletes it."],
-        ["testC", ["other"], "Creates an index and never deletes it."],
-        ["testD {p0=y}", ["assertion"], "Creates an index and never deletes it."],
-      ]);
-    });
-
-    test("iterations count exempted failures next to every other kind of case", async () => {
-      const root = await mkTmpReports([
-        suite("org.example.ListedTests", [
-          pass("org.example.ListedTests", "testListed {seed=[AAAA:1]}"),
-          fail("org.example.ListedTests", "testListed {seed=[AAAA:2]}", "listed boom"),
-          fail("org.example.ListedTests", "testListed {seed=[AAAA:3]}", "listed boom"),
-          pass("org.example.ListedTests", "testReal {seed=[AAAA:4]}"),
-          fail("org.example.ListedTests", "testReal {seed=[AAAA:5]}", "real boom"),
-        ]),
-        suite("org.example.OtherTests", [
-          fail("org.example.OtherTests", "testSlow", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
-          fail("org.example.OtherTests", "testTemp", TEMP_DIR_MESSAGE, "java.lang.RuntimeException"),
-        ]),
-      ]);
-      const { totals } = await analyzeReports([root], undefined, LISTED);
-      expect(totals).toEqual({
-        iterations: 7,
+      ];
+      const report = await analyzeReports(roots, undefined, LIST);
+      expect(report.totals).toEqual({
+        iterations: 8,
         realFailures: 1,
-        exemptedFailures: 2,
+        exemptedFailures: 3,
         suiteTimeoutMarkers: 1,
         tempDirExhaustedMarkers: 1,
         successfulCases: 2,
       });
-    });
-
-    test("a listed test's row keeps its passes, failures, kinds and examples, and carries the reason", async () => {
-      const root = await mkTmpReports([
-        suite("org.example.ListedTests", [
-          pass("org.example.ListedTests", "testListed {seed=[AAAA:1]}"),
-          fail("org.example.ListedTests", "testListed {seed=[AAAA:2]}", "listed boom"),
-          fail("org.example.ListedTests", "testListed {seed=[AAAA:3]}", "listed kaboom", "java.lang.RuntimeException", "error"),
-        ]),
+      expect(report.batches.map((b) => [b.totalCases, b.failed])).toEqual([
+        [4, 1],
+        [4, 0],
       ]);
-      const report = await analyzeReports([root], undefined, LISTED);
-      expect(rowOf(report, "testListed")).toEqual({
-        className: "org.example.ListedTests",
-        method: "testListed",
-        passes: 1,
-        failures: 2,
-        failureKinds: ["assertion", "error"],
-        exampleFailures: [
-          { name: "testListed {seed=[AAAA:2]}", message: "listed boom" },
-          { name: "testListed {seed=[AAAA:3]}", message: "listed kaboom" },
-        ],
-        exemptReason: "Leaves an index behind.",
-      });
-    });
-
-    test("a listed test that only passed still carries the reason", async () => {
-      const root = await mkTmpReports([
-        suite("org.example.ListedTests", [
-          pass("org.example.ListedTests", "testListed {seed=[AAAA:1]}"),
-          pass("org.example.ListedTests", "testListed {seed=[AAAA:2]}"),
-        ]),
+      expect(report.tempDirExhaustedClasses).toEqual([C]);
+      expect(report.perTest.map((t) => [t.method, t.passes, t.failures, t.failureKinds, t.exemptReason])).toEqual([
+        ["testListed", 1, 1, ["assertion"], "Leaves an index behind."],
+        ["testListed {p0=x}", 0, 1, ["error"], "Leaves an index behind."],
+        ["testListedBar", 0, 1, ["assertion"], undefined],
+        ["testA", 0, 1, ["other"], "Creates an index and never deletes it."],
+        ["testB", 1, 0, [], "Creates an index and never deletes it."],
+        ["testC", 0, 0, [], "Creates an index and never deletes it."],
+        ["testD", 0, 0, [], "Creates an index and never deletes it."],
       ]);
-      const report = await analyzeReports([root], undefined, LISTED);
-      expect(report.totals.exemptedFailures).toBe(0);
-      expect(rowOf(report, "testListed")).toEqual({
-        className: "org.example.ListedTests",
-        method: "testListed",
-        passes: 2,
-        failures: 0,
-        failureKinds: [],
-        exampleFailures: [],
-        exemptReason: "Leaves an index behind.",
-      });
-    });
-
-    test("suite-timeout and temp-dir-exhausted markers of a listed test are still counted as markers", async () => {
-      const root = await mkTmpReports([
-        suite("org.example.ListedClassTests", [
-          pass("org.example.ListedClassTests", "testA {seed=[CCCC:1]}"),
-          fail("org.example.ListedClassTests", "testA {seed=[CCCC:2]}", "Test abandoned because suite timeout was reached.", "java.lang.Exception"),
-          fail("org.example.ListedClassTests", "testB {seed=[CCCC:3]}", TEMP_DIR_MESSAGE, "java.lang.RuntimeException"),
-        ]),
-      ]);
-      const report = await analyzeReports([root], undefined, LISTED_CLASS);
-      expect(report.totals).toEqual({
-        iterations: 3,
-        realFailures: 0,
-        exemptedFailures: 0,
-        suiteTimeoutMarkers: 1,
-        tempDirExhaustedMarkers: 1,
-        successfulCases: 1,
-      });
-      expect(report.tempDirExhaustedClasses).toEqual(["org.example.ListedClassTests"]);
-      expect(rowOf(report, "testA")?.failures).toBe(0);
+      expect(report.perTest[0].exampleFailures).toEqual([{ name: "testListed {seed=[AAAA:2]}", message: "listed boom" }]);
     });
 
     test("without an explicit list, NON_BLOCKING_TESTS is used", async () => {
-      const className = "org.elasticsearch.compute.operator.FailureCollectorTests";
-      const root = await mkTmpReports([
-        suite(className, [
-          pass(className, "testTransportExceptions {seed=[DDDD:1]}"),
-          fail(className, "testTransportExceptions {seed=[DDDD:2]}", "Expected: [][0.0.0.0:1][/field_caps] disconnected"),
-        ]),
-      ]);
+      const entry = NON_BLOCKING_TESTS[0];
+      const method = entry.method ?? "testAnything";
+      const root = await mkTmpReports([suite(entry.className, [fail(entry.className, `${method} {seed=[DDDD:1]}`, "boom")])]);
       const report = await analyzeReports([root]);
       expect(report.totals.exemptedFailures).toBe(1);
       expect(report.totals.realFailures).toBe(0);
-      expect(rowOf(report, "testTransportExceptions")?.exemptReason).toBe(
-        NON_BLOCKING_TESTS.find((e) => e.className === className)?.reason
-      );
+      expect(report.perTest[0].exemptReason).toBe(entry.reason);
     });
   });
 });

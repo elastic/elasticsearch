@@ -262,14 +262,14 @@ export interface NonBlockingTest {
   className: string;
   /** Without it, the entry covers every method of the class. */
   method?: string;
-  /** Why the entry exists; shown in the annotation. */
+  /** Why the entry exists; shown in the annotation's table, so one line without `|`. */
   reason: string;
 }
 
 /**
  * Tests whose failures never fail the build, for any reason, including a detection bug nobody understands
  * yet. Their failures are counted as exempted rather than real, so a job whose only failures are exempted is
- * `exempted`, not `flaky_detected`, and nothing about blocking has to know about this list.
+ * never `flaky_detected`, and nothing about blocking has to know about this list.
  *
  * Remove an entry once the test survives repeated runs.
  */

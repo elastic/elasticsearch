@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.optimizer;
 
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig;
+import org.elasticsearch.index.query.MatchQueryBuilder;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.tree.Source;
@@ -28,14 +29,23 @@ import java.util.Map;
  * @param relation the relation that outputs {@code message}, {@code body} and {@code chunks}
  * @param message  an ordinary keyword field
  * @param body     the field the chunks come from
- * @param chunks   the chunk column: synthetic, so its {@code fieldName()} is {@code body}
+ * @param chunks   the chunk column as a data node receives it, with its query built: synthetic, so its {@code fieldName()} is
+ *                 {@code body}
  */
 public record SemanticChunksRelation(EsRelation relation, FieldAttribute message, FieldAttribute body, FieldAttribute chunks) {
 
     public static SemanticChunksRelation create() {
         FieldAttribute message = new FieldAttribute(Source.EMPTY, null, null, "message", keyword("message"));
         FieldAttribute body = new FieldAttribute(Source.EMPTY, null, null, "body", keyword("body"));
-        SemanticChunksEsField chunksField = new SemanticChunksEsField(keyword("body"), 3, true, 0, "dragons", null, Source.EMPTY);
+        SemanticChunksEsField chunksField = new SemanticChunksEsField(
+            keyword("body"),
+            3,
+            true,
+            0,
+            "dragons",
+            new MatchQueryBuilder("body", "dragons"),
+            Source.EMPTY
+        );
         FieldAttribute chunks = new FieldAttribute(Source.EMPTY, null, null, "$$body$chunks", chunksField, true);
         EsRelation relation = new EsRelation(
             Source.EMPTY,

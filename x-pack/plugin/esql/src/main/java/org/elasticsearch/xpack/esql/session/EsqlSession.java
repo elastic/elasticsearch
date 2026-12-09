@@ -130,6 +130,7 @@ import org.elasticsearch.xpack.esql.enrich.EnrichPolicyResolver;
 import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.BucketColumnMetadata;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.index.EsIndex;
 import org.elasticsearch.xpack.esql.index.IndexProperties;
@@ -3594,7 +3595,7 @@ public class EsqlSession {
                 EsqlCCSUtils.updateExecutionInfoWithUnavailableClusters(executionInfo, indexResolution.inner().failures());
                 EsqlCCSUtils.validateCcsLicense(verifier.licenseState(), executionInfo);
                 // TODO count distinct linked projects
-                l.onResponse(result.withWithLinkedIndices(linkedIndexPattern, indexResolution.inner()));
+                l.onResponse(result.withWithLinkedIndices(linkedIndexPattern, indexResolution));
             }))
         );
     }
@@ -4219,9 +4220,15 @@ public class EsqlSession {
             return this;
         }
 
-        PreAnalysisResult withWithLinkedIndices(LinkedIndexPattern indexPattern, IndexResolution indices) {
-            linkedResolution.put(indexPattern, indices);
-            return this;
+        /**
+         * Adds the resolution of a linked index pattern. On snapshot builds, a pattern that matched indices also lowers the minimum
+         * version to that of their project, so that analysis does not plan a semantic chunks column the project cannot read.
+         */
+        PreAnalysisResult withWithLinkedIndices(LinkedIndexPattern indexPattern, Versioned<IndexResolution> indices) {
+            IndexResolution resolution = indices.inner();
+            linkedResolution.put(indexPattern, resolution);
+            boolean matched = resolution.isValid() && resolution.resolvedIndices().isEmpty() == false;
+            return TopSnippets.TYPE_OPTION_ENABLED && matched ? withMinimumTransportVersion(indices.minimumVersion()) : this;
         }
 
         PreAnalysisResult withExemplarsResolution(IndexResolution exemplarsResolution) {

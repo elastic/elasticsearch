@@ -135,7 +135,7 @@ public class TopSnippets extends EsqlScalarFunction
     /**
      * How snippets are picked from a {@code semantic_text} field: {@code lexical} scores pieces of the text by words (the original
      * behavior), {@code semantic} returns the chunks stored at index time ranked by the field's embeddings, and {@code auto} picks
-     * chunks when it can. Every other field is always lexical. Nothing consumes the choice yet: {@code semantic} fails verification.
+     * chunks when it can. Every other field is always lexical. {@code ResolveTopSnippetsChunks} makes the choice on the coordinator.
      */
     public enum Type {
         AUTO("auto"),
@@ -386,15 +386,11 @@ public class TopSnippets extends EsqlScalarFunction
 
     @Override
     public void postAnalysisVerification(Failures failures) {
-        // The constant-query check lives in postOptimizationVerification, which runs after folding.
-        if (TYPE_OPTION_ENABLED && topSnippetsOptions().type() == Type.SEMANTIC) {
-            failures.add(fail(this, "'{}' option value '{}' of [{}] is not available yet", TYPE, Type.SEMANTIC.optionValue, sourceText()));
-        }
+        // Checks live in the AnalysisRegistry overload, and in postOptimizationVerification once the query has folded.
     }
 
     @Override
     public void postAnalysisVerification(AnalysisRegistry analysisRegistry, Failures failures) {
-        postAnalysisVerification(failures);
         try {
             PlannerUtils.resolveAnalyzer(topSnippetsOptions().analyzerName(), analysisRegistry);
         } catch (InvalidArgumentException e) {
@@ -590,11 +586,11 @@ public class TopSnippets extends EsqlScalarFunction
         return NodeInfo.create(this, TopSnippets::new, field, query, options);
     }
 
-    Expression field() {
+    public Expression field() {
         return field;
     }
 
-    Expression query() {
+    public Expression query() {
         return query;
     }
 
@@ -625,6 +621,15 @@ public class TopSnippets extends EsqlScalarFunction
     public boolean hasLexicalOnlyOptions() {
         TopSnippetsOptions opts = topSnippetsOptions();
         return opts.highlight() || opts.analyzerName() != null;
+    }
+
+    /**
+     * This call without its {@code type} option, for once the coordinator has settled on lexical snippets. The plan then reads
+     * back from the wire equal to what was sent, and data nodes never see {@code type}.
+     */
+    public TopSnippets withoutTypeOption() {
+        Expression kept = withoutType(options);
+        return kept == options ? this : new TopSnippets(source(), field, query, kept);
     }
 
     /** Older nodes reject {@code type}, and the method is settled before a plan is serialized, so it is not sent. */

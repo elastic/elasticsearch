@@ -12,6 +12,7 @@ import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PackDimsAgg;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.UnaryAggregateFunction;
@@ -76,7 +77,9 @@ public final class ColumnSemantics {
                 return;
             }
             for (Attribute attribute : relation.output()) {
-                if (attribute instanceof FieldAttribute field) {
+                // A function-backed field, such as a semantic chunks column, carries its source field's name but holds values the
+                // function computed, not the field.
+                if (attribute instanceof FieldAttribute field && field.field() instanceof FunctionEsField == false) {
                     FieldSemantics fieldSemantics = index.fieldSemantics().get(field.fieldName().string());
                     if (fieldSemantics != null) {
                         semantics.put(field.id(), fieldSemantics);

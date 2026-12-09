@@ -15,6 +15,7 @@ import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.query.AbstractQueryBuilder;
 import org.elasticsearch.index.query.InterceptedQueryBuilderWrapper;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.MatchQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryRewriteContext;
@@ -24,6 +25,10 @@ import org.elasticsearch.search.internal.MaxClauseCountQueryVisitor;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xcontent.XContentBuilder;
 import org.elasticsearch.xcontent.XContentParserConfiguration;
+import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
+import org.elasticsearch.xpack.esql.analysis.AnalyzerTestUtils;
+import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.Literal;
@@ -32,8 +37,12 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.EsField;
 import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.expression.function.fulltext.QueryBuilderResolver.FunctionsRewriteable;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
+import org.elasticsearch.xpack.esql.optimizer.LogicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Project;
 
@@ -44,8 +53,15 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.as;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.unboundLogicalOptimizerContext;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.withDefaultLimitWarning;
+import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.not;
@@ -65,7 +81,13 @@ public class QueryBuilderResolverTests extends ESTestCase {
     private final List<String> matchedFields = new ArrayList<>();
     private final AtomicInteger rewrites = new AtomicInteger();
 
+    @Override
+    protected List<String> filteredWarnings() {
+        return withDefaultLimitWarning(super.filteredWarnings());
+    }
+
     public void testColumnWithoutMatchGetsABuilderAndIsRewritten() throws IOException {
+        assumeChunkColumns();
         LogicalPlan plan = planWithAllCopiesOf(chunkColumn(null, "body", null));
         QueryRewriteContext ctx = rewriteContext();
         assertTrue(QueryBuilderResolver.needsQueryBuilderRewrite(plan));
@@ -89,6 +111,7 @@ public class QueryBuilderResolverTests extends ESTestCase {
     }
 
     public void testEntryPointRewritesUntilTheBuilderIsSettled() {
+        assumeChunkColumns();
         LogicalPlan plan = planWithAllCopiesOf(chunkColumn(null, "body", null));
         PlainActionFuture<LogicalPlan> result = new PlainActionFuture<>();
 
@@ -99,6 +122,7 @@ public class QueryBuilderResolverTests extends ESTestCase {
     }
 
     public void testColumnWithABuilderIsRewrittenWithoutBuildingAnother() throws IOException {
+        assumeChunkColumns();
         FieldAttribute column = chunkColumn(null, "body", new RoundsBuilder("body", 1, rewrites));
         QueryRewriteContext ctx = rewriteContext();
 
@@ -113,6 +137,7 @@ public class QueryBuilderResolverTests extends ESTestCase {
     }
 
     public void testDottedFieldQueriesItsFullPath() throws IOException {
+        assumeChunkColumns();
         new FunctionsRewriteable(planWithAllCopiesOf(chunkColumn("article", "body", null))).rewrite(rewriteContext());
 
         assertThat(matchedFields, contains("article.body"));
@@ -129,6 +154,7 @@ public class QueryBuilderResolverTests extends ESTestCase {
     }
 
     public void testEachColumnIsRewrittenOncePerRound() throws IOException {
+        assumeChunkColumns();
         FieldAttribute body = chunkColumn(null, "body", null);
         FieldAttribute title = chunkColumn(null, "title", null);
         EsRelation relation = relation(List.of(body, title));
@@ -149,6 +175,136 @@ public class QueryBuilderResolverTests extends ESTestCase {
         assertThat(builders.get(0), sameInstance(builders.get(3)));
         assertThat(builders.get(1), sameInstance(builders.get(2)));
         assertThat(builders.get(0), not(sameInstance(builders.get(1))));
+    }
+
+    /**
+     * Analyzed and optimized queries: a {@code TOP_SNIPPETS} call whose value the query drops, or that only a part of
+     * {@code SCORE} reads that scores 0 without being evaluated, requests no embedding, so an unavailable endpoint cannot fail the
+     * query. The relation still declares its chunk column; only what reads the column counts.
+     */
+    public void testChunksNothingReadsRequestNoInference() {
+        assumeTrue(
+            "requires capability fn_top_snippets_semantic_chunks",
+            EsqlCapabilities.capabilities(TEST_FUNCTION_REGISTRY, false).capabilities().contains("fn_top_snippets_semantic_chunks")
+        );
+        String dropped = "(FROM semantic_chunks | EVAL s = TOP_SNIPPETS(body, \"dragons\") | KEEP title)";
+        String kept = "(FROM semantic_chunks | EVAL s = TOP_SNIPPETS(body, \"dragons\") | KEEP title, s)";
+        String other = "(FROM semantic_chunks | KEEP title)";
+        for (String query : List.of(
+            "FROM semantic_chunks | EVAL unused = TOP_SNIPPETS(body, \"dragons\") | KEEP title",
+            "FROM semantic_chunks | WHERE TOP_SNIPPETS(body, \"dragons\") IS NOT NULL OR true | KEEP title",
+            "FROM semantic_chunks | FORK (EVAL c = TOP_SNIPPETS(body, \"dragons\")) (EVAL c = \"none\") | KEEP title",
+            "FROM semantic_chunks | EVAL s = SCORE(TOP_SNIPPETS(body, \"dragons\")) | KEEP title, s",
+            "FROM " + dropped + ", " + other,
+            "FROM (FROM semantic_chunks | EVAL s = TOP_SNIPPETS(body, \"dragons\") | WHERE title IS NOT NULL | KEEP title), " + other,
+            "FROM " + kept + ", " + other + " | KEEP title",
+            "FROM semantic_chunks | EVAL s = SCORE(TOP_SNIPPETS(body, \"dragons\") IS NOT NULL OR title IS NULL) | KEEP title, s",
+            "FROM semantic_chunks | EVAL c = TOP_SNIPPETS(body, \"dragons\") | EVAL s = SCORE(c IS NOT NULL) | KEEP s"
+        )) {
+            LogicalPlan resolved = resolve(query);
+            assertThat(query, matchedFields, empty());
+            assertThat(query, chunkBuilders(resolved), allOf(not(empty()), everyItem(instanceOf(MatchNoneQueryBuilder.class))));
+        }
+        assertThat(embeddedFields("FROM semantic_chunks | EVAL c = TOP_SNIPPETS(body, \"dragons\") | KEEP c"), contains("body"));
+        assertThat(embeddedFields("FROM " + kept + ", " + other), contains("body"));
+        assertThat(
+            embeddedFields(
+                "FROM semantic_chunks | EVAL s = SCORE(TOP_SNIPPETS(body, \"dragons\") IS NOT NULL),"
+                    + " c = TOP_SNIPPETS(body_dense, \"dragons\")"
+            ),
+            contains("body_dense")
+        );
+    }
+
+    /**
+     * {@code INTO} writes every column of its input, though neither its expressions nor its output name them, so a column it writes
+     * is embedded. The writer reads the plan under {@code INTO}, so the builder must be there.
+     */
+    public void testIntoEmbedsTheChunksItWrites() {
+        assumeTrue("requires the INTO command", EsqlCapabilities.Cap.INTO_COMMAND.isEnabled());
+        assumeChunkColumns();
+        for (String query : List.of(
+            "FROM semantic_chunks | EVAL s = TOP_SNIPPETS(body, \"dragons\") | KEEP s | INTO dst",
+            "FROM semantic_chunks | EVAL s = TOP_SNIPPETS(body, \"dragons\") | INTO dst"
+        )) {
+            assertThat(query, embeddedFields(query), contains("body"));
+            Into into = as(resolve(query), Into.class);
+            assertThat(query, chunkBuilders(into.child()), contains(instanceOf(InterceptedQueryBuilderWrapper.class)));
+        }
+    }
+
+    /**
+     * Each alias of a long {@code EVAL} chain reads the one before it, and only the last is kept. The liveness walk follows each
+     * column once instead of finding one more alias per pass over the plan.
+     */
+    public void testLongAliasChainIsFollowedToTheChunks() {
+        assumeChunkColumns();
+        FieldAttribute chunks = chunkColumn(null, "body", null);
+        FieldAttribute title = new FieldAttribute(Source.EMPTY, "title", keyword("title"));
+        EsRelation relation = relation(List.of(title, chunks));
+        List<Alias> aliases = new ArrayList<>();
+        Attribute previous = chunks;
+        for (int i = 0; i < 20_000; i++) {
+            Alias alias = new Alias(Source.EMPTY, "a" + i, previous);
+            aliases.add(alias);
+            previous = alias.toAttribute();
+        }
+        Eval eval = new Eval(Source.EMPTY, relation, aliases);
+
+        LogicalPlan keepsLast = new Project(Source.EMPTY, eval, List.of(previous));
+        assertThat(QueryBuilderResolver.markUnevaluatedChunkColumns(keepsLast), sameInstance(keepsLast));
+
+        LogicalPlan keepsTitle = new Project(Source.EMPTY, eval, List.of(title));
+        assertThat(
+            chunkBuilders(QueryBuilderResolver.markUnevaluatedChunkColumns(keepsTitle)),
+            contains(instanceOf(MatchNoneQueryBuilder.class))
+        );
+    }
+
+    /** Release builds never create chunk columns, and the resolver takes the same path as without them. */
+    public void testReleaseLeavesChunkColumnsAlone() throws IOException {
+        assumeFalse("release builds only", TopSnippets.TYPE_OPTION_ENABLED);
+        LogicalPlan plan = planWithAllCopiesOf(chunkColumn(null, "body", null));
+
+        assertFalse(QueryBuilderResolver.needsQueryBuilderRewrite(plan));
+        FunctionsRewriteable unchanged = new FunctionsRewriteable(plan);
+        assertThat(unchanged.rewrite(rewriteContext()), sameInstance(unchanged));
+        assertThat(rewrites.get(), equalTo(0));
+    }
+
+    private static void assumeChunkColumns() {
+        assumeTrue("semantic chunks columns are snapshot-only", TopSnippets.TYPE_OPTION_ENABLED);
+    }
+
+    /** The fields whose chunk query {@code query} embeds, after analysis and logical optimization. */
+    private List<String> embeddedFields(String query) {
+        resolve(query);
+        return List.copyOf(matchedFields);
+    }
+
+    /** {@code query} analyzed, optimized and with its query builders resolved, as the coordinator plans it. */
+    private LogicalPlan resolve(String query) {
+        LogicalPlan analyzed = EsqlTestUtils.analyzer()
+            .minimumTransportVersion(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN)
+            .addIndex(AnalyzerTestUtils.loadMappingWithSemanticText("mapping-semantic_chunks.json", "semantic_chunks"))
+            .query(query);
+        LogicalPlan optimized = new LogicalPlanOptimizer(unboundLogicalOptimizerContext(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN))
+            .optimize(analyzed);
+        matchedFields.clear();
+        PlainActionFuture<LogicalPlan> result = new PlainActionFuture<>();
+        QueryBuilderResolver.resolveQueryBuilders(optimized, rewriteContext(), EsExecutors.DIRECT_EXECUTOR_SERVICE, result);
+        return result.actionGet();
+    }
+
+    /** The builder of each chunk column the relations of {@code plan} declare. */
+    private static List<QueryBuilder> chunkBuilders(LogicalPlan plan) {
+        List<QueryBuilder> builders = new ArrayList<>();
+        plan.forEachDown(EsRelation.class, relation -> relation.output().forEach(attribute -> {
+            if (attribute instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField field) {
+                builders.add(field.queryBuilder());
+            }
+        }));
+        return builders;
     }
 
     /** The chunk column as the analyzer creates it: synthetic, named apart from the field it reads. */

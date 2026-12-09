@@ -406,9 +406,8 @@ public class Approximation implements ApproximationDriver {
     }
 
     /**
-     * For time series approximation, the number of rows arriving at the TimeSeriesAggregate
-     * (the first Aggregate) is relevant for determining the sample probability. That's most
-     * efficiently obtained in standard index mode.
+     * Switches time-series indices to the standard index mode, which is cheaper: count plans
+     * only count rows, so they don't need the docs in {@code _tsid} and {@code @timestamp} order.
      */
     private static LogicalPlan withStandardIndexMode(LogicalPlan plan) {
         return plan.transformUp(

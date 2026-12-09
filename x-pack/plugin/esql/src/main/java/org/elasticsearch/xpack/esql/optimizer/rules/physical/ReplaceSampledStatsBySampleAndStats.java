@@ -155,18 +155,22 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
      * time-series aggregate is replaced by a regular one, and below it, whole time series are sampled with its sample
      * probability and seed.
      *
+     * @param plan the plan to add sampling to
      * @param sampleProbability the probability to sample with; a sampled time-series aggregate has the same one
+     * @param seed the seed of {@code TSID_HASH} to sample time series with, or {@code null} to sample rows
      * @param tsid the {@code _tsid} to sample time series by, or {@code null} to sample rows
      */
     private PhysicalPlan addSample(PhysicalPlan plan, Expression sampleProbability, @Nullable Expression seed, @Nullable Attribute tsid) {
+        assert (seed == null) == (tsid == null) : "seed and tsid must both be set to sample time series";
         return switch (plan) {
             case SampledTimeSeriesAggregateExec tsAgg -> {
                 assert sampleProbability.equals(tsAgg.sampleProbability())
                     : "aggregate and time-series aggregate with different sample probabilities";
-                yield tsAgg.withoutSampling()
-                    .replaceChild(
-                        addSample(tsAgg.child(), tsAgg.sampleProbability(), Literal.fromLong(Source.EMPTY, tsAgg.seed()), tsAgg.tsid())
-                    );
+                Expression tsAggSeed = Literal.fromLong(Source.EMPTY, tsAgg.seed());
+                // The data node phase of a time-series aggregate samples the same time series as its coordinator phase.
+                assert tsid == null || (tsid.equals(tsAgg.tsid()) && seed.equals(tsAggSeed))
+                    : "time-series aggregate phases that sample different time series";
+                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), tsAgg.sampleProbability(), tsAggSeed, tsAgg.tsid()));
             }
             // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
             case TimeSeriesAggregateExec ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");
@@ -189,14 +193,16 @@ public class ReplaceSampledStatsBySampleAndStats extends PhysicalOptimizerRules.
     }
 
     private LogicalPlan addSample(LogicalPlan plan, Expression sampleProbability, @Nullable Expression seed, @Nullable Attribute tsid) {
+        assert (seed == null) == (tsid == null) : "seed and tsid must both be set to sample time series";
         return switch (plan) {
             case SampledTimeSeriesAggregate tsAgg -> {
                 assert sampleProbability.equals(tsAgg.sampleProbability())
                     : "aggregate and time-series aggregate with different sample probabilities";
-                yield tsAgg.withoutSampling()
-                    .replaceChild(
-                        addSample(tsAgg.child(), tsAgg.sampleProbability(), Literal.fromLong(Source.EMPTY, tsAgg.seed()), tsAgg.tsid())
-                    );
+                Expression tsAggSeed = Literal.fromLong(Source.EMPTY, tsAgg.seed());
+                // The data node phase of a time-series aggregate samples the same time series as its coordinator phase.
+                assert tsid == null || (tsid.equals(tsAgg.tsid()) && seed.equals(tsAggSeed))
+                    : "time-series aggregate phases that sample different time series";
+                yield tsAgg.withoutSampling().replaceChild(addSample(tsAgg.child(), tsAgg.sampleProbability(), tsAggSeed, tsAgg.tsid()));
             }
             // A time-series aggregate below a sampled aggregate is always sampled (see ApproximationPlan).
             case TimeSeriesAggregate ignored -> throw new IllegalStateException("time-series aggregate isn't sampled");

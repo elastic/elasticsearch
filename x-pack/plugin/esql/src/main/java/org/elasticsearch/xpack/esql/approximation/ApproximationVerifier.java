@@ -24,6 +24,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.MedianAbsolute
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Percentile;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.StdDev;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
+import org.elasticsearch.xpack.esql.expression.function.aggregate.Values;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Variance;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.WeightedAvg;
 import org.elasticsearch.xpack.esql.optimizer.rules.logical.local.IgnoreNullMetrics;
@@ -437,16 +438,23 @@ public class ApproximationVerifier {
                     // Verify that the aggregate functions are supported.
                     encounteredStats.set(true);
                     hasGrouping.set(aggregate.groupings().isEmpty() == false);
+                    boolean timeSeries = aggregate.child().anyMatch(TimeSeriesAggregate.class::isInstance);
                     plan.forEachExpression(AggregateFunction.class, aggFn -> {
                         if (SUPPORTED_SINGLE_VALUED_AGGS.contains(aggFn.getClass()) == false
                             && SUPPORTED_MULTIVALUED_AGGS.contains(aggFn.getClass()) == false) {
+                            // A time-series aggregation function without an outer aggregation function is wrapped in VALUES,
+                            // which has the source of the time-series aggregation function, so the hint explains what to do.
+                            String hint = timeSeries && aggFn instanceof Values
+                                ? "; in time-series queries, use an outer aggregation function that can be approximated, such as SUM or AVG"
+                                : "";
                             // TODO: ideally just return aggregate function from the source
                             verificationException.setIfAbsent(
                                 new VerificationException(
-                                    "line {}:{}: approximation not supported: aggregation function [{}] cannot be approximated",
+                                    "line {}:{}: approximation not supported: aggregation function [{}] cannot be approximated{}",
                                     aggFn.source().source().getLineNumber(),
                                     aggFn.source().source().getColumnNumber(),
-                                    aggFn.sourceText()
+                                    aggFn.sourceText(),
+                                    hint
                                 )
                             );
                         }

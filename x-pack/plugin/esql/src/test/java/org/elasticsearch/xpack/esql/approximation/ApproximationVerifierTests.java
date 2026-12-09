@@ -348,7 +348,8 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
             timeSeriesVersion(),
             equalTo(
                 EsqlCapabilities.Cap.APPROXIMATION_TIME_SERIES.isEnabled()
-                    ? "line 1:16: approximation not supported: aggregation function [RATE(network.total_bytes_in)] cannot be approximated"
+                    ? "line 1:16: approximation not supported: aggregation function [RATE(network.total_bytes_in)] cannot be approximated; "
+                        + "in time-series queries, use an outer aggregation function that can be approximated, such as SUM or AVG"
                     : "line 1:1: approximation not supported: query with [TS k8s] cannot be approximated"
             )
         );
@@ -434,6 +435,14 @@ public class ApproximationVerifierTests extends ApproximationTestCase {
             timeSeriesVersion(),
             equalTo(
                 "line 1:16: approximation not supported: aggregation function [MAX(RATE(network.total_bytes_in))] cannot be approximated"
+            )
+        );
+        assertError(
+            "TS k8s | STATS VALUES(RATE(network.total_bytes_in))",
+            timeSeriesVersion(),
+            equalTo(
+                "line 1:16: approximation not supported: aggregation function [VALUES(RATE(network.total_bytes_in))] cannot be "
+                    + "approximated; in time-series queries, use an outer aggregation function that can be approximated, such as SUM or AVG"
             )
         );
     }

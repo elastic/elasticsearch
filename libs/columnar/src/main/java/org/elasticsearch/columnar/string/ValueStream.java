@@ -15,6 +15,7 @@ import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.LongValues;
+import org.elasticsearch.columnar.FormatVersion;
 import org.elasticsearch.columnar.substrate.ChunkBounds;
 import org.elasticsearch.columnar.substrate.ChunkCodec;
 import org.elasticsearch.columnar.substrate.ChunkIndexMetadata;
@@ -22,6 +23,7 @@ import org.elasticsearch.columnar.substrate.ChunkedBytesReader;
 import org.elasticsearch.columnar.substrate.ChunkedBytesWriter;
 import org.elasticsearch.columnar.substrate.ColumnInputs;
 import org.elasticsearch.columnar.substrate.ColumnOutputs;
+import org.elasticsearch.columnar.substrate.DiskSpans;
 import org.elasticsearch.columnar.substrate.MonotonicReader;
 import org.elasticsearch.columnar.substrate.MonotonicWriter;
 import org.elasticsearch.columnar.substrate.internal.ByteArrayInts;
@@ -103,33 +105,42 @@ public final class ValueStream {
             return new Metadata(0, 0, EMPTY_VALUES_PER_BLOCK, ChunkIndexMetadata.empty(), MonotonicWriter.Table.NONE);
         }
 
-        public void writeTo(DataOutput out) throws IOException {
+        public void writeTo(DataOutput out, FormatVersion formatVersion) throws IOException {
             out.writeVLong(numValues);
             if (numValues == 0) {
                 return;
             }
             out.writeVLong(valueBytes);
             out.writeVInt(valuesPerBlock);
-            chunks.writeTo(out);
+            chunks.writeTo(out, formatVersion);
             out.writeVLong(offsets.dataOffset());
             out.writeVLong(offsets.dataLength());
             out.writeVInt(offsets.meta().length);
             out.writeBytes(offsets.meta(), 0, offsets.meta().length);
         }
 
-        public static Metadata readFrom(DataInput in) throws IOException {
+        public static Metadata readFrom(DataInput in, FormatVersion formatVersion) throws IOException {
             final long numValues = in.readVLong();
             if (numValues == 0) {
                 return empty();
             }
             final long valueBytes = in.readVLong();
             final int valuesPerBlock = in.readVInt();
-            final ChunkIndexMetadata chunks = ChunkIndexMetadata.readFrom(in);
+            final ChunkIndexMetadata chunks = ChunkIndexMetadata.readFrom(in, formatVersion);
             final long dataOffset = in.readVLong();
             final long dataLength = in.readVLong();
             final byte[] meta = new byte[in.readVInt()];
             in.readBytes(meta, 0, meta.length);
             return new Metadata(numValues, valueBytes, valuesPerBlock, chunks, new MonotonicWriter.Table(dataOffset, dataLength, meta));
+        }
+
+        /** Adds the stream to {@code spans}: the chunks, and the table that locates its blocks in the navigation file. */
+        public void addSpans(DiskSpans spans) {
+            if (numValues == 0) {
+                return;
+            }
+            chunks.addSpans(spans);
+            spans.add(DiskSpans.File.NAVIGATION, offsets);
         }
 
         public Reader open(ColumnInputs inputs) throws IOException {

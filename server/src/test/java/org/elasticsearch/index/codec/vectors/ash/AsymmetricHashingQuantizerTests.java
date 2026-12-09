@@ -27,6 +27,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -948,6 +949,44 @@ public class AsymmetricHashingQuantizerTests extends ESTestCase {
             AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
         );
         assertThat(result.matrix().id(), not(equalTo(candidate.matrix().id())));
+    }
+
+    /**
+     * On fewer vectors than a full sample, the subspace refined from W fits them better than a W learned from others of
+     * their distribution, so {@code reuseIfFits} keeps W there if it retains as much of them as it recorded.
+     */
+    public void testReuseIfFitsKeepsProjectionOnPartialSample() throws IOException {
+        int dim = 32;
+        AsymmetricHashingQuantizer quantizer = reuseTestQuantizer();
+        int nDims = quantizer.nDims(dim);
+        float[] centroid = new float[dim];
+        // energy in more directions than W keeps, as with real embeddings: strong directions in a subspace smaller than W's,
+        // and weaker ones in every direction, which a refinement fits to the vectors it is refined on
+        float[] strong = VectorTestUtils.plantedSubspace(random(), dim, nDims * 3 / 4);
+        float[] every = VectorTestUtils.plantedSubspace(random(), dim, dim);
+        IntFunction<float[][]> vectors = count -> {
+            float[][] strongParts = VectorTestUtils.plantedVectors(random(), dim, nDims * 3 / 4, count, strong);
+            float[][] weakParts = VectorTestUtils.plantedVectors(random(), dim, dim, count, every);
+            for (int i = 0; i < count; i++) {
+                ESVectorUtil.linearCombination(0.25f, weakParts[i], 0, strongParts[i], 0, dim);
+            }
+            return strongParts;
+        };
+        // a full training sample, and the fewest vectors a merge refines W with
+        float[][] learnedFrom = vectors.apply(10 * dim);
+        var candidate = quantizer.train(ord -> learnedFrom[ord], learnedFrom.length, dim, ord -> centroid);
+        float[][] merged = vectors.apply(2 * nDims);
+        var result = quantizer.reuseIfFits(
+            ord -> merged[ord],
+            merged.length,
+            dim,
+            ord -> centroid,
+            candidate.matrix(),
+            AshPostingsListWriter.WARM_START_REFINE_ITERATIONS,
+            AshPostingsListWriter.REUSE_ENERGY_TOLERANCE,
+            AshPostingsListWriter.RETAINED_ENERGY_TOLERANCE
+        );
+        assertThat(result.matrix(), sameInstance(candidate.matrix()));
     }
 
     /**

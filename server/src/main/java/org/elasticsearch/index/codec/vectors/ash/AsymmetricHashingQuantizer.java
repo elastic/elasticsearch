@@ -444,10 +444,11 @@ public final class AsymmetricHashingQuantizer {
     }
 
     /**
-     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - tolerance} of the energy of the
-     * segment's training sample that the subspace refined from it does, and at least {@code 1 - retainedEnergyTolerance}
-     * of the fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}); otherwise a new
-     * W learned from the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for why both.
+     * Returns {@code candidate} unchanged if its subspace retains at least {@code 1 - retainedEnergyTolerance} of the
+     * fraction it retained of its own training sample ({@link AshProjectionMatrix#retainedEnergy}) and, on a full training
+     * sample, at least {@code 1 - tolerance} of the energy of the segment's training sample that the subspace refined from
+     * it does; otherwise a new W learned from the sample, as {@link #train} learns it. See {@link AshProjectionMatrix} for
+     * why both, and why the second only on a full sample.
      */
     TrainedProjection reuseIfFits(
         CheckedIntFunction<float[], IOException> vectors,
@@ -467,7 +468,8 @@ public final class AsymmetricHashingQuantizer {
         double candidateEnergy = refinement.inheritedEnergy();
         double refinedEnergy = AshUtils.retainedEnergy(refinement.secondMoment(), refinement.refinedT(), originalDim, nDims, executor);
         double retained = candidateEnergy / trace(refinement.secondMoment(), originalDim);
-        boolean fits = candidateEnergy >= (1 - tolerance) * refinedEnergy
+        boolean fullSample = refinement.trainingSize() >= originalDim * trainingFactor;
+        boolean fits = (fullSample == false || candidateEnergy >= (1 - tolerance) * refinedEnergy)
             && retained >= (1 - retainedEnergyTolerance) * candidate.retainedEnergy();
         logger.debug(
             "ASH reuse check: candidate [{}] retains [{}] of the refined subspace's energy, and [{}] of what it retained when"

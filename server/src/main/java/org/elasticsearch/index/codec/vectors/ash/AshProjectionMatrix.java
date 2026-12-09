@@ -68,6 +68,12 @@ import java.util.UUID;
  * retain at least {@code 1 - retainedEnergyTolerance} of its recorded retained energy (see {@link #retainedEnergy}) on the
  * merged sample, which such a shift brings down.
  * <p>
+ * A merge of fewer vectors than a full sample, as merges of a shard's small segments are, is only checked against the
+ * recorded retained energy. The refined subspace is fitted to the vectors it is compared on, so on a small sample it
+ * retains more of them than any W learned from other vectors of the same distribution: 2.2-2.5% more on merges of 2,000 to
+ * 11,000 dbpedia vectors (3072 dims), which rejected a W that retained 99.6-99.8% of its recorded energy on them. Each such
+ * merge then learned a W of its own, and a shard's segments ended with as many distinct W as these merges.
+ * <p>
  * Otherwise a merge warm-starts from the learned input W with the most live vectors, or trains. Without dimensionality
  * reduction it always does: every rotation of the whole space retains all the energy, so the check cannot judge it.
  * <p>

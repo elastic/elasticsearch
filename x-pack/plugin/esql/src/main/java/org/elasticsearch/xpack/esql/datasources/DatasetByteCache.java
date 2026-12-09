@@ -15,12 +15,14 @@ import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
+import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
+import org.elasticsearch.monitor.jvm.JvmInfo;
 import org.elasticsearch.threadpool.ScalingExecutorBuilder;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.esql.datasources.spi.StorageProvider;
@@ -30,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 
 /**
@@ -105,6 +108,10 @@ public final class DatasetByteCache implements Releasable {
             return null;
         }
         ByteSizeValue regionSize = REGION_SIZE.get(settings);
+        if (size.getBytes() < regionSize.getBytes()) {
+            logger.warn("ES|QL external byte cache is disabled: its size [{}] is below one region [{}]", size, regionSize);
+            return null;
+        }
         Settings shared = Settings.builder()
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), size.getStringRep())
             .put(SharedBlobCacheService.SHARED_CACHE_REGION_SIZE_SETTING.getKey(), regionSize.getStringRep())
@@ -123,7 +130,8 @@ public final class DatasetByteCache implements Releasable {
                 CACHE_FILE_NAME
             );
             logger.info("ES|QL external byte cache enabled: size [{}], region size [{}]", size, regionSize);
-            return new DatasetByteCache(service, fillExecutor, FILL_THREAD_POOL);
+            long fillHeap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 32;
+            return new DatasetByteCache(service, fillExecutor, FILL_THREAD_POOL, threadPool.getThreadContext(), fillHeap);
         } catch (RuntimeException e) {
             logger.warn("ES|QL external byte cache is disabled: it could not be created", e);
             return null;
@@ -136,11 +144,27 @@ public final class DatasetByteCache implements Releasable {
     private final long usableCapacity;
     private final ArrayBlockingQueue<ByteBuffer> copyBuffers = new ArrayBlockingQueue<>(MAX_POOLED_COPY_BUFFERS);
     private final Counters counters = new Counters();
+    @Nullable
+    private final ThreadContext threadContext;
+    private final long maxFillHeap;
+    private final AtomicLong fillHeap = new AtomicLong();
 
-    DatasetByteCache(SharedBlobCacheService<ByteCacheKey> service, Executor fillExecutor, String fillPoolName) {
+    /**
+     * @param threadContext restores the reader's context on completions that run on another reader's fill; {@code null} in tests
+     * @param maxFillHeap   the heap the async fills in flight may hold for their fetched bytes
+     */
+    DatasetByteCache(
+        SharedBlobCacheService<ByteCacheKey> service,
+        Executor fillExecutor,
+        String fillPoolName,
+        @Nullable ThreadContext threadContext,
+        long maxFillHeap
+    ) {
         this.service = service;
         this.fillExecutor = fillExecutor;
         this.fillPoolName = fillPoolName;
+        this.threadContext = threadContext;
+        this.maxFillHeap = maxFillHeap;
         // Regions are allocated whole: the service has cacheSize / regionSize of them, so the space it can use may be less than the size.
         this.usableCapacity = (service.getCacheSize() / service.getRegionSize()) * service.getRegionSize();
     }
@@ -161,6 +185,25 @@ public final class DatasetByteCache implements Releasable {
     /** Whether the current thread is one of the fill pool's; a blocking read there is not served from the cache. */
     boolean onFillThread() {
         return fillPoolName.equals(EsExecutors.executorName(Thread.currentThread()));
+    }
+
+    @Nullable
+    ThreadContext threadContext() {
+        return threadContext;
+    }
+
+    boolean tryReserveFillHeap(long bytes) {
+        long now = fillHeap.addAndGet(bytes);
+        if (now > maxFillHeap) {
+            fillHeap.addAndGet(-bytes);
+            counters.fillsRefusedForHeap.increment();
+            return false;
+        }
+        return true;
+    }
+
+    void releaseFillHeap(long bytes) {
+        fillHeap.addAndGet(-bytes);
     }
 
     long usableCapacity() {
@@ -203,6 +246,7 @@ public final class DatasetByteCache implements Releasable {
         final LongAdder fallbacks = new LongAdder();
         final LongAdder fillRequests = new LongAdder();
         final LongAdder fillBytes = new LongAdder();
+        final LongAdder fillsRefusedForHeap = new LongAdder();
 
         public Map<String, Long> snapshot() {
             return Map.ofEntries(
@@ -216,7 +260,8 @@ public final class DatasetByteCache implements Releasable {
                 Map.entry("passed_through_on_fill_thread", passedThroughOnFillThread.sum()),
                 Map.entry("fallbacks", fallbacks.sum()),
                 Map.entry("fill_requests", fillRequests.sum()),
-                Map.entry("fill_bytes", fillBytes.sum())
+                Map.entry("fill_bytes", fillBytes.sum()),
+                Map.entry("fills_refused_for_heap", fillsRefusedForHeap.sum())
             );
         }
     }

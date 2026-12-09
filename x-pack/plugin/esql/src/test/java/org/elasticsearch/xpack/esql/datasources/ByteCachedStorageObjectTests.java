@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasources;
 
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.blobcache.BlobCacheMetrics;
@@ -44,6 +45,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static org.elasticsearch.node.Node.NODE_NAME_SETTING;
 
@@ -62,6 +64,10 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
     private DatasetByteCache cache;
 
     private void startCache(Executor fillExecutor) throws IOException {
+        startCache(fillExecutor, Long.MAX_VALUE);
+    }
+
+    private void startCache(Executor fillExecutor, long maxFillHeap) throws IOException {
         Settings settings = Settings.builder()
             .put(NODE_NAME_SETTING.getKey(), "node")
             .put(SharedBlobCacheService.SHARED_CACHE_SIZE_SETTING.getKey(), ByteSizeValue.ofBytes(CACHE_SIZE).getStringRep())
@@ -81,7 +87,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             new DefaultEvictionPolicy<>(),
             DatasetByteCache.CACHE_FILE_NAME
         );
-        cache = new DatasetByteCache(service, fillExecutor, DatasetByteCache.FILL_THREAD_POOL);
+        cache = new DatasetByteCache(service, fillExecutor, DatasetByteCache.FILL_THREAD_POOL, null, maxFillHeap);
     }
 
     @After
@@ -191,7 +197,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertFalse("the miss waits for the store", miss.isDone());
         assertEquals(1, store.parked.size());
 
-        store.parked.remove(0).run();
+        store.parked.remove(0).accept(null);
         assertFalse("the bytes are copied to the cache on the fill pool", miss.isDone());
         fills.runAllRunnableTasks();
         assertTrue(miss.isDone());
@@ -232,6 +238,101 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         assertTrue(failure.get() instanceof IOException);
     }
 
+    /** Closing a stream aborts the fill it is running on its own thread, as closing an uncached stream aborts its request. */
+    public void testClosingAStreamAbortsItsOwnFill() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        store.blockStreams = true;
+        store.put("s3://bucket/h.csv", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/h.csv"));
+        InputStream stream = object.newStream(0, REGION_SIZE);
+
+        AtomicReference<Exception> failure = new AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(1);
+        Thread reader = new Thread(() -> {
+            try {
+                stream.read(new byte[100]);
+            } catch (Exception e) {
+                failure.set(e);
+            } finally {
+                done.countDown();
+            }
+        });
+        reader.start();
+        assertTrue(store.streamParked.await(10, TimeUnit.SECONDS));
+        stream.close();
+        assertTrue("the reader returns once its stream is closed", done.await(10, TimeUnit.SECONDS));
+        assertTrue(failure.get() instanceof IOException);
+        reader.join();
+    }
+
+    /**
+     * A reader waiting on a gap another reader is filling is not failed by that reader's fetch failure (a cancelled query's, say):
+     * the reader that started the fetch gets the failure, the waiter reads around the cache.
+     */
+    public void testReaderWaitingOnAnotherReadersFailedFillReadsAroundIt() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        store.parkAsync = true;
+        byte[] content = store.put("s3://bucket/i.parquet", REGION_SIZE, "v1");
+        StorageProvider provider = cache.wrap(store.provider());
+        StorageObject first = provider.newObject(StoragePath.of("s3://bucket/i.parquet"));
+        StorageObject second = provider.newObject(StoragePath.of("s3://bucket/i.parquet"));
+
+        PlainActionFuture<DirectReadBuffer> claimed = new PlainActionFuture<>();
+        first.startReadBytesAsync(300, 2000, HEAP, EsExecutors.DIRECT_EXECUTOR_SERVICE, claimed);
+        PlainActionFuture<DirectReadBuffer> waiting = new PlainActionFuture<>();
+        second.startReadBytesAsync(400, 1000, HEAP, EsExecutors.DIRECT_EXECUTOR_SERVICE, waiting);
+        assertEquals("the second read waits on the first one's fill", 1, store.parked.size());
+
+        store.parkAsync = false;
+        store.parked.remove(0).accept(new IOException("boom"));
+        Exception own = expectThrows(Exception.class, () -> claimed.actionGet(10, TimeUnit.SECONDS));
+        Throwable cause = ExceptionsHelper.unwrap(own, IOException.class);
+        assertNotNull(own.toString(), cause);
+        assertEquals("the reader that started the fetch gets its failure", "boom", cause.getMessage());
+        assertArrayEquals(slice(content, 400, 1000), bytes(waiting.actionGet(10, TimeUnit.SECONDS)));
+    }
+
+    /** A listener that throws on its response is completed once, and the result is not released under it. */
+    public void testListenerThatThrowsIsCompletedOnce() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE);
+        FakeStore store = new FakeStore();
+        store.put("s3://bucket/j.parquet", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/j.parquet"));
+        readAsync(object, 0, 1000);
+        int fetches = store.fetches.get();
+
+        AtomicInteger responses = new AtomicInteger();
+        AtomicInteger failures = new AtomicInteger();
+        object.startReadBytesAsync(0, 1000, HEAP, EsExecutors.DIRECT_EXECUTOR_SERVICE, new ActionListener<>() {
+            @Override
+            public void onResponse(DirectReadBuffer buffer) {
+                responses.incrementAndGet();
+                throw new IllegalStateException("listener failed");
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                failures.incrementAndGet();
+            }
+        });
+        assertEquals(1, responses.get());
+        assertEquals(0, failures.get());
+        assertEquals("no second read on the delegate", fetches, store.fetches.get());
+    }
+
+    /** An async fill that would pass the heap share of the fills in flight is refused, and the read goes around the cache. */
+    public void testFillRefusedForHeapReadsAroundTheCache() throws Exception {
+        startCache(EsExecutors.DIRECT_EXECUTOR_SERVICE, 100);
+        FakeStore store = new FakeStore();
+        byte[] content = store.put("s3://bucket/k.parquet", REGION_SIZE, "v1");
+        StorageObject object = cache.wrap(store.provider()).newObject(StoragePath.of("s3://bucket/k.parquet"));
+        assertArrayEquals(slice(content, 0, 5000), readAsync(object, 0, 5000));
+        assertEquals(1L, (long) cache.counters().snapshot().get("fills_refused_for_heap"));
+        assertEquals(1L, (long) cache.counters().snapshot().get("fallbacks"));
+    }
+
     private static byte[] readAsync(StorageObject object, long position, int length) {
         PlainActionFuture<DirectReadBuffer> future = new PlainActionFuture<>();
         object.startReadBytesAsync(position, length, HEAP, EsExecutors.DIRECT_EXECUTOR_SERVICE, future);
@@ -266,7 +367,7 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
         final Map<String, byte[]> contents = new ConcurrentHashMap<>();
         final Map<String, String> versions = new ConcurrentHashMap<>();
         final AtomicInteger fetches = new AtomicInteger();
-        final List<Runnable> parked = new CopyOnWriteArrayList<>();
+        final List<Consumer<Exception>> parked = new CopyOnWriteArrayList<>();
         final CountDownLatch streamParked = new CountDownLatch(1);
         volatile boolean parkAsync;
         volatile boolean blockStreams;
@@ -360,16 +461,25 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             store.fetches.incrementAndGet();
             int end = length == READ_TO_END ? content.length : (int) Math.min(content.length, position + length);
             if (store.blockStreams) {
+                // Parks until the stream itself or its object is closed, as a provider stream stuck on the network does.
+                CountDownLatch streamClosed = new CountDownLatch(1);
                 return new InputStream() {
                     @Override
                     public int read() throws IOException {
                         store.streamParked.countDown();
                         try {
-                            closed.await();
+                            while (streamClosed.getCount() > 0 && closed.getCount() > 0) {
+                                streamClosed.await(10, TimeUnit.MILLISECONDS);
+                            }
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                         }
                         throw new IOException("read aborted");
+                    }
+
+                    @Override
+                    public void close() {
+                        streamClosed.countDown();
                     }
                 };
             }
@@ -385,7 +495,13 @@ public class ByteCachedStorageObjectTests extends ESTestCase {
             ActionListener<DirectReadBuffer> listener
         ) {
             if (store.parkAsync) {
-                store.parked.add(() -> StorageObject.super.readBytesAsync(position, length, factory, executor, listener));
+                store.parked.add(failure -> {
+                    if (failure == null) {
+                        StorageObject.super.readBytesAsync(position, length, factory, executor, listener);
+                    } else {
+                        listener.onFailure(failure);
+                    }
+                });
             } else {
                 StorageObject.super.readBytesAsync(position, length, factory, executor, listener);
             }

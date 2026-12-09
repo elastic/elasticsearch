@@ -372,8 +372,9 @@ public class StorageProviderRegistry implements Closeable {
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
         StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
         // Above the retry layer, so a cache hit skips retries and permits, and a fill is retried like any read.
+        // Local files are on disk already, and their reads are not conditional on the version the key carries.
         DatasetByteCache cache = byteCache;
-        return cache == null ? retryable : cache.wrap(retryable);
+        return cache == null || "file".equals(scheme) ? retryable : cache.wrap(retryable);
     }
 
     /**

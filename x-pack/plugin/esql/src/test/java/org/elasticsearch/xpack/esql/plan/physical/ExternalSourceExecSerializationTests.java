@@ -265,6 +265,24 @@ public class ExternalSourceExecSerializationTests extends AbstractPhysicalPlanSe
      * An EMPTY spec toward a node predating {@code dataset_declared_schema} must still serialize cleanly — only a
      * NON-empty spec is rejected. Guards the {@code else if (isEmpty() == false)} branch against an always-throw regression.
      */
+    /**
+     * The paged-listing flag survives a round trip; the continuation object does not. The receiver
+     * sees flag-without-continuation and must fail closed.
+     */
+    public void testPagedListingFlagSurvivesRoundTripWithoutContinuation() throws IOException {
+        ExternalSourceExec original = randomExternalSourceExec().withPagedListing(true);
+        ExternalSourceExec roundTripped = copyInstance(original, TransportVersion.current());
+        assertThat(roundTripped.pagedListing(), equalTo(true));
+        assertThat(roundTripped.listingContinuation(), equalTo(null));
+    }
+
+    public void testPagedListingRejectedForOlderTransportVersion() throws IOException {
+        TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("esql_external_paged_listing"));
+        ExternalSourceExec original = randomExternalSourceExec(before).withPagedListing(true);
+        IllegalArgumentException e = expectThrows(IllegalArgumentException.class, () -> copyInstance(original, before));
+        assertThat(e.getMessage(), containsString("paged listing is not supported"));
+    }
+
     public void testEmptyDeclaredReadSpecSerializesToOlderTransportVersion() throws IOException {
         TransportVersion before = TransportVersionUtils.getPreviousVersion(TransportVersion.fromName("dataset_declared_schema"));
         ExternalSourceExec original = externalSourceExecWithConfig(Map.of("format", "csv"), before); // default spec is NONE

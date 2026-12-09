@@ -176,8 +176,8 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
     }
 
     /**
-     * Reads the pages from {@code fromSeq} on, or from the first stored page if it is later, while they are stored and within
-     * {@code maxRows} and {@code maxBytes}. The first page is read whatever its size. A page that trips the breaker fails the read.
+     * Reads the pages from {@code fromSeq} on while they are stored and within {@code maxRows} and {@code maxBytes}.
+     * The first page is read whatever its size. A page that trips the breaker fails the read.
      * The response tells whether the result ends with the last page read, or before it if there is none.
      */
     @Override
@@ -197,8 +197,7 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             );
             PageDocumentReader reader = new PageDocumentReader(context);
             List<Run> runs = runs(searcher, context, request.streamId);
-            int requestedSeq = request.fromRow >= 0 ? seqForRow(reader, runs, request.fromRow) : request.fromSeq;
-            int fromSeq = Math.max(requestedSeq, firstStoredSeq(reader, runs));
+            int fromSeq = request.fromRow >= 0 ? seqForRow(reader, runs, request.fromRow) : request.fromSeq;
             List<PageDocumentLocation> locations = consecutive(findPages(reader, runs, fromSeq, fromSeq + request.maxRows - 1), fromSeq);
             if (locations.isEmpty()) {
                 return new Response(List.of(), endsBefore(searcher, context, reader, runs, fromSeq), () -> {});
@@ -405,21 +404,6 @@ public class TransportReadStreamPagesAction extends TransportSingleShardAction<
             return 0;
         }
         return row < offset + size ? (int) seq : (int) seq + 1;
-    }
-
-    /**
-     * The first stored page in all segments, or -1 if there is none. Pages before it are never stored.
-     */
-    private static int firstStoredSeq(PageDocumentReader reader, List<Run> runs) throws IOException {
-        int first = -1;
-        for (Run run : runs) {
-            int doc = firstAbove(reader.seq, run, run.from, METADATA_SEQ);
-            if (doc < run.to) {
-                int seq = (int) value(reader.seq.load(run.leaf).getLongValues(), doc);
-                first = first < 0 ? seq : Math.min(first, seq);
-            }
-        }
-        return first;
     }
 
     private static long value(SortedNumericLongValues values, int doc) throws IOException {

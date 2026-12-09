@@ -133,14 +133,7 @@ public final class DatasetByteCache implements Releasable {
             );
             logger.info("ES|QL external byte cache enabled: size [{}], region size [{}]", size, regionSize);
             long fillHeap = JvmInfo.jvmInfo().getMem().getHeapMax().getBytes() / 32;
-            DatasetByteCache cache = new DatasetByteCache(
-                service,
-                fillExecutor,
-                FILL_THREAD_POOL,
-                threadPool.getThreadContext(),
-                fillHeap,
-                COPY_BUFFER_SIZE
-            );
+            DatasetByteCache cache = new DatasetByteCache(service, fillExecutor, FILL_THREAD_POOL, threadPool.getThreadContext(), fillHeap);
             cache.countersLog = threadPool.scheduleWithFixedDelay(
                 cache::logCountersIfChanged,
                 TimeValue.timeValueMinutes(1),
@@ -162,8 +155,6 @@ public final class DatasetByteCache implements Releasable {
     @Nullable
     private final ThreadContext threadContext;
     private final long maxFillHeap;
-    /** A fill reports progress to waiting readers once per copy buffer, so this is also how much a stream waits for before its first byte. */
-    private final int copyBufferSize;
     private final AtomicLong fillHeap = new AtomicLong();
     @Nullable
     private volatile Scheduler.Cancellable countersLog;
@@ -172,17 +163,14 @@ public final class DatasetByteCache implements Releasable {
     /**
      * @param threadContext restores the reader's context on completions that run on another reader's fill; {@code null} in tests
      * @param maxFillHeap   the heap the async fills in flight may hold for their fetched bytes
-     * @param copyBufferSize the size of the buffers fills copy through; a multiple of the page size
      */
     DatasetByteCache(
         SharedBlobCacheService<ByteCacheKey> service,
         Executor fillExecutor,
         String fillPoolName,
         @Nullable ThreadContext threadContext,
-        long maxFillHeap,
-        int copyBufferSize
+        long maxFillHeap
     ) {
-        this.copyBufferSize = copyBufferSize;
         this.service = service;
         this.fillExecutor = fillExecutor;
         this.fillPoolName = fillPoolName;
@@ -235,7 +223,7 @@ public final class DatasetByteCache implements Releasable {
 
     ByteBuffer acquireCopyBuffer() {
         ByteBuffer buffer = copyBuffers.poll();
-        return buffer != null ? buffer : ByteBuffer.allocateDirect(copyBufferSize);
+        return buffer != null ? buffer : ByteBuffer.allocateDirect(COPY_BUFFER_SIZE);
     }
 
     void releaseCopyBuffer(ByteBuffer buffer) {
@@ -282,8 +270,6 @@ public final class DatasetByteCache implements Releasable {
         final LongAdder fallbacks = new LongAdder();
         final LongAdder fillRequests = new LongAdder();
         final LongAdder fillBytes = new LongAdder();
-        final LongAdder streamHits = new LongAdder();
-        final LongAdder streamMisses = new LongAdder();
         final LongAdder fillsRefusedForHeap = new LongAdder();
 
         public Map<String, Long> snapshot() {
@@ -299,8 +285,6 @@ public final class DatasetByteCache implements Releasable {
                 Map.entry("fallbacks", fallbacks.sum()),
                 Map.entry("fill_requests", fillRequests.sum()),
                 Map.entry("fill_bytes", fillBytes.sum()),
-                Map.entry("stream_hits", streamHits.sum()),
-                Map.entry("stream_misses", streamMisses.sum()),
                 Map.entry("fills_refused_for_heap", fillsRefusedForHeap.sum())
             );
         }

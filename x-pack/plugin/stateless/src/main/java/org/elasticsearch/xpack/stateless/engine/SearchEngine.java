@@ -179,6 +179,7 @@ public class SearchEngine extends Engine {
     private final AtomicBoolean immediateRetryScheduled = new AtomicBoolean();
     private final AtomicLong refreshImmediateRetryCount = new AtomicLong();
     private final RelocatedPITReaderTracker relocatedPITReaderTracker;
+    private volatile boolean recoveryCompleted;
 
     @SuppressWarnings("this-escape")
     public SearchEngine(
@@ -372,7 +373,7 @@ public class SearchEngine extends Engine {
 
                 @Override
                 public void afterRefresh(boolean didRefresh) {
-                    if (didRefresh) {
+                    if (didRefresh && recoveryCompleted) {
                         warmReaderCacheAfterResharding();
                     }
                 }
@@ -390,7 +391,6 @@ public class SearchEngine extends Engine {
                 prefetcherDynamicSettings,
                 prefetcherMetrics
             );
-            warmReaderCacheAfterResharding();
             success = true;
         } catch (Exception e) {
             throw new EngineCreationFailureException(config.getShardId(), "Failed to create a search engine", e);
@@ -1578,6 +1578,10 @@ public class SearchEngine extends Engine {
         } finally {
             engineReadLock.unlock();
         }
+        // Set recoveryCompleted before warming so any concurrent refresh either happens before acquireSearcher() below or sees
+        // recoveryCompleted == true in afterRefresh().
+        recoveryCompleted = true;
+        warmReaderCacheAfterResharding();
     }
 
     /**

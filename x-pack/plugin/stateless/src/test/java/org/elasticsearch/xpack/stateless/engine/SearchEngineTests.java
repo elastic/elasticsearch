@@ -22,16 +22,20 @@ import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.cluster.routing.SplitShardCountSummary;
 import org.elasticsearch.common.lucene.Lucene;
+import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.common.util.concurrent.DeterministicTaskQueue;
+import org.elasticsearch.common.util.concurrent.EsExecutors;
 import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.IOUtils;
 import org.elasticsearch.core.TimeValue;
+import org.elasticsearch.env.NodeEnvironment;
 import org.elasticsearch.index.engine.Engine;
 import org.elasticsearch.index.engine.Engine.Searcher;
 import org.elasticsearch.index.engine.Engine.SearcherSupplier;
+import org.elasticsearch.index.engine.EngineConfig;
 import org.elasticsearch.index.shard.ShardFieldStats;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.store.ShardCodecStateDirectory;
@@ -39,14 +43,17 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequestTests;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
+import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherMetrics;
 import org.elasticsearch.xpack.stateless.cache.reader.AtomicMutableObjectStoreUploadTracker;
 import org.elasticsearch.xpack.stateless.commits.BccBlob;
 import org.elasticsearch.xpack.stateless.commits.BlobFileRanges;
+import org.elasticsearch.xpack.stateless.commits.ClosedShardService;
 import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommitTestUtils;
 import org.elasticsearch.xpack.stateless.commits.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.lucene.SearchDirectory;
+import org.elasticsearch.xpack.stateless.reshard.ReshardSearchFilters;
 import org.mockito.Mockito;
 
 import java.io.Closeable;
@@ -59,6 +66,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -86,10 +94,48 @@ import static org.mockito.Mockito.verify;
 
 public class SearchEngineTests extends AbstractEngineTestCase {
 
+    private final AtomicInteger reshardWarmingCalls = new AtomicInteger();
+
     @Override
     public String[] tmpPaths() {
         // cache requires a single data path
         return new String[] { createTempDir().toAbsolutePath().toString() };
+    }
+
+    @Override
+    protected SearchEngine newSearchEngineSubclass(
+        EngineConfig searchConfig,
+        ClusterSettings clusterSettings,
+        NodeEnvironment nodeEnvironment
+    ) {
+        ReshardSearchFilters reshardSearchFilters = new ReshardSearchFilters(Settings.EMPTY);
+        return new SearchEngine(
+            searchConfig,
+            new ClosedShardService(),
+            sharedBlobCacheService,
+            clusterSettings,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE,
+            new SearchCommitPrefetcherDynamicSettings(clusterSettings),
+            newReaderHeapBreaker(),
+            StatelessReaderHeapMetrics.NOOP,
+            reshardSearchFilters,
+            SearchCommitPrefetcherMetrics.NOOP
+        ) {
+            @Override
+            public void warmReaderCacheAfterResharding() {
+                reshardWarmingCalls.incrementAndGet();
+                super.warmReaderCacheAfterResharding();
+            }
+
+            @Override
+            public void close() throws IOException {
+                try {
+                    super.close();
+                } finally {
+                    IOUtils.close(searchConfig.getStore()::decRef, nodeEnvironment, reshardSearchFilters);
+                }
+            }
+        };
     }
 
     private static long getCurrentGeneration(SearchEngine engine) {
@@ -1182,6 +1228,45 @@ public class SearchEngineTests extends AbstractEngineTestCase {
             // We registered a listener in the future, so it should always fail with an AlreadyClosedException
             var exception = expectThrows(Exception.class, () -> listenerResult.actionGet(TimeValue.timeValueSeconds(2)));
             assertThat(exception, instanceOf(AlreadyClosedException.class));
+        }
+
+        assertWarnings(
+            "[indices.merge.scheduler.use_thread_pool] setting was deprecated in Elasticsearch and will be removed in a future release. "
+                + "See the breaking changes documentation for the next major version."
+        );
+    }
+
+    public void testReshardWarmingDeferredUntilAfterRecovery() throws IOException {
+        reshardWarmingCalls.set(0);
+        final var indexConfig = indexConfig();
+        final var searchTaskQueue = new DeterministicTaskQueue();
+
+        try (var indexEngine = newIndexEngine(indexConfig)) {
+            indexEngine.index(randomDoc("1"));
+            indexEngine.flush();
+
+            try (var searchEngine = newSearchEngineFromIndexEngine(indexEngine, searchTaskQueue)) {
+                assertThat(reshardWarmingCalls.get(), equalTo(0));
+
+                final long initialGeneration = getCurrentGeneration(searchEngine);
+                indexEngine.index(randomDoc("2"));
+                indexEngine.flush();
+                notifyCommits(indexEngine, searchEngine);
+                searchTaskQueue.runAllRunnableTasks();
+                assertThat(getCurrentGeneration(searchEngine), not(equalTo(initialGeneration)));
+                assertThat(reshardWarmingCalls.get(), equalTo(0));
+
+                searchEngine.afterRecovery();
+                assertThat(reshardWarmingCalls.get(), equalTo(1));
+
+                final long afterRecoveryGeneration = getCurrentGeneration(searchEngine);
+                indexEngine.index(randomDoc("3"));
+                indexEngine.flush();
+                notifyCommits(indexEngine, searchEngine);
+                searchTaskQueue.runAllRunnableTasks();
+                assertThat(getCurrentGeneration(searchEngine), not(equalTo(afterRecoveryGeneration)));
+                assertThat(reshardWarmingCalls.get(), equalTo(2));
+            }
         }
 
         assertWarnings(

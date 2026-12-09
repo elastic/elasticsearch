@@ -2721,6 +2721,8 @@ public class SearchService extends AbstractLifecycleComponent implements IndexEv
                 context.indexShard().shardId().hashCode(),
                 context::getRelativeTimeInMillis,
                 context::isCancelled,
+                // the task is only set on the context after the aggregations are parsed
+                () -> context.getTask().ensureNotCancelled(),
                 context::buildFilteredQuery,
                 enableRewriteAggsToFilterByFilter,
                 source.aggregations().isInSortOrderExecutionRequired()

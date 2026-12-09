@@ -69,8 +69,10 @@ import org.elasticsearch.search.aggregations.metrics.Max;
 import org.elasticsearch.search.aggregations.metrics.MaxAggregationBuilder;
 import org.elasticsearch.search.aggregations.metrics.Sum;
 import org.elasticsearch.search.aggregations.metrics.SumAggregationBuilder;
+import org.elasticsearch.search.aggregations.support.AggregationContext;
 import org.elasticsearch.search.aggregations.support.AggregationInspectionHelper;
 import org.elasticsearch.search.internal.ContextIndexSearcherTests.DocumentSubsetDirectoryReader;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.test.ListMatcher;
 import org.elasticsearch.test.MapMatcher;
 import org.hamcrest.Matcher;
@@ -96,7 +98,9 @@ import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.instanceOf;
 import static org.hamcrest.Matchers.lessThan;
 import static org.hamcrest.Matchers.nullValue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 
 public class FiltersAggregatorTests extends AggregatorTestCase {
     public void testEmpty() throws Exception {
@@ -1555,6 +1559,52 @@ public class FiltersAggregatorTests extends AggregatorTestCase {
             assertThat(result.getBuckets(), hasSize(1));
             assertThat(result.getBucketByKey("q1").getDocCount(), equalTo(0L));
         }, new AggTestConfig(builder, fieldType, fnft));
+    }
+
+    public void testCancelledWhileCounting() throws IOException {
+        assertFilterByFilterCancelled(new FiltersAggregationBuilder("test", phrase()));
+    }
+
+    public void testCancelledWhileCollecting() throws IOException {
+        assertFilterByFilterCancelled(
+            new FiltersAggregationBuilder("test", phrase()).subAggregation(new MaxAggregationBuilder("m").field("int"))
+        );
+    }
+
+    private static KeyedFilter phrase() {
+        // a phrase can't be counted in constant time, so its matches have to be scored
+        return new KeyedFilter("q1", new MatchPhraseQueryBuilder("text", "find me"));
+    }
+
+    private void assertFilterByFilterCancelled(AggregationBuilder builder) throws IOException {
+        try (Directory directory = newDirectory()) {
+            try (RandomIndexWriter indexWriter = new RandomIndexWriter(random(), directory)) {
+                indexWriter.addDocument(List.of(new Field("text", "will find me", TextFieldMapper.Defaults.FIELD_TYPE)));
+                indexWriter.forceMerge(1);
+            }
+            try (DirectoryReader indexReader = DirectoryReader.open(directory)) {
+                MappedFieldType intFt = new NumberFieldMapper.NumberFieldType("int", NumberType.INTEGER);
+                try (
+                    AggregationContext context = spy(
+                        createAggregationContext(
+                            indexReader,
+                            Queries.ALL_DOCS_INSTANCE,
+                            new TextFieldMapper.TextFieldType("text", true, false),
+                            intFt
+                        )
+                    )
+                ) {
+                    TaskCancelledException cancelled = new TaskCancelledException("task cancelled [test reason]");
+                    doThrow(cancelled).when(context).ensureNotCancelled();
+                    Aggregator aggregator = createAggregator(builder, context);
+                    assertThat(aggregator, instanceOf(FilterByFilterAggregator.class));
+
+                    aggregator.preCollection();
+                    AggregationExecutionContext aggCtx = new AggregationExecutionContext(indexReader.leaves().get(0), null, null, null);
+                    assertSame(cancelled, expectThrows(TaskCancelledException.class, () -> aggregator.getLeafCollector(aggCtx)));
+                }
+            }
+        }
     }
 
     @Override

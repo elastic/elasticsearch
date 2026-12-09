@@ -38,7 +38,7 @@ import static org.hamcrest.Matchers.is;
 
 /**
  * The lookup service plans the pre-join plan it receives with the lookup optimizers; an external source has no place
- * in it and nothing on that path authorizes or rebinds a dataset. A crafted lookup request carrying one must be
+ * in it. A crafted lookup request carrying one must be
  * refused before the planners see it.
  */
 public class LookupFromIndexExternalSourceIT extends AbstractEsqlIntegTestCase {

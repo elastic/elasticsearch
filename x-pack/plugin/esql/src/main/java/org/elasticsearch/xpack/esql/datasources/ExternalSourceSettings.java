@@ -338,9 +338,9 @@ public final class ExternalSourceSettings {
     );
 
     /**
-     * How long a node waits for the cluster state before failing the query with a retryable 503: a worker behind the
-     * state the coordinator planned from, or a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness});
-     * each wait bounded on its own. Not documented: a healthy node applies a state in well under a second, so this is an
+     * How long a node waits for the cluster state before failing the query with a retryable 503: a worker that has not
+     * applied its first state, or a coordinator waiting for a joining worker ({@code ExternalWorkerReadiness}); each wait
+     * bounded on its own. Not documented: a healthy node applies a state in well under a second, so this is an
      * escape hatch, not a knob to tune. {@code 0} fails at once.
      */
     public static final Setting<TimeValue> WORKER_READY_TIMEOUT = Setting.timeSetting(
@@ -481,6 +481,24 @@ public final class ExternalSourceSettings {
         MAX_LISTED_OBJECTS_DEFAULT,
         1,
         MAX_LISTED_OBJECTS_LIMIT,
+        Setting.Property.NodeScope,
+        Setting.Property.Dynamic
+    );
+
+    /**
+     * Ceiling on {@code listChildren} calls in one partition-pruning walk, counting issued requests
+     * rather than completed ones. When the walk would exceed this, it stops descending and either
+     * finishes the surviving folders or falls back to a flat listing of the prefix — the same
+     * finish-versus-flat rule as below the cap. Default 3000 is the observed 2111 {@code listChildren}
+     * for a 7-day hour-grain walk on the 154-prefix AWS Hive tree, plus headroom for a wider
+     * account/region fan-out. Peeks are already counted in that 2111. Operators can raise it; the
+     * default is not the max.
+     */
+    public static final Setting<Integer> MAX_DIRECTORY_LISTINGS = Setting.intSetting(
+        "esql.external.max_directory_listings",
+        3_000,
+        1,
+        1_000_000,
         Setting.Property.NodeScope,
         Setting.Property.Dynamic
     );
@@ -798,6 +816,7 @@ public final class ExternalSourceSettings {
             FIRST_ATTEMPT_LISTING_FILES,
             MAX_DISCOVERED_FILES,
             MAX_LISTED_OBJECTS,
+            MAX_DIRECTORY_LISTINGS,
             MAX_GLOB_EXPANSION,
             MAX_DECOMPRESSION_RATIO,
             MAX_DECOMPRESSION_RATIO_ZSTD,

@@ -27,13 +27,15 @@ done
 
 set -- "${POSITIONAL_ARGS[@]}"
 
+# The ES|QL benchmarks are in the esql module. JMH writes the result to an explicit path, as the working directory of that task is not
+# this one.
 run() {
-  ../gradlew run --args "$2 -rf json $EXTRA"
-  mv jmh-result.json build/benchmarks/$1.json
+  ../gradlew :x-pack:plugin:esql:benchmark --args "$2 -rf json -rff $RESULTS/$1.json $EXTRA"
 }
 
 cd "$(dirname "$0")"
 mkdir -p build/benchmarks
+RESULTS="$(pwd)/build/benchmarks"
 run 'esql_agg' 'AggregatorBenchmark -pgrouping=none,longs -pfilter=none -pblockType=vector_longs,half_null_longs'
 run 'esql_block_keep_mask' 'BlockKeepMaskBenchmark -pdataTypeAndBlockKind=BytesRef/array,BytesRef/vector,long/array,long/vector'
 run 'esql_block_read' 'BlockReadBenchmark -paccessType=sequential'

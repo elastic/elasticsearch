@@ -119,6 +119,9 @@
         "splits_scanned" : {
           "type" : "integer"
         },
+        "bytes_planned" : {
+          "type" : "integer"
+        },
         "bytes_scanned" : {
           "type" : "integer"
         },
@@ -1363,6 +1366,12 @@
         },
         "rows_emitted" : {
           "type" : "integer"
+        },
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
         }
       },
       "required" : [
@@ -2093,6 +2102,21 @@
       },
       "required" : [
         "partitioning"
+      ],
+      "additionalProperties" : false
+    },
+    "OperatorExtraStatus_eval_per_evaluator_nanos" : {
+      "type" : "object",
+      "properties" : {
+        "process_nanos_per_evaluator" : {
+          "type" : "array",
+          "items" : {
+            "type" : "integer"
+          }
+        }
+      },
+      "required" : [
+        "process_nanos_per_evaluator"
       ],
       "additionalProperties" : false
     }

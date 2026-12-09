@@ -400,7 +400,11 @@ public class RBACEngine implements AuthorizationEngine {
                     return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
                 }
             } else if (isStreamRelatedAction(action)) {
-                return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
+                // The request carries a stream id and no indices. The caller needs the privilege for the action on some index, as for the
+                // other ES|QL actions; that it owns the stream is checked by the transport action.
+                return SubscribableListener.newSucceeded(
+                    role.checkIndicesAction(action) ? IndexAuthorizationResult.ALLOW_NO_INDICES : IndexAuthorizationResult.DENIED
+                );
             } else if (action.equals(TransportClosePointInTimeAction.TYPE.name())) {
                 return SubscribableListener.newSucceeded(IndexAuthorizationResult.ALLOW_NO_INDICES);
             } else {

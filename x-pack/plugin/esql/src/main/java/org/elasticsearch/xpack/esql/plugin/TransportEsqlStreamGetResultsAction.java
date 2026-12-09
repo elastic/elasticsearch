@@ -46,8 +46,9 @@ import org.elasticsearch.xpack.esql.streaming.SystemIndexStreamReader;
  * <p>
  * Streams are stored behind a feature flag: on a node that has it off, every stream is not found.
  * <p>
- * On a cluster with security that check is the only one. The request carries no indices, so {@code RBACEngine} has no index privilege
- * to check and lets every authenticated user through, as it does for the async GET, see {@code RBACEngine#isStreamRelatedAction}.
+ * On a cluster with security the request carries no indices for {@code RBACEngine} to authorize. The engine only checks that the caller
+ * has the privilege for the action on some index, see {@code RBACEngine#isStreamRelatedAction}, and the check above decides whether
+ * the caller may read this stream.
  */
 public class TransportEsqlStreamGetResultsAction extends TransportAction<GetStreamResultRequest, ActionResponse.Empty> {
 

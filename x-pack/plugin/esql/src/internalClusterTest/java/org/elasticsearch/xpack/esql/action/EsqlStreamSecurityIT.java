@@ -323,11 +323,13 @@ public class EsqlStreamSecurityIT extends SecurityIntegTestCase {
             assertThat(last.get("complete"), equalTo(true));
         });
 
-        // a user with the same role, and a user that may read no index at all
-        for (String other : List.of(USER_2, RUN_AS_USER)) {
-            ResponseException e = expectThrows(ResponseException.class, () -> getStream(other, streamId));
-            assertThat(e.getResponse().getStatusLine().getStatusCode(), equalTo(404));
-        }
+        // a user with the same role is not the owner: the stream is not found
+        ResponseException notOwner = expectThrows(ResponseException.class, () -> getStream(USER_2, streamId));
+        assertThat(notOwner.getResponse().getStatusLine().getStatusCode(), equalTo(404));
+
+        // a user that may read no index is not authorized for the action, whatever the id
+        ResponseException unauthorized = expectThrows(ResponseException.class, () -> getStream(RUN_AS_USER, streamId));
+        assertThat(unauthorized.getResponse().getStatusLine().getStatusCode(), equalTo(403));
 
         // a stream that does not exist looks the same, to its would-be owner too
         String unknown = StreamId.newStreamId(new TaskId(clusterService().localNode().getId(), randomNonNegativeLong())).encoded();

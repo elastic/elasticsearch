@@ -2138,8 +2138,22 @@ public class RBACEngineTests extends ESTestCase {
         });
     }
 
-    public void testEsqlStreamGetIsAuthorizedWithoutIndices() {
-        final RBACAuthorizationInfo authzInfo = new RBACAuthorizationInfo(Role.EMPTY, null);
+    public void testEsqlStreamGetNeedsTheActionOnSomeIndex() {
+        final Role reader = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.READ, "some-index").build();
+        final IndexAuthorizationResult granted = authorizeEsqlStreamGet(reader);
+        assertTrue(granted.isGranted());
+        assertThat(granted, sameInstance(IndexAuthorizationResult.ALLOW_NO_INDICES));
+
+        final Role writer = Role.builder(RESTRICTED_INDICES, "test-role").add(IndexPrivilege.WRITE, "some-index").build();
+        for (Role role : List.of(Role.EMPTY, writer)) {
+            final IndexAuthorizationResult denied = authorizeEsqlStreamGet(role);
+            assertFalse(denied.isGranted());
+            assertThat(denied, sameInstance(IndexAuthorizationResult.DENIED));
+        }
+    }
+
+    private IndexAuthorizationResult authorizeEsqlStreamGet(Role role) {
+        final RBACAuthorizationInfo authzInfo = new RBACAuthorizationInfo(role, null);
         final RequestInfo requestInfo = createRequestInfo(
             new EmptyRequest(),
             EsqlStreamActionNames.ESQL_STREAM_GET_RESULT_ACTION_NAME,
@@ -2148,8 +2162,7 @@ public class RBACEngineTests extends ESTestCase {
         final AsyncSupplier<ResolvedIndices> indicesAsyncSupplier = () -> {
             throw new AssertionError("the request has no indices to resolve");
         };
-
-        final IndexAuthorizationResult result = safeAwait(
+        return safeAwait(
             engine.authorizeIndexAction(
                 requestInfo,
                 authzInfo,
@@ -2157,8 +2170,6 @@ public class RBACEngineTests extends ESTestCase {
                 ProjectMetadata.builder(randomProjectIdOrDefault()).build()
             )
         );
-        assertTrue(result.isGranted());
-        assertThat(result, sameInstance(IndexAuthorizationResult.ALLOW_NO_INDICES));
     }
 
     private void authorizeIndicesAction(

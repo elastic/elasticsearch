@@ -1,0 +1,5 @@
+area: Network
+issues: []
+pr: 169485
+summary: Upgrade Netty to 4.1.142.Final
+type: upgrade

@@ -11,12 +11,12 @@ package org.elasticsearch.simdvec;
 
 /**
  * A projected ASH query prepared for a code layout that needs no per-document correction beyond scale and offset, such as
- * {@link AshFastScan}: the query the layout's scorer takes, and the affine map from the integer the scorer returns for a
- * code to the approximate dot product {@code <q, code - center>}.
+ * {@link AshFastScan}: the query the layout's scorer takes, and the affine map from the raw score the scorer returns for a
+ * vector to the approximate dot product {@code <q, levels - center>} of the query with the vector's centered levels.
  */
 public record AshPreparedQuery(ScoringQuery query, float scale, float bias) {
 
-    /** Returns the approximate dot product with the code the scorer returned {@code raw} for. */
+    /** Returns the approximate dot product of the query with the vector the scorer returned the raw score {@code raw} for. */
     public float dotProduct(float raw) {
         return Math.fma(raw, scale, bias);
     }

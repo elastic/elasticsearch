@@ -29,19 +29,20 @@ public final class AshTestUtils {
     }
 
     /**
-     * The sum of the {@link AshFastScan} table entries of the 4-bit groups of a vector's levels. It forms the groups from the
-     * levels itself rather than calling {@link AshFastScan#packBlock}, so that a packing bug does not cancel out in the tests.
+     * The {@link AshFastScan} raw score of a vector's levels: the sum of the table entries its groups' nibbles select. It forms
+     * the nibbles from the levels itself rather than calling {@link AshFastScan#packBlock}, so that a packing bug does not
+     * cancel out in the tests.
      */
     public static long fastScanSum(byte[] levels, int offset, int nDims, int bitsPerDim, byte[] tables) {
         int dimsPerGroup = AshFastScan.GROUP_BITS / bitsPerDim;
         int groups = 2 * AshFastScan.pairs(nDims, bitsPerDim);
         long sum = 0;
         for (int m = 0; m < groups; m++) {
-            int value = 0;
+            int nibble = 0;
             for (int s = 0; s < dimsPerGroup && m * dimsPerGroup + s < nDims; s++) {
-                value |= levels[offset + m * dimsPerGroup + s] << (s * bitsPerDim);
+                nibble |= levels[offset + m * dimsPerGroup + s] << (s * bitsPerDim);
             }
-            sum += tables[m * AshFastScan.TABLE_ENTRIES + value];
+            sum += tables[m * AshFastScan.TABLE_ENTRIES + nibble];
         }
         return sum;
     }

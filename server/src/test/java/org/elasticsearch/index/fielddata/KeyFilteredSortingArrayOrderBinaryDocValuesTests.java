@@ -180,12 +180,7 @@ public class KeyFilteredSortingArrayOrderBinaryDocValuesTests extends AbstractAr
         final LuceneDocument document = new LuceneDocument();
         for (final Slot slot : slots) {
             if (slot.value() == null) {
-                MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull.recordNull(
-                    document,
-                    FIELD,
-                    new BytesRef(slot.key() + "\0"),
-                    null
-                );
+                MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull.recordNull(document, FIELD, new BytesRef(slot.key() + "\0"));
             } else {
                 MultiValuedBinaryDocValuesField.KeyedArrayOrderInlineNull.recordValue(
                     document,

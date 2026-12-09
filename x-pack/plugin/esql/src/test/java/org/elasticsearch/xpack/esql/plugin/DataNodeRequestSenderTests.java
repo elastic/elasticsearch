@@ -52,6 +52,7 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.node.Node;
 import org.elasticsearch.node.NodeClosedException;
+import org.elasticsearch.node.ResponseCollectorService;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.scheduling.SearchLoadMetrics;
 import org.elasticsearch.tasks.CancellableTask;
@@ -138,6 +139,7 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
     private Executor executor = null;
     /** The version of the last state built by {@link #routingState}, so that every state published is newer than the one before. */
     private final AtomicLong stateVersion = new AtomicLong();
+    private ReplicaSelectionStats replicaSelectionStats;
 
     private final DiscoveryNode node1 = DiscoveryNodeUtils.builder("node-1").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
     private final DiscoveryNode node2 = DiscoveryNodeUtils.builder("node-2").roles(Set.of(DATA_HOT_NODE_ROLE)).build();
@@ -169,6 +171,10 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         executor = threadPool.executor(ThreadPool.Names.SEARCH);
         clusterService = ClusterServiceUtils.createClusterService(threadPool);
         stateVersion.set(clusterService.state().version());
+        replicaSelectionStats = new ReplicaSelectionStats(
+            new ResponseCollectorService(clusterService),
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        );
     }
 
     @After
@@ -203,6 +209,37 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
         safeGet(future);
         assertThat(sent.size(), equalTo(2));
         assertThat(sent, containsInAnyOrder(nodeRequest(node1, shard1, shard3), nodeRequest(node2, shard2, shard4)));
+    }
+
+    /**
+     * Each response feeds the load that its node reported into the statistics that rank the copies for later queries. A request
+     * counts as in flight from its sending to its completion, whether it succeeds or fails.
+     */
+    public void testFeedsReplicaSelectionStats() {
+        var targetShards = List.of(targetShard(shard1, node1), targetShard(shard2, node2), targetShard(shard3, node3));
+        Map<String, Map<String, Long>> pendingWhenSent = ConcurrentCollections.newConcurrentMap();
+        var future = sendRequests(true, -1, targetShards, (node, shards, aliasFilters, listener) -> {
+            pendingWhenSent.put(node.getId(), replicaSelectionStats.pendingRequests());
+            var response = new DataNodeComputeResponse(DriverCompletionInfo.EMPTY, Map.of());
+            if (node.equals(node1)) {
+                runWithDelay(() -> listener.onResponse(response.withNodeLoad(3, 5_000_000)));
+            } else if (node.equals(node2)) {
+                // a node of an older version reports no load
+                runWithDelay(() -> listener.onResponse(response));
+            } else {
+                runWithDelay(() -> listener.onFailure(new IOException("test request level failure"), true));
+            }
+        });
+        var response = safeGet(future);
+        assertThat(response.failedShards, equalTo(1));
+        for (DiscoveryNode node : List.of(node1, node2, node3)) {
+            assertThat(pendingWhenSent.get(node.getId()).get(node.getId()), equalTo(1L));
+        }
+        assertThat(replicaSelectionStats.pendingRequests(), equalTo(Map.of()));
+        var stats = replicaSelectionStats.collector().getAllNodeStatistics();
+        assertThat(stats.keySet(), equalTo(Set.of(node1.getId())));
+        assertThat(stats.get(node1.getId()).queueSize, equalTo(3));
+        assertThat(stats.get(node1.getId()).serviceTime, equalTo(5_000_000.0));
     }
 
     public void testMissingShards() {
@@ -2049,7 +2086,8 @@ public class DataNodeRequestSenderTests extends ComputeTestCase {
                 allowPartialResults,
                 concurrentRequests,
                 attempts,
-                metrics
+                metrics,
+                replicaSelectionStats
             ) {
                 @Override
                 void searchShards(Set<String> concreteIndices, ActionListener<TargetShards> listener) {

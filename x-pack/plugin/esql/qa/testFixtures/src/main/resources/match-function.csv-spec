@@ -2380,6 +2380,26 @@ content:text
 the quick brown fox
 ;
 
+// Options that only state what a runtime match already does must match the same rows as no options: OR is the
+// default operator, boost 1 changes no score, zero_terms_query none matches nothing for an empty query, and the
+// standard analyzer is the one a text expression gets when none is declared.
+matchOnRuntimeTextWithRedundantOptions
+
+required_capability: match_function
+required_capability: fn_match_runtime_options
+
+ROW content = to_text(["the quick brown fox", "the lazy dog", "a FOX", "the quick cat"])
+| MV_EXPAND content
+| WHERE match(content, "quick fox", {"operator": "OR", "boost": 1.0, "zero_terms_query": "none", "analyzer": "standard"})
+| SORT content
+;
+
+content:text
+a FOX
+the quick brown fox
+the quick cat
+;
+
 matchOnRuntimeTextWithMinimumShouldMatch
 
 required_capability: match_function
@@ -2932,6 +2952,23 @@ FROM books METADATA _score
 
 max_score:double | min_score:double
 3.0              | 3.0
+;
+
+// The same scores as matchOnRuntimeTextMultipleTermsWithScore: an option that only states the default operator does not change them
+matchOnRuntimeTextWithRedundantOptionsAndScore
+required_capability: match_function
+required_capability: metadata_score
+required_capability: fn_match_runtime_score
+required_capability: fn_match_runtime_options
+
+FROM books METADATA _score
+| EVAL content = to_text(concat(title, " ", description))
+| WHERE match(content, "Tolkien Rings", {"operator": "OR"})
+| STATS max_score = max(_score), min_score = min(_score)
+;
+
+max_score:double | min_score:double
+2.0              | 1.0
 ;
 
 matchOnRuntimeKeywordWithScore

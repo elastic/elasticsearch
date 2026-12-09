@@ -61,7 +61,7 @@
 * [`TOP`](../../functions-operators/aggregation-functions/top.md)
   :::{include} ../generated/x-pack-esql/functions/briefSummary/top.md
   :::
-* [`VALUES`](../../functions-operators/aggregation-functions/values.md) {applies_to}`stack: preview 8.14, ga 9.4`
+* [`VALUES`](../../functions-operators/aggregation-functions/values.md) {applies_to}`stack: preview 9.0-9.3, ga 9.4+`
   :::{include} ../generated/x-pack-esql/functions/briefSummary/values.md
   :::
 * [`VARIANCE`](../../functions-operators/aggregation-functions/variance.md)

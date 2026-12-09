@@ -66,7 +66,8 @@ public final class LayeredMap<K, V> extends AbstractMap<K, V> {
         if (value.equals(current)) {
             return this;
         }
-        final var newLayers = new ArrayList<>(layers);
+        final var newLayers = new ArrayList<Layer<K, V>>(layers.size() + 1);
+        newLayers.addAll(layers);
         Layer<K, V> added = new Layer<>(Map.of(key, value), 1);
         while (newLayers.isEmpty() == false && newLayers.getLast().writes() <= added.writes()) {
             final Layer<K, V> last = newLayers.removeLast();

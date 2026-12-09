@@ -31,7 +31,16 @@ After defining what the dataset reads and how to interpret it, [create and manag
 
 ## Find datasets and their columns
 
-To find datasets, use the [list all datasets](esql-data-federation-manage-datasets-api.md#list-all-datasets) API. Datasets aren't indices, so `GET /_cat/indices` and `GET /<index>/_mapping` don't return them. To see a dataset's columns and their types, query it with a [`LIMIT`](commands/limit.md) of `1`, as shown in [check field mappings](esql-data-federation-quickstart.md#check-field-mappings).
+To find datasets, use the [list all datasets](esql-data-federation-manage-datasets-api.md#list-all-datasets) API.
+
+To see a dataset's columns and their types, run [`DESCRIBE`](commands/describe.md) on it. {applies_to}`stack: ga 9.7+` {applies_to}`serverless: ga`
+
+```esql
+FROM my_dataset
+| DESCRIBE
+```
+
+In earlier versions, query the dataset with a [`LIMIT`](commands/limit.md) of `1`, as shown in [check field mappings](esql-data-federation-quickstart.md#check-field-mappings). {applies_to}`stack: preview =9.6, experimental =9.5`
 
 ## Query a dataset
 

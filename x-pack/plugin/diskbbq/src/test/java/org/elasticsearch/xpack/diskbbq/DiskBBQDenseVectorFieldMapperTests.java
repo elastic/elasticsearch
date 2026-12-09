@@ -74,9 +74,9 @@ public class DiskBBQDenseVectorFieldMapperTests extends MapperServiceTestCase {
     }
 
     /**
-     * An ASH mapping is written with the ASH format of the ES970 format, or of the next format in snapshot builds with experimental
-     * features, as ASH needs both its feature flag and experimental features, and falls back to an OSQ format of the same version without
-     * the latter. Skipped without the feature flag, where an ASH mapping is rejected, see {@code testAshAvailability} in the server tests.
+     * An ASH mapping is written with the ASH format of the ES970 format, or of the next format in snapshot builds, as ASH needs both its
+     * feature flag and experimental features, and is rejected without the latter. Skipped without the feature flag, where an ASH mapping
+     * is rejected too, see {@code testAshAvailability} in the server tests.
      */
     public void testKnnBBQIVFVectorsFormatForAsh() throws IOException {
         assumeTrue("ash requires its feature flag", DenseVectorFieldMapper.BBQIVFIndexOptions.ASH_QUANTIZATION_FEATURE_FLAG.isEnabled());
@@ -87,11 +87,9 @@ public class DiskBBQDenseVectorFieldMapperTests extends MapperServiceTestCase {
         assertThat(withExperimentalFeatures, startsWith(expectedPrefix));
         assertThat(withExperimentalFeatures, containsString("mergeExec=" + enabled));
 
-        // without experimental features the ASH mapping is written with the OSQ format of ES970
-        assertEquals(
-            "ES970DiskBBQVectorsFormat(vectorPerCluster=384, mergeExec=" + enabled + ", sliceField=null)",
-            bbqDiskFormat(enabled, false, "float", "ash").toString()
-        );
+        // without experimental features the ASH mapping is rejected rather than written with an OSQ format
+        MapperParsingException e = expectThrows(MapperParsingException.class, () -> bbqDiskFormat(enabled, false, "float", "ash"));
+        assertThat(e.getMessage(), containsString("quantization_type 'ash' requires"));
     }
 
     public void testAshIsRejectedWithoutTheFeatureFlag() {

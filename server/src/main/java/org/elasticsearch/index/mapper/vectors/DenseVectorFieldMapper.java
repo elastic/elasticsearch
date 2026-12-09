@@ -2263,6 +2263,17 @@ public class DenseVectorFieldMapper extends FieldMapper {
                             + "]"
                     );
                 }
+                // ASH is not written without experimental features, so reject it here rather than write an OSQ format the
+                // mapping does not ask for
+                if (quantizationType == BBQIVFIndexOptions.QuantizationType.ASH && experimentalFeaturesEnabled == false) {
+                    throw new IllegalArgumentException(
+                        "quantization_type 'ash' requires ["
+                            + IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey()
+                            + "] to be enabled for field ["
+                            + fieldName
+                            + "]"
+                    );
+                }
 
                 boolean isAsh = quantizationType == BBQIVFIndexOptions.QuantizationType.ASH;
                 Object quantizeBitsNode = indexOptionsMap.remove("bits");

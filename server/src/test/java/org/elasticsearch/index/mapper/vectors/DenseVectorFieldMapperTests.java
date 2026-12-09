@@ -1247,24 +1247,19 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         }
     }
 
-    public void testAshFallingBackToOsqKeepsDefaultBits() throws IOException {
+    public void testAshRequiresExperimentalFeatures() throws IOException {
         assumeAshFeatureFlagEnabled();
 
-        // ASH is not available without experimental features, so an ASH mapping is written with an OSQ format at the
-        // ASH default bits. Query time must use the same bits rather than the dims tier.
-        for (int dims : new int[] { 384, 1024, 3072 }) {
-            String message = "dims [" + dims + "]";
-            MapperService mapperService = createMapperService(
-                IndexVersion.current(),
-                EXPERIMENTAL_FEATURES_DISABLED,
-                ashMapping(dims, null, null)
+        // ASH is not written without experimental features, so an ASH mapping is rejected rather than written with an OSQ format
+        for (IndexVersion version : List.of(IndexVersions.DISKBBQ_ES970_FORMAT, IndexVersion.current())) {
+            MapperParsingException e = expectThrows(
+                MapperParsingException.class,
+                () -> createMapperService(version, EXPERIMENTAL_FEATURES_DISABLED, ashMapping(3072, null, null))
             );
-            var indexOptions = getIndexOptions(mapperService, "field", DenseVectorFieldMapper.BBQIVFIndexOptions.class);
-            assertFalse(message, indexOptions.usesAshFormat());
-            assertNull(message, indexOptions.getBits());
-            assertEquals(message, 2, indexOptions.resolve(null).bits());
-            assertEquals(message, 2, indexOptions.resolve(dims).bits());
-            assertEquals(message, 1.5f, indexOptions.resolve(dims).rescoreVector().oversample(), 0f);
+            assertThat(
+                e.getMessage(),
+                containsString("quantization_type 'ash' requires [" + IndexSettings.DENSE_VECTOR_EXPERIMENTAL_FEATURES_SETTING.getKey())
+            );
         }
 
         MapperService ashService = createMapperService(EXPERIMENTAL_FEATURES_ENABLED, ashMapping(3072, null, null));
@@ -1501,6 +1496,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
         assumeAshFeatureFlagEnabled();
         MapperService mapperService = createMapperService(
             IndexVersions.DISKBBQ_ES970_FORMAT,
+            EXPERIMENTAL_FEATURES_ENABLED,
             fieldMapping(
                 b -> b.field("type", "dense_vector")
                     .field("dims", 64)
@@ -1560,6 +1556,13 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
                         e.getMessage(),
                         containsString("quantization_type 'ash' is not supported on indices created before")
                     );
+                } else if (experimentalFeatures == false) {
+                    MapperParsingException e = expectThrows(
+                        MapperParsingException.class,
+                        scenario,
+                        () -> createMapperService(version, settings, ashMapping(64, null, null))
+                    );
+                    assertThat(scenario, e.getMessage(), containsString("quantization_type 'ash' requires"));
                 } else {
                     var indexOptions = getIndexOptions(
                         createMapperService(version, settings, ashMapping(64, null, null)),
@@ -1571,8 +1574,7 @@ public class DenseVectorFieldMapperTests extends SyntheticVectorsMapperTestCase 
                         DenseVectorFieldMapper.BBQIVFIndexOptions.QuantizationType.ASH,
                         indexOptions.getQuantizationType()
                     );
-                    // without experimental features the mapping is accepted but written with an OSQ format
-                    assertEquals(scenario, experimentalFeatures, indexOptions.usesAshFormat());
+                    assertTrue(scenario, indexOptions.usesAshFormat());
                 }
             }
         }

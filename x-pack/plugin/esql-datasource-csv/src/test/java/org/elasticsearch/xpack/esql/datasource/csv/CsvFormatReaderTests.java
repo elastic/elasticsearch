@@ -370,7 +370,7 @@ public class CsvFormatReaderTests extends ESTestCase {
      * Resolving a schema from a headerless file wider than the cap is refused whatever the reader was told about where
      * its types came from: which limit applies is decided by whether a schema is already pinned, and nothing is
      * pinned on this reader - {@code schema()} is what settles the schema.
-     * A read that does carry a pin is bounded by {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS} instead, which
+     * A read that does carry a pin is bounded by {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS} instead, which
      * {@code testAPinnedSchemaIsRefusedPastTheReadableWidth} pins. Raising the cap resolves it, and the streaming read's headerless
      * inference then agrees with the plain read, which binds the declared columns without inferring. The synthesized
      * columns stay bounded by the breaker ({@link #testHeaderlessSyntheticColumnsAreChargedAndReleased}).
@@ -398,7 +398,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /**
      * What lifts the width bound is a settled schema, never where that schema came from. The cap bounds the schema a
      * read resolves; with a pin the reader only locates the pinned schema's columns, so
-     * {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS} bounds it instead. An empty pin settles nothing and is bounded
+     * {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS} bounds it instead. An empty pin settles nothing and is bounded
      * by the cap again. All three places {@code schema()} resolves a width: a typed header, an untyped header, and a
      * headerless sample.
      */
@@ -424,7 +424,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     }
 
     /**
-     * A pin lifts the width bound only up to {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS}: a file one column wider
+     * A pin lifts the width bound only up to {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS}: a file one column wider
      * is refused under a pin in each place {@code schema()} resolves a width, and a headered file is refused where its
      * header is split to bind a settled schema's columns by name, both when the header names are handed to later splits
      * and when the first split of a declared read names them itself.
@@ -603,7 +603,7 @@ public class CsvFormatReaderTests extends ESTestCase {
     /**
      * One declared column binds against a header 500 times wider than {@code schema_max_fields}, and the names split
      * from that header are charged to the breaker and released. The cap bounds the schema a read resolves; this split
-     * resolves none, it locates {@code c7} among names it then discards, so {@link CsvFormatReader#MAX_HEADER_SPLIT_COLUMNS}
+     * resolves none, it locates {@code c7} among names it then discards, so {@link CsvFormatReader#MAX_SETTLED_SCHEMA_COLUMNS}
      * bounds it instead and the cap of 10 is never consulted. Lowering that limit to the cap is what this test catches.
      */
     public void testDeclaredBindingChargesWideHeaderToTheBreakerAndReleasesIt() throws Exception {
@@ -739,21 +739,21 @@ public class CsvFormatReaderTests extends ESTestCase {
         int ceiling = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
         ExternalClientException e = expectThrows(
             ExternalClientException.class,
-            () -> CsvFormatReader.checkColumnCap(ceiling + 1, ceiling, false)
+            () -> CsvFormatReader.checkColumnCap(ceiling + 1, ceiling, true)
         );
         assertThat(e.getMessage(), containsString("the most that can be read"));
         assertThat(e.getMessage(), not(containsString("dynamic: false")));
         assertThat(e.getMessage(), not(containsString("raise [esql.external.schema_max_fields]")));
 
-        e = expectThrows(ExternalClientException.class, () -> CsvFormatReader.checkColumnCap(ceiling + 1, ceiling, true));
+        e = expectThrows(ExternalClientException.class, () -> CsvFormatReader.checkColumnCap(ceiling + 1, ceiling, false));
         assertThat(
             e.getMessage(),
             endsWith("schema inference found more than [" + ceiling + "] columns, the most [schema_max_fields] allows")
         );
         assertThat(e.getMessage(), not(containsString("dynamic: false")));
 
-        for (boolean inferringFromSamples : new boolean[] { false, true }) {
-            String below = CsvFormatReader.columnCapMessage(ceiling - 1, inferringFromSamples);
+        for (boolean settled : new boolean[] { false, true }) {
+            String below = CsvFormatReader.columnCapMessage(ceiling - 1, settled);
             assertThat(below, containsString("raise [esql.external.schema_max_fields]"));
             assertThat(below, not(containsString("the most that can be read")));
             assertThat(below, not(containsString("dynamic: false")));

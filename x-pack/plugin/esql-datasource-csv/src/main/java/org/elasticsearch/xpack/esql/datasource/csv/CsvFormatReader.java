@@ -472,10 +472,9 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * The most columns a header split produces when it only locates a settled schema's columns rather than resolving one.
      * Such a split is not resolving the schema, so {@code schema_max_fields} does not bound it: the file's own width must
      * not decide whether a narrower schema can be read. This is the ceiling {@code schema_max_fields} accepts; a header
-     * wider than it is refused even when the schema names fewer columns. It also bounds a headerless sample taken under a
-     * settled schema (see {@code widthBound}).
+     * wider than it is refused even when the schema names fewer columns.
      */
-    static final int MAX_HEADER_SPLIT_COLUMNS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
+    static final int MAX_SETTLED_SCHEMA_COLUMNS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
 
     /** Context prefix {@link ExternalFailures#surface} puts on an I/O failure of the record iterator. */
     static final String READ_RECORD_FAILURE = "Failed to read CSV record";
@@ -2008,7 +2007,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             }
             maybeHintUndecodedNullMarker(sample.rows(), sourceLocation, warningSink);
             int columns = syntheticColumnCount(sample.rows());
-            checkColumnCap(columns, widthBound(), schemaSettled() == false);
+            checkColumnCap(columns, widthBound(), schemaSettled());
             try (Releasable charge = chargeSyntheticColumns(columns)) {
                 boolean[] sawUndecodableTemporal = new boolean[columns];
                 List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();
@@ -3241,7 +3240,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
         // after it is allocated, and the count ignores empty names, so a header of bare delimiters is bounded by the
         // breaker alone.
         try (HeaderBudget budget = newHeaderBudget()) {
-            return List.of(headerColumnNames(headerLine, splitFieldsForOptions(headerLine, options, MAX_HEADER_SPLIT_COLUMNS, budget)));
+            return List.of(headerColumnNames(headerLine, splitFieldsForOptions(headerLine, options, MAX_SETTLED_SCHEMA_COLUMNS, budget)));
         }
     }
 
@@ -3254,7 +3253,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * @param fields the already-split header fields, parallel to the returned names
      */
     private String[] headerColumnNames(String headerLine, String[] fields) {
-        List<Attribute> typed = parseSchema(headerLine, MAX_HEADER_SPLIT_COLUMNS); // non-null iff the header has types
+        List<Attribute> typed = parseSchema(headerLine, MAX_SETTLED_SCHEMA_COLUMNS); // non-null iff the header has types
         String[] names = new String[fields.length];
         for (int i = 0; i < fields.length; i++) {
             if (typed != null && i < typed.size()) {
@@ -3570,7 +3569,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     private static void addHeaderField(List<String> entries, String field, int maxFields, @Nullable HeaderBudget budget) {
         // Trailing empty fields are dropped by the callers, so only a non-empty one can push the width over the cap.
         if (field.isEmpty() == false) {
-            checkColumnCap(entries.size() + 1, maxFields, false);
+            checkColumnCap(entries.size() + 1, maxFields, true);
         }
         if (budget != null) {
             budget.add(field);
@@ -3580,12 +3579,12 @@ public class CsvFormatReader implements SegmentableFormatReader {
 
     /**
      * The width a split in this reader is held to for {@code metadata()} and {@code schema()}: {@code schema_max_fields}
-     * without a settled schema, {@link #MAX_HEADER_SPLIT_COLUMNS} with one, whether declared or inferred from an anchor
+     * without a settled schema, {@link #MAX_SETTLED_SCHEMA_COLUMNS} with one, whether declared or inferred from an anchor
      * file. A read resolves its schema only when the read context carries none, and then uses
      * {@code schema_max_fields} directly.
      */
     private int widthBound() {
-        return schemaSettled() ? MAX_HEADER_SPLIT_COLUMNS : schemaMaxFields;
+        return schemaSettled() ? MAX_SETTLED_SCHEMA_COLUMNS : schemaMaxFields;
     }
 
     /** Whether this reader carries a pinned schema, declared or inferred from an anchor file; see {@link #widthBound}. */
@@ -3609,7 +3608,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
     /**
      * Charges the circuit breaker for the scratch a split builds to bind a pinned schema against the {@code columns} header
      * names, read from the file's start or passed down from chunk 0: two arrays of the names and the duplicate-name set.
-     * The names themselves are charged by whoever holds them, and {@link #MAX_HEADER_SPLIT_COLUMNS} bounds the count,
+     * The names themselves are charged by whoever holds them, and {@link #MAX_SETTLED_SCHEMA_COLUMNS} bounds the count,
      * so this charge bounds the memory. Release the result once the binding is built.
      */
     private Releasable chargeHeaderBinding(int columns) {
@@ -3678,28 +3677,28 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * {@link ExternalClientException} rather than an {@link IllegalArgumentException}: the file is not malformed, and
      * {@code error_mode}, which treats an {@code IllegalArgumentException} as a bad row, must not suppress it.
      * {@code columns} counts the columns seen so far, so this trips at the first column over the cap.
-     * {@code inferringFromSamples} says whether the count is of a headerless file's sampled rows resolving an unpinned
-     * schema; see {@link #columnCapMessage}.
+     * {@code settled} says whether the count only locates a settled schema's columns rather than resolving an unpinned
+     * schema from a headerless file's sampled rows; see {@link #columnCapMessage}.
      */
-    static void checkColumnCap(int columns, int maxFields, boolean inferringFromSamples) {
+    static void checkColumnCap(int columns, int maxFields, boolean settled) {
         if (columns > maxFields) {
-            throw ExternalClientException.schemaTooWide(columnCapMessage(maxFields, inferringFromSamples));
+            throw ExternalClientException.schemaTooWide(columnCapMessage(maxFields, settled));
         }
     }
 
     /**
      * The refusal for a width over {@code maxFields}. Below the ceiling only a read resolving its own schema can reach
      * it, and raising the cap is the remedy, so the message names the setting. At the ceiling raising it is rejected
-     * too. Sampled rows resolving an unpinned schema ({@code inferringFromSamples}) hit a limit of inference, so that
-     * refusal states what inference found and offers no remedy. Otherwise it is the ceiling
-     * {@link #MAX_HEADER_SPLIT_COLUMNS}, which no setting raises, so the message states the file's width.
+     * too. Sampled rows resolving an unpinned schema hit a limit of inference, so that refusal states what inference
+     * found and offers no remedy. A split or sample locating a settled schema's columns ({@code settled}) is bounded by
+     * {@link #MAX_SETTLED_SCHEMA_COLUMNS}, which no setting raises, so that refusal states the file's width.
      */
-    static String columnCapMessage(int maxFields, boolean inferringFromSamples) {
+    static String columnCapMessage(int maxFields, boolean settled) {
         if (maxFields >= ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS) {
-            if (inferringFromSamples) {
-                return "schema inference found more than [" + maxFields + "] columns, the most [" + CONFIG_SCHEMA_MAX_FIELDS + "] allows";
+            if (settled) {
+                return "the file has more than [" + maxFields + "] columns, the most that can be read";
             }
-            return "the file has more than [" + maxFields + "] columns, the most that can be read";
+            return "schema inference found more than [" + maxFields + "] columns, the most [" + CONFIG_SCHEMA_MAX_FIELDS + "] allows";
         }
         return "schema inference found more than ["
             + maxFields
@@ -5710,7 +5709,7 @@ public class CsvFormatReader implements SegmentableFormatReader {
             prefetchSample(sample);
             maybeHintUndecodedNullMarker(sample.rows(), messageLocation, warningSink);
             int columns = syntheticColumnCount(sample.rows());
-            checkColumnCap(columns, schemaMaxFields, true);
+            checkColumnCap(columns, schemaMaxFields, false);
             try (Releasable charge = chargeSyntheticColumns(columns)) {
                 boolean[] sawUndecodableTemporal = new boolean[columns];
                 List<CsvSchemaInferrer.Widening> widenings = new ArrayList<>();

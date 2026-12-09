@@ -4347,7 +4347,7 @@ skip_flattened_rewrite: match_family_rejects_field_extract
 required_capability: inline_stats_double_release_fix
 required_capability: join_lookup_v12
 
-from date*,decades,dense*,distances,*,-addresses_*,-hosts_ip_is_kwd,-prometheus-k8s
+from date*,decades,dense*,distances,*,-addresses_*,-colors_with_slice,-hosts_ip_is_kwd,-prometheus-k8s
 | rename scalerank as other2
 | rename author.keyword as name_str
 | rename intersects as is_active_bool
@@ -5577,6 +5577,122 @@ x:integer | a:long | b:long | c:boolean | d:boolean
 0         | 0      | 0      | false     | true
 ;
 
+inlineStatsNullAggsKeepLeftColumnAliases
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+;
+
+c1:long | c2:long | x:double
+100     | 100     | null
+;
+
+inlineStatsNullAggsOriginalDuplicateName
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = COUNT_DISTINCT(c1), x = SUM(null) + STD_DEV(null)
+;
+warning:Line 3:16: Field 'x' shadowed by field at line 3:40
+
+c1:long | c2:long | x:double
+100     | 100     | null
+;
+
+inlineStatsNullAggsKeepEvalAlias
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*)
+| EVAL c2 = c1
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+;
+
+c1:long | c2:long | x:double
+100     | 100     | null
+;
+
+inlineStatsNullAggsKeepAliasAfterDrop
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| DROP c1
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+| KEEP c2
+;
+
+c2:long
+100
+;
+
+inlineStatsNullAggsShadowLeftAlias
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS c2 = SUM(null) + STD_DEV(null)
+;
+
+c1:long | c2:double
+100     | null
+;
+
+inlineStatsFalseFilterExpressionKeepsLeftAlias
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = MIN(c1) + MAX(c1) WHERE false
+;
+
+c1:long | c2:long | x:long
+100     | 100     | null
+;
+
+inlineStatsNullAggsKeepAliasAcrossTwoFolds
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+| INLINE STATS y = AVG(null)
+;
+
+c1:long | c2:long | x:double | y:double
+100     | 100     | null     | null
+;
+
+inlineStatsNullAggsKeepAliasAndGrouping
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*) BY gender
+| INLINE STATS x = SUM(null) + STD_DEV(null)
+| SORT gender
+;
+
+c1:long | c2:long | gender:keyword | x:double
+33      | 33      | F              | null
+57      | 57      | M              | null
+10      | 10      | null           | null
+;
+
+inlineStatsPartialNullFoldStillKeepsAlias
+required_capability: fix_inline_stats_null_aggs_keep_left_columns
+
+FROM employees
+| STATS c1 = COUNT(*), c2 = COUNT(*)
+| INLINE STATS x = SUM(null) + STD_DEV(null), y = MAX(c1)
+;
+
+c1:long | c2:long | x:double | y:long
+100     | 100     | null     | 100
+;
+
 
 inlineStatsGroupByNull_Basic
 required_capability: fix_inline_stats_group_by_null
@@ -6208,4 +6324,35 @@ FROM employees
 
 s1:long  | s2:long
 4824955  | 4825055
+;
+
+stackedInlineStatsSameAggOverIdenticallyDefinedColumns
+required_capability: inline_stats
+required_capability: fix_deduplicate_aggs_over_aggregate_outputs
+
+ROW v = [1, 2]
+| MV_EXPAND v
+| INLINE STATS before = COUNT(*)
+| WHERE v == 1
+| INLINE STATS after = COUNT(*)
+| STATS before = MIN(before), after_min = MIN(after), after_max = MAX(after)
+;
+
+before:long | after_min:long | after_max:long
+2           | 1              | 1
+;
+
+// A multi-valued job_positions joins every group of the row, so a is multi-valued on those rows while z is not.
+inlineStatsRightSideEvalSameAggOverEqualLiteral
+required_capability: inline_stats
+required_capability: fix_deduplicate_aggs_over_aggregate_outputs
+
+FROM employees
+| INLINE STATS a = COUNT(*) WHERE false, m = MAX(salary) BY job_positions
+| EVAL z = 0::long
+| STATS ca = COUNT(a), cz = COUNT(z), mm = MAX(m)
+;
+
+ca:long | cz:long | mm:integer
+232     | 100     | 74999
 ;

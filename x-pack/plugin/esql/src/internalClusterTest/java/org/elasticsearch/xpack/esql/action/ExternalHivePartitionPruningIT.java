@@ -36,6 +36,7 @@ import static org.elasticsearch.common.xcontent.ChunkedToXContent.wrapAsToXConte
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.getValuesList;
 import static org.elasticsearch.xpack.esql.action.EsqlQueryRequest.syncEsqlQueryRequest;
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.either;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
@@ -702,6 +703,117 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
     }
 
     /**
+     * An {@code OR} over partition columns narrows the listing to a superset of the folders its branches name: the
+     * product of one union per column. The whole filter is one {@code OR} with no conjunct the branches share, so the
+     * optimizer leaves an {@code OR} for split discovery too. The unions are {@code year IN (2025, 2023)},
+     * {@code month IN (1, 7)} and {@code day IN (1, 15)}. The fixture has no 2023 and no month 7, so the listing holds the
+     * two {@code 2025/month=1} files, one more than the single file the {@code OR} matches. With
+     * {@code max_discovered_files} at two, between that one file and all eight, dropping the year or the month union
+     * lists four files and fails, and ignoring the {@code OR} lists all eight.
+     */
+    public void testKeyedGlobOrOfPartitionArmsNarrowsTheListing() throws Exception {
+        String dataset = registerKeyedTree("csv_keyed_or", "csv");
+        updateClusterSettings(Settings.builder().put("esql.external.max_discovered_files", 2));
+        try {
+            assertPrune(
+                dataset,
+                "WHERE (year == 2025 AND month == 1 AND day == 1) OR (year == 2023 AND month == 7 AND day == 15)",
+                TOTAL_FILES,
+                1,
+                idsWhere((y, m, d) -> y == 2025 && m == 1 && d == 1)
+            );
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.external.max_discovered_files"));
+        }
+    }
+
+    /**
+     * A glob of bare {@code *} levels names no partition key, but the folders do. The listing must drop the files a
+     * partition filter excludes before they count: with {@code max_discovered_files} at two, counting all eight fails.
+     */
+    public void testBareStarGlobFiltersTheListingBeforeTheCap() throws Exception {
+        String dataset = registerTree("csv_bare_star", "csv", "/*/*/*/*.csv");
+        updateClusterSettings(Settings.builder().put("esql.external.max_discovered_files", 2));
+        try {
+            assertPrune(dataset, "WHERE year == 2025 AND month == 6", TOTAL_FILES, 2, idsWhere((y, m, d) -> y == 2025 && m == 6));
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.external.max_discovered_files"));
+        }
+    }
+
+    /**
+     * Two hours of one day, asked for as a {@code FORK} and as an {@code OR}, on a day that is not first in key order.
+     * Resolution lists once for the dataset with the hints every branch shares, which stop at the day, and it only
+     * wants a {@code partition_sample_size} sample. The day holds twelve files against a {@code max_discovered_files}
+     * of six, and the first keys of the tree belong to the day before: a sample that comes back empty and is then
+     * listed again without its bound enumerates the whole day and fails the query on files it never reads.
+     */
+    public void testSameDayBranchesOnALaterDayResolveUnderALowCap() throws Exception {
+        assumeTrue("requires FORK", EsqlCapabilities.Cap.FORK_V9.isEnabled());
+        Path root = createTempDir().resolve("csv_hourly");
+        for (int day : List.of(17, 18)) {
+            for (int hour = 0; hour < 12; hour++) {
+                Path dir = root.resolve("year=2026").resolve("month=11").resolve("day=" + day).resolve("hour=" + pad2(hour));
+                Files.createDirectories(dir);
+                writeRow(dir, day * 100 + hour, "csv");
+            }
+        }
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.csv";
+        String dataset = registerDataset(
+            "csv_hourly",
+            glob,
+            Map.of("partition_detection", "hive", "schema_resolution", "first_file_wins", "partition_sample_size", 2)
+        );
+        // The same tree behind a glob with no key= segment, no bare * level and no globstar: no walk and no value
+        // filter in the drain, so a closed range is applied by the folder post-filter. The day before must not fill
+        // the sample, and the folders outside the range must not count toward the cap in split discovery either.
+        String flatDataset = registerDataset(
+            "csv_hourly_flat",
+            StoragePath.fileUri(root) + "/y*/m*/d*/h*/*.csv",
+            Map.of("partition_detection", "hive", "schema_resolution", "first_file_wins", "partition_sample_size", 2)
+        );
+        String day = "year == 2026 AND month == 11 AND day == 18";
+        updateClusterSettings(Settings.builder().put("esql.external.max_discovered_files", 6));
+        try {
+            for (String tail : List.of(
+                "FORK (WHERE " + day + " AND hour == 5) (WHERE " + day + " AND hour == 7)",
+                "WHERE " + day + " | FORK (WHERE hour == 5) (WHERE hour == 7)",
+                "WHERE " + day + " AND (hour == 5 OR hour == 7)"
+            )) {
+                try (var response = run(syncEsqlQueryRequest("FROM " + dataset + " | " + tail + " | KEEP id | SORT id"))) {
+                    List<Long> ids = getValuesList(response).stream().map(row -> ((Number) row.get(0)).longValue()).toList();
+                    assertThat("[" + tail + "]", ids, equalTo(List.of(1805L, 1807L)));
+                }
+            }
+            String range = "day >= 18 AND day <= 18 AND hour >= ";
+            String flatTail = "FORK (WHERE " + range + "5 AND hour <= 5) (WHERE " + range + "7 AND hour <= 7)";
+            try (var response = run(syncEsqlQueryRequest("FROM " + flatDataset + " | " + flatTail + " | KEEP id | SORT id"))) {
+                List<Long> ids = getValuesList(response).stream().map(row -> ((Number) row.get(0)).longValue()).toList();
+                assertThat("[flat glob]", ids, equalTo(List.of(1805L, 1807L)));
+            }
+        } finally {
+            updateClusterSettings(Settings.builder().putNull("esql.external.max_discovered_files"));
+        }
+    }
+
+    /**
+     * A branch that pins {@code year} with two spellings of one number still matches the {@code year=2025} folder, as
+     * ES|QL compares them numerically. The branch must keep its value in the union, or the listing narrows to 2024 and
+     * the 2025 rows are lost.
+     */
+    public void testKeyedGlobOrBranchWithTwoNumericSpellingsKeepsItsFolders() throws Exception {
+        String dataset = registerKeyedTree("csv_keyed_or_spellings", "csv");
+        assertPrune(
+            dataset,
+            "WHERE (year == 2025 AND year == 2025.0) OR year == 2024",
+            TOTAL_FILES,
+            TOTAL_FILES,
+            idsWhere((y, m, d) -> true)
+        );
+    }
+
+    /**
      * The listing layer's cardinality guard, end to end. {@code SORT id | LIMIT 4 | WHERE year == 2025} takes the four
      * lowest ids — all from 2024 — and filters them afterwards, so the answer is <b>no rows</b>. If the hint were
      * allowed to rewrite the glob, only 2025's folders would be listed, the limit window would refill from them, and
@@ -964,8 +1076,9 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
      * </ul>
      *
      * <p>Both are asserted on <b>both plan shapes</b>: the projection path ({@code KEEP id | SORT id}) and the aggregate
-     * path ({@code STATS COUNT(*)}), which lower differently and — for aggregates — can short-circuit the scan entirely.
-     * A filter that pruned correctly under one and wrongly under the other would otherwise slip through.
+     * path ({@code STATS COUNT(*)}), which lower differently. A covering data-column MATCH lets COUNT fold from
+     * footer stats ({@code files_scanned == 0}); the projection path still opens the surviving files. A filter that
+     * pruned correctly under one and wrongly under the other would otherwise slip through.
      */
     private void assertPrune(String dataset, String filterClause, int totalFiles, int expectedFilesScanned, List<Long> expectedIds) {
         internalCluster().ensureAtLeastNumDataNodes(2);
@@ -1023,24 +1136,32 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
             request.filter(requestFilter);
         }
         try (var response = run(request)) {
+            var profile = response.getExecutionInfo().queryProfile();
+            int scanNodes = externalScanNodeNames(response).size();
+            // COUNT(*) over a covering MATCH folds from footer stats: no data-node scan.
+            // files_scanned may still report the pruned listing count. Projection still scans.
+            boolean statsFold = tail.contains("STATS") && scanNodes == 0;
             // The node set cannot be required to be >= 2: once pruning succeeds the surviving split set may fit one
             // node. A non-empty scan-node set proves the external scan ran on a data node (distributed fragment
-            // operator), not a coordinator-local warm-fold. A fully-pruned query scans nowhere at all, so there is
-            // no node to assert on.
-            if (expectedFilesScanned > 0) {
-                assertThat(
-                    "external scan must run on a data node via the distributed fragment path",
-                    externalScanNodeNames(response).size(),
-                    greaterThanOrEqualTo(1)
-                );
+            // operator), not a coordinator-local warm-fold. A fully-pruned query, and a MATCH-folded COUNT,
+            // scan nowhere at all, so there is no node to assert on.
+            if (expectedFilesScanned > 0 && statsFold == false) {
+                assertThat("external scan must run on a data node via the distributed fragment path", scanNodes, greaterThanOrEqualTo(1));
             }
 
-            var profile = response.getExecutionInfo().queryProfile();
-            assertThat(
-                "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + totalFiles + " files",
-                profile.filesScanned(),
-                equalTo(expectedFilesScanned)
-            );
+            if (statsFold) {
+                assertThat(
+                    "[" + tail + "] COUNT(*) must fold (0) or prune to " + expectedFilesScanned + " of " + totalFiles,
+                    profile.filesScanned(),
+                    either(equalTo(0)).or(equalTo(expectedFilesScanned))
+                );
+            } else {
+                assertThat(
+                    "[" + tail + "] must scan exactly " + expectedFilesScanned + " of " + totalFiles + " files",
+                    profile.filesScanned(),
+                    equalTo(expectedFilesScanned)
+                );
+            }
             return getValuesList(response);
         }
     }
@@ -1177,12 +1298,19 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
         return registerDataset(name, glob, settings);
     }
 
+    /** {@link #registerTree(String, String, String)} behind a recursive glob. */
+    private String registerTree(String name, String format) throws IOException {
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String globSuffix = "/**/*." + format;
+        return registerTree(name, format, globSuffix);
+    }
+
     /**
      * Registers the 8-file {@code year/month/day} Hive tree for the given format ({@code csv} or {@code parquet}),
-     * one single-row file per {@code (year, month, day)} triple, each row's {@code id} = {@link #idFor}. Returns the
-     * registered dataset name.
+     * one single-row file per {@code (year, month, day)} triple, each row's {@code id} = {@link #idFor}, behind
+     * {@code globSuffix} appended to the directory URI. Returns the registered dataset name.
      */
-    private String registerTree(String name, String format) throws IOException {
+    private String registerTree(String name, String format, String globSuffix) throws IOException {
         Path root = createTempDir().resolve(name);
         for (int year : YEARS) {
             for (int month : MONTHS) {
@@ -1191,9 +1319,7 @@ public class ExternalHivePartitionPruningIT extends AbstractExternalDataSourceIT
                 }
             }
         }
-        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
-        String glob = StoragePath.fileUri(root) + "/**/*." + format;
-        return registerDataset(name, glob, Map.of("partition_detection", "hive"));
+        return registerDataset(name, StoragePath.fileUri(root) + globSuffix, Map.of("partition_detection", "hive"));
     }
 
     /**

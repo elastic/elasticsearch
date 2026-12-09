@@ -35,6 +35,8 @@ import org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata;
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.cluster.node.DiscoveryNodeRole;
 import org.elasticsearch.cluster.routing.ShardRouting;
+import org.elasticsearch.cluster.routing.allocation.decider.ConcurrentRebalanceAllocationDecider;
+import org.elasticsearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
 import org.elasticsearch.cluster.service.ClusterService;
 import org.elasticsearch.common.CheckedSupplier;
 import org.elasticsearch.common.Strings;
@@ -66,6 +68,7 @@ import org.elasticsearch.indices.IndexingMemoryController;
 import org.elasticsearch.indices.IndicesService;
 import org.elasticsearch.indices.SystemIndexDescriptor;
 import org.elasticsearch.indices.recovery.CompositeRecoverySchedulingListener;
+import org.elasticsearch.indices.recovery.DataNodeRecoveryThrottlingSettings;
 import org.elasticsearch.indices.recovery.RecoverySettings;
 import org.elasticsearch.indices.recovery.TestRecoverySchedulingListener;
 import org.elasticsearch.node.NodeRoleSettings;
@@ -86,19 +89,20 @@ import org.elasticsearch.test.InternalTestCluster;
 import org.elasticsearch.test.MockLog;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.threadpool.ThreadPool;
+import org.elasticsearch.xpack.stateless.allocation.StatelessThrottlingConcurrentRecoveriesAllocationDecider;
 import org.elasticsearch.xpack.stateless.cache.SearchCommitPrefetcherDynamicSettings;
 import org.elasticsearch.xpack.stateless.cache.SearchRecoveryTimeoutCalculationService;
 import org.elasticsearch.xpack.stateless.cache.SharedBlobCacheWarmingService;
 import org.elasticsearch.xpack.stateless.cache.StatelessSharedBlobCacheService;
 import org.elasticsearch.xpack.stateless.cache.WarmingRatioProvider;
 import org.elasticsearch.xpack.stateless.cluster.coordination.StatelessElectionStrategy;
-import org.elasticsearch.xpack.stateless.commits.BatchedCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.BlobFile;
+import org.elasticsearch.xpack.stateless.commits.BccBlob;
+import org.elasticsearch.xpack.stateless.commits.BlobUploadSource;
 import org.elasticsearch.xpack.stateless.commits.HollowShardsService;
+import org.elasticsearch.xpack.stateless.commits.MergeBlob;
 import org.elasticsearch.xpack.stateless.commits.MergeBlobInjector;
 import org.elasticsearch.xpack.stateless.commits.StatelessCommitService;
 import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit;
-import org.elasticsearch.xpack.stateless.commits.VirtualBatchedCompoundCommit;
 import org.elasticsearch.xpack.stateless.engine.HollowIndexEngine;
 import org.elasticsearch.xpack.stateless.engine.IndexEngine;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
@@ -185,6 +189,9 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
     private boolean hollowIndexShardsZeroTtl;
     // TODO(szybia): remove once merge blobs are uploaded for real
     private MockLog mergeBlobLogCapture;
+    // Drawn once per test so that all nodes share the same recovery throttling configuration
+    // Note that individual tests can override those settings.
+    private Settings recoveryThrottlingSettings = Settings.EMPTY;
 
     @Before
     public void setup() {
@@ -198,6 +205,13 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         } else if (randomBoolean()) {
             // Randomly make TTL zero for hollowing shards
             hollowIndexShardsZeroTtl = true;
+        }
+        if (randomBoolean()) {
+            recoveryThrottlingSettings = randomDataNodeRecoveryThrottlingSettings();
+            logger.info(
+                "Configuring data node recovery throttling settings (individual tests then may override some of them): {}",
+                recoveryThrottlingSettings
+            );
         }
         if (MERGE_BLOBS_ENABLED) {
             final boolean injectMergeBlobs = randomBoolean();
@@ -222,9 +236,15 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         if (MERGE_BLOBS_ENABLED && mergeBlobLogCapture != null) {
             try {
                 assertInjectedMergeBlobsStillPresent();
-            } finally {
-                assertNoMergeBlobLoggingWarnings();
+            } catch (Throwable t) {
+                try {
+                    assertNoMergeBlobLoggingWarnings();
+                } catch (Throwable suppressed) {
+                    t.addSuppressed(suppressed);
+                }
+                throw t;
             }
+            assertNoMergeBlobLoggingWarnings();
         }
     }
 
@@ -305,8 +325,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             }
             final String message = event.getMessage().getFormattedMessage();
             final Throwable thrown = event.getThrown();
-            if (message.contains(BatchedCompoundCommit.MERGE_BLOB_PREFIX)
-                || (thrown != null && ExceptionsHelper.stackTrace(thrown).contains(BatchedCompoundCommit.MERGE_BLOB_PREFIX))) {
+            if (message.contains(MergeBlob.PREFIX) || (thrown != null && ExceptionsHelper.stackTrace(thrown).contains(MergeBlob.PREFIX))) {
                 seen.add("[" + event.getLoggerName() + "] " + message + (thrown != null ? " (" + thrown + ")" : ""));
             }
         }
@@ -378,13 +397,11 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         }
 
         @Override
-        protected void warmCache(
+        protected void warmCacheForShardOpen(
             Type type,
             IndexShard indexShard,
             StatelessCompoundCommit commit,
             BlobStoreCacheDirectory blobStoreCacheDirectory,
-            WarmingRatioProvider warmingRatioProvider,
-            @Nullable Map<BlobFile, WarmTarget> endTargetsToWarm,
             boolean preWarmForIdLookup,
             ActionListener<Void> listener
         ) {
@@ -392,7 +409,19 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         }
 
         @Override
-        public void warmCacheBeforeUpload(VirtualBatchedCompoundCommit vbcc, ActionListener<Void> listener) {
+        protected void warmSearchCacheOffline(
+            IndexShard indexShard,
+            StatelessCompoundCommit commit,
+            BlobStoreCacheDirectory blobStoreCacheDirectory,
+            WarmingRatioProvider warmingRatioProvider,
+            @Nullable Map<BccBlob, WarmTarget> endTargetsToWarm,
+            ActionListener<Void> listener
+        ) {
+            listener.onResponse(null);
+        }
+
+        @Override
+        public void warmCacheBeforeUpload(BlobUploadSource source, ActionListener<Void> listener) {
             listener.onResponse(null);
         }
     }
@@ -504,6 +533,8 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         if (randomBoolean()) {
             builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_ENABLED_SETTING.getKey(), randomBoolean());
         }
+        // Chosen for every node so that the tests cover both ways of ordering the fetches of the offline warming.
+        builder.put(SharedBlobCacheWarmingService.SEARCH_OFFLINE_WARMING_EARLY_REGIONS_FIRST_ENABLED_SETTING.getKey(), randomBoolean());
         if (randomBoolean()) {
             builder.put(
                 SearchRecoveryTimeoutCalculationService.OFFLINE_WARMING_TIMEOUT_REEVALUATION_ENABLED_SETTING.getKey(),
@@ -516,7 +547,56 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             var cacheBoostPreference = StatelessSharedBlobCacheService.STATELESS_CACHE_BOOST_PREFERENCE_ENABLED_SETTING;
             builder.put(cacheBoostPreference.getKey(), cacheBoostPreference.getDefault(Settings.EMPTY));
         }
+        builder.put(recoveryThrottlingSettings);
         return builder;
+    }
+
+    /// Randomized values for all the data node recovery throttling (DNRT) settings.
+    ///
+    /// DNRT replaces the master-side recovery throttling, so this hands the throttling over to the data nodes and
+    /// unthrottles the master-side deciders. See [DataNodeRecoveryThrottlingSettings] for effective limits.
+    private static Settings randomDataNodeRecoveryThrottlingSettings() {
+        return Settings.builder()
+            .put(ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_RECOVERIES_SETTING.getKey(), Integer.MAX_VALUE)
+            .put(
+                ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_INCOMING_RECOVERIES_SETTING.getKey(),
+                Integer.MAX_VALUE
+            )
+            .put(
+                ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING.getKey(),
+                Integer.MAX_VALUE
+            )
+            .put(
+                ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_INITIAL_PRIMARIES_RECOVERIES_SETTING.getKey(),
+                Integer.MAX_VALUE
+            )
+            .put(
+                StatelessThrottlingConcurrentRecoveriesAllocationDecider.MIN_HEAP_REQUIRED_FOR_CONCURRENT_PRIMARY_RECOVERIES_SETTING
+                    .getKey(),
+                ByteSizeValue.ZERO
+            )
+            .put(
+                StatelessThrottlingConcurrentRecoveriesAllocationDecider.CONCURRENT_PRIMARY_RECOVERIES_PER_HEAP_GB.getKey(),
+                Integer.MAX_VALUE
+            )
+            .put(ConcurrentRebalanceAllocationDecider.CLUSTER_ROUTING_ALLOCATION_CLUSTER_CONCURRENT_REBALANCE_SETTING.getKey(), -1)
+            .put(DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING.getKey(), between(1, 10))
+            // Tests run with a 512MB heap by default (`tests.heap.size`), so this yields a heap-based limit between 1 and 10
+            .put(
+                DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING.getKey(),
+                randomDoubleBetween(1, 20, true)
+            )
+            .put(
+                DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING.getKey(),
+                between(50, 100) + "%"
+            )
+            .put(DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_SETTING.getKey(), between(1, 10))
+            // Heap-based limit between 1 and 10, as for the incoming side above
+            .put(
+                DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_PER_HEAP_GB_SETTING.getKey(),
+                randomDoubleBetween(1, 20, true)
+            )
+            .build();
     }
 
     protected String startSearchNode() {
@@ -1162,6 +1242,20 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
     }
 
     protected static IndexShard findShard(Index index, int shardId, DiscoveryNodeRole nodeRole, ShardRouting.Role shardRole) {
+        IndexShard shardOrNull = findShardOrNull(index, shardId, nodeRole, shardRole);
+        if (shardOrNull == null) {
+            throw new AssertionError(
+                "IndexShard instance not found for shard "
+                    + new ShardId(index, shardId)
+                    + " on nodes with ["
+                    + nodeRole.roleName()
+                    + "] role"
+            );
+        }
+        return shardOrNull;
+    }
+
+    protected static IndexShard findShardOrNull(Index index, int shardId, DiscoveryNodeRole nodeRole, ShardRouting.Role shardRole) {
         for (IndicesService indicesService : internalCluster().getDataNodeInstances(IndicesService.class)) {
             if (DiscoveryNode.hasRole(indicesService.clusterService().getSettings(), nodeRole)) {
                 IndexService indexService = indicesService.indexService(index);
@@ -1174,9 +1268,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
                 }
             }
         }
-        throw new AssertionError(
-            "IndexShard instance not found for shard " + new ShardId(index, shardId) + " on nodes with [" + nodeRole.roleName() + "] role"
-        );
+        return null;
     }
 
     protected static IndexShard findIndexShard(Index index, int shardId, String nodeName) {
@@ -1267,7 +1359,7 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         return blobContainer.listBlobs(operationPurpose)
             .keySet()
             .stream()
-            .filter(blob -> BatchedCompoundCommit.startsWithMergeBlobPrefix(blob) == false)
+            .filter(BccBlob::startsWithBlobPrefix)
             .collect(Collectors.toSet());
     }
 
@@ -1345,8 +1437,8 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
             var primaryTerm = Long.parseLong(entry.getKey());
             Set<String> statelessCompoundCommits = entry.getValue().listBlobs(operationPurpose).keySet();
             statelessCompoundCommits.forEach(filename -> {
-                if (BatchedCompoundCommit.startsWithBlobPrefix(filename)) {
-                    set.add(new PrimaryTermAndGeneration(primaryTerm, BatchedCompoundCommit.parseGenerationFromBlobName(filename)));
+                if (BccBlob.startsWithBlobPrefix(filename)) {
+                    set.add(new PrimaryTermAndGeneration(primaryTerm, BccBlob.parseGenerationFromBlobName(filename)));
                 }
             });
         }
@@ -1402,6 +1494,32 @@ public abstract class AbstractStatelessPluginIntegTestCase extends ESIntegTestCa
         return Settings.builder()
             .put(IndexingMemoryController.SHARD_MEMORY_INTERVAL_TIME_SETTING.getKey(), TimeValue.timeValueHours(1L))
             .put(IndexingDiskController.INDEXING_DISK_INTERVAL_TIME_SETTING.getKey(), TimeValue.MINUS_ONE)
+            .build();
+    }
+
+    /// Settings that lift the data node recovery throttling (DNRT) limits on incoming recoveries.
+    protected static Settings unthrottledIncomingRecoveryNodeSettings() {
+        return Settings.builder()
+            .put(DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_SETTING.getKey(), Integer.MAX_VALUE)
+            .put(
+                DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_INCOMING_RECOVERIES_PER_HEAP_GB_SETTING.getKey(),
+                Double.MAX_VALUE
+            )
+            .put(
+                DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_NON_CRITICAL_INCOMING_RECOVERIES_PROPORTION_SETTING.getKey(),
+                "100%"
+            )
+            .build();
+    }
+
+    /// Settings that lift the data node recovery throttling (DNRT) limits on outgoing recoveries.
+    protected static Settings unthrottledOutgoingRecoveryNodeSettings() {
+        return Settings.builder()
+            .put(DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_SETTING.getKey(), Integer.MAX_VALUE)
+            .put(
+                DataNodeRecoveryThrottlingSettings.INDICES_RECOVERY_MAX_CONCURRENT_OUTGOING_RECOVERIES_PER_HEAP_GB_SETTING.getKey(),
+                Double.MAX_VALUE
+            )
             .build();
     }
 

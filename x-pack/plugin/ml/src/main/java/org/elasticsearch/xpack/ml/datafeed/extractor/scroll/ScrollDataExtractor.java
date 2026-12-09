@@ -145,7 +145,7 @@ class ScrollDataExtractor implements DataExtractor {
         if (stream.isPresent() == false) {
             hasNext = false;
         }
-        return new Result(new SearchInterval(context.queryContext.start, context.queryContext.end), stream, lastLinkedClusterStates);
+        return new DataResult(new SearchInterval(context.queryContext.start, context.queryContext.end), stream, lastLinkedClusterStates);
     }
 
     private Optional<InputStream> tryNextStream() throws IOException {

@@ -151,6 +151,7 @@ final class SubPlansExecutor {
             // the end of each branch (executePlan), which shares the same EsqlExecutionInfo, and would otherwise treat the first all-failed
             // leaf as "all query targets failed". Streaming roots never fill collectedPages; skip the check if rows already went out.
             ComputeService.failIfAllShardsFailedUnlessStreamed(execInfo, collectedPages, streamPublisher);
+            ComputeService.settleRunningClustersAfterMerge(execInfo);
             execInfo.markEndQuery();
             listener.onResponse(new Result(rootPlan.plan().output(), collectedPages, null, configuration, info, execInfo, null));
         }, e -> {
@@ -256,7 +257,12 @@ final class SubPlansExecutor {
             this.description = description;
             this.planTimeProfile = planTimeProfile;
             this.exchange = new LocalExchange(queryPragmas.exchangeBufferSize());
-            this.computeListener = new ComputeListener(cancelOnFailure, ActionListener.runBefore(listener, blocked::close));
+            this.computeListener = new ComputeListener(
+                cancelOnFailure,
+                ActionListener.runBefore(listener, blocked::close),
+                // what the branches that succeeded did is lost with the failure of the query unless it is reported here
+                execInfo::addFailedWork
+            );
             List<SubPlan> children = merge.children();
             final MergeExec.Kind mergeKind = merge.kind();
             final int childCount = children.size();

@@ -2252,8 +2252,21 @@ public class ParquetFormatReaderTests extends ESTestCase {
         List<RangeAwareFormatReader.SplitRange> cached = reader.cachedSplitRanges(file);
         assertNotNull(cached);
         assertEquals(loaded, cached);
+        assertFalse(loaded.isEmpty());
+        assertNotNull(loaded.get(0).splitStats());
+        assertSame(loaded.get(0).splitStats(), cached.get(0).splitStats());
+        assertSame(cached.get(0).splitStats(), reader.cachedSplitRanges(file).get(0).splitStats());
+        // A copy with a tighter schema cap reuses the cached ranges and recomputes column types.
+        ParquetFormatReader narrow = reader.withSchemaMaxFields(1);
+        List<RangeAwareFormatReader.SplitRange> narrowed = narrow.cachedSplitRanges(file);
+        assertNotNull(narrowed);
+        assertSame(loaded.get(0).splitStats(), narrowed.get(0).splitStats());
+        assertNull(narrowed.get(0).fileColumnTypes());
         reader.clearFooterCachesForTests();
         assertNull(reader.cachedSplitRanges(file));
+        // Footer is gone, so this reloads it. The range cache must have been cleared too, or the old stats return.
+        List<RangeAwareFormatReader.SplitRange> reloaded = reader.discoverSplitRanges(file);
+        assertNotSame(loaded.get(0).splitStats(), reloaded.get(0).splitStats());
     }
 
     /**

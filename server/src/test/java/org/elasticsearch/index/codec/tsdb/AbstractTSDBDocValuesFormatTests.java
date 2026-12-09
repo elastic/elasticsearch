@@ -1731,8 +1731,11 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
                     }
                 }
 
-                // And finally docs with gaps:
-                docs = TestBlock.docs(IntStream.range(0, maxDoc).filter(docId -> docId == 0 || docId % 64 != 0).toArray());
+                final int keepPercent = between(1, 99);
+                final int[] docsWithGaps = IntStream.range(0, maxDoc)
+                    .filter(docId -> docId == 0 || docId == maxDoc - 1 || between(1, 100) <= keepPercent)
+                    .toArray();
+                docs = TestBlock.docs(docsWithGaps);
                 docIdEnd = docs.get(docs.count() - 1);
                 size = docs.count();
                 // Test against values loaded using normal doc value apis:
@@ -1821,6 +1824,30 @@ public abstract class AbstractTSDBDocValuesFormatTests extends BaseDocValuesForm
                         var expectedVariableBinary = expectedVariableBinaryValues.get(j);
                         var actualVariableBinary = (BytesRef) variableBinaryBlock.get(j);
                         assertEquals(expectedVariableBinary, actualVariableBinary);
+                    }
+                }
+                {
+                    // gather values and append once per block
+                    final int split = between(1, size - 1);
+                    final int firstOffset = between(0, split - 1);
+                    counterDV = getBaseDenseNumericValues(leafReader, counterField);
+
+                    var firstDocs = TestBlock.docs(Arrays.copyOfRange(docsWithGaps, 0, split));
+                    var firstBlock = (TestBlock) counterDV.tryRead(factory, firstDocs, firstOffset, false, null, false, false);
+                    assertEquals(counterDV.docID(), docsWithGaps[split - 1]);
+                    assertNotNull(firstBlock);
+                    assertEquals(split - firstOffset, firstBlock.size());
+                    for (int j = 0; j < firstBlock.size(); j++) {
+                        assertEquals(expectedCounters[firstOffset + j], (long) firstBlock.get(j));
+                    }
+
+                    var secondDocs = TestBlock.docs(Arrays.copyOfRange(docsWithGaps, split, size));
+                    var secondBlock = (TestBlock) counterDV.tryRead(factory, secondDocs, 0, false, null, false, false);
+                    assertEquals(counterDV.docID(), docIdEnd);
+                    assertNotNull(secondBlock);
+                    assertEquals(size - split, secondBlock.size());
+                    for (int j = 0; j < secondBlock.size(); j++) {
+                        assertEquals(expectedCounters[split + j], (long) secondBlock.get(j));
                     }
                 }
             }

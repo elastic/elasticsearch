@@ -1,0 +1,32 @@
+[
+  { "name": "gh", "type": "list<uint64>", "nullable": true,
+    "metadata": {"elastic:type": "geohash"},
+    "children": [
+      {"name": "$data$", "type": "uint64", "nullable": false, "metadata": {"elastic:type": "geohash"}}
+    ],
+    "values": [
+      [15728644, 3145732],
+      null,
+      [13369348]
+    ] },
+  { "name": "gx", "type": "list<int64>", "nullable": true,
+    "metadata": {"elastic:type": "geohex"},
+    "children": [
+      {"name": "$data$", "type": "int64", "nullable": false, "metadata": {"elastic:type": "geohex"}}
+    ],
+    "values": [
+      ["590631601759584255", "593618356376961023"],
+      null,
+      ["591437406343790591"]
+    ] },
+  { "name": "gt", "type": "list<struct<zoom: uint8, x: uint32, y: uint32>>", "nullable": true,
+    "metadata": {"elastic:type": "geotile"},
+    "children": [
+      {"name": "$data$", "type": "struct<zoom: uint8, x: uint32, y: uint32>", "nullable": false, "metadata": {"elastic:type": "geotile"}, "children": [{"name": "zoom", "type": "uint8", "nullable": false, "metadata": {}}, {"name": "x", "type": "uint32", "nullable": false, "metadata": {}}, {"name": "y", "type": "uint32", "nullable": false, "metadata": {}}]}
+    ],
+    "values": [
+      [{"zoom": 3, "x": 6, "y": 2}, {"zoom": 3, "x": 2, "y": 5}],
+      null,
+      [{"zoom": 3, "x": 5, "y": 3}]
+    ] }
+]

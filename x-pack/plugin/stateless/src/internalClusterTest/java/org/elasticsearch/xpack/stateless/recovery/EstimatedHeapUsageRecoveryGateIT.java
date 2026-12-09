@@ -67,8 +67,6 @@ import static org.hamcrest.Matchers.not;
 @ESIntegTestCase.ClusterScope(scope = ESIntegTestCase.Scope.TEST, numDataNodes = 0)
 public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginIntegTestCase {
 
-    private static final int FIELDS_PER_INDEX = 900;
-
     @Override
     protected Collection<Class<? extends Plugin>> nodePlugins() {
         final List<Class<? extends Plugin>> plugins = new ArrayList<>(super.nodePlugins());
@@ -87,8 +85,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
             .put(EstimatedHeapUsageAllocationDecider.MINIMUM_HEAP_SIZE_FOR_ENABLEMENT.getKey(), "100mb")
             // Publish memory metrics quickly so the master's view catches up fast.
             .put(ShardsMappingSizeCollector.PUBLISHING_FREQUENCY_SETTING.getKey(), TimeValue.timeValueMillis(10))
-            // Tests refresh ClusterInfo explicitly, so the master's view only changes when they choose. A periodic refresh could
-            // otherwise land at an arbitrary point, or see a short-lived drop that a test needs the master to miss.
+            // Tests refresh ClusterInfo explicitly.
             .put(InternalClusterInfoService.INTERNAL_CLUSTER_INFO_UPDATE_INTERVAL_SETTING.getKey(), TimeValue.timeValueHours(1));
     }
 
@@ -264,6 +261,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         final int fillingIndexCount = 30;
         // Indices assigned to the first index node once it is already full, priced at the placeholder.
         final int queuedIndexCount = 20;
+        final int fieldsPerIndex = 900;
         final long smallWorkloadOverhead = 100;
 
         startMasterOnlyNode();
@@ -290,12 +288,13 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         setWorkloadMemoryOverheadEverywhere(smallWorkloadOverhead);
 
         // Every shard reports a mapping overhead of about 1MB once started, against a placeholder of about 100KB before.
-        final Map<String, Object> mapping = manyFieldsMapping();
+        final Map<String, Object> mapping = manyFieldsMapping(fieldsPerIndex);
         for (int i = 0; i < fillingIndexCount; i++) {
             // Hold the new indices unassigned until the node's baseline is calibrated.
             createManyFieldsIndex(
                 "filling-" + i,
                 mapping,
+                fieldsPerIndex,
                 Settings.builder().put(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name", nodeA).build()
             );
         }
@@ -303,6 +302,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
             createManyFieldsIndex(
                 "queued-" + i,
                 mapping,
+                fieldsPerIndex,
                 Settings.builder().put(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name", nodeA).build()
             );
         }
@@ -318,7 +318,7 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         // - Adaptive shard overhead (ShardHeapEstimator): 75KB per shard, plus nothing for segments, Lucene fields, live docs or
         // points since the index is empty, times 1.5 for the 50% adaptive extra overhead: 115,200 bytes.
         // Before the shard starts it has no metrics, so the master prices it at the placeholder of 115,200 bytes alone.
-        final long expectedRealShardBytes = (FIELDS_PER_INDEX + 13) * 1024L + 115_200L;
+        final long expectedRealShardBytes = (fieldsPerIndex + 13) * 1024L + 115_200L;
         final long targetBaseline = (long) (heapMax * highWatermarkPercent / 100) - (fillingIndexCount - 2) * expectedRealShardBytes;
         final long workloadOverhead = smallWorkloadOverhead + targetBaseline - baselineWithSmallOverhead;
         setWorkloadMemoryOverheadEverywhere(workloadOverhead);
@@ -514,6 +514,23 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         return internalCluster().getInstance(RecoveryGateMonitor.class, nodeName).evaluate();
     }
 
+    private static void assertCurrentGateHasPendingRecoveries(TestTelemetryPlugin telemetry, boolean expected) {
+        for (String metric : List.of(
+            RecoveryMetricsCollector.RECOVERY_GATE_BLOCKED_CURRENT_METRIC,
+            RecoveryMetricsCollector.RECOVERY_GATE_BLOCKED_CURRENT_DURATION_METRIC
+        )) {
+            assertThat(
+                metric,
+                telemetry.getLongAsyncGaugeMeasurement(metric).getLast().attributes(),
+                equalTo(Map.of(RecoveryMetricsCollector.RECOVERY_GATE_HAS_PENDING_RECOVERIES_ATTRIBUTE_KEY, expected))
+            );
+        }
+    }
+
+    private static double getLastDoubleGaugeValue(String name, TestTelemetryPlugin telemetryPlugin) {
+        return telemetryPlugin.getDoubleGaugeMeasurement(name).getLast().getDouble();
+    }
+
     private void setWorkloadMemoryOverheadOverride(String nodeName, long value) {
         internalCluster().getInstance(StatelessMemoryMetricsService.class, nodeName).setWorkloadMemoryOverheadOverrideForTesting(value);
     }
@@ -524,16 +541,15 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
         }
     }
 
-    private void createManyFieldsIndex(String indexName, Map<String, Object> mapping, Settings extraSettings) {
+    private void createManyFieldsIndex(String indexName, Map<String, Object> mapping, int fieldsCount, Settings extraSettings) {
         prepareCreate(indexName).setSettings(
-            indexSettings(1, 0).put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), FIELDS_PER_INDEX + 100)
-                .put(extraSettings)
+            indexSettings(1, 0).put(MapperService.INDEX_MAPPING_TOTAL_FIELDS_LIMIT_SETTING.getKey(), fieldsCount + 100).put(extraSettings)
         ).setMapping(mapping).setWaitForActiveShards(ActiveShardCount.NONE).get();
     }
 
-    private static Map<String, Object> manyFieldsMapping() {
+    private static Map<String, Object> manyFieldsMapping(int fieldsCount) {
         final Map<String, Object> properties = new HashMap<>();
-        for (int i = 0; i < FIELDS_PER_INDEX; i++) {
+        for (int i = 0; i < fieldsCount; i++) {
             properties.put("field_" + i, Map.of("type", "keyword"));
         }
         return Map.of("properties", properties);
@@ -566,22 +582,5 @@ public class EstimatedHeapUsageRecoveryGateIT extends AbstractStatelessPluginInt
             }
         }
         return new RecoveryCounts(started, active, queued);
-    }
-
-    private static double getLastDoubleGaugeValue(String name, TestTelemetryPlugin telemetryPlugin) {
-        return telemetryPlugin.getDoubleGaugeMeasurement(name).getLast().getDouble();
-    }
-
-    private static void assertCurrentGateHasPendingRecoveries(TestTelemetryPlugin telemetry, boolean expected) {
-        for (String metric : List.of(
-            RecoveryMetricsCollector.RECOVERY_GATE_BLOCKED_CURRENT_METRIC,
-            RecoveryMetricsCollector.RECOVERY_GATE_BLOCKED_CURRENT_DURATION_METRIC
-        )) {
-            assertThat(
-                metric,
-                telemetry.getLongAsyncGaugeMeasurement(metric).getLast().attributes(),
-                equalTo(Map.of(RecoveryMetricsCollector.RECOVERY_GATE_HAS_PENDING_RECOVERIES_ATTRIBUTE_KEY, expected))
-            );
-        }
     }
 }

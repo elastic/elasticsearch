@@ -100,14 +100,11 @@ public class RegisteredDomainGenerator implements CommandGenerator {
     public ValidationResult validateOutput(
         List<CommandDescription> previousCommands,
         CommandDescription commandDescription,
-        List<Column> previousOutputColumns,
+        List<Column> previousColumns,
         List<List<Object>> previousOutput,
-        List<Column> outputColumns,
+        List<Column> columns,
         List<List<Object>> output
     ) {
-        // Under LOAD_ALL the _unmapped_fields column stays last, after the columns this command adds.
-        List<Column> previousColumns = CommandGenerator.withoutUnmappedFieldsColumn(previousOutputColumns);
-        List<Column> columns = CommandGenerator.withoutUnmappedFieldsColumn(outputColumns);
         if (commandDescription == EMPTY_DESCRIPTION) {
             return VALIDATION_OK;
         }
@@ -117,71 +114,16 @@ public class RegisteredDomainGenerator implements CommandGenerator {
             return new ValidationResult(false, "Missing prefix in command context");
         }
 
-        int expectedColumns = REGISTERED_DOMAIN_OUTPUT_FIELDS.size();
-        int expectedTotal = previousColumns.size() + expectedColumns;
-        if (columns.size() != expectedTotal) {
-            return new ValidationResult(
-                false,
-                "Expecting ["
-                    + expectedTotal
-                    + "] columns ("
-                    + previousColumns.size()
-                    + " previous + "
-                    + expectedColumns
-                    + " REGISTERED_DOMAIN), got ["
-                    + columns.size()
-                    + "]"
-            );
+        ValidationResult columnsResult = CommandGenerator.validateAppendedColumns(
+            "REGISTERED_DOMAIN",
+            prefix,
+            REGISTERED_DOMAIN_OUTPUT_FIELDS,
+            previousColumns,
+            columns
+        );
+        if (columnsResult.success() == false) {
+            return columnsResult;
         }
-
-        var it = columns.iterator();
-        int pos = 0;
-
-        for (Column prev : previousColumns) {
-            if (it.hasNext() == false) {
-                return new ValidationResult(false, "Missing previous column [" + prev.name() + "] in output");
-            }
-            Column actual = it.next();
-            pos++;
-            if (actual.name().equals(prev.name()) == false) {
-                return new ValidationResult(
-                    false,
-                    "At position " + pos + ": expected column [" + prev.name() + "], got [" + actual.name() + "]"
-                );
-            }
-            if (actual.type().equals(prev.type()) == false) {
-                return new ValidationResult(
-                    false,
-                    "Column [" + prev.name() + "] type changed from [" + prev.type() + "] to [" + actual.type() + "]"
-                );
-            }
-        }
-
-        for (Map.Entry<String, String> e : REGISTERED_DOMAIN_OUTPUT_FIELDS.entrySet()) {
-            if (it.hasNext() == false) {
-                return new ValidationResult(
-                    false,
-                    "Missing REGISTERED_DOMAIN column [" + prefix + "." + e.getKey() + "] (expected type [" + e.getValue() + "])"
-                );
-            }
-            Column actual = it.next();
-            pos++;
-            String expectedName = prefix + "." + e.getKey();
-            String expectedType = e.getValue();
-            if (actual.name().equals(expectedName) == false) {
-                return new ValidationResult(
-                    false,
-                    "At position " + pos + ": expected REGISTERED_DOMAIN column [" + expectedName + "], got [" + actual.name() + "]"
-                );
-            }
-            if (actual.type().equals(expectedType) == false) {
-                return new ValidationResult(
-                    false,
-                    "REGISTERED_DOMAIN column [" + expectedName + "] expected type [" + expectedType + "], got [" + actual.type() + "]"
-                );
-            }
-        }
-
         return CommandGenerator.expectSameRowCount(previousCommands, previousOutput, output);
     }
 }

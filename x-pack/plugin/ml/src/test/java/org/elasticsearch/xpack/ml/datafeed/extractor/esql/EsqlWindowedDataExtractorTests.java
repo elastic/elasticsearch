@@ -40,6 +40,7 @@ import java.util.function.BiFunction;
 import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.lessThan;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
@@ -302,13 +303,111 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
         assertThat(times(first), contains(0L));
     }
 
+    public void testSparseLookbackShouldSkipAnInteriorGapAndTheTrailingGap() throws IOException {
+        long day = 86_400_000L;
+        FakeEsql esql = rawRows(List.of(100L, day + 100));
+        esql.rangeSummary = true;
+        // A 1 s window is the span cap, so walking the 24 h gap would take 86,400 queries.
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * day, 1000, 1, 10_000);
+
+        assertThat(readAllTimes(extractor), equalTo(List.of(100L, day + 100)));
+        assertThat(esql.reads.size(), lessThan(10));
+        assertThat(esql.summaryReads.size(), lessThan(4));
+        assertThat(esql.summaryReads.get(esql.summaryReads.size() - 1).endMs(), equalTo(2 * day));
+    }
+
+    public void testQueryWithoutRowsAfterTheFirstWindowShouldSkipToTheEnd() throws IOException {
+        FakeEsql esql = rawRows(List.of(100L));
+        esql.rangeSummary = true;
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 86_400_000L, 1000, 1, 10_000);
+
+        assertThat(readAllTimes(extractor), equalTo(List.of(100L)));
+        assertThat(esql.reads.size(), lessThan(6));
+    }
+
+    public void testQueryWithPipedCommandsShouldSkipGaps() throws IOException {
+        FakeEsql esql = rawRows(List.of(10 * SPAN + 100, 50 * SPAN + 100));
+        esql.rangeSummary = true;
+        esql.query = "FROM x | WHERE true | KEEP @timestamp, value | EVAL value = 2 * value";
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 100 * SPAN, 10_000);
+
+        assertThat(readAllTimes(extractor), equalTo(List.of(10 * SPAN + 100, 50 * SPAN + 100)));
+        assertThat(esql.reads.get(0).startMs(), equalTo(10 * SPAN));
+    }
+
+    public void testSkippedClusterInAGapProbeShouldFailTheExtraction() {
+        long day = 86_400_000L;
+        FakeEsql esql = rawRows(List.of(100L, day + 100));
+        esql.rangeSummary = true;
+        esql.skippedOnSummary = 2;
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 2 * day, 1000, 1, 10_000);
+
+        expectThrows(ResourceNotFoundException.class, () -> readAllTimes(extractor));
+    }
+
+    public void testBreakerInAGapProbeShouldStopProbingAndKeepReading() throws IOException {
+        FakeEsql esql = rawRows(List.of(100L, 3 * SPAN + 100));
+        esql.rangeSummary = true;
+        esql.breakerFromSummary = 2;
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 1000, 1, 10_000);
+
+        assertThat(readAllTimes(extractor), equalTo(List.of(100L, 3 * SPAN + 100)));
+        assertThat(esql.summaryReads.size(), equalTo(2));
+    }
+
+    public void testRealtimeCycleLongerThanAJobBucketShouldBeOneQuery() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> List.of());
+        esql.noSummary = true;
+        long end = 12 * 300_000L;
+        EsqlWindowedDataExtractor extractor = new EsqlWindowedDataExtractor(
+            esql.newQueries(0, end),
+            300_000L,
+            false,
+            1000 * 300_000L,
+            1,
+            10_000
+        );
+
+        extractor.next();
+
+        assertThat(esql.reads, contains(new SearchInterval(0, end)));
+        assertThat(extractor.hasNext(), equalTo(false));
+    }
+
+    public void testRowsStreamShouldKeepResponseOrderInsideABucketAndSurviveDestroy() throws IOException {
+        FakeEsql esql = new FakeEsql((start, end) -> List.of(2 * SPAN + 5, SPAN + 5, SPAN, 2 * SPAN));
+        EsqlWindowedDataExtractor extractor = extractor(esql, 0, 4 * SPAN, 10_000);
+
+        Result result = extractor.next();
+        extractor.destroy();
+
+        StringBuilder expected = new StringBuilder();
+        for (long time : new long[] { SPAN + 5, SPAN, 2 * SPAN + 5, 2 * SPAN }) {
+            expected.append("{\"time\":").append(time).append(",\"count\":1}\n");
+        }
+        // The serializer separates the rows of one response with a space, so compare the lines without it.
+        String actual = new String(result.data().get().readAllBytes(), StandardCharsets.UTF_8).replace("\n ", "\n");
+        assertThat(actual.stripLeading(), equalTo(expected.toString()));
+    }
+
     private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long rowLimit) {
         return extractor(esql, start, end, SPAN, rowLimit);
     }
 
     private static EsqlWindowedDataExtractor extractor(FakeEsql esql, long start, long end, long minWindowMs, long rowLimit) {
+        return extractor(esql, start, end, 1000 * SPAN, minWindowMs, rowLimit);
+    }
+
+    private static EsqlWindowedDataExtractor extractor(
+        FakeEsql esql,
+        long start,
+        long end,
+        long maxSpanMs,
+        long minWindowMs,
+        long rowLimit
+    ) {
         boolean multiBucket = end - start > SPAN;
-        return new EsqlWindowedDataExtractor(esql.newQueries(start, end), SPAN, multiBucket, 1000 * SPAN, minWindowMs, rowLimit);
+        return new EsqlWindowedDataExtractor(esql.newQueries(start, end), SPAN, multiBucket, maxSpanMs, minWindowMs, rowLimit);
     }
 
     /** Answers each window with the rows of {@code times} inside it, like a raw query filtered on the time field. */
@@ -352,10 +451,16 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
      */
     private static final class FakeEsql {
         final List<SearchInterval> reads = new ArrayList<>();
+        final List<SearchInterval> summaryReads = new ArrayList<>();
         final BiFunction<Long, Long, List<Long>> timesForWindow;
         DataSummary summary;
         boolean noSummary;
         RuntimeException summaryFailure;
+        /** Answers each summary query from the rows of its own range, like a real probe, instead of from {@link #summary}. */
+        boolean rangeSummary;
+        String query = QUERY;
+        int skippedOnSummary = -1;
+        int breakerFromSummary = -1;
         int skippedOnRead = -1;
         /** ES|QL returns at most this many rows for a window query. */
         int esqlRowLimit = Integer.MAX_VALUE;
@@ -372,14 +477,18 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             }
             Client client = mock(Client.class);
             when(client.threadPool()).thenReturn(mock(ThreadPool.class));
-            var context = new EsqlDataExtractorContext("job", QUERY, TIME_FIELD, start, end, Map.of(), null, null, null);
-            queries = new EsqlDataExtractor(client, context, mock(DatafeedTimingStatsReporter.class), (query, filter, params) -> {
-                if (query.equals(EsqlDataExtractorQueryUtils.summaryQuery(QUERY))) {
-                    return summaryResponse();
-                }
+            var context = new EsqlDataExtractorContext("job", query, TIME_FIELD, start, end, Map.of(), null, null, null);
+            queries = new EsqlDataExtractor(client, context, mock(DatafeedTimingStatsReporter.class), (sent, filter, params) -> {
                 RangeQueryBuilder range = (RangeQueryBuilder) filter;
                 long from = ((Number) range.from()).longValue();
                 long to = ((Number) range.to()).longValue();
+                if (sent.equals(EsqlDataExtractorQueryUtils.summaryQuery(query))) {
+                    summaryReads.add(new SearchInterval(from, to));
+                    if (breakerFromSummary > 0 && summaryReads.size() >= breakerFromSummary) {
+                        throw new CircuitBreakingException("too big", CircuitBreaker.Durability.TRANSIENT);
+                    }
+                    return summaryResponse(from, to, summaryReads.size() == skippedOnSummary);
+                }
                 reads.add(new SearchInterval(from, to));
                 List<EsqlClusterInfo> clusters = reads.size() == skippedOnRead
                     ? List.of(new EsqlClusterInfo("remote", "x", EsqlClusterInfo.Status.SKIPPED))
@@ -397,13 +506,17 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             return queries;
         }
 
-        private EsqlQueryResponse summaryResponse() {
+        private EsqlQueryResponse summaryResponse(long from, long to, boolean skipped) {
             if (summaryFailure != null) {
                 throw summaryFailure;
             }
             if (noSummary) {
                 throw new AssertionError("no summary expected");
             }
+            DataSummary summary = rangeSummary ? summaryOf(from, to) : this.summary;
+            List<EsqlClusterInfo> clusters = skipped
+                ? List.of(new EsqlClusterInfo("remote", "x", EsqlClusterInfo.Status.SKIPPED))
+                : List.of();
             List<List<Object>> rows = summary.hasData()
                 ? List.of(
                     List.of(
@@ -416,8 +529,15 @@ public class EsqlWindowedDataExtractorTests extends ESTestCase {
             return response(
                 List.of(column("earliest_time", "date"), column("latest_time", "date"), column("total_hits", "long")),
                 rows,
-                List.of()
+                clusters
             );
+        }
+
+        private DataSummary summaryOf(long from, long to) {
+            List<Long> inRange = timesForWindow.apply(from, to).stream().filter(time -> time >= from && time < to).sorted().toList();
+            return inRange.isEmpty()
+                ? new DataSummary(null, null, 0)
+                : new DataSummary(inRange.get(0), inRange.get(inRange.size() - 1), inRange.size());
         }
     }
 

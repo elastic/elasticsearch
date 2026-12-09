@@ -50,6 +50,7 @@ public class ChunkedDataExtractorFactory implements DataExtractorFactory {
         assert hasEsqlQuery == false || alignedStart <= alignedEnd
             : "window start [" + alignedStart + "] is after end [" + alignedEnd + "]";
         if (hasEsqlQuery) {
+            // TODO: route ES|QL datafeeds from DataExtractorFactory.create and remove this branch with the dead ES|QL chunked code.
             return newWindowedExtractor(alignedStart, alignedEnd);
         }
         ChunkedDataExtractorContext dataExtractorContext = new ChunkedDataExtractorContext(

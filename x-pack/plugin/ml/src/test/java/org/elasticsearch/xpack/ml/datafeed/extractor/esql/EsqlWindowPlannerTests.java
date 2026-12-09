@@ -20,7 +20,7 @@ public class EsqlWindowPlannerTests extends ESTestCase {
     private static final long SPAN = 900_000L;
 
     public void testSingleBucketWindowsAreAligned() {
-        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 4 * SPAN, SPAN, false, 1000 * SPAN, SPAN);
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 4 * SPAN, SPAN, false, SPAN, SPAN);
         List<SearchInterval> windows = drain(planner);
         assertThat(windows.size(), equalTo(4));
         for (int i = 0; i < 4; i++) {
@@ -31,7 +31,7 @@ public class EsqlWindowPlannerTests extends ESTestCase {
     public void testUnalignedStartAndEndProducePartialEdgeWindows() {
         long start = SPAN / 3;
         long end = 2 * SPAN + SPAN / 2;
-        EsqlWindowPlanner planner = new EsqlWindowPlanner(start, end, SPAN, false, 1000 * SPAN, SPAN);
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(start, end, SPAN, false, SPAN, SPAN);
         assertThat(
             drain(planner),
             equalTo(List.of(new SearchInterval(start, SPAN), new SearchInterval(SPAN, 2 * SPAN), new SearchInterval(2 * SPAN, end)))
@@ -101,7 +101,7 @@ public class EsqlWindowPlannerTests extends ESTestCase {
     }
 
     public void testDenseSplitBucketShouldKeepTheHalvedLengthInTheNextBucketWithoutTimeSpan() {
-        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 2 * SPAN, SPAN, false, 1000 * SPAN, 1);
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 2 * SPAN, SPAN, false, SPAN, 1);
         planner.next();
         planner.splitCurrent();
         for (SearchInterval half : List.of(new SearchInterval(0, SPAN / 2), new SearchInterval(SPAN / 2, SPAN))) {
@@ -222,6 +222,43 @@ public class EsqlWindowPlannerTests extends ESTestCase {
         SearchInterval first = planner.next();
         planner.onWindowRead(first, 0, 100_000);
         assertThat(planner.next(), equalTo(new SearchInterval(SPAN, end)));
+        assertFalse(planner.hasNext());
+    }
+
+    public void testRangeWithinTheSpanCapShouldBeOneWindowEvenAcrossJobBuckets() {
+        long end = 12 * SPAN + 7;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(SPAN / 3, end, SPAN, false, 1000 * SPAN, 1);
+
+        assertThat(planner.next(), equalTo(new SearchInterval(SPAN / 3, end)));
+        assertFalse(planner.hasNext());
+    }
+
+    public void testRangeAboveTheManualSpanShouldKeepItsPartitioning() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, 12 * SPAN, SPAN, false, 4 * SPAN, 1);
+
+        assertThat(planner.next(), equalTo(new SearchInterval(0, SPAN)));
+    }
+
+    public void testCappedFullRangeShouldBeSplitInTimeOrderAndNeverReissued() {
+        long end = 8 * SPAN;
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(0, end, SPAN, false, 1000 * SPAN, 1);
+        assertThat(planner.next(), equalTo(new SearchInterval(0, end)));
+        assertTrue(planner.isOverWindowLimit(100, 100));
+
+        planner.splitCurrent();
+
+        assertThat(planner.next(), equalTo(new SearchInterval(0, 4 * SPAN)));
+        planner.onWindowRead(new SearchInterval(0, 4 * SPAN), 1, 100);
+        assertThat(planner.next(), equalTo(new SearchInterval(4 * SPAN, 8 * SPAN)));
+        assertFalse(planner.hasNext());
+    }
+
+    public void testSkipToShouldReportWhetherTheCursorMoved() {
+        EsqlWindowPlanner planner = new EsqlWindowPlanner(10, 100 * SPAN, SPAN, true, 1000 * SPAN, 1);
+
+        assertFalse(planner.skipTo(5));
+        assertTrue(planner.skipTo(3 * SPAN));
+        assertTrue(planner.skipTo(Long.MAX_VALUE));
         assertFalse(planner.hasNext());
     }
 

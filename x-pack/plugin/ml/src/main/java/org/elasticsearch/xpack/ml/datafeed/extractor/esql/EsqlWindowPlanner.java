@@ -26,6 +26,7 @@ final class EsqlWindowPlanner {
     private final long end;
     private final long bucketSpanMs;
     private final boolean multiBucket;
+    private final long maxSpanMs;
     private final long maxBuckets;
     private final long minWindowMs;
     private final long maxSubBucketWindowMs;
@@ -42,6 +43,7 @@ final class EsqlWindowPlanner {
         this.end = end;
         this.bucketSpanMs = bucketSpanMs;
         this.multiBucket = multiBucket;
+        this.maxSpanMs = maxSpanMs;
         this.maxBuckets = Math.max(1, maxSpanMs / bucketSpanMs);
         this.minWindowMs = minWindowMs;
         this.maxSubBucketWindowMs = maxSpanMs < bucketSpanMs
@@ -50,9 +52,17 @@ final class EsqlWindowPlanner {
         this.subBucketWindowMs = maxSubBucketWindowMs;
     }
 
-    /** Moves the start of the remaining windows forward to {@code startMs}; an earlier time has no effect. */
-    void skipTo(long startMs) {
-        cursor = Math.min(end, Math.max(cursor, startMs));
+    /** Moves the start of the remaining windows forward to {@code startMs}; an earlier time has no effect. Returns whether it moved. */
+    boolean skipTo(long startMs) {
+        long moved = Math.min(end, Math.max(cursor, startMs));
+        boolean advanced = moved > cursor;
+        cursor = moved;
+        return advanced;
+    }
+
+    /** Whether halves of a split window wait to be read. A skip must not jump over them. */
+    boolean hasRequeued() {
+        return requeued.isEmpty() == false;
     }
 
     boolean hasNext() {
@@ -62,6 +72,12 @@ final class EsqlWindowPlanner {
     SearchInterval next() {
         if (requeued.isEmpty() == false) {
             current = requeued.poll();
+            return current;
+        }
+        if (current == null && multiBucket == false && end - cursor <= maxSpanMs) {
+            // A real-time cycle is not cut at job bucket boundaries: the first attempt is one query. Only a capped read splits it.
+            current = new SearchInterval(cursor, end);
+            cursor = end;
             return current;
         }
         long windowEnd = Math.min(end, (Math.floorDiv(cursor, bucketSpanMs) + bucketsPerWindow) * bucketSpanMs);

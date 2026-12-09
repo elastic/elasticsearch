@@ -122,10 +122,16 @@ public class EsqlDataExtractor implements DataExtractor {
      */
     @Override
     public DataSummary getSummary() {
+        return getSummary(context.start(), context.end());
+    }
+
+    /** The same probe over [{@code startMs}, {@code endMs}) instead of the whole extraction range. */
+    DataSummary getSummary(long startMs, long endMs) {
         String summaryQuery = EsqlDataExtractorQueryUtils.summaryQuery(context.esqlQuery());
-        long startMs = client.threadPool().relativeTimeInMillis();
-        try (EsqlQueryResponse response = runQueryWithSingleRetry(summaryQuery, buildRequestFilter(), timeFieldParam())) {
-            long durationMs = client.threadPool().relativeTimeInMillis() - startMs;
+        long probeStartMs = client.threadPool().relativeTimeInMillis();
+        QueryBuilder filter = EsqlDataExtractorQueryUtils.requestFilter(context.timeField(), startMs, endMs, context.extraFilters());
+        try (EsqlQueryResponse response = runQueryWithSingleRetry(summaryQuery, filter, timeFieldParam())) {
+            long durationMs = client.threadPool().relativeTimeInMillis() - probeStartMs;
             timingStatsReporter.reportSearchDuration(TimeValue.timeValueMillis(durationMs));
             recordAndCheckClusters(response.response());
             DataSummary summary = parseSummaryResponse(response.response());
@@ -135,8 +141,8 @@ public class EsqlDataExtractor implements DataExtractor {
                     context.jobId(),
                     context.timeField(),
                     null,
-                    context.start(),
-                    context.end()
+                    startMs,
+                    endMs
                 );
             }
             return summary;

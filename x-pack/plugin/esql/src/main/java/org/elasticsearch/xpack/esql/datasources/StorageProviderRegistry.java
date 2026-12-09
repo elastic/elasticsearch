@@ -103,6 +103,9 @@ public class StorageProviderRegistry implements Closeable {
     private final LocalFileAccess localFileAccess;
     private final AdmissionTracker admissionTracker;
 
+    @Nullable
+    private volatile DatasetByteCache byteCache;
+
     public StorageProviderRegistry(Settings settings) {
         this(settings, null);
     }
@@ -367,7 +370,18 @@ public class StorageProviderRegistry implements Closeable {
         StorageProvider bounded = "file".equals(scheme)
             ? provider
             : new ConcurrencyLimitedStorageProvider(provider, limiterForScheme(scheme));
-        return new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
+        StorageProvider retryable = new RetryableStorageProvider(bounded, retryScheduler, this::retryPolicyForScope, threadContext);
+        // Above the retry layer, so a cache hit skips retries and permits, and a fill is retried like any read.
+        DatasetByteCache cache = byteCache;
+        return cache == null ? retryable : cache.wrap(retryable);
+    }
+
+    /**
+     * Sets the node's byte cache, or {@code null} for none. Must be called before the first provider is created: providers are built
+     * once and cached, so one created earlier keeps reading around the cache.
+     */
+    public void setByteCache(@Nullable DatasetByteCache byteCache) {
+        this.byteCache = byteCache;
     }
 
     /**

@@ -126,6 +126,7 @@ import org.elasticsearch.xpack.esql.datasources.DataSourceCredentials;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryCounters;
 import org.elasticsearch.xpack.esql.datasources.DataSourceInventoryMetrics;
 import org.elasticsearch.xpack.esql.datasources.DataSourceModule;
+import org.elasticsearch.xpack.esql.datasources.DatasetByteCache;
 import org.elasticsearch.xpack.esql.datasources.DatasetListingService;
 import org.elasticsearch.xpack.esql.datasources.ExternalSourceSettings;
 import org.elasticsearch.xpack.esql.datasources.Federation;
@@ -450,8 +451,11 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
 
     @Override
     public void close() throws IOException {
-        IOUtils.close(dataSourceModule);
+        IOUtils.close(dataSourceModule, datasetByteCache);
     }
+
+    /** The node's disk cache for dataset reads, or {@code null} when it is off. Closed by {@link #close()}. */
+    private volatile DatasetByteCache datasetByteCache;
 
     @Override
     public Collection<?> createComponents(PluginServices services) {
@@ -617,6 +621,8 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             // The live flag, not the yml value: setEnabled doubles as the cache's clear operation.
             cacheService::isEnabled
         );
+        datasetByteCache = DatasetByteCache.create(settings, services.nodeEnvironment(), services.threadPool());
+        dataSourceModule.storageProviderRegistry().setByteCache(datasetByteCache);
 
         EsqlFunctionRegistry functionRegistry = new EsqlFunctionRegistry();
         EsqlParser parser = new EsqlParser(new EsqlConfig(functionRegistry));
@@ -1124,6 +1130,7 @@ public class EsqlPlugin extends Plugin implements ActionPlugin, ExtensiblePlugin
             // sizes the permit semaphore, so pool capacity tracks the concurrency the reads are permitted.
             // Scales from 0 so idle nodes pay nothing. Tracks execution time so TaskLoadAttribution.charging
             // can attribute I/O wall as busy and CPU as compute, same as shards.
+            DatasetByteCache.fillExecutorBuilder(settings),
             new ScalingExecutorBuilder(
                 EXTERNAL_IO_THREAD_POOL_NAME,
                 0,

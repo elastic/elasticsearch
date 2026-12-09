@@ -22,6 +22,7 @@ count:long | rate:double
 Exact stats by group and time bucket
 required_capability: ts_command_v0
 required_capability: tbucket
+required_capability: ts_stats_binary_ops
 request_stored: skip
 
 TS many_series

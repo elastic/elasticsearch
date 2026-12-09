@@ -189,10 +189,7 @@ public class ExternalSourceResolver {
      * Returns a config with the {@link #DATASOURCE_CONFIG_KEY} sub-map removed. Used as the fallback
      * when serializing a plan to a data node whose transport version predates the encrypted-secret
      * carrier (see {@code ExternalSourceExec.writeTo}): such a node cannot deserialize the carrier, so
-     * the credentials are stripped and it reverts to pre-credential-forwarding behavior. For a dataset, a
-     * current node does not read the forwarded sub-map at all: it rebuilds the whole config from its own
-     * registry ({@link DatasetConfigResolver}) before planning, so what travels here only matters to older
-     * targets and to a source with no registry entry behind it, which only a snapshot build plans.
+     * the credentials are stripped and it reverts to pre-credential-forwarding behavior.
      */
     public static Map<String, Object> planConfig(Map<String, Object> config) {
         if (config == null || config.isEmpty() || config.containsKey(DATASOURCE_CONFIG_KEY) == false) {
@@ -1523,6 +1520,7 @@ public class ExternalSourceResolver {
                 ? GlobExpander.detectedFileListOf(List.of(storageEntry), path, PartitionConfig.fromConfig(fileConfig))
                 : GlobExpander.fileListOf(List.of(storageEntry), path);
             pendingListingWarnings.addAll(singletonList.listingWarnings());
+            emitPartitionTypesNotices(singletonList, fileConfig);
 
             // Capture the raw file schema: schemaMap describes the physical schema each reader actually
             // sees, not the user-facing projection. Partition columns are path-derived (injected by
@@ -2279,9 +2277,19 @@ public class ExternalSourceResolver {
         return schemaResolution == null || schemaResolution == FormatReader.SchemaResolution.FIRST_FILE_WINS;
     }
 
+    /** The {@code partition_types} notices of a listing; one that holds no file detected nothing to check names against. */
+    private void emitPartitionTypesNotices(FileList listing, Map<String, Object> config) {
+        PartitionMetadata meta = listing.partitionMetadata();
+        PartitionConfig.emitTypesNotices(
+            config,
+            listing.fileCount() == 0 ? null : meta == null ? Set.of() : meta.partitionColumns().keySet(),
+            pendingListingWarnings::add
+        );
+    }
+
     /**
-     * Unmatched-bind, wrong-unit, and identity-on-date notices. Recomputed on every resolve (cold and
-     * cached) so they do not depend on listing-cache identity. Uses the resolver
+     * Unmatched-bind, wrong-unit, and identity-on-date notices, and those of {@code partition_types}. Recomputed
+     * on every resolve (cold and cached) so they do not depend on listing-cache identity. Uses the resolver
      * sink, not {@code HeaderWarning}, because this runs on the metadata executor.
      */
     private void emitPartitionSpecNotices(
@@ -2290,6 +2298,7 @@ public class ExternalSourceResolver {
         Map<String, Object> config,
         @Nullable DatasetMapping declaredMapping
     ) {
+        emitPartitionTypesNotices(listing, config);
         String unusable = PartitionSpec.unusableNotice(config);
         if (unusable != null) {
             pendingListingWarnings.add(unusable);
@@ -3915,13 +3924,54 @@ public class ExternalSourceResolver {
         boolean implicitNullsForAbsentColumn,
         Set<String> declaredTypeColumns
     ) {
-        if (harvest == null
-            || harvest.isEmpty()
-            || fileTypes == null
-            || fileTypes.isEmpty()
-            || plannerTypes == null
-            || plannerTypes.isEmpty()) {
+        if (harvest == null || harvest.isEmpty()) {
             return harvest;
+        }
+        AnchorAlignment alignment = classifyAnchorAlignment(fileTypes, plannerTypes, implicitNullsForAbsentColumn, declaredTypeColumns);
+        if (alignment == null) {
+            return harvest;
+        }
+        if (alignment.rewriteColumns != null) {
+            harvest = SourceStatisticsSerializer.rewriteColumnsAsAllNull(harvest, alignment.rewriteColumns);
+        }
+        if (alignment.encodeColumns != null) {
+            // An extremum that cannot move into the planner domain also invalidates this file's
+            // counts: the scan nulls those cells, so summing the harvest would over-count.
+            Set<String> failedEncodes = new HashSet<>();
+            harvest = SourceStatisticsSerializer.encodeColumnExtremaAsUnsignedLong(harvest, alignment.encodeColumns, failedEncodes);
+            harvest = SourceStatisticsSerializer.removeColumnCounts(harvest, failedEncodes);
+        }
+        if (alignment.poisonColumns != null) {
+            harvest = new HashMap<>(harvest);
+            for (String column : alignment.poisonColumns) {
+                SourceStatisticsSerializer.poisonColumnExtrema(harvest, column);
+            }
+        }
+        return harvest;
+    }
+
+    /**
+     * True when {@link #alignHarvestWithAnchorTypes} would rewrite, encode, or poison some column.
+     * Independent of the harvest: a flagged column is written even when the harvest lacks it.
+     */
+    static boolean anchorAlignmentRequired(
+        @Nullable Map<String, DataType> fileTypes,
+        @Nullable Map<String, DataType> plannerTypes,
+        boolean implicitNullsForAbsentColumn,
+        @Nullable Set<String> declaredTypeColumns
+    ) {
+        return classifyAnchorAlignment(fileTypes, plannerTypes, implicitNullsForAbsentColumn, declaredTypeColumns) != null;
+    }
+
+    @Nullable
+    private static AnchorAlignment classifyAnchorAlignment(
+        @Nullable Map<String, DataType> fileTypes,
+        @Nullable Map<String, DataType> plannerTypes,
+        boolean implicitNullsForAbsentColumn,
+        @Nullable Set<String> declaredTypeColumns
+    ) {
+        if (fileTypes == null || fileTypes.isEmpty() || plannerTypes == null || plannerTypes.isEmpty()) {
+            return null;
         }
         Set<String> declaredColumns = declaredTypeColumns == null ? Set.of() : declaredTypeColumns;
         List<String> rewriteColumns = null;
@@ -3954,24 +4004,17 @@ public class ExternalSourceResolver {
                 poisonColumns.add(entry.getKey());
             }
         }
-        if (rewriteColumns != null) {
-            harvest = SourceStatisticsSerializer.rewriteColumnsAsAllNull(harvest, rewriteColumns);
+        if (rewriteColumns == null && encodeColumns == null && poisonColumns == null) {
+            return null;
         }
-        if (encodeColumns != null) {
-            // An extremum that cannot move into the planner domain also invalidates this file's
-            // counts: the scan nulls those cells, so summing the harvest would over-count.
-            Set<String> failedEncodes = new HashSet<>();
-            harvest = SourceStatisticsSerializer.encodeColumnExtremaAsUnsignedLong(harvest, encodeColumns, failedEncodes);
-            harvest = SourceStatisticsSerializer.removeColumnCounts(harvest, failedEncodes);
-        }
-        if (poisonColumns != null) {
-            harvest = new HashMap<>(harvest);
-            for (String column : poisonColumns) {
-                SourceStatisticsSerializer.poisonColumnExtrema(harvest, column);
-            }
-        }
-        return harvest;
+        return new AnchorAlignment(rewriteColumns, encodeColumns, poisonColumns);
     }
+
+    private record AnchorAlignment(
+        @Nullable List<String> rewriteColumns,
+        @Nullable List<String> encodeColumns,
+        @Nullable List<String> poisonColumns
+    ) {}
 
     /**
      * Whether a footer or text read of {@code fileType} under planner type {@code anchorType} discards
@@ -5083,6 +5126,7 @@ public class ExternalSourceResolver {
         StorageEntry storageEntry = new StorageEntry(storagePath, meta.length(), Instant.ofEpochMilli(meta.mtimeMillis()), meta.version());
         FileList singletonList = GlobExpander.detectedFileListOf(List.of(storageEntry), path, PartitionConfig.fromConfig(config));
         pendingListingWarnings.addAll(singletonList.listingWarnings());
+        emitPartitionTypesNotices(singletonList, config);
         // Declared mapping is the whole schema, in LOGICAL names; a `path` rename is applied at the reader, so the
         // operator (and file schema) work purely in logical names.
         DeclaredSchemaResolver.checkDeclaredWidth(declaredMapping, schemaMaxFields(config));
@@ -5612,7 +5656,9 @@ public class ExternalSourceResolver {
                     "declared column ["
                         + logical
                         + "] collides with a partition column derived from the path; partition columns are "
-                        + "path-derived and must not be declared under [properties]"
+                        + "path-derived and must not be declared under [properties]; set the type with ["
+                        + PartitionConfig.CONFIG_PARTITION_TYPES
+                        + "]"
                 );
             }
         }

@@ -431,7 +431,7 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         if (id.equals(datafeedConfig.getId()) == false) {
             throw new IllegalArgumentException("Cannot apply update to datafeedConfig with different id");
         }
-        if (datafeedConfig.getEsqlQuery() != null && changesEsqlQueryShape()) {
+        if (datafeedConfig.getEsqlQuery() != null && changesEsqlQueryShape(datafeedConfig)) {
             throw ExceptionsHelper.badRequestException(
                 Messages.getMessage(Messages.DATAFEED_ESQL_UPDATE_QUERY_SHAPE_IMMUTABLE, datafeedConfig.getId())
             );
@@ -486,7 +486,8 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         if (indicesOptions != null) {
             builder.setIndicesOptions(indicesOptions);
         }
-        if (runtimeMappings != null) {
+        // An ES|QL datafeed only gets here with unchanged runtime mappings, so keep the stored value instead of an empty map.
+        if (runtimeMappings != null && datafeedConfig.getEsqlQuery() == null) {
             builder.setRuntimeMappings(runtimeMappings);
         }
         if (projectRouting != null) {
@@ -498,14 +499,25 @@ public class DatafeedUpdate implements Writeable, ToXContentObject {
         return builder.build();
     }
 
-    private boolean changesEsqlQueryShape() {
-        return esqlQuery != null
-            || indices != null
-            || queryProvider != null
-            || aggProvider != null
-            || scrollSize != null
-            || indicesOptions != null
-            || runtimeMappings != null;
+    private boolean changesEsqlQueryShape(DatafeedConfig current) {
+        // A shape field resent with its stored value is a no-op, as in isNoop and in PUT, which accepts the defaults.
+        // Only a changed value needs the datafeed to be recreated.
+        return changes(esqlQuery, current.getEsqlQuery())
+            || changes(indices, current.getIndices())
+            || changes(queryProvider == null ? null : queryProvider.getQuery(), current.getQuery())
+            || changes(aggProvider == null ? null : aggProvider.getAggs(), current.getAggregations())
+            || changes(scrollSize, current.getScrollSize())
+            || changes(indicesOptions, current.getIndicesOptions())
+            || changes(nullIfEmpty(runtimeMappings), nullIfEmpty(current.getRuntimeMappings()));
+    }
+
+    // PUT accepts empty runtime_mappings but the stored config omits them, so empty and absent are the same value.
+    private static Map<String, Object> nullIfEmpty(Map<String, Object> mappings) {
+        return mappings == null || mappings.isEmpty() ? null : mappings;
+    }
+
+    private static boolean changes(Object updated, Object current) {
+        return updated != null && Objects.equals(updated, current) == false;
     }
 
     /**

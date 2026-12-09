@@ -327,8 +327,8 @@ public class LongBitmapTests extends ESTestCase {
     }
 
     /**
-     * A run container needs at least one run: the library reads one without, but its first and last
-     * values then fail, so it must be rejected the same way whether its bucket is kept or skipped.
+     * A run container needs at least one run. No client writes one without, and the library would
+     * silently drop it, so it must be rejected the same way whether its bucket is kept or skipped.
      */
     public void testRunContainerWithoutRunsFailsAlikeWhenKeptOrSkipped() throws IOException {
         ByteBuffer bucket = littleEndian(11).putInt(12347).put((byte) 1).putChar((char) 0).putChar((char) 0).putChar((char) 0).flip();

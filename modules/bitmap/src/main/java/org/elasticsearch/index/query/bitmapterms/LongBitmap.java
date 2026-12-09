@@ -323,8 +323,8 @@ public final class LongBitmap implements BitmapValues {
         for (int k = 0; k < containers; k++) {
             if (hasRuns && (buffer.get(runFlags + k / 8) & (1 << (k % 8))) != 0) {
                 int runs = buffer.getChar();
-                // The library reads an empty run container, but its first and last values then fail
-                // later, and only on shards that keep the bucket.
+                // No client writes a run container without runs. The library would silently drop it, but
+                // it signals corrupt bytes, so it is rejected, alike on every shard.
                 if (runs == 0) {
                     throw new IOException("run container without runs");
                 }

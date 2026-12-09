@@ -20,6 +20,7 @@ import org.elasticsearch.common.util.concurrent.ThrottledTaskRunner;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
 import org.elasticsearch.index.shard.ShardId;
+import org.elasticsearch.logging.Level;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
 import org.elasticsearch.threadpool.ThreadPool;
@@ -107,7 +108,9 @@ public class SearchCommitPrefetcher {
     private final boolean prefetchNonUploadedCommits;
     private final long maxBytesToFetchFromIndexingNode;
     private final boolean forcePrefetch;
+    // TODO(merge-blobs) rename to totalPrefetchedCommitBytes, to distinguish from totalPrefetchedMergeBlobBytes
     private final AtomicLong totalPrefetchedBytes = new AtomicLong();
+    private final AtomicLong totalPrefetchedMergeBlobBytes = new AtomicLong();
 
     private final AtomicReference<BCCPreFetchedOffset> maxPrefetchedOffset = new AtomicReference<>(BCCPreFetchedOffset.ZERO);
     private final SearchCommitPrefetcherDynamicSettings prefetcherDynamicSettings;
@@ -418,15 +421,85 @@ public class SearchCommitPrefetcher {
         @Nullable TimestampFieldValueRange timestampFieldValueRange,
         ActionListener<Void> listener
     ) {
-        // TODO(merge-blobs) Implement prefetching (elasticsearch-team#5709):
-        // - fork off the transport/recovery thread, as cache eviction may take a lock
-        // - read from the object store only, via cacheBlobReaderSupplier.getCacheBlobReaderForPreFetching(mergeBlob, true)
-        // - fetch at least the first region, which holds the headers and footers of every file so the segment opens warm
-        // - fetch more according to the shard's warming ratio and the timestamp field value range
-        // - stamp cache regions with the timestamp resolved from the timestamp field value range
+        assert mergeBlobLengthBytes > 0L : mergeBlobLengthBytes;
+        // TODO(merge-blobs) Remaining work (elasticsearch-team#5709):
         // - skip when prefetching is disabled or the shard is search-idle (elasticsearch-team#5711)
         // - decide how merge prefetches share the prefetch executor with commit prefetches (prioritization scheme?)
-        listener.onResponse(null);
+        // - add metrics for merge blob prefetching (count, duration, bytes) (note: make sure `CachePopulationReason` is correct)
+        // - cancel if shard moves, and/or any scenario where we should abandon warming (make sure logging on cancel is handled)
+        // - add a merge blob specific equivalent of FORCE_PREFETCH_SETTING instead of reusing the commit one
+        // - rename and refactor this class, it no longer prefetches commits only (maybe split out merge blob prefetching)
+
+        final long prefetchingStarted = threadPool.relativeTimeInMillis();
+        // fork, because we might be here on a transport thread, and if the cache needs to evict regions, it acquires a lock
+        threadPool.generic().execute(ActionRunnable.wrap(ActionListener.assertOnce(listener), l -> {
+            final var prefetchedBytes = new AtomicLong();
+            final var cacheKey = new FileCacheKey(shardId, mergeBlob);
+            final var rangeToPrefetch = ByteRange.of(0L, mergeBlobLengthBytes);
+            final long timestampMillis = regionTimestampResolver.resolveRegionTimestampMillis(
+                BlobFileRanges.midpointMillisOrUnknownForCache(timestampFieldValueRange)
+            );
+            // merge blobs are always uploaded in object store
+            final var cacheBlobReader = cacheBlobReaderSupplier.getCacheBlobReaderForPreFetching(mergeBlob, true);
+
+            logger.debug(
+                "{} prefetching merge blob [{}] of length [{}], timestamp range [{}], region timestamp [{}]",
+                shardId,
+                mergeBlob,
+                mergeBlobLengthBytes,
+                timestampFieldValueRange,
+                timestampMillis
+            );
+            cacheService.fetchRange(
+                cacheKey,
+                rangeToPrefetch,
+                cacheBlobReader,
+                this,
+                writeBuffer::get,
+                prefetchedBytes::addAndGet,
+                executor,
+                StatelessSharedBlobCacheService.RegionFetchScheduler.IMMEDIATE,
+                forcePrefetch,
+                timestampMillis,
+                true,
+                new ActionListener<>() {
+                    @Override
+                    public void onResponse(Void ignored) {
+                        onCompletion(null);
+                        l.onResponse(null);
+                    }
+
+                    @Override
+                    public void onFailure(Exception e) {
+                        onCompletion(e);
+                        l.onFailure(e);
+                    }
+
+                    private void onCompletion(@Nullable Exception e) {
+                        // must not throw, so that the listener is always completed
+                        try {
+                            totalPrefetchedMergeBlobBytes.addAndGet(prefetchedBytes.get());
+                            logger.log(
+                                e == null ? Level.DEBUG : Level.INFO,
+                                () -> Strings.format(
+                                    "%s %s merge blob [%s] of length [%d], took [%d ms] and fetched [%s]",
+                                    shardId,
+                                    e == null ? "prefetched" : "failed to prefetch",
+                                    mergeBlob,
+                                    mergeBlobLengthBytes,
+                                    threadPool.relativeTimeInMillis() - prefetchingStarted,
+                                    ByteSizeValue.ofBytes(prefetchedBytes.get())
+                                ),
+                                e
+                            );
+                        } catch (Exception unexpected) {
+                            assert false : unexpected;
+                            logger.warn("unexpected exception thrown, ignoring", unexpected);
+                        }
+                    }
+                }
+            );
+        }));
     }
 
     private void recordPrefetchResult(PrefetchResult result, boolean uploaded) {
@@ -479,6 +552,11 @@ public class SearchCommitPrefetcher {
     // visible for testing
     public long getTotalPrefetchedBytes() {
         return totalPrefetchedBytes.get();
+    }
+
+    // visible for testing
+    public long getTotalPrefetchedMergeBlobBytes() {
+        return totalPrefetchedMergeBlobBytes.get();
     }
 
     // visible for testing

@@ -28,7 +28,10 @@ public final class AshTestUtils {
         return levels;
     }
 
-    /** The sum of the {@link AshFastScan} table entries of the 4-bit groups of a vector's levels. */
+    /**
+     * The sum of the {@link AshFastScan} table entries of the 4-bit groups of a vector's levels. It forms the groups from the
+     * levels itself rather than calling {@link AshFastScan#packBlock}, so that a packing bug does not cancel out in the tests.
+     */
     public static long fastScanSum(byte[] levels, int offset, int nDims, int bitsPerDim, byte[] tables) {
         int dimsPerGroup = AshFastScan.GROUP_BITS / bitsPerDim;
         int groups = 2 * AshFastScan.pairs(nDims, bitsPerDim);

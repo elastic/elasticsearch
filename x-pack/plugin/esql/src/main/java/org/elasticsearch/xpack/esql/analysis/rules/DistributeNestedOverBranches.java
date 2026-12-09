@@ -62,7 +62,7 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
             return unary;
         }
         MergePlan merge = (MergePlan) below;
-        Extraction extraction = extract(unary, definedBy(between));
+        Extraction extraction = extract(unary, definedBy(between), readBy(between));
         if (extraction.helpers().isEmpty()) {
             return distribute(unary, between, merge);
         }
@@ -77,13 +77,15 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
 
     /**
      * The calls of {@code NESTED_ANY} of a command that cannot move into the branches with the rest of their condition or field: one
-     * that is combined with a column some branch may lack, which is null for that branch after the merge but unknown inside it, and
-     * one that defines a name an {@code EVAL} between the command and the merge defines too, which would override it from above the
-     * merge. Each call becomes a helper column computed in the branches, and {@code rest} reads the helper where the call was.
+     * that is combined with a column some branch may lack, which is null for that branch after the merge but unknown inside it, one
+     * that another field of the same {@code EVAL} reads or redefines, which would then be moved into the branches too, one that
+     * defines a name an {@code EVAL} between the command and the merge defines too, which would override it from above the merge, and
+     * one that defines a name a command between the command and the merge reads, which would read the new value. Each call becomes
+     * a helper column computed in the branches, and {@code rest} reads the helper where the call was.
      */
     private record Extraction(List<Alias> helpers, UnaryPlan rest) {}
 
-    private static Extraction extract(UnaryPlan unary, Set<String> definedBetween) {
+    private static Extraction extract(UnaryPlan unary, Set<String> definedBetween, Set<String> readBetween) {
         List<Alias> helpers = new ArrayList<>();
         if (unary instanceof Filter filter) {
             List<Expression> conjuncts = new ArrayList<>();
@@ -95,10 +97,16 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
                 : new Extraction(helpers, new Filter(filter.source(), filter.child(), Predicates.combineAnd(conjuncts)));
         }
         if (unary instanceof Eval eval) {
+            List<Alias> nested = eval.fields().stream().filter(f -> callsNestedAny(f.child())).toList();
+            List<Alias> others = eval.fields().stream().filter(f -> callsNestedAny(f.child()) == false).toList();
+            boolean dependent = others.isEmpty() == false && independent(nested, others) == false;
             List<Alias> fields = new ArrayList<>();
             for (Alias field : eval.fields()) {
                 boolean extract = callsNestedAny(field.child())
-                    && (readsOutsideNestedAny(field.child()) || definedBetween.contains(field.name()));
+                    && (dependent
+                        || readsOutsideNestedAny(field.child())
+                        || definedBetween.contains(field.name())
+                        || readBetween.contains(field.name()));
                 fields.add(extract ? field.replaceChild(withHelpers(field.child(), helpers)) : field);
             }
             return helpers.isEmpty()
@@ -127,6 +135,14 @@ public final class DistributeNestedOverBranches extends Rule<LogicalPlan, Logica
             return true;
         }
         return expression.children().stream().anyMatch(DistributeNestedOverBranches::readsOutsideNestedAny);
+    }
+
+    private static Set<String> readBy(List<UnaryPlan> between) {
+        Set<String> read = new HashSet<>();
+        for (UnaryPlan command : between) {
+            command.expressions().forEach(e -> e.forEachDown(UnresolvedAttribute.class, a -> read.add(a.name())));
+        }
+        return read;
     }
 
     private static Set<String> definedBy(List<UnaryPlan> between) {

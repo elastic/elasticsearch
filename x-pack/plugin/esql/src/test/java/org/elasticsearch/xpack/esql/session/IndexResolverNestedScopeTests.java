@@ -90,6 +90,25 @@ public class IndexResolverNestedScopeTests extends ESTestCase {
         assertThat(mapping.get("items").getDataType(), equalTo(DataType.OBJECT));
     }
 
+    public void testNameThatIsNestedInOneIndexAndAChildOfNestedInAnotherIsNoOrdinaryColumn() {
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("a", "object"), field("a.b", "nested"), field("a.b.v", "keyword")),
+            index("b", field("a", "nested"), field("a.b", "long"))
+        );
+        assertThat(mapping.get("a").getProperties(), not(hasKey("b")));
+    }
+
+    public void testOrdinaryFieldOfAThirdIndexIsKeptWhereTheNameIsNestedInOneAndAChildInAnother() {
+        Map<String, EsField> mapping = resolve(
+            true,
+            index("a", field("a", "object"), field("a.b", "nested"), field("a.b.v", "keyword")),
+            index("b", field("a", "nested"), field("a.b", "long")),
+            index("c", field("a", "object"), field("a.b", "long"))
+        );
+        assertThat(mapping.get("a").getProperties().get("b").getDataType(), equalTo(DataType.LONG));
+    }
+
     public void testNestedParentKeepsTheNestedSchemaApart() {
         Map<String, EsField> mapping = resolve(true, nestedIndex("ne"));
         assertThat(nestedLeaf(mapping, "items", "sku").getDataType(), equalTo(DataType.KEYWORD));

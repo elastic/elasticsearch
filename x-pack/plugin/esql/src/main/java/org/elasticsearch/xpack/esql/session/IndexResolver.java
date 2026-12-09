@@ -849,7 +849,10 @@ public class IndexResolver {
                     continue;
                 }
                 if (namesUnderNested.contains(entry.getKey())) {
-                    entries.remove();
+                    caps.removeIf(IndexResolver::isNested);
+                    if (caps.isEmpty()) {
+                        entries.remove();
+                    }
                 } else if (caps.stream().anyMatch(fc -> isNested(fc) == false)) {
                     caps.removeIf(IndexResolver::isNested);
                 }

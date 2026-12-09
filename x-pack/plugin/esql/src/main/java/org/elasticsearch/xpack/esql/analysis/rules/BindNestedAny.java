@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.analysis.rules;
 
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.analysis.AnalyzerContext;
 import org.elasticsearch.xpack.esql.common.Failure;
@@ -58,7 +59,8 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         Names names = new Names(
             childrenOutput,
             NestedReference.dereferencer(input),
-            input == null ? Set.of() : NestedReference.references(input).keySet()
+            input == null ? Set.of() : NestedReference.references(input).keySet(),
+            input
         );
         if (plan instanceof Eval eval) {
             return scopeEval(eval, names);
@@ -66,8 +68,16 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
         return plan.transformExpressionsOnlyUp(NestedAny.class, nested -> scope(nested, names, Set.of()));
     }
 
-    /** The columns the names of a {@code NESTED_ANY} resolve against, and the nested collection columns among them. */
-    private record Names(List<Attribute> output, UnaryOperator<UnresolvedAttribute> dereferencer, Set<NameId> references) {}
+    /**
+     * The columns the names of a {@code NESTED_ANY} resolve against, the nested collection columns among them, and the plan that
+     * produces them, or {@code null} when the command has several children.
+     */
+    private record Names(
+        List<Attribute> output,
+        UnaryOperator<UnresolvedAttribute> dereferencer,
+        Set<NameId> references,
+        @Nullable LogicalPlan input
+    ) {}
 
     /** Each assignment sees the columns the earlier assignments of the same {@code EVAL} define. */
     private static LogicalPlan scopeEval(Eval eval, Names names) {
@@ -85,10 +95,31 @@ public final class BindNestedAny extends ParameterizedRule<LogicalPlan, LogicalP
 
     private static Expression scope(NestedAny nested, Names names, Set<String> assigned) {
         return nested.transformUp(UnresolvedAttribute.class, attribute -> {
-            UnresolvedAttribute dereferenced = names.dereferencer().apply(attribute);
+            if (attribute == nested.collection() && isNoColumn(attribute.name(), names, assigned)) {
+                return attribute;
+            }
+            UnresolvedAttribute dereferenced = assignedAgain(attribute.name(), assigned)
+                ? attribute
+                : names.dereferencer().apply(attribute);
             Attribute field = nestedField(dereferenced, names, assigned, dereferenced != attribute);
             return field == null ? attribute : field;
         });
+    }
+
+    /** Whether an earlier assignment of the same {@code EVAL} defines {@code name} or a column it is the parent of. */
+    private static boolean assignedAgain(String name, Set<String> assigned) {
+        return assigned.stream().anyMatch(a -> name.equals(a) || name.startsWith(a + "."));
+    }
+
+    /**
+     * Whether no column of the input has the name an explicit collection argument gives. The private schema still describes a
+     * collection whose column was renamed or dropped, but the name is no longer one that the collection can be read by. Left
+     * unresolved, it is reported like any unknown column.
+     */
+    private static boolean isNoColumn(String name, Names names, Set<String> assigned) {
+        return names.input() != null
+            && assigned.contains(name) == false
+            && names.output().stream().noneMatch(column -> column.synthetic() == false && column.name().equals(name));
     }
 
     @Override

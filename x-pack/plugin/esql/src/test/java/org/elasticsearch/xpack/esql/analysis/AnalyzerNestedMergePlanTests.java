@@ -144,6 +144,26 @@ public class AnalyzerNestedMergePlanTests extends AnalyzerTestCase {
         assertThat(names(plan.output()), contains("id", "hit", "y"));
     }
 
+    public void testADependentFieldThatReadsAColumnOfOneBranchStaysAfterTheMerge() {
+        LogicalPlan plan = withColumnOnlyInOneBranch().statement(
+            "FROM (FROM ne_x), (FROM ne) | EVAL hit = NESTED_ANY(items.qty > 1), y = hit AND x > 0 | KEEP id, hit, y"
+        );
+        assertThat(predicates(plan), hasSize(2));
+        assertThat(names(plan.output()), contains("id", "hit", "y"));
+    }
+
+    public void testACommandBetweenTheMergeAndAnEvalThatReadsTheNameTheEvalAssignsStillSeesTheEarlierValue() {
+        for (String between : List.of("WHERE hit == false", "EVAL k = hit")) {
+            LogicalPlan plan = nestedAnalyzer().statement(
+                "FROM ne | FORK (EVAL hit = false) (EVAL hit = false) | "
+                    + between
+                    + " | EVAL hit = NESTED_ANY(items.qty > 1) | KEEP id, hit"
+            );
+            assertThat(between, predicates(plan), hasSize(2));
+            assertThat(between, names(plan.output()), contains("id", "hit"));
+        }
+    }
+
     public void testFilterWithOnlyNestedConjunctsMovesCompletely() {
         LogicalPlan plan = withColumnOnlyInOneBranch().statement(
             "FROM (FROM ne_x), (FROM ne) | WHERE NESTED_ANY(items.qty > 1) AND NESTED_ANY(items.qty < 9) | KEEP id"

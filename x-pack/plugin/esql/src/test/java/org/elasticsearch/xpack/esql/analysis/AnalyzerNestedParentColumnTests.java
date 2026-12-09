@@ -130,6 +130,49 @@ public class AnalyzerNestedParentColumnTests extends AnalyzerTestCase {
         }
     }
 
+    public void testAnAliasOfAMergedCollectionColumnIsNotAValue() {
+        for (String source : List.of("FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\")", "FROM (FROM ne), (FROM ne)")) {
+            nestedAnalyzer().error(source + " | EVAL copy = items | WHERE copy IS NOT NULL | KEEP id", containsString(COLUMN_ERROR));
+            nestedAnalyzer().error(source + " | EVAL copy = items | EVAL s = copy IS NULL", containsString(COLUMN_ERROR));
+        }
+    }
+
+    public void testAnAliasOfAMergedCollectionColumnIsLeftOutOfTheResult() {
+        for (String mode : MODES) {
+            for (String query : List.of(
+                "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL copy = items | KEEP id, copy",
+                "FROM (FROM ne), (FROM ne) | EVAL copy = items | KEEP id, copy",
+                "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | EVAL a = items | EVAL b = a | KEEP id, b",
+                "FROM ne | FORK (WHERE id == \"1\") (WHERE id == \"2\") | RENAME items AS copy | KEEP id, copy"
+            )) {
+                assertThat(mode + query, names(nestedAnalyzer().statement(mode + query)), equalTo(List.of("id")));
+            }
+        }
+    }
+
+    public void testAnyDoesNotReadACollectionAliasThatTheSameEvalAssignsAgain() {
+        nestedAnalyzer().error(
+            "FROM ne | EVAL o = items | EVAL o = 1, hit = NESTED_ANY(o, true)",
+            containsString("NESTED_ANY requires a nested collection first, not [o]")
+        );
+        for (String query : List.of(
+            "FROM ne | EVAL o = items | EVAL o = 1, hit = NESTED_ANY(o, o.qty > 1)",
+            "FROM ne | EVAL o = items | EVAL o = events, hit = NESTED_ANY(o, o.qty > 1)"
+        )) {
+            nestedAnalyzer().error(query, containsString("Unknown column [o.qty]"));
+        }
+    }
+
+    public void testAnyDoesNotReadTheOriginalNameOfACollectionAfterARenameOrADrop() {
+        for (String query : List.of(
+            "FROM ne | RENAME items AS i | WHERE NESTED_ANY(items, true)",
+            "FROM ne | RENAME items AS i | EVAL hit = NESTED_ANY(items, items.qty > 1)",
+            "FROM ne | DROP items | WHERE NESTED_ANY(items, items.qty > 1)"
+        )) {
+            nestedAnalyzer().error(query, containsString("Unknown column [items]"));
+        }
+    }
+
     public void testTerminalKeepOfTheMappedParentLeavesItOutOfTheResultLikeKeepOfAnAlias() {
         for (String mode : MODES) {
             for (String query : List.of(

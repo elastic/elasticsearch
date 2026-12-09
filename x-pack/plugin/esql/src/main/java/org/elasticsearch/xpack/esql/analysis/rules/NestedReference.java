@@ -39,44 +39,61 @@ public final class NestedReference {
 
     /** The mapped nested field each collection column in the rows {@code plan} produces came from, by attribute id. */
     public static Map<NameId, FieldAttribute> origins(LogicalPlan plan) {
-        Map<NameId, FieldAttribute> origins = new HashMap<>();
-        plan.forEachDown(p -> {
-            if (p.resolved()) {
-                p.output().forEach(attribute -> {
-                    if (path(attribute) != null) {
-                        origins.put(attribute.id(), (FieldAttribute) attribute);
-                    }
-                });
-            }
-        });
-        plan.forEachUp(p -> p.forEachExpression(Alias.class, alias -> {
-            if (alias.child() instanceof Attribute source && origins.containsKey(source.id())) {
-                origins.put(alias.id(), origins.get(source.id()));
-            }
-        }));
-        return origins;
+        return collections(plan).origins();
     }
 
     /**
-     * The ids of the collection columns in the rows {@code plan} produces: those {@link #origins} finds, and the columns of a merge
-     * that a branch has as a collection column. A merge gives each column an attribute of its own, so those have no origin.
+     * The ids of the collection columns in the rows {@code plan} produces: those {@link #origins} finds, the columns of a merge that a
+     * branch has as a collection column, and the copies of either. A merge gives each column an attribute of its own, so those have no
+     * origin.
      */
     public static Set<NameId> collectionIds(LogicalPlan plan) {
-        Map<NameId, FieldAttribute> origins = origins(plan);
-        Set<NameId> ids = new HashSet<>(origins.keySet());
-        plan.forEachUp(MergePlan.class, merge -> {
-            if (merge.resolved()) {
+        return collections(plan).ids();
+    }
+
+    private record Found(Map<NameId, FieldAttribute> origins, Set<NameId> ids) {}
+
+    /** Walks the plan from the leaves up, so an alias or a merge sees the collection columns of everything below it. */
+    private static Found collections(LogicalPlan plan) {
+        Map<NameId, FieldAttribute> origins = new HashMap<>();
+        Set<NameId> ids = new HashSet<>();
+        plan.forEachUp(p -> {
+            if (p.resolved()) {
+                for (Attribute attribute : p.output()) {
+                    if (path(attribute) != null) {
+                        origins.put(attribute.id(), (FieldAttribute) attribute);
+                        ids.add(attribute.id());
+                    }
+                }
+            }
+            p.forEachExpression(Alias.class, alias -> {
+                if (alias.child() instanceof Attribute source) {
+                    FieldAttribute origin = origins.get(source.id());
+                    if (origin != null) {
+                        origins.put(alias.id(), origin);
+                    }
+                    if (ids.contains(source.id())) {
+                        ids.add(alias.id());
+                    }
+                }
+            });
+            if (p instanceof MergePlan merge && ids.isEmpty() == false && merge.resolved()) {
+                Set<String> inBranches = new HashSet<>();
+                for (LogicalPlan branch : merge.children()) {
+                    for (Attribute column : branch.output()) {
+                        if (ids.contains(column.id())) {
+                            inBranches.add(column.name());
+                        }
+                    }
+                }
                 for (Attribute column : merge.output()) {
-                    boolean collection = merge.children()
-                        .stream()
-                        .anyMatch(branch -> branch.output().stream().anyMatch(b -> b.name().equals(column.name()) && ids.contains(b.id())));
-                    if (collection) {
+                    if (inBranches.contains(column.name())) {
                         ids.add(column.id());
                     }
                 }
             }
         });
-        return ids;
+        return new Found(origins, ids);
     }
 
     /** The nested path each collection column in the rows {@code plan} produces stands for, by attribute id. */

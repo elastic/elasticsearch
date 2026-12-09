@@ -496,13 +496,13 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                     }
 
                     boolean redactSeqNo = indexMetadata.sequenceNumbersDisabled(clusterService.getSettings());
-                    Releasable batchBytes = shardBatch == null
+                    Releasable batchPressure = shardBatch == null
                         ? null
                         : indexingPressure.markCoordinatingOperationStarted(0, shardBatch.ramBytesUsed(), true);
                     undispatchedBatches.remove(shardId);
                     Releasable ref = bulkItemRequestCompleteRefCount.acquire();
                     Releasable releaseOnFinish = () -> {
-                        Releasables.closeExpectNoException(shardBatch, batchBytes);
+                        Releasables.closeExpectNoException(shardBatch, batchPressure);
                         ref.close();
                     };
                     executeBulkShardRequest(bulkShardRequest, project.id(), releaseOnFinish, redactSeqNo);

@@ -14,7 +14,10 @@ import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.operator.DriverContext;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.evaluator.mapper.EvaluatorMapper;
+import org.elasticsearch.xpack.esql.expression.predicate.logical.BinaryLogic;
 import org.elasticsearch.xpack.esql.planner.EsPhysicalOperationProviders.ShardContext;
+
+import java.util.function.Consumer;
 
 /**
  * Maps an expression tree into an {@link ExpressionEvaluator.Factory} that evaluates its scores.
@@ -46,6 +49,22 @@ public class ScoreMapper {
         }
 
         return new DefaultScoreMapper();
+    }
+
+    /**
+     * Calls {@code scored} with each part of {@code expression} that {@link #toScorer} evaluates, following the same branches: the
+     * two sides of {@link BinaryLogic}, and every other expression that contributes to the score as a whole, inputs included.
+     * The rest scores 0 without being evaluated.
+     */
+    public static void forEachScored(Expression expression, Consumer<Expression> scored) {
+        if (expression instanceof ExpressionScoreMapper mapper && mapper.contributesToScore()) {
+            if (expression instanceof BinaryLogic logic) {
+                forEachScored(logic.left(), scored);
+                forEachScored(logic.right(), scored);
+            } else {
+                scored.accept(expression);
+            }
+        }
     }
 
     public static class DefaultScoreMapper implements ExpressionEvaluator.Factory {

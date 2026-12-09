@@ -81,8 +81,15 @@ public final class DocLineage {
      * @param relation  the relation that outputs {@code field}, for {@link Kind#FIELD} only
      * @param stoppedAt the node that ended the trace, for every kind but {@link Kind#FIELD}. It is {@code null} when the
      *                  column is a computed alias of the call's own {@code Eval}, which is not part of the traced plan.
+     * @param traced    the column as the trace last saw it, past every rename: what {@code stoppedAt} outputs, or {@code field}
      */
-    public record Result(Kind kind, @Nullable FieldAttribute field, @Nullable EsRelation relation, @Nullable LogicalPlan stoppedAt) {}
+    public record Result(
+        Kind kind,
+        @Nullable FieldAttribute field,
+        @Nullable EsRelation relation,
+        @Nullable LogicalPlan stoppedAt,
+        @Nullable Attribute traced
+    ) {}
 
     /**
      * Follows {@code column} down from {@code input} to the field it holds, by attribute id.
@@ -93,9 +100,10 @@ public final class DocLineage {
      *                        not in {@code input}: {@code EVAL b = body, c = FUNC(b)}
      */
     public static Result trace(Attribute column, LogicalPlan input, List<Alias> sameEvalAliases) {
-        Attribute traced = followAliases(sameEvalAliases, column);
-        if (traced == null) {
-            return new Result(Kind.COMPUTED, null, null, null);
+        Followed followed = followAliases(sameEvalAliases, column);
+        Attribute traced = followed.traced();
+        if (followed.computed()) {
+            return new Result(Kind.COMPUTED, null, null, null, traced);
         }
 
         LogicalPlan node = input;
@@ -105,39 +113,41 @@ public final class DocLineage {
             }
             if (node instanceof Project || node instanceof Eval) {
                 List<? extends NamedExpression> defined = node instanceof Project project ? project.projections() : ((Eval) node).fields();
-                traced = followAliases(defined, traced);
-                if (traced == null) {
-                    return new Result(Kind.COMPUTED, null, null, node);
+                followed = followAliases(defined, traced);
+                traced = followed.traced();
+                if (followed.computed()) {
+                    return new Result(Kind.COMPUTED, null, null, node, traced);
                 }
                 node = ((UnaryPlan) node).child();
             } else if (node instanceof MvExpand mvExpand && mvExpand.expanded().id().equals(traced.id())) {
-                return new Result(Kind.MV_EXPANDED, null, null, node);
+                return new Result(Kind.MV_EXPANDED, null, null, node, traced);
             } else if (node instanceof Rerank rerank && rerank.scoreAttribute().id().equals(traced.id())) {
                 // RERANK can reuse the id of a mapped DOUBLE, but its values now come from inference.
-                return new Result(Kind.COMPUTED, null, null, node);
+                return new Result(Kind.COMPUTED, null, null, node, traced);
             } else if (node instanceof FillNull fillNull) {
                 // FILLNULL keeps every row, so it is not a break. But a column it fills keeps the field's id until the optimizer
                 // expands it, so the id alone would send the trace to the field below. Only a filled column stops here.
                 if (fillNull.fills(traced)) {
-                    return new Result(Kind.COMPUTED, null, null, node);
+                    return new Result(Kind.COMPUTED, null, null, node, traced);
                 }
                 node = fillNull.child();
             } else if (node instanceof DocPreserving docPreserving) {
                 LogicalPlan next = docPreserving.preservingInput();
                 if (node instanceof InlineStats inlineStats) {
                     // BY alias = field creates an output id, but its values still come from the input field.
-                    traced = followAliases(inlineStats.aggregate().groupings(), traced);
-                    if (traced == null) {
-                        return new Result(Kind.COMPUTED, null, null, node);
+                    followed = followAliases(inlineStats.aggregate().groupings(), traced);
+                    traced = followed.traced();
+                    if (followed.computed()) {
+                        return new Result(Kind.COMPUTED, null, null, node, traced);
                     }
                 }
                 // A command that adds the column, such as an INLINE STATS aggregate or an ENRICH output, computes it.
                 if (next.outputSet().contains(traced) == false) {
-                    return new Result(Kind.COMPUTED, null, null, node);
+                    return new Result(Kind.COMPUTED, null, null, node, traced);
                 }
                 node = next;
             } else {
-                return new Result(Kind.BROKEN, null, null, node);
+                return new Result(Kind.BROKEN, null, null, node, traced);
             }
         }
     }
@@ -147,26 +157,33 @@ public final class DocLineage {
             if (attribute.id().equals(traced.id())) {
                 // Synthetic columns, such as union-type conversions, and metadata are not stored fields of the document.
                 if (attribute instanceof FieldAttribute field && field.synthetic() == false) {
-                    return new Result(Kind.FIELD, field, relation, null);
+                    return new Result(Kind.FIELD, field, relation, null, traced);
                 }
-                return new Result(Kind.COMPUTED, null, null, relation);
+                return new Result(Kind.COMPUTED, null, null, relation, traced);
             }
         }
-        return new Result(Kind.BROKEN, null, null, relation);
+        return new Result(Kind.BROKEN, null, null, relation, traced);
     }
 
+    /**
+     * Where {@link #followAliases} stopped.
+     *
+     * @param traced   the attribute it ended on: the source past every alias, or for a computed value the alias itself
+     * @param computed whether an alias on the way is computed from an expression, so it has no source attribute
+     */
+    private record Followed(Attribute traced, boolean computed) {}
+
     /** Follows earlier definitions in the same node; a computed value has no source attribute. */
-    @Nullable
-    private static Attribute followAliases(List<? extends Expression> expressions, Attribute traced) {
+    private static Followed followAliases(List<? extends Expression> expressions, Attribute traced) {
         Alias alias;
         while ((alias = aliasFor(expressions, traced)) != null) {
             if (alias.child() instanceof Attribute source) {
                 traced = source;
             } else {
-                return null;
+                return new Followed(traced, true);
             }
         }
-        return traced;
+        return new Followed(traced, false);
     }
 
     @Nullable

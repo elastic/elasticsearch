@@ -14,6 +14,7 @@ import org.elasticsearch.xpack.esql.core.expression.ExternalMetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.MetadataAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
+import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
 import org.elasticsearch.xpack.esql.datasources.spi.DatasetField;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.DimensionValues;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.PackDimsAgg;
@@ -114,7 +115,11 @@ public final class ColumnSemantics {
     @Nullable
     private static String fieldName(LeafPlan relation, Attribute column) {
         if (relation instanceof EsRelation) {
-            return column instanceof FieldAttribute field ? field.fieldName().string() : null;
+            // A function-backed field, such as a semantic chunks column, carries its source field's name but holds values the
+            // function computed, not the field.
+            return column instanceof FieldAttribute field && field.field() instanceof FunctionEsField == false
+                ? field.fieldName().string()
+                : null;
         }
         return isMetadata(column) ? null : column.name();
     }

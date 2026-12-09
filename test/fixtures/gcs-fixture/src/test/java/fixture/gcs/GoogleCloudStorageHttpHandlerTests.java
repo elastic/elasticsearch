@@ -725,14 +725,13 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
             assertEquals(Set.of("bucket", "name", "size"), ((Map<?, ?>) item).keySet());
         }
 
-        // paging still works when the mask keeps the page token, and a field the request leaves out is not returned
+        // paging still works with the mask, because it keeps the page token
         final Set<String> pagedNames = new HashSet<>();
         String pageToken = null;
         do {
-            listing = listBlobsWithFields(handler, bucket, null, 1, "nextPageToken,items/name", pageToken);
-            assertNull(listing.get("prefixes"));
+            listing = listBlobsWithFields(handler, bucket, null, 1, "nextPageToken,prefixes,items/bucket,items/name,items/size", pageToken);
             for (Object item : (List<?>) listing.get("items")) {
-                assertEquals(Set.of("name"), ((Map<?, ?>) item).keySet());
+                assertEquals(Set.of("bucket", "name", "size"), ((Map<?, ?>) item).keySet());
                 pagedNames.add((String) ((Map<?, ?>) item).get("name"));
             }
             pageToken = listing.get("nextPageToken");
@@ -741,18 +740,20 @@ public class GoogleCloudStorageHttpHandlerTests extends ESTestCase {
     }
 
     public void testUnsupportedFieldMasksAreRejected() {
+        final var bucket = randomIdentifier();
+        final var handler = new GoogleCloudStorageHttpHandler(bucket);
         for (String fields : List.of(
             "*",
-            "items",
-            "items/*",
-            "items/metadata/key",
-            "items(name,size)",
-            "name, size",
-            "",
-            "items/name,",
-            ",items/name"
+            "items/name",
+            "nextPageToken,items/name",
+            "nextPageToken,prefixes,items/bucket,items/name,items/size,items/updated",
+            "nextPageToken,prefixes,items/bucket,items/name,items/size,",
+            "nextPageToken,prefixes,items(bucket,name,size)"
         )) {
-            expectThrows(IllegalArgumentException.class, () -> GoogleCloudStorageHttpHandler.ListFields.parse(fields));
+            expectThrows(
+                AssertionError.class,
+                () -> handleRequest(handler, "GET", "/storage/v1/b/" + bucket + "/o" + generateQueryString("fields", fields))
+            );
         }
     }
 

@@ -17,6 +17,7 @@ import org.elasticsearch.common.io.Streams;
 import org.elasticsearch.common.regex.Regex;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
+import org.elasticsearch.common.util.set.Sets;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.SuppressForbidden;
 import org.elasticsearch.logging.LogManager;
@@ -36,7 +37,6 @@ import java.net.URLDecoder;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -129,13 +129,9 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                 final int maxResults = Integer.parseInt(params.getOrDefault("maxResults", String.valueOf(defaultPageLimit.get())));
                 final String delimiter = params.getOrDefault("delimiter", "");
                 final String pageToken = params.get("pageToken");
-                final ListFields fields;
-                try {
-                    fields = ListFields.parse(params.get("fields"));
-                } catch (IllegalArgumentException e) {
-                    // a request the fixture can't handle is a bug in the test, so fail the test rather than return an error that the
-                    // code under test might retry or swallow
-                    throw failAndThrow(e.getMessage());
+                final String fields = params.get("fields");
+                if (fields != null && LIST_FIELDS.equals(Sets.newHashSet(fields.split(",", -1))) == false) {
+                    throw new AssertionError("unsupported fields parameter [" + fields + "]");
                 }
 
                 final MockGcsBlobStore.PageOfBlobs pageOfBlobs;
@@ -145,7 +141,7 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
                     pageOfBlobs = mockGcsBlobStore.listBlobs(maxResults, delimiter, prefix);
                 }
 
-                ListBlobsResponse response = new ListBlobsResponse(bucket, pageOfBlobs, fields);
+                ListBlobsResponse response = new ListBlobsResponse(bucket, pageOfBlobs, fields != null);
                 try (XContentBuilder builder = XContentFactory.contentBuilder(XContentType.JSON)) {
                     response.toXContent(builder, ToXContent.EMPTY_PARAMS);
                     BytesReference responseBytes = BytesReference.bytes(builder);
@@ -595,75 +591,38 @@ public class GoogleCloudStorageHttpHandler implements HttpHandler {
     }
 
     /**
-     * Which fields a list request asked for, from its {@code fields} parameter. Real GCS returns only the fields a request
-     * asks for, so the fixture does the same. Code that reads a field its request left out then sees null, just as it would
-     * against real GCS.
-     * <p>
-     * The fixture accepts only the form the Java client sends: a comma-separated list of top-level fields, such as
-     * {@code nextPageToken}, and fields of each listed object, such as {@code items/name}. It rejects any other form, so a
-     * change in what the client sends fails the tests instead of quietly returning the wrong fields.
-     *
-     * @param topLevel   the top-level fields to return, or null to return all of them
-     * @param itemFields the fields to return for each listed object, or null to return all of them
+     * The {@code fields} parameter of every list request the repository sends. It asks GCS for each listed object's name
+     * and size, and the client adds the bucket, the page token and the directory prefixes. Real GCS then returns only
+     * these fields, so the fixture does the same, and code that reads any other field of a listed object sees null, just
+     * as it would against real GCS. A list request with any other {@code fields} parameter fails the test, so a change in
+     * what the repository asks for shows up here instead of being answered with the wrong fields.
      */
-    record ListFields(@Nullable Set<String> topLevel, @Nullable Set<String> itemFields) {
+    private static final Set<String> LIST_FIELDS = Set.of("nextPageToken", "prefixes", "items/bucket", "items/name", "items/size");
 
-        static final ListFields ALL = new ListFields(null, null);
+    /** The fields of each listed object that {@link #LIST_FIELDS} asks for. */
+    private static final Set<String> LIST_ITEM_FIELDS = Set.of("bucket", "name", "size");
 
-        private static final String ITEMS_PREFIX = "items/";
-        private static final Pattern FIELD = Pattern.compile("(items/)?[A-Za-z]+");
-
-        static ListFields parse(@Nullable String fieldsParam) {
-            if (fieldsParam == null) {
-                return ALL;
-            }
-            final Set<String> topLevel = new HashSet<>();
-            final Set<String> itemFields = new HashSet<>();
-            for (String field : fieldsParam.split(",", -1)) { // -1 keeps empty entries, so the check below rejects them
-                // "items" on its own would mean every field of each object, which the client never asks for
-                if (FIELD.matcher(field).matches() == false || field.equals("items")) {
-                    throw new IllegalArgumentException("unsupported fields parameter [" + fieldsParam + "]");
-                }
-                if (field.startsWith(ITEMS_PREFIX)) {
-                    topLevel.add("items");
-                    itemFields.add(field.substring(ITEMS_PREFIX.length()));
-                } else {
-                    topLevel.add(field);
-                }
-            }
-            return new ListFields(topLevel, itemFields);
-        }
-
-        boolean includesTopLevel(String field) {
-            return topLevel == null || topLevel.contains(field);
-        }
-
-        boolean includesItemField(String field) {
-            return itemFields == null || itemFields.contains(field);
-        }
-    }
-
-    record ListBlobsResponse(String bucket, MockGcsBlobStore.PageOfBlobs pageOfBlobs, ListFields fields) implements ToXContent {
+    /**
+     * @param listFieldsOnly true if the request asked for {@link #LIST_FIELDS}, false if it had no {@code fields} parameter
+     *                       and so asked for every field
+     */
+    record ListBlobsResponse(String bucket, MockGcsBlobStore.PageOfBlobs pageOfBlobs, boolean listFieldsOnly) implements ToXContent {
 
         @Override
         public XContentBuilder toXContent(XContentBuilder builder, Params params) throws IOException {
             builder.startObject();
-            if (fields.includesTopLevel("kind")) {
+            if (listFieldsOnly == false) {
                 builder.field("kind", "storage#objects");
             }
-            if (pageOfBlobs.nextPageToken() != null && fields.includesTopLevel("nextPageToken")) {
+            if (pageOfBlobs.nextPageToken() != null) {
                 builder.field("nextPageToken", pageOfBlobs.nextPageToken());
             }
-            if (fields.includesTopLevel("items")) {
-                builder.startArray("items");
-                for (MockGcsBlobStore.BlobVersion blobVersion : pageOfBlobs().blobs()) {
-                    writeBlobAsXContent(blobVersion, builder, bucket, null, fields::includesItemField);
-                }
-                builder.endArray();
+            builder.startArray("items");
+            for (MockGcsBlobStore.BlobVersion blobVersion : pageOfBlobs().blobs()) {
+                writeBlobAsXContent(blobVersion, builder, bucket, null, listFieldsOnly ? LIST_ITEM_FIELDS::contains : field -> true);
             }
-            if (fields.includesTopLevel("prefixes")) {
-                builder.field("prefixes", pageOfBlobs.prefixes());
-            }
+            builder.endArray();
+            builder.field("prefixes", pageOfBlobs.prefixes());
             builder.endObject();
             return builder;
         }

@@ -9,10 +9,11 @@
 
 package org.elasticsearch.sourcebatch;
 
-import org.elasticsearch.common.bytes.BytesReference;
-import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.apache.lucene.util.ArrayUtil;
+import org.elasticsearch.common.util.ByteUtils;
+import org.elasticsearch.simdjson.SimdJsonSupport;
+import org.elasticsearch.simdjson.Utf8Value;
 
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Objects;
@@ -23,30 +24,47 @@ import java.util.Objects;
  */
 public final class KeyValueWriter {
 
-    private BytesStreamOutput out;
-    private BytesStreamOutput[] nestedOutStack;
-    private int nestedOutDepth;
+    private byte[] buffer = new byte[64];
+    private int length;
+    /** Where the length of each open nested object goes, innermost last. */
+    private int[] openLengths = new int[4];
+    private int openDepth;
 
-    private KeyValueWriter(BytesStreamOutput out) {
-        this.out = out;
-    }
+    private KeyValueWriter() {}
 
     /** Creates a writer for a standalone object payload (no enclosing field key). */
     public static KeyValueWriter forObjectPayload() {
-        // TODO: Eventually expose a recycler here and use a recycling instance
-        return new KeyValueWriter(new BytesStreamOutput(64));
+        return new KeyValueWriter();
+    }
+
+    /** Discards what was written, keeping the buffer for the next object. */
+    public void reset() {
+        length = 0;
+        openDepth = 0;
     }
 
     public byte[] toBytes() {
-        if (nestedOutDepth != 0) {
-            throw new IllegalStateException("unfinished nested object (depth=" + nestedOutDepth + ")");
+        if (openDepth != 0) {
+            throw new IllegalStateException("unfinished nested object (depth=" + openDepth + ")");
         }
-        return BytesReference.toBytes(out.bytes());
+        return Arrays.copyOf(buffer, length);
     }
 
     public void writeStringField(String fieldName, byte[] buf, int off, int len) {
         writeKey(fieldName);
         writeStringValue(buf, off, len);
+    }
+
+    /** Writes a string field whose value is copied, and unescaped if it is raw JSON, straight into this writer. */
+    public void writeStringField(String fieldName, Utf8Value value) {
+        writeKey(fieldName);
+        ensureCapacity(1 + Integer.BYTES + value.maxLength() + SimdJsonSupport.DESTINATION_PADDING);
+        buffer[length++] = SourceValueType.STRING;
+        int lengthAt = length;
+        length += Integer.BYTES;
+        int valueLength = value.copyTo(buffer, length);
+        ByteUtils.writeIntLE(valueLength, buffer, lengthAt);
+        length += valueLength;
     }
 
     public void writeIntField(String fieldName, int value) {
@@ -97,123 +115,123 @@ public final class KeyValueWriter {
     /** Opens a nested object field; call {@link #endObjectField()} when done. */
     public void beginObjectField(String fieldName) {
         writeKey(fieldName);
-        pushNestedOut();
+        ensureCapacity(1 + Integer.BYTES);
+        buffer[length++] = SourceValueType.KEY_VALUE;
+        if (openDepth == openLengths.length) {
+            openLengths = Arrays.copyOf(openLengths, openLengths.length * 2);
+        }
+        openLengths[openDepth++] = length;
+        length += Integer.BYTES;
     }
 
     public void endObjectField() {
-        if (nestedOutDepth == 0) {
+        if (openDepth == 0) {
             throw new IllegalStateException("endObjectField called without matching beginObjectField");
         }
-        byte[] nested = BytesReference.toBytes(out.bytes());
-        out = popNestedOut();
-        writeNestedObjectValue(nested);
+        int lengthAt = openLengths[--openDepth];
+        ByteUtils.writeIntLE(length - lengthAt - Integer.BYTES, buffer, lengthAt);
     }
 
     private void writeKey(String fieldName) {
-        byte[] keyBytes = fieldName.getBytes(StandardCharsets.UTF_8);
-        try {
-            out.writeIntLE(keyBytes.length);
-            out.writeBytes(keyBytes, 0, keyBytes.length);
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing key", e);
+        int chars = fieldName.length();
+        ensureCapacity(Integer.BYTES + chars);
+        int keyAt = length + Integer.BYTES;
+        for (int i = 0; i < chars; i++) {
+            char c = fieldName.charAt(i);
+            if (c >= 0x80) {
+                writeNonAsciiKey(fieldName);
+                return;
+            }
+            buffer[keyAt + i] = (byte) c;
         }
+        ByteUtils.writeIntLE(chars, buffer, length);
+        length = keyAt + chars;
+    }
+
+    private void writeNonAsciiKey(String fieldName) {
+        byte[] keyBytes = fieldName.getBytes(StandardCharsets.UTF_8);
+        writeInt(keyBytes.length);
+        writeBytes(keyBytes, 0, keyBytes.length);
     }
 
     void writeStringValue(byte[] buf, int off, int len) {
         Objects.checkFromIndexSize(off, len, buf.length);
-        try {
-            out.writeByte(SourceValueType.STRING);
-            out.writeIntLE(len);
-            out.writeBytes(buf, off, len);
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing string", e);
-        }
+        writeByte(SourceValueType.STRING);
+        writeInt(len);
+        writeBytes(buf, off, len);
     }
 
     void writeIntValue(int value) {
-        try {
-            out.writeByte(SourceValueType.INT);
-            out.writeIntLE(value);
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing int", e);
-        }
+        writeByte(SourceValueType.INT);
+        writeInt(value);
     }
 
     void writeLongValue(long value) {
-        try {
-            out.writeByte(SourceValueType.LONG);
-            out.writeLongLE(value);
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing long", e);
-        }
+        writeByte(SourceValueType.LONG);
+        writeLong(value);
     }
 
     void writeFloatValue(float value) {
-        try {
-            out.writeByte(SourceValueType.FLOAT);
-            out.writeIntLE(Float.floatToRawIntBits(value));
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing float", e);
-        }
+        writeByte(SourceValueType.FLOAT);
+        writeInt(Float.floatToRawIntBits(value));
     }
 
     void writeDoubleValue(double value) {
-        try {
-            out.writeByte(SourceValueType.DOUBLE);
-            out.writeLongLE(Double.doubleToRawLongBits(value));
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing double", e);
-        }
+        writeByte(SourceValueType.DOUBLE);
+        writeLong(Double.doubleToRawLongBits(value));
     }
 
     void writeBooleanValue(boolean value) {
-        out.writeByte(value ? SourceValueType.TRUE : SourceValueType.FALSE);
+        writeByte(value ? SourceValueType.TRUE : SourceValueType.FALSE);
     }
 
     void writeNullValue() {
-        out.writeByte(SourceValueType.NULL);
+        writeByte(SourceValueType.NULL);
     }
 
     void writeEmptyObjectValue() {
-        try {
-            out.writeByte(SourceValueType.KEY_VALUE);
-            out.writeIntLE(0);
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing empty object", e);
-        }
+        writeByte(SourceValueType.KEY_VALUE);
+        writeInt(0);
     }
 
     void writeNestedObjectValue(byte[] nestedKvBytes) {
-        try {
-            out.writeByte(SourceValueType.KEY_VALUE);
-            out.writeIntLE(nestedKvBytes.length);
-            out.writeBytes(nestedKvBytes, 0, nestedKvBytes.length);
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing nested object", e);
-        }
+        writeByte(SourceValueType.KEY_VALUE);
+        writeInt(nestedKvBytes.length);
+        writeBytes(nestedKvBytes, 0, nestedKvBytes.length);
     }
 
     void writeArrayValue(SourceBatchEncodeHelper.PackedArray array) {
-        try {
-            out.writeByte(array.arrayType());
-            out.writeIntLE(array.packed().length);
-            out.writeBytes(array.packed(), 0, array.packed().length);
-        } catch (IOException e) {
-            throw new IllegalStateException("IO error serializing array", e);
-        }
+        writeByte(array.arrayType());
+        writeInt(array.packed().length);
+        writeBytes(array.packed(), 0, array.packed().length);
     }
 
-    private void pushNestedOut() {
-        if (nestedOutStack == null) {
-            nestedOutStack = new BytesStreamOutput[4];
-        } else if (nestedOutDepth >= nestedOutStack.length) {
-            nestedOutStack = Arrays.copyOf(nestedOutStack, nestedOutStack.length * 2);
-        }
-        nestedOutStack[nestedOutDepth++] = out;
-        out = new BytesStreamOutput(64);
+    private void writeByte(byte b) {
+        ensureCapacity(1);
+        buffer[length++] = b;
     }
 
-    private BytesStreamOutput popNestedOut() {
-        return nestedOutStack[--nestedOutDepth];
+    private void writeInt(int value) {
+        ensureCapacity(Integer.BYTES);
+        ByteUtils.writeIntLE(value, buffer, length);
+        length += Integer.BYTES;
+    }
+
+    private void writeLong(long value) {
+        ensureCapacity(Long.BYTES);
+        ByteUtils.writeLongLE(value, buffer, length);
+        length += Long.BYTES;
+    }
+
+    private void writeBytes(byte[] bytes, int offset, int count) {
+        ensureCapacity(count);
+        System.arraycopy(bytes, offset, buffer, length, count);
+        length += count;
+    }
+
+    private void ensureCapacity(int more) {
+        if (length + more > buffer.length) {
+            buffer = ArrayUtil.grow(buffer, length + more);
+        }
     }
 }

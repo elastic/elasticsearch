@@ -447,6 +447,7 @@ ${cases}
           suite(L, [
             pass(L, "testListed {seed=[AAAA:1]}"),
             fail(L, "testListed {seed=[AAAA:2]}", "listed boom"),
+            fail(L, "testListed {seed=[AAAA:4]}", "listed kaboom"),
             fail(L, "testListed {p0=x}", "param boom", "java.lang.RuntimeException", "error"),
             fail(L, "testListedBar {seed=[AAAA:3]}", "prefix boom"),
           ]),
@@ -462,20 +463,20 @@ ${cases}
       ];
       const report = await analyzeReports(roots, undefined, LIST);
       expect(report.totals).toEqual({
-        iterations: 8,
+        iterations: 9,
         realFailures: 1,
-        exemptedFailures: 3,
+        exemptedFailures: 4,
         suiteTimeoutMarkers: 1,
         tempDirExhaustedMarkers: 1,
         successfulCases: 2,
       });
       expect(report.batches.map((b) => [b.totalCases, b.failed])).toEqual([
-        [4, 1],
+        [5, 1],
         [4, 0],
       ]);
       expect(report.tempDirExhaustedClasses).toEqual([C]);
       expect(report.perTest.map((t) => [t.method, t.passes, t.failures, t.failureKinds, t.exemptReason])).toEqual([
-        ["testListed", 1, 1, ["assertion"], "Leaves an index behind."],
+        ["testListed", 1, 2, ["assertion", "assertion"], "Leaves an index behind."],
         ["testListed {p0=x}", 0, 1, ["error"], "Leaves an index behind."],
         ["testListedBar", 0, 1, ["assertion"], undefined],
         ["testA", 0, 1, ["other"], "Creates an index and never deletes it."],
@@ -483,7 +484,10 @@ ${cases}
         ["testC", 0, 0, [], "Creates an index and never deletes it."],
         ["testD", 0, 0, [], "Creates an index and never deletes it."],
       ]);
-      expect(report.perTest[0].exampleFailures).toEqual([{ name: "testListed {seed=[AAAA:2]}", message: "listed boom" }]);
+      expect(report.perTest[0].exampleFailures).toEqual([
+        { name: "testListed {seed=[AAAA:2]}", message: "listed boom" },
+        { name: "testListed {seed=[AAAA:4]}", message: "listed kaboom" },
+      ]);
     });
 
     test("without an explicit list, NON_BLOCKING_TESTS is used", async () => {

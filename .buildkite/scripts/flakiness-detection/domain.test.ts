@@ -40,6 +40,7 @@ describe("matchedBlockingLabels", () => {
 
 describe("findNonBlockingTest", () => {
   const METHOD: NonBlockingTest = { className: "org.example.FooTests", method: "testFoo", reason: "Leaves an index behind." };
+  const SECOND_METHOD: NonBlockingTest = { className: "org.example.FooTests", method: "testBaz", reason: "Leaks a thread." };
   const CLASS_ONLY: NonBlockingTest = { className: "org.example.BarTests", reason: "Leaves an index behind." };
 
   test.each<[string, string, NonBlockingTest | undefined]>([
@@ -48,6 +49,7 @@ describe("findNonBlockingTest", () => {
     ["org.example.FooTests", "testFoo {p0=x seed=[AAAA:1]}", METHOD],
     ["org.example.FooTests", "testFooBar", undefined],
     ["org.example.FooTests", "testFooBar {p0=x}", undefined],
+    ["org.example.FooTests", "testBaz", SECOND_METHOD],
     ["org.example.FooTests", "testBar", undefined],
     ["org.example.FooTestsExtra", "testFoo", undefined],
     ["org.example.BarTests", "testAnything", CLASS_ONLY],
@@ -55,7 +57,7 @@ describe("findNonBlockingTest", () => {
     ["org.example.BarTestsExtra", "testAnything", undefined],
     ["org.example.Bar", "testAnything", undefined],
   ])("%s#%s", (className, method, expected) => {
-    expect(findNonBlockingTest(className, method, [METHOD, CLASS_ONLY])).toBe(expected);
+    expect(findNonBlockingTest(className, method, [METHOD, SECOND_METHOD, CLASS_ONLY])).toBe(expected);
   });
 });
 

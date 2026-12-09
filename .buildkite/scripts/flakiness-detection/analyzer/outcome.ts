@@ -50,8 +50,8 @@ export interface DerivedOutcome {
   outcome: FlakinessOutcome;
   // True when the job hit the wrapper's wall-clock timeout (rc 124, or rc 137 from the kill-after).
   // Set independently of `outcome`, which can be:
-  // - `timeout`: no test failed, so this is a false positive.
-  // - `flaky_detected`: a test failed before the timeout, so flakiness is already proven.
+  // - `timeout`: no real test failed, so this is a false positive. Failures of listed tests do not change that.
+  // - `flaky_detected`: a real test failed before the timeout, so flakiness is already proven.
   // - `infra_fail`/`oom`: a test JVM ran out of heap and got stuck until the timeout.
   timedOut: boolean;
   // "oom_killed": the kernel OOM-killer sent SIGKILL (rc 137 on a short run).

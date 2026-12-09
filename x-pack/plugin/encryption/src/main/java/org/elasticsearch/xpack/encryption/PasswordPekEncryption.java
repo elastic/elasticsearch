@@ -14,6 +14,7 @@ import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.encryption.spi.EncryptedData;
 
+import java.lang.ref.WeakReference;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
@@ -31,7 +32,12 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
     private final Supplier<Settings> settingsSupplier;
     private final AtomicReference<WrapFailure> wrapFailure = new AtomicReference<>();
 
-    private record WrapFailure(Settings settings, String reason) {}
+    /** Weakly references the settings, since only their identity matters and they may hold passwords. */
+    private record WrapFailure(WeakReference<Settings> settings, String reason) {
+        boolean isFor(Settings current) {
+            return settings.get() == current;
+        }
+    }
 
     PasswordPekEncryption(Supplier<Settings> settingsSupplier) {
         this.settingsSupplier = settingsSupplier;
@@ -41,7 +47,7 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
     public void onWrapForGatewayFailed(Exception e) {
         Settings settings = settingsSupplier.get();
         WrapFailure previous = wrapFailure.get();
-        if (previous != null && previous.settings() == settings) {
+        if (previous != null && previous.isFor(settings)) {
             return;
         }
         // the settings may have been reloaded since the wrap failed, so record them only if they can't wrap either
@@ -52,7 +58,7 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
         } catch (RuntimeException failure) {
             reason = failure.getMessage();
         }
-        wrapFailure.set(new WrapFailure(settings, reason));
+        wrapFailure.set(new WrapFailure(new WeakReference<>(settings), reason));
         logger.warn(
             "this node cannot persist the cluster state encryption key ({}). {}",
             reason,
@@ -66,7 +72,7 @@ final class PasswordPekEncryption implements ProjectEncryptionKeyMetadata.PekEnc
     @Nullable
     String keyPersistFailure() {
         WrapFailure failure = wrapFailure.get();
-        if (failure == null || failure.settings() != settingsSupplier.get()) {
+        if (failure == null || failure.isFor(settingsSupplier.get()) == false) {
             return null;
         }
         return failure.reason();

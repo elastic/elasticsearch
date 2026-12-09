@@ -48,10 +48,6 @@ public class ProjectSubscribeBuildServiceTests {
         assertEquals(List.of(":alpha", ":mike", ":zulu"), List.copyOf(service.getProjectsByTopic("topic").get()));
     }
 
-    /**
-     * With parallel configuration, as under isolated projects, Gradle applies plugins to several projects at
-     * once, so projects register for topics, including topics nobody has registered for yet, concurrently.
-     */
     @Test
     public void testKeepsEveryProjectRegisteredConcurrently() throws Exception {
         int threads = 8;

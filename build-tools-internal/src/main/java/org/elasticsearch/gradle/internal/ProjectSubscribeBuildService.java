@@ -31,10 +31,6 @@ public abstract class ProjectSubscribeBuildService implements BuildService<Build
     /**
      * The filling of this map depends on the order of #registerProjectForTopic being called.
      * This is usually done during configuration phase, but we do not enforce yet the time of this method call.
-     * <p>
-     * Projects can be configured in parallel (for example under isolated projects), so projects register
-     * concurrently and in no predictable order: the map and its sets are concurrent, and the sets are sorted
-     * by project path so that consecutive builds see the same order.
      * */
     private final Map<String, Set<String>> versionsByTopic = new ConcurrentHashMap<>();
 
@@ -45,7 +41,7 @@ public abstract class ProjectSubscribeBuildService implements BuildService<Build
 
     /**
      * Returning a provider so the evaluation of the map value is deferred to when the provider is queried.
-     * The value is a snapshot of the projects registered for the topic at that time, in project path order.
+     * The value lists the projects registered so far, sorted by path.
      * */
     public Provider<Collection<String>> getProjectsByTopic(String topic) {
         return providerFactory.provider(() -> List.copyOf(projectsFor(topic)));

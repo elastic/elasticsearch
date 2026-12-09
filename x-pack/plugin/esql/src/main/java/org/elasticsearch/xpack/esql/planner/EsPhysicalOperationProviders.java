@@ -60,6 +60,7 @@ import org.elasticsearch.index.mapper.blockloader.Warnings;
 import org.elasticsearch.index.query.BoolQueryBuilder;
 import org.elasticsearch.index.query.ConstantScoreQueryBuilder;
 import org.elasticsearch.index.query.ExistsQueryBuilder;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.RangeQueryBuilder;
@@ -85,6 +86,7 @@ import org.elasticsearch.xpack.esql.core.expression.FoldContext;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TemporalityAttribute;
 import org.elasticsearch.xpack.esql.core.expression.TimeSeriesMetadataAttribute;
+import org.elasticsearch.xpack.esql.core.tree.Source;
 import org.elasticsearch.xpack.esql.core.type.CompactMultiTypeEsField;
 import org.elasticsearch.xpack.esql.core.type.DataType;
 import org.elasticsearch.xpack.esql.core.type.FunctionEsField;
@@ -351,6 +353,14 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         return attr instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField;
     }
 
+    /** Data nodes read {@link FieldAttribute}s with {@link Source#EMPTY}, so the chunk column's field carries the call's source. */
+    private static Source warningSource(Attribute attr) {
+        if (attr instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField chunks && chunks.source() != Source.EMPTY) {
+            return chunks.source();
+        }
+        return attr.source();
+    }
+
     private static String getFieldName(Attribute attr) {
         // Do not use the field attribute name, this can deviate from the field name for union types.
         return attr instanceof FieldAttribute fa ? fa.fieldName().string() : attr.name();
@@ -371,7 +381,7 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         // Apply any block loader function if present
 
         BlockLoaderFunctionConfig functionConfig = null;
-        BlockLoaderWarnings warnings = new BlockLoaderWarnings(driverContext, attr.source());
+        BlockLoaderWarnings warnings = new BlockLoaderWarnings(driverContext, warningSource(attr));
         String fieldName = getFieldName(attr);
         if (attr instanceof TimeSeriesMetadataAttribute timeSeriesMetadataAttribute) {
             functionConfig = new BlockLoaderFunctionConfig.TimeSeriesMetadata(false, timeSeriesMetadataAttribute.excludedFields());
@@ -1154,6 +1164,13 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                             + ctx.getFullyQualifiedIndex().getName()
                             + "] cannot load stored chunks; its mapping changed while the query ran"
                     );
+                }
+                if (chunks.queryBuilder() instanceof MatchNoneQueryBuilder) {
+                    // The coordinator embeds the query of only the chunk columns that are evaluated, and marks the rest
+                    return ConstantNull.INSTANCE;
+                }
+                if (chunks.queryBuilder() == null) {
+                    throw new IllegalStateException("the coordinator did not embed the query of the semantic chunks of [" + name + "]");
                 }
                 blockLoaderFunctionConfig = chunks.withClusterAlias(ctx.getLocalClusterAlias());
             }

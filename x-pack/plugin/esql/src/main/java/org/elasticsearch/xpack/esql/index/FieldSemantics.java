@@ -32,13 +32,15 @@ import java.util.TreeSet;
  * @param units        every {@code meta.unit} of the field; more than one when the indices disagree
  * @param descriptions every {@code meta.description} of the field; more than one when the indices disagree.
  *                     Units and descriptions are collected independently and are not aligned by position.
+ * @param anySemantic  whether at least one index maps the field as {@code semantic_text}, which {@link Role#MIXED} hides
  */
 public record FieldSemantics(
     String field,
     Role role,
     @Nullable String metricType,
     SortedSet<String> units,
-    SortedSet<String> descriptions
+    SortedSet<String> descriptions,
+    boolean anySemantic
 ) {
 
     /**
@@ -71,17 +73,23 @@ public record FieldSemantics(
         descriptions = Collections.unmodifiableSortedSet(new TreeSet<>(descriptions));
     }
 
+    public FieldSemantics(String field, Role role, @Nullable String metricType, SortedSet<String> units, SortedSet<String> descriptions) {
+        this(field, role, metricType, units, descriptions, role == Role.SEMANTIC);
+    }
+
     /**
      * Merges the field caps of one field across every index it is mapped in.
      */
     public static FieldSemantics from(String field, List<IndexFieldCapabilities> fcs) {
         Role role = null;
+        boolean anySemantic = false;
         String metricType = null;
         TreeSet<String> units = new TreeSet<>();
         TreeSet<String> descriptions = new TreeSet<>();
         for (IndexFieldCapabilities fc : fcs) {
             Role next = role(field, fc);
             role = role == null || role == next ? next : Role.MIXED;
+            anySemantic |= next == Role.SEMANTIC;
             if (fc.metricType() != null) {
                 String type = fc.metricType().toString();
                 metricType = metricType == null || metricType.equals(type) ? type : "mixed";
@@ -89,7 +97,7 @@ public record FieldSemantics(
             addMeta(fc.meta(), "unit", units);
             addMeta(fc.meta(), "description", descriptions);
         }
-        return new FieldSemantics(field, role == null ? Role.OTHER : role, metricType, units, descriptions);
+        return new FieldSemantics(field, role == null ? Role.OTHER : role, metricType, units, descriptions, anySemantic);
     }
 
     /**
@@ -105,7 +113,14 @@ public record FieldSemantics(
         String metricType = a.metricType == null ? b.metricType
             : b.metricType == null || a.metricType.equals(b.metricType) ? a.metricType
             : "mixed";
-        return new FieldSemantics(a.field, role, metricType, union(a.units, b.units), union(a.descriptions, b.descriptions));
+        return new FieldSemantics(
+            a.field,
+            role,
+            metricType,
+            union(a.units, b.units),
+            union(a.descriptions, b.descriptions),
+            a.anySemantic || b.anySemantic
+        );
     }
 
     private static SortedSet<String> union(SortedSet<String> a, SortedSet<String> b) {

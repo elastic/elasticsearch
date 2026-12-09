@@ -11,11 +11,15 @@ import com.carrotsearch.randomizedtesting.annotations.Name;
 import com.carrotsearch.randomizedtesting.annotations.ParametersFactory;
 
 import org.elasticsearch.xpack.esql.EsqlTestUtils;
+import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
+import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.optimizer.GoldenTestCase;
 
 import java.util.EnumSet;
 import java.util.Objects;
+
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
 
 public class LateMaterializationPlannerGoldenTests extends GoldenTestCase {
 
@@ -252,6 +256,64 @@ public class LateMaterializationPlannerGoldenTests extends GoldenTestCase {
             | LIMIT 5 BY languages
             """;
         runGoldenTest(query, STAGES, missingFieldStats("languages"));
+    }
+
+    /** A call after the cut loads the chunk column after the node-level TopN, for at most 10 rows per node. */
+    public void testTopSnippetsChunksAfterTopN() {
+        topSnippetsChunksGoldenTest("""
+            FROM semantic_chunks
+            | SORT title
+            | LIMIT 10
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+            | KEEP title, chunks
+            """);
+    }
+
+    /** An EVAL whose whole expression is the call becomes a projection, so the column is still loaded after the TopN. */
+    public void testTopSnippetsChunksEvalBeforeTopN() {
+        topSnippetsChunksGoldenTest("""
+            FROM semantic_chunks
+            | EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+            | SORT title
+            | LIMIT 10
+            | KEEP title, chunks
+            """);
+    }
+
+    /**
+     * Inside a FORK branch the column belongs to that branch's relation, and the branch's fragment reads it above its TopN.
+     * Only the physical plan: the node-reduce stages handle a single exchange, and FORK has one per branch.
+     */
+    public void testTopSnippetsChunksInsideForkBranch() {
+        topSnippetsChunksGoldenTest("""
+            FROM semantic_chunks
+            | FORK (SORT title | LIMIT 10 | EVAL chunks = TOP_SNIPPETS(body, "dragons"))
+                   (SORT title | LIMIT 5 | EVAL chunks = "none")
+            | KEEP _fork, title, chunks
+            """, EnumSet.of(Stage.PHYSICAL_OPTIMIZATION));
+    }
+
+    /** A larger expression before the SORT is computed for every row, so the column is loaded before the TopN. */
+    public void testTopSnippetsChunksInExpressionBeforeTopN() {
+        topSnippetsChunksGoldenTest("""
+            FROM semantic_chunks
+            | EVAL n = MV_COUNT(TOP_SNIPPETS(body, "dragons"))
+            | SORT title
+            | LIMIT 10
+            | KEEP title, n
+            """);
+    }
+
+    private void topSnippetsChunksGoldenTest(String query) {
+        topSnippetsChunksGoldenTest(query, STAGES);
+    }
+
+    private void topSnippetsChunksGoldenTest(String query, EnumSet<Stage> stages) {
+        assumeTrue(
+            "requires capability fn_top_snippets_semantic_chunks",
+            EsqlCapabilities.capabilities(TEST_FUNCTION_REGISTRY, false).capabilities().contains("fn_top_snippets_semantic_chunks")
+        );
+        builder(query).stages(stages).searchStats(unindexedStats()).since(SemanticChunksEsField.ESQL_SEMANTIC_CHUNKS_COLUMN).run();
     }
 
     // Prevents TopN pushdown.

@@ -1,0 +1,5 @@
+FROM semantic_chunks
+| EVAL chunks = TOP_SNIPPETS(body, "dragons", {"num_snippets": 2})
+| SORT title
+| LIMIT 10
+| KEEP title, chunks

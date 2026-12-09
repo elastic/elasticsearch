@@ -10,6 +10,7 @@ package org.elasticsearch.xpack.esql.expression.function.fulltext;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ResolvedIndices;
 import org.elasticsearch.cluster.ClusterState;
+import org.elasticsearch.index.query.MatchNoneQueryBuilder;
 import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.QueryBuilders;
 import org.elasticsearch.index.query.QueryRewriteContext;
@@ -23,18 +24,35 @@ import org.elasticsearch.xpack.esql.core.expression.FieldAttribute;
 import org.elasticsearch.xpack.esql.core.expression.NameId;
 import org.elasticsearch.xpack.esql.core.type.SemanticChunksEsField;
 import org.elasticsearch.xpack.esql.core.util.Holder;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.LucenePushdownPredicates;
+import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.EsRelation;
+import org.elasticsearch.xpack.esql.plan.logical.Eval;
+import org.elasticsearch.xpack.esql.plan.logical.Filter;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
+import org.elasticsearch.xpack.esql.plan.logical.LeafPlan;
+import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
+import org.elasticsearch.xpack.esql.plan.logical.MergePlan;
+import org.elasticsearch.xpack.esql.plan.logical.OrderBy;
+import org.elasticsearch.xpack.esql.plan.logical.Project;
+import org.elasticsearch.xpack.esql.plan.logical.Subquery;
+import org.elasticsearch.xpack.esql.plan.logical.TopN;
+import org.elasticsearch.xpack.esql.plan.logical.UnaryPlan;
 import org.elasticsearch.xpack.esql.planner.TranslatorHandler;
 import org.elasticsearch.xpack.esql.plugin.TransportActionServices;
+import org.elasticsearch.xpack.esql.score.ScoreMapper;
 import org.elasticsearch.xpack.esql.session.IndexResolver;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
@@ -65,19 +83,19 @@ public final class QueryBuilderResolver {
     /** Separate from the public entry point so tests can run the rewrite without transport services. */
     static void resolveQueryBuilders(LogicalPlan plan, QueryRewriteContext ctx, Executor executor, ActionListener<LogicalPlan> listener) {
         Rewriteable.rewriteAndFetch(
-            new FunctionsRewriteable(plan),
+            new FunctionsRewriteable(TopSnippets.TYPE_OPTION_ENABLED ? markUnevaluatedChunkColumns(plan) : plan),
             ctx,
             executor,
             listener.delegateFailureAndWrap((l, r) -> l.onResponse(r.plan))
         );
     }
 
-    /** A semantic chunks column needs a builder even when the query has no {@code MATCH}. */
+    /** A semantic chunks column without a builder needs one even when the query has no {@code MATCH}: its embedding, or the marker. */
     static boolean needsQueryBuilderRewrite(LogicalPlan plan) {
+        if (TopSnippets.TYPE_OPTION_ENABLED && chunkColumns(plan).values().stream().anyMatch(c -> chunksField(c).queryBuilder() == null)) {
+            return true;
+        }
         return plan.anyMatch(p -> {
-            if (p instanceof EsRelation relation && relation.output().stream().anyMatch(QueryBuilderResolver::isChunkColumn)) {
-                return true;
-            }
             Holder<Boolean> hasRewriteable = new Holder<>(false);
             p.forEachExpression(expr -> {
                 if (expr instanceof RewriteableAware rewriteableAware && rewriteableAware.requiresQueryBuilderRewrite()) {
@@ -88,8 +106,133 @@ public final class QueryBuilderResolver {
         });
     }
 
-    private static boolean isChunkColumn(Attribute attribute) {
-        return attribute instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField;
+    private static Map<NameId, FieldAttribute> chunkColumns(LogicalPlan plan) {
+        Map<NameId, FieldAttribute> columns = new LinkedHashMap<>();
+        plan.forEachDown(EsRelation.class, relation -> {
+            for (Attribute attribute : relation.output()) {
+                if (attribute instanceof FieldAttribute fa && fa.field() instanceof SemanticChunksEsField) {
+                    columns.putIfAbsent(attribute.id(), fa);
+                }
+            }
+        });
+        return columns;
+    }
+
+    private static SemanticChunksEsField chunksField(FieldAttribute column) {
+        return (SemanticChunksEsField) column.field();
+    }
+
+    /**
+     * Gives every semantic chunks column that nothing in {@code plan} evaluates a {@link MatchNoneQueryBuilder}, the marker the data
+     * node loads as null. A query that matches nothing finds no chunks, so the marker means what it says and needs nothing new on
+     * the wire. The analyzer declares each column on its relation, so a column the query drops, or that only a part of
+     * {@code SCORE} that scores 0 reads, would otherwise request an embedding, and an unavailable inference endpoint would fail a
+     * query that does not need the chunks. Every other column keeps a {@code null} builder until it is embedded, and the data node
+     * rejects a column that reaches it without one.
+     */
+    static LogicalPlan markUnevaluatedChunkColumns(LogicalPlan plan) {
+        Map<NameId, FieldAttribute> columns = chunkColumns(plan);
+        if (columns.isEmpty()) {
+            return plan;
+        }
+        columns.keySet().removeAll(new Liveness(plan).used);
+        Map<NameId, FieldAttribute> replacements = new HashMap<>();
+        columns.forEach((id, column) -> {
+            if (chunksField(column).queryBuilder() instanceof MatchNoneQueryBuilder == false) {
+                QueryBuilder marker = new MatchNoneQueryBuilder("nothing evaluates the semantic chunks of [" + column.fieldName() + "]");
+                replacements.put(id, column.withField(chunksField(column).withQueryBuilder(marker)));
+            }
+        });
+        if (replacements.isEmpty()) {
+            return plan;
+        }
+        return plan.transformDown(
+            node -> node.transformExpressionsOnly(FieldAttribute.class, fa -> replacements.getOrDefault(fa.id(), fa))
+        );
+    }
+
+    /**
+     * The columns {@code plan} evaluates, by id. Use starts at the plan's output and flows to what each used column is computed
+     * from. Only these nodes narrow it, because only their reads are fully known:
+     * <ul>
+     *     <li>{@link LeafPlan}: reads nothing.</li>
+     *     <li>{@link Eval} and {@link Project} ({@code KEEP}, {@code DROP}, {@code RENAME}): a column reads its expression only
+     *     when it is used.</li>
+     *     <li>{@link MergePlan} ({@code UnionAll}, {@code BranchPlan}, {@code Fork}): a used column reads the column of the same
+     *     name in every branch.</li>
+     *     <li>{@link Filter}, {@link Limit}, {@link OrderBy}, {@link TopN}, {@link Subquery} and {@link Aggregate} itself (not its
+     *     subclasses): pass their input through or replace it, and read only their own expressions.</li>
+     * </ul>
+     * {@code SCORE} reads only what {@link ScoreMapper#forEachScored} evaluates. Any other node, such as {@code INTO}, which writes
+     * its whole input, keeps every column of its inputs and everything it references used, so a node this does not know about can
+     * cost an embedding but never lose one.
+     * <p>
+     * The definitions are collected in one pass and then followed with a worklist, so each column is visited once, whatever the
+     * order of the nodes and aliases.
+     */
+    private static final class Liveness {
+        private final Map<NameId, List<Expression>> reads = new HashMap<>();
+        private final Set<NameId> used = new HashSet<>();
+        private final Deque<NameId> pending = new ArrayDeque<>();
+
+        Liveness(LogicalPlan plan) {
+            plan.output().forEach(this::use);
+            plan.forEachDown(this::visit);
+            while (pending.isEmpty() == false) {
+                reads.getOrDefault(pending.pop(), List.of()).forEach(this::read);
+            }
+        }
+
+        private void visit(LogicalPlan node) {
+            switch (node) {
+                case LeafPlan leaf -> {
+                }
+                case Eval eval -> eval.fields().forEach(field -> define(field.id(), field.child()));
+                case Project project -> project.projections().forEach(projection -> define(projection.id(), projection));
+                case MergePlan merge -> {
+                    Map<String, List<NameId>> idsByName = new HashMap<>();
+                    merge.output().forEach(c -> idsByName.computeIfAbsent(c.name(), k -> new ArrayList<>()).add(c.id()));
+                    merge.children()
+                        .forEach(
+                            branch -> branch.output().forEach(c -> idsByName.getOrDefault(c.name(), List.of()).forEach(id -> define(id, c)))
+                        );
+                }
+                case UnaryPlan unary when readsOnlyItsExpressions(unary) -> unary.expressions().forEach(this::read);
+                default -> {
+                    node.references().forEach(this::use);
+                    node.children().forEach(child -> child.output().forEach(this::use));
+                }
+            }
+        }
+
+        private static boolean readsOnlyItsExpressions(UnaryPlan node) {
+            return node instanceof Filter
+                || node instanceof Limit
+                || node instanceof OrderBy
+                || node instanceof TopN
+                || node instanceof Subquery
+                || node.getClass() == Aggregate.class;
+        }
+
+        private void define(NameId id, Expression expression) {
+            reads.computeIfAbsent(id, k -> new ArrayList<>()).add(expression);
+        }
+
+        private void read(Expression expression) {
+            if (expression.anyMatch(Score.class::isInstance) == false) {
+                expression.references().forEach(this::use);
+            } else if (expression instanceof Score score) {
+                ScoreMapper.forEachScored(score.children().getFirst(), this::read);
+            } else {
+                expression.children().forEach(this::read);
+            }
+        }
+
+        private void use(Attribute attribute) {
+            if (used.add(attribute.id())) {
+                pending.push(attribute.id());
+            }
+        }
     }
 
     private static QueryRewriteContext queryRewriteContext(TransportActionServices services, Set<String> indexNames) {
@@ -128,7 +271,7 @@ public final class QueryBuilderResolver {
         public FunctionsRewriteable rewrite(QueryRewriteContext ctx) throws IOException {
             Holder<IOException> exceptionHolder = new Holder<>();
             Holder<Boolean> updated = new Holder<>(false);
-            LogicalPlan withChunkColumns = rewriteChunkColumns(plan, ctx, updated);
+            LogicalPlan withChunkColumns = TopSnippets.TYPE_OPTION_ENABLED ? rewriteChunkColumns(plan, ctx, updated) : plan;
             LogicalPlan newPlan = withChunkColumns.transformDown(
                 node -> node.transformExpressionsOnly(
                     Expression.class,
@@ -142,24 +285,19 @@ public final class QueryBuilderResolver {
         }
 
         /**
-         * Rewrites the builder of each semantic chunks column once and puts the result into every copy of the column, under
+         * Rewrites the builder of each evaluated semantic chunks column once and puts the result into every copy of the column, under
          * every node, {@link Highlight} included, so none keeps a builder that is still waiting for its embedding. Columns compare their
          * builder by identity, so the plan transform keeps the new column instead of treating it as equal to the old one.
          */
         private static LogicalPlan rewriteChunkColumns(LogicalPlan plan, QueryRewriteContext ctx, Holder<Boolean> updated)
             throws IOException {
-            Map<NameId, FieldAttribute> columns = new LinkedHashMap<>();
-            plan.forEachDown(EsRelation.class, relation -> {
-                for (Attribute attribute : relation.output()) {
-                    if (isChunkColumn(attribute)) {
-                        columns.putIfAbsent(attribute.id(), (FieldAttribute) attribute);
-                    }
-                }
-            });
             Map<NameId, FieldAttribute> replacements = new HashMap<>();
-            for (FieldAttribute column : columns.values()) {
-                SemanticChunksEsField field = (SemanticChunksEsField) column.field();
+            for (FieldAttribute column : chunkColumns(plan).values()) {
+                SemanticChunksEsField field = chunksField(column);
                 QueryBuilder initial = field.queryBuilder();
+                if (initial instanceof MatchNoneQueryBuilder) {
+                    continue;
+                }
                 // The field's config holds only the leaf name; the query needs the full path.
                 QueryBuilder builder = initial != null ? initial : QueryBuilders.matchQuery(column.fieldName().string(), field.queryText());
                 QueryBuilder rewritten = builder.rewrite(ctx);

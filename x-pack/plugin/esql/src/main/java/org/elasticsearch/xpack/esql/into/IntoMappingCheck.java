@@ -74,16 +74,14 @@ public final class IntoMappingCheck {
 
     private static String unindexedWarning(Into into, String object, List<String> columns) {
         String subject = columns.size() == 1 ? "column [" + columns.getFirst() + "] is" : "columns " + columns + " are";
-        String owner = object.isEmpty() ? "its root object" : "its object [" + object + "]";
+        String owner = object.isEmpty() ? "[" + into.destination() + "]" : "the object [" + object + "]";
         return "INTO "
             + subject
             + " not mapped in ["
             + into.destination()
-            + "] and "
+            + "] and will not be indexed, as "
             + owner
-            + " is [dynamic: false], so "
-            + (columns.size() == 1 ? "it" : "they")
-            + " will not be indexed";
+            + " is configured with [dynamic: false]";
     }
 
     /**

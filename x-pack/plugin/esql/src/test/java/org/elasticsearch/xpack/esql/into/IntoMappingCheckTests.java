@@ -160,11 +160,11 @@ public class IntoMappingCheckTests extends ESTestCase {
         IntoDestinationMapping mapping = mapping("{\"dynamic\": false, \"properties\": {\"k\": {\"type\": \"keyword\"}}}");
         assertThat(
             warnings(mapping, column("a", LONG), column("k", KEYWORD)),
-            contains("INTO column [a] is not mapped in [dest] and its root object is [dynamic: false], so it will not be indexed")
+            contains("INTO column [a] is not mapped in [dest] and will not be indexed, as [dest] is configured with [dynamic: false]")
         );
         assertThat(
             warnings(mapping, column("a", LONG), column("b", LONG)),
-            contains("INTO columns [a, b] are not mapped in [dest] and its root object is [dynamic: false], so they will not be indexed")
+            contains("INTO columns [a, b] are not mapped in [dest] and will not be indexed, as [dest] is configured with [dynamic: false]")
         );
     }
 
@@ -174,8 +174,9 @@ public class IntoMappingCheckTests extends ESTestCase {
         assertThat(
             warnings(mapping, column("a", LONG), column("o.x", LONG), column("t.y", LONG), column("o.z", LONG)),
             contains(
-                "INTO column [a] is not mapped in [dest] and its root object is [dynamic: false], so it will not be indexed",
-                "INTO columns [o.x, o.z] are not mapped in [dest] and its object [o] is [dynamic: false], so they will not be indexed"
+                "INTO column [a] is not mapped in [dest] and will not be indexed, as [dest] is configured with [dynamic: false]",
+                "INTO columns [o.x, o.z] are not mapped in [dest] and will not be indexed, "
+                    + "as the object [o] is configured with [dynamic: false]"
             )
         );
     }
@@ -186,7 +187,7 @@ public class IntoMappingCheckTests extends ESTestCase {
             {"dynamic": false, "_source": {"enabled": false}, "properties": {}}""");
         assertThat(
             warnings(mapping, column("a", LONG)),
-            contains("INTO column [a] is not mapped in [dest] and its root object is [dynamic: false], so it will not be indexed")
+            contains("INTO column [a] is not mapped in [dest] and will not be indexed, as [dest] is configured with [dynamic: false]")
         );
     }
 

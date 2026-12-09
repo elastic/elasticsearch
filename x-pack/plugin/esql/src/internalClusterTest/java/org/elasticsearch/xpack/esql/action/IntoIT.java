@@ -30,6 +30,7 @@ import org.elasticsearch.common.util.concurrent.ThreadContext;
 import org.elasticsearch.datastreams.DataStreamsPlugin;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexingPressure;
+import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.ingest.IngestPipelineTestUtils;
 import org.elasticsearch.ingest.common.IngestCommonPlugin;
@@ -288,6 +289,23 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
     public void testDocCountColumnIsWritten() {
         assertInto("ROW k = \"a\", _doc_count = 5", 1);
         assertSources(DESTINATION, List.of(Map.of("k", "a", "_doc_count", 5)));
+    }
+
+    // TODO: write a _slice column as the slice of the document, like _id. Until then a slice-enabled destination refuses every row
+    public void testSliceEnabledDestinationIsNotSupportedYet() {
+        assumeTrue("slice indexing feature flag must be enabled", SliceIndexing.SLICE_FEATURE_FLAG.isEnabled());
+        assumeTrue("_slice metadata required", EsqlCapabilities.Cap.METADATA_SLICE.isEnabled());
+        String sliced = "dest-into-sliced";
+        assertAcked(
+            indicesAdmin().prepareCreate(sliced)
+                .setSettings(Settings.builder().put("index.slice.enabled", true).put("number_of_shards", 1).put("number_of_replicas", 0))
+                .setMapping("{\"dynamic\": \"strict\", \"properties\": {\"k\": {\"type\": \"keyword\"}}}")
+        );
+        IllegalArgumentException e = expectThrows(
+            IllegalArgumentException.class,
+            () -> run("ROW k = \"a\", _slice = \"tenant-a\" | INTO " + sliced).close()
+        );
+        assertThat(e.getMessage(), containsString("[_slice] is required when [index.slice.enabled] is true"));
     }
 
     public void testFromSource() {
@@ -673,7 +691,11 @@ public class IntoIT extends AbstractEsqlIntegTestCase {
         assertThat(
             values,
             hasItem(
-                "INTO column [extra] is not mapped in [" + loose + "] and its root object is [dynamic: false], so it will not be indexed"
+                "INTO column [extra] is not mapped in ["
+                    + loose
+                    + "] and will not be indexed, as ["
+                    + loose
+                    + "] is configured with [dynamic: false]"
             )
         );
 

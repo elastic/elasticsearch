@@ -5205,9 +5205,9 @@ public class EsqlCapabilities {
         NESTED_EXPAND(Build.current().isSnapshot()),
 
         /**
-         * A runtime field named under a nested path is read by {@code NESTED_EXPAND} and {@code NESTED_ANY} as a column of the
-         * parent. Nodes without this do not report which field caps are runtime fields, so a query over a cluster that lacks it is
-         * rejected as a whole.
+         * A runtime field named under a nested path is a column of the parent: {@code NESTED_EXPAND} repeats it on each child row
+         * and {@code NESTED_ANY} rejects it. Nodes without this do not report which field caps are runtime fields, so a query over
+         * a cluster that lacks it is rejected as a whole.
          */
         NESTED_RUNTIME_FIELDS(NESTED_EXPAND.isEnabled()),
 

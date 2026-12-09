@@ -444,6 +444,8 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
     private long twoPhaseRowGroupsFullProjectionFetch;
     /** Diagnostic counter: number of row groups skipped entirely because no row survived the filter. */
     private long twoPhaseRowGroupsAllFiltered;
+    /** Projection columns whose two-phase batch took the bulk decode. Tests pin the arm. */
+    private int bulkDecodedColumns;
 
     /** Reader-level counters shared with the owning {@link ParquetFormatReader}. */
     @Nullable
@@ -2268,6 +2270,11 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
         }
     }
 
+    /** Projection columns whose two-phase batches took the bulk decode. */
+    int bulkDecodedColumns() {
+        return bulkDecodedColumns;
+    }
+
     private void logIteratorDiagnostics() {
         if (rowsEliminatedByLateMaterialization > 0) {
             logger.debug("Late materialization eliminated [{}] rows in [{}]", rowsEliminatedByLateMaterialization, fileLocation);
@@ -4074,7 +4081,10 @@ final class OptimizedParquetColumnIterator implements CloseableIterator<Page>, C
                         blocks[col] = fullBlock;
                     }
                 } else if (pageColumnReaders != null && pageColumnReaders[col] != null) {
-                    blocks[col] = pageColumnReaders[col].readBatchSparse(sourceRows, blockFactory, survivorPositions, emitCount);
+                    blocks[col] = pageColumnReaders[col].readSurvivors(sourceRows, blockFactory, survivorPositions, emitCount);
+                    if (pageColumnReaders[col].lastReadWasBulk()) {
+                        bulkDecodedColumns++;
+                    }
                 } else {
                     Block fullBlock = readColumnBlockNoCleanup(col, info, sourceRows);
                     blocks[col] = filterBlockClosingOnFailure(fullBlock, survivorPositions, emitCount);

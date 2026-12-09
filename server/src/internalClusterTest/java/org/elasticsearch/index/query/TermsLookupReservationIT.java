@@ -145,6 +145,18 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
     }
 
     /**
+     * The coordinating node keeps one copy of a lookup's values and sends a copy to each shard the search fans out to, so the same lookup
+     * against an index of more shards reserves one more serialized copy of its values for each extra shard.
+     */
+    public void testLookupValuesAreChargedForEachShardTheQueryFansOutTo() throws Exception {
+        startCluster();
+        long oneShard = chargedForOneLookupOn(1);
+        long chargedPerExtraShard = chargedForOneLookupOn(2) - oneShard;
+        assertThat(chargedPerExtraShard, greaterThan(0L));
+        assertThat(chargedForOneLookupOn(3) - oneShard, equalTo(2 * chargedPerExtraShard));
+    }
+
+    /**
      * Explain, validate query and search shards also send the rewritten query on to the shards, so they keep the values of its lookups
      * charged in the same way, until they respond.
      */
@@ -364,11 +376,15 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         return query;
     }
 
-    /**
-     * Runs a search for {@code query} and returns what the request breaker of the coordinating node holds for it once the search is
-     * rewritten and its query waits to run on the data node.
-     */
     private long chargedWhileTheQueryWaits(QueryBuilder query) throws Exception {
+        return chargedWhileTheQueryWaits(INDEX, query);
+    }
+
+    /**
+     * Runs a search of {@code query} against {@code index} and returns what the request breaker of the coordinating node holds for it once
+     * the search is rewritten and its query waits to run on the data node.
+     */
+    private long chargedWhileTheQueryWaits(String index, QueryBuilder query) throws Exception {
         CircuitBreaker breaker = requestBreaker(coordinatingNode);
         long before = breaker.getUsed();
         long shardRequestsBefore = shardRequestsReceived();
@@ -383,7 +399,7 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         long charged;
         try {
             safeAwait(blocked);
-            search = client(coordinatingNode).prepareSearch(INDEX).setQuery(query).execute();
+            search = client(coordinatingNode).prepareSearch(index).setQuery(query).execute();
             assertBusy(() -> assertThat(shardRequestsReceived(), greaterThan(shardRequestsBefore)));
             charged = breaker.getUsed() - before;
         } finally {
@@ -392,6 +408,22 @@ public class TermsLookupReservationIT extends ESIntegTestCase {
         assertHitCount(search, 1L);
         assertBusy(() -> assertThat("released once the search responds", breaker.getUsed(), equalTo(before)));
         return charged;
+    }
+
+    /**
+     * Creates a target index of {@code shards} shards and returns what one lookup against it charges the coordinating node, beyond what
+     * the same search without a lookup charges.
+     */
+    private long chargedForOneLookupOn(int shards) throws Exception {
+        String index = "target_" + shards + "_shards";
+        assertAcked(
+            prepareCreate(index).setSettings(
+                Settings.builder().put(IndexMetadata.SETTING_NUMBER_OF_SHARDS, shards).put(IndexMetadata.SETTING_NUMBER_OF_REPLICAS, 0)
+            ).setMapping("id", "type=keyword")
+        );
+        prepareIndex(index).setId("1").setSource("id", "id-0").get();
+        refresh(index);
+        return chargedWhileTheQueryWaits(index, lookups(1)) - chargedWhileTheQueryWaits(index, QueryBuilders.termQuery("id", "id-0"));
     }
 
     /**

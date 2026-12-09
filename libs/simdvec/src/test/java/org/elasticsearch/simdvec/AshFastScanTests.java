@@ -17,7 +17,7 @@ import static org.hamcrest.Matchers.equalTo;
 
 public class AshFastScanTests extends ESTestCase {
 
-    /** The integer sum of a vector's table entries maps back to its dot product with the query to within the table rounding. */
+    /** A vector's raw score maps back to the dot product of the query with its centered levels, to within the table rounding. */
     public void testTablesApproximateDotProduct() {
         int bitsPerDim = randomFrom(1, 2);
         int nDims = randomIntBetween(1, 1024);

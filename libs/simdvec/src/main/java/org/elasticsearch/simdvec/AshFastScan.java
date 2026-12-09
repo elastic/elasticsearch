@@ -11,56 +11,76 @@ package org.elasticsearch.simdvec;
 
 /**
  * FastScan encoding and scoring of 1 and 2 bit ASH document codes ({@link AshInt4Row} holds 4 bit ones): a query is turned
- * into small per-query lookup tables, and a block of up to {@link #BLOCK_SIZE} documents is scored by table lookups
+ * into small per-query lookup tables, and a block of up to {@link #BLOCK_SIZE} vectors is scored by table lookups
  * ({@code pshufb} on x86, {@code tbl} on ARM). The query keeps about 7 bits of precision per table entry; the scoring cost
  * does not depend on that precision.
  *
- * <h2>Groups and tables</h2>
- * The projected dimensions of a vector are split into consecutive 4-bit groups of
- * {@code dimsPerGroup = 4 / bitsPerDim} dimensions: group {@code m} holds dimensions
- * {@code m * dimsPerGroup .. (m + 1) * dimsPerGroup - 1}, dimension {@code s} of the group in bits {@code s * bitsPerDim}
- * of its 4-bit value. The number of groups is rounded up to an even number, padding with groups that are always 0 (and so
- * are the trailing dimensions of a partial group).
- * <p>
- * For a projected query {@code q}, group {@code m} has a table of 16 entries: entry {@code e} approximates
- * {@code sum_s q[m * dimsPerGroup + s] * (level_s(e) - center)}, the contribution of the group to
- * {@code <q, code - center>} when its 4-bit value is {@code e}, where {@code center = (2^bitsPerDim - 1) / 2} centers the
- * unsigned levels. Entries are quantized to {@code [0, }{@link #MAX_ENTRY}{@code ]} with a per-group minimum and one scale
- * per query, so the integer sum of the looked-up entries {@code raw} of a document gives
- * {@code <q, code - center> ~= raw * scale + bias}, see {@link AshPreparedQuery}. The tables of two consecutive groups
- * ({@code 2p}, {@code 2p + 1}) are stored next to each other, 32 bytes per pair.
+ * <h2>Terms</h2>
+ * <ul>
+ *   <li><b>level</b>: the quantized value of one dimension, an unsigned integer in {@code [0, 2^bitsPerDim)}.</li>
+ *   <li><b>code</b>: the packed bytes that store the levels of a vector.</li>
+ *   <li><b>group</b>: the levels of the {@code dimsPerGroup = 4 / bitsPerDim} consecutive dimensions that fill one nibble
+ *       of a code. Group {@code m} holds dimensions {@code m * dimsPerGroup} to {@code (m + 1) * dimsPerGroup - 1}, the
+ *       level of dimension {@code s} of the group in bits {@code s * bitsPerDim} of the nibble.</li>
+ *   <li><b>pair</b>: groups {@code 2p} and {@code 2p + 1}, which make byte {@code p} of a code, group {@code 2p} in the low
+ *       nibble. A code is {@link #pairs} bytes.</li>
+ *   <li><b>block</b>: up to {@link #BLOCK_SIZE} vectors whose codes are interleaved pair by pair.</li>
+ *   <li><b>table</b>: the 16 entries the query has for a group. Entry {@code e} is the group's contribution to the dot
+ *       product when the group's nibble is {@code e}.</li>
+ *   <li><b>raw score</b>: the integer sum of the table entries a vector's nibbles select, which {@link AshPreparedQuery}
+ *       maps to the dot product.</li>
+ * </ul>
+ * The number of groups is rounded up to an even number, padding with groups whose nibble is always 0, as are the bits of the
+ * missing dimensions of a partial group.
  *
  * <h2>Document layout</h2>
- * Documents are stored in blocks of up to {@link #BLOCK_SIZE} vectors, pair by pair: for each pair of groups {@code p}, one
- * byte per vector of the block, in vector order, holding group {@code 2p} in its low nibble and group {@code 2p + 1} in its
- * high nibble. A block of {@code n} vectors is therefore {@code n * pairs} bytes, the same as storing the vectors one after
- * the other, and the layout does not depend on the CPU it is scored on. The last block of a posting list is usually not
- * full: it is stored with a stride of its own size rather than padded to {@link #BLOCK_SIZE}, which saves the codes of up to
- * 31 vectors per posting list, at the cost of having to score it with the count it was packed with.
+ * A block of {@code n} vectors stores pair {@code 0} of every vector, in vector order, then pair {@code 1} of every
+ * vector, and so on: byte {@code p} of vector {@code i}'s code is at {@code p * n + i}. A block is therefore
+ * {@code n * pairs} bytes, the same as its codes one after the other, and the layout does not depend on the CPU it is
+ * scored on. The last block of a posting list is usually not full: it is stored with a stride of its own size rather than
+ * padded to {@link #BLOCK_SIZE}, which saves the codes of up to 31 vectors per posting list, at the cost of having to score
+ * it with the count it was packed with.
+ * <p>
+ * For example, with 2 bits per dimension and 8 dimensions:
+ * <pre>
+ * levels         3  0 |  1  2 |  2  1 |  0  3
+ * group nibbles     3 |     9 |     6 |    12    (level of dimension 2m in bits 0-1, of 2m + 1 in bits 2-3)
+ * code           0x93 (pair 0: nibbles 3, 9), 0xC6 (pair 1: nibbles 6, 12)
+ * block of 3     v0 pair 0, v1 pair 0, v2 pair 0, v0 pair 1, v1 pair 1, v2 pair 1
+ * raw score      T0[3] + T1[9] + T2[6] + T3[12], where Tm is the table of group m
+ * </pre>
+ *
+ * <h2>Tables</h2>
+ * For a projected query {@code q}, entry {@code e} of the table of group {@code m} approximates
+ * {@code sum_s q[m * dimsPerGroup + s] * (level_s(e) - center)}, where {@code level_s(e)} is the level of dimension
+ * {@code s} of the group in nibble {@code e} and {@code center = (2^bitsPerDim - 1) / 2} centers the levels. Entries are
+ * quantized to {@code [0, }{@link #MAX_ENTRY}{@code ]} with a per-group minimum and one scale per query, so the raw score
+ * {@code raw} of a vector gives {@code <q, levels - center> ~= raw * scale + bias}, see {@link AshPreparedQuery}. The
+ * tables of a pair are stored next to each other, group {@code 2p} first, 32 bytes per pair.
  */
 public final class AshFastScan {
 
-    /** Documents per block, the number of vectors a kernel scores at once. */
+    /** Vectors per block, the number a kernel scores at once. */
     public static final int BLOCK_SIZE = 32;
 
-    /** Bits of a group, the unit a table lookup covers. */
+    /** Bits of a group: one nibble, the unit a table lookup covers. */
     public static final int GROUP_BITS = 4;
 
-    /** Entries of a group's table, one per value of the group. */
+    /** Entries of a group's table, one per value of its nibble. */
     public static final int TABLE_ENTRIES = 1 << GROUP_BITS;
 
     /**
-     * Largest table entry. Seven bits let the kernels add the entries of a pair of groups in a byte before widening them,
+     * Largest table entry. Seven bits let the kernels add the two entries of a pair in a byte before widening them,
      * at a precision loss well below that of the document codes.
      */
     public static final int MAX_ENTRY = 127;
 
-    /** Bytes of tables per pair of groups. */
+    /** Bytes of tables per pair. */
     public static final int TABLE_BYTES_PER_PAIR = 2 * TABLE_ENTRIES;
 
     private AshFastScan() {}
 
-    /** Number of pairs of 4-bit groups of a vector, which is also its size in bytes. */
+    /** Number of pairs of a vector, which is also the size of its code in bytes. */
     public static int pairs(int nDims, int bitsPerDim) {
         checkBits(bitsPerDim);
         return computePairs(nDims, bitsPerDim);
@@ -72,11 +92,11 @@ public final class AshFastScan {
     }
 
     /**
-     * Packs the codes of a block of vectors into {@code out}, in the layout of the class documentation.
+     * Packs the levels of a block of vectors into their codes in {@code out}, interleaved as in the class documentation.
      * <p>
      * As in the BBQ packing of {@link ESVectorUtil#pack1BitValues} and {@link ESVectorUtil#pack2BitValues}, several levels
-     * share a byte. Here a byte holds two 4-bit groups of one vector, and the bytes of the block's vectors are interleaved
-     * pair by pair, so that a kernel reads the same pair of groups of every vector of the block at once.
+     * share a byte. Here a byte is a pair of one vector, and the codes of the block's vectors are interleaved pair by pair,
+     * so that a kernel reads the same pair of every vector of the block at once.
      *
      * @param levels the unsigned levels of the vectors, each in {@code [0, 2^bitsPerDim)}: one byte per dimension,
      *               {@code nDims} per vector, vector after vector
@@ -105,8 +125,8 @@ public final class AshFastScan {
     }
 
     /**
-     * The 4-bit value of the group starting at dimension {@code firstDim}, with dimension {@code s} of the group in bits
-     * {@code s * bitsPerDim}.
+     * The nibble of the group starting at dimension {@code firstDim}, with the level of dimension {@code s} of the group in
+     * bits {@code s * bitsPerDim}.
      */
     private static int group(byte[] levels, int base, int nDims, int firstDim, int dimsPerGroup, int bitsPerDim) {
         int v = 0;
@@ -132,8 +152,8 @@ public final class AshFastScan {
         final float[] tables = new float[groups * TABLE_ENTRIES];
         final float[] mins = new float[groups];
         float maxSpan = 0;
-        // first the exact tables: entry e of group m is the group's contribution to <q, code - center> when the group's
-        // 4-bit value is e, the sum over its dimensions s of q times the centered level that e holds in bits s * bitsPerDim
+        // first the exact tables: entry e of group m is the group's contribution to <q, levels - center> when the group's
+        // nibble is e, the sum over its dimensions s of q times the centered level that nibble e holds in bits s * bitsPerDim
         for (int m = 0; m < groups; m++) {
             float min = Float.POSITIVE_INFINITY;
             float max = Float.NEGATIVE_INFINITY;
@@ -153,7 +173,7 @@ public final class AshFastScan {
             maxSpan = Math.max(maxSpan, max - min);
         }
         // then quantize every table relative to its own minimum, with one scale for all of them so that entries of different
-        // groups add up; the minimums, which every code adds once per group, add up to the bias
+        // groups add up; the minimums, which every raw score includes once per group, add up to the bias
         final float tableScale = maxSpan > 0 ? MAX_ENTRY / maxSpan : 1f;
         final byte[] quantized = new byte[groups * TABLE_ENTRIES];
         double bias = 0;

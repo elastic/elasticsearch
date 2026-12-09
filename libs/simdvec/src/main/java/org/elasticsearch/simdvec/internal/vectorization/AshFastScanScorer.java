@@ -18,9 +18,8 @@ import org.elasticsearch.simdvec.internal.HeapBufferScratch;
 import java.io.IOException;
 
 /**
- * Scores blocks of ASH document codes in the {@link AshFastScan} layout against a query's lookup tables, returning the raw
- * integer sum of the looked-up entries per document. {@code blockSize} must be the count the block was packed with, see the
- * {@link AshFastScan} document layout.
+ * Scores blocks of ASH document codes in the {@link AshFastScan} layout against a query's tables, returning the raw score of
+ * each vector (see the {@link AshFastScan} terms). {@code blockSize} must be the count the block was packed with.
  */
 public final class AshFastScanScorer implements AshBlockScorer {
 

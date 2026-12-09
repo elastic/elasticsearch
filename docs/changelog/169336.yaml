@@ -8,15 +8,17 @@ breaking:
   title: The external schema width limit applies to the schema a query reads
   details: >-
     `esql.external.schema_max_fields` and a dataset's `schema_max_fields` now limit the schema a
-    query reads with, rather than every file's width. When that schema is already fixed, by
-    `mappings` or by the first file under `first_file_wins`, a later file with more columns than
-    the limit is no longer refused for its width, and is read with that schema. A CSV or TSV file
-    with a header row, and an NDJSON file, skip the columns or fields the schema doesn't name. Under
+    query reads with, rather than every file's width. Under `first_file_wins`, where the first
+    file fixes that schema, a later file with more columns than the limit is no longer refused for
+    its width, and is read with that schema. A CSV or TSV file with a header row, and an NDJSON
+    file, skip the columns or fields the schema doesn't name. Under
     `first_file_wins`, each row of a CSV or TSV file without a header row that has more fields than
     the schema is a malformed row, which `error_mode` handles. Under `first_file_wins`, a later
     compressed NDJSON file that wide read in parallel was previously refused, and so was a later
     CSV or TSV file that wide with a header row, or without one when it was read in parallel and
-    was compressed with gzip or zstd or had `multi_value_syntax` set to `brackets`.
+    was compressed with gzip or zstd or had `multi_value_syntax` set to `brackets`. A dataset
+    whose schema is fixed by `mappings` already read a file wider than the limit, and still does,
+    except for the files over 100,000 columns or fields that impact describes.
   impact: >-
     Under `first_file_wins`, a later file with more columns or fields than
     `esql.external.schema_max_fields` allows, behind a narrower first file, is no longer refused

@@ -469,10 +469,11 @@ public class CsvFormatReader implements SegmentableFormatReader {
     static final String CONFIG_PAD_SHORT_ROWS = "pad_short_rows";
 
     /**
-     * The most columns a header split produces when it only locates a settled schema's columns rather than resolving one.
-     * Such a split is not resolving the schema, so {@code schema_max_fields} does not bound it: the file's own width must
-     * not decide whether a narrower schema can be read. This is the ceiling {@code schema_max_fields} accepts; a header
-     * wider than it is refused even when the schema names fewer columns.
+     * The most columns a header split or row sample produces under a settled schema, and when reading a header's column
+     * names. Under a settled schema {@code metadata()} still resolves the file's whole schema, but that schema is not the
+     * read's, so {@code schema_max_fields} does not bound it: the file's own width must not decide whether a narrower
+     * schema can be read. This is the ceiling {@code schema_max_fields} accepts; a file wider than it is refused even when
+     * the schema names fewer columns.
      */
     static final int MAX_SETTLED_SCHEMA_COLUMNS = ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS;
 
@@ -3677,9 +3678,10 @@ public class CsvFormatReader implements SegmentableFormatReader {
      * {@link ExternalClientException} rather than an {@link IllegalArgumentException}: the file is not malformed, and
      * {@code error_mode}, which treats an {@code IllegalArgumentException} as a bad row, must not suppress it.
      * {@code columns} counts the columns seen so far, so this trips at the first column over the cap.
-     * {@code fileTooWide} says whether a count over the cap means the file itself is too wide to read, whatever schema
-     * is declared, as for a header or a settled schema's sample, rather than only that inference from a headerless
-     * file's sampled rows hit it; see {@link #columnCapMessage}.
+     * {@code fileTooWide} chooses the message only at the ceiling ({@code maxFields} of at least
+     * {@code ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS}): there it says the count is the file's own width, from a
+     * header or a sample under a settled schema, which no setting raises, rather than what inference found in a
+     * headerless file's sampled rows. Below the ceiling it is ignored; see {@link #columnCapMessage}.
      */
     static void checkColumnCap(int columns, int maxFields, boolean fileTooWide) {
         if (columns > maxFields) {

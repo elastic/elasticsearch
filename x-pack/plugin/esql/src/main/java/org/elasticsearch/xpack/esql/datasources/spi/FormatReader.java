@@ -283,9 +283,10 @@ public interface FormatReader extends Closeable {
      * authority and must win on type</b>; whatever arrives here may be a guess. Letting the guess win
      * is what produced the compressed-read type-cast crashes.
      * <p>
-     * It does carry the width bound. A text reader carrying a non-empty schema treats it as settled, so its
-     * {@link #metadata(StorageObject)} only locates that schema's columns and is bounded by the ceiling
-     * {@code ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS} rather than {@code schema_max_fields}. A caller resolving a
+     * It does carry the width bound. A text reader carrying a non-empty schema treats it as settled: its
+     * {@link #metadata(StorageObject)} still resolves the file's whole schema, but bounded by the ceiling
+     * {@code ExternalSourceSettings.MAX_SCHEMA_MAX_FIELDS} rather than {@code schema_max_fields}, since that schema is not
+     * the read's. A caller resolving a
      * schema therefore calls {@code metadata} on {@code withSchema(null)} or on a reader carrying the planner's pin,
      * never on one carrying the query's projection.
      * <p>

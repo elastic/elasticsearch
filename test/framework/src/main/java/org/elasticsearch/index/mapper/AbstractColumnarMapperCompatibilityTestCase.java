@@ -40,7 +40,6 @@ import org.elasticsearch.common.util.MockPageCacheRecycler;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.escf.ColumnarPayloadColumn;
 import org.elasticsearch.escf.EscfBatch;
-import org.elasticsearch.escf.EscfColumn;
 import org.elasticsearch.escf.EscfEncoder;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.IndexVersion;
@@ -391,20 +390,7 @@ public abstract class AbstractColumnarMapperCompatibilityTestCase extends Mapper
                 for (MetadataFieldMapper m : metadataMappers) {
                     m.preColumnarParse(ctx);
                 }
-                final FieldMapper[] columnMappers = resolution.columnMappers();
-                for (int c = 0; c < columnMappers.length; c++) {
-                    if (columnMappers[c] != null) {
-                        columnMappers[c].mapColumnBatch(ctx, escfBatch.column(c));
-                    }
-                }
-                for (ColumnGroupResolver.ColumnGroupResolution group : resolution.columnGroups()) {
-                    final int[] leafIndexes = group.leafIndexes();
-                    final EscfColumn[] groupColumns = new EscfColumn[leafIndexes.length];
-                    for (int i = 0; i < leafIndexes.length; i++) {
-                        groupColumns[i] = escfBatch.column(leafIndexes[i]);
-                    }
-                    group.mapper().mapColumnGroupBatch(ctx, groupColumns, group.relativePaths());
-                }
+                ShardBatchMapper.mapFieldColumns(ctx, resolution, escfBatch);
 
                 for (MetadataFieldMapper m : metadataMappers) {
                     m.postColumnarParse(ctx);

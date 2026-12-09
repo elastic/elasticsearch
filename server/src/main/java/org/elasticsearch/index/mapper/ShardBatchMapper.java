@@ -152,9 +152,13 @@ public final class ShardBatchMapper {
             logger.debug("batch indexing disabled: mapping defines runtime fields");
             return null;
         }
-        if (lookup.indexTimeScriptMappers().isEmpty() == false) {
-            logger.debug("batch indexing disabled: mapping defines index-time scripts");
-            return null;
+        for (FieldMapper scriptMapper : lookup.indexTimeScriptMappers()) {
+            // A script of a nested object runs for the child document, which the chunk does not map yet.
+            if (scriptMapper.supportsColumnarScript(indexSettings) == false
+                || lookup.nestedLookup().getNestedParent(scriptMapper.fullPath()) != null) {
+                logger.debug("batch indexing disabled: index-time script of [{}] is not supported", scriptMapper.fullPath());
+                return null;
+            }
         }
         // TODO: Implement
         if (lookup.getMapping().getMetadataMapperByName(IdFieldMapper.NAME) instanceof SliceIdFieldMapper) {
@@ -721,22 +725,7 @@ public final class ShardBatchMapper {
             // Invoke field mappers
             final SourceBatch sourceBatch = indexBatch.sourceBatch();
             if (sourceBatch instanceof EscfBatch escfChunk) {
-                final FieldMapper[] columnMappers = resolution.columnMappers();
-                for (int c = 0; c < columnMappers.length; c++) {
-                    final FieldMapper mapper = columnMappers[c];
-                    if (mapper != null) {
-                        mapper.mapColumnBatch(context, escfChunk.column(c));
-                    }
-                }
-                // Dispatch group mappers (e.g. flattened fields) after per-leaf mappers.
-                for (ColumnGroupResolution group : resolution.columnGroups()) {
-                    final int[] leafIndexes = group.leafIndexes();
-                    final EscfColumn[] groupColumns = new EscfColumn[leafIndexes.length];
-                    for (int i = 0; i < leafIndexes.length; i++) {
-                        groupColumns[i] = escfChunk.column(leafIndexes[i]);
-                    }
-                    group.mapper().mapColumnGroupBatch(context, groupColumns, group.relativePaths());
-                }
+                mapFieldColumns(context, resolution, escfChunk);
                 enforceRequiredFields(context, mappingLookup, escfChunk.schema(), resolution.leafHasValues(), "", chunkEnd - chunkStart);
             } else {
                 throw new IllegalStateException("unexpected batch mapping - only use escf currently");
@@ -746,6 +735,11 @@ public final class ShardBatchMapper {
             }
             // the engine's DocumentSizeReporter sees the metered sizes while columns can still be attached; a no-op without a reporter
             shard.onBatchParsingCompleted(context);
+        } catch (BatchIndexTimeScripts.FallbackException e) {
+            // A script or a document that the row path has to handle, which it reports for the document it concerns.
+            logger.debug("columnar batch mapping on [{}] needs the row path: {}", origin, e.getMessage());
+            context.close();
+            return null;
         } catch (Exception e) {
             logger.warn("columnar batch mapping failed on [{}], falling back", origin, e);
             context.close();
@@ -753,6 +747,31 @@ public final class ShardBatchMapper {
         }
 
         return new EngineBatch(indexBatch, context.columns(), context);
+    }
+
+    /**
+     * Maps the fields of one chunk: every leaf mapper and group mapper over its columns of the source, and then the index-time
+     * scripts, which read what those attached, as the row path runs them once a document's fields are parsed. Shared with the test
+     * harness so that it runs the steps that production does, in the same order.
+     */
+    public static void mapFieldColumns(BatchMappingContext context, BatchMapperResolution resolution, EscfBatch chunk) {
+        final FieldMapper[] columnMappers = resolution.columnMappers();
+        for (int c = 0; c < columnMappers.length; c++) {
+            final FieldMapper mapper = columnMappers[c];
+            if (mapper != null) {
+                mapper.mapColumnBatch(context, chunk.column(c));
+            }
+        }
+        // Dispatch group mappers (e.g. flattened fields) after per-leaf mappers.
+        for (ColumnGroupResolution group : resolution.columnGroups()) {
+            final int[] leafIndexes = group.leafIndexes();
+            final EscfColumn[] groupColumns = new EscfColumn[leafIndexes.length];
+            for (int i = 0; i < leafIndexes.length; i++) {
+                groupColumns[i] = chunk.column(leafIndexes[i]);
+            }
+            group.mapper().mapColumnGroupBatch(context, groupColumns, group.relativePaths());
+        }
+        BatchIndexTimeScripts.run(context);
     }
 
     /** Whether any row of {@code chunk} has a value, also {@code null}, for a leaf that a nested mapper owns. */

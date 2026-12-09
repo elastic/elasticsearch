@@ -227,6 +227,11 @@ public final class BatchMappingContext implements Releasable {
         return batch.routings();
     }
 
+    /** The rows of this chunk, numbered from zero, which hold the source of every document that arrived as a row of a batch. */
+    SourceBatch sourceBatch() {
+        return batch.sourceBatch();
+    }
+
     /** Returns the per-document content-type array; entries default to {@link XContentType#JSON} when the request had none. */
     public XContentType[] contentTypes() {
         return batch.contentTypes();

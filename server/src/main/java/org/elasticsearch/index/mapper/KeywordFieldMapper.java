@@ -1714,10 +1714,24 @@ public final class KeywordFieldMapper extends FieldMapper {
 
     @Override
     protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
+        return supportsColumnarKeyword(indexSettings);
+    }
+
+    /** A script's values go through the same columns as source values, so they need the same of the field. */
+    @Override
+    protected boolean doSupportsColumnarScript(IndexSettings indexSettings) {
+        return supportsColumnarKeyword(indexSettings);
+    }
+
+    @Override
+    protected FieldValues<?> indexTimeScriptValues() {
+        return fieldType().scriptValues;
+    }
+
+    private boolean supportsColumnarKeyword(IndexSettings indexSettings) {
         final IndexMode mode = indexSettings.getMode();
         return (mode.isStrictColumnar() || mode.isTsdb())
             && supportsColumnarDocValues(mode)
-            && hasScript() == false
             && copyTo().copyToFields().isEmpty()
             && getOffsetFieldName() == null
             && dimensionAllowsColumnarParse(fieldType(), writeDimensionRouting)
@@ -1812,6 +1826,12 @@ public final class KeywordFieldMapper extends FieldMapper {
 
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
+        doMapColumnBatch(ctx, source, ColumnOrigin.SOURCE);
+    }
+
+    /** A keyword field records no positions of array elements on the batch path, so the origin of the values changes nothing. */
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source, ColumnOrigin origin) {
         final boolean emitTerms = fieldType.indexOptions() != IndexOptions.NONE || fieldType.stored();
         final boolean checkIgnoreAbove = fieldType().ignoreAbove().valuesPotentiallyIgnored();
         final boolean emitFallback = storeIgnoredValuesForSyntheticSource() && checkIgnoreAbove;

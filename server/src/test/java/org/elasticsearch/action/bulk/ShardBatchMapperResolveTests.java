@@ -337,16 +337,6 @@ public class ShardBatchMapperResolveTests extends AbstractShardBatchMapperResolv
     // assertNull(resolution);
     // }
 
-    public void testIndexTimeScriptFallsBack() throws IOException {
-        // A long field with a script is a standard example of an index-time script. Registering one
-        // populates MappingLookup.indexTimeScriptMappers() which resolveMappers short-circuits on.
-        // We can't easily register a real script in a unit test without wiring a ScriptService, but
-        // we can verify that any mapper marked hasScript=true via the `script` parameter trips the
-        // supportsBatchIndexing() guard. That path is covered by testUnsupportedMapperType below
-        // (the short-circuit in resolveMappers on indexTimeScriptMappers is a superset check and
-        // redundant with the per-mapper guard, so this test is intentionally narrow).
-    }
-
     public void testTextMapperIsSupported() throws IOException {
         MapperService ms = columnarMapperService(mapping(b -> { b.startObject("t").field("type", "text").endObject(); }));
         BatchMapperResolution resolution = ShardBatchMapper.resolveMappers(schemaOf("t"), ms.mappingLookup(), indexSettings);

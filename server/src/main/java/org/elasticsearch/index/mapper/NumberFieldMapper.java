@@ -3021,6 +3021,17 @@ public class NumberFieldMapper extends FieldMapper {
         };
     }
 
+    /** Only {@code long} and {@code double} fields have a script; the script's values go through the same columns as source values. */
+    @Override
+    protected boolean doSupportsColumnarScript(IndexSettings indexSettings) {
+        return doSupportsColumnarParse(indexSettings, Set.of());
+    }
+
+    @Override
+    protected FieldValues<?> indexTimeScriptValues() {
+        return scriptValues;
+    }
+
     @Override
     protected boolean shouldEnforceSingleValueBatch() {
         return isSingleValueEnforced();
@@ -3028,6 +3039,11 @@ public class NumberFieldMapper extends FieldMapper {
 
     @Override
     protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source) {
+        doMapColumnBatch(ctx, source, ColumnOrigin.SOURCE);
+    }
+
+    @Override
+    protected void doMapColumnBatch(BatchMappingContext ctx, EscfColumn source, ColumnOrigin origin) {
         switch (source.kind()) {
             case EscfColumnKind.LONG, EscfColumnKind.DOUBLE, EscfColumnKind.STRING, EscfColumnKind.ARRAY, EscfColumnKind.UNION -> {
             } // handled below
@@ -3039,7 +3055,11 @@ public class NumberFieldMapper extends FieldMapper {
                 )
             );
         }
-        final boolean recordsOffsets = offsetsFieldName != null && indexSettings.getMode().isStrictColumnar();
+        // The row path records the positions of the elements of an array when it parses a source value, but not for the values that a
+        // script emits, which indexScriptValues indexes one by one.
+        final boolean recordsOffsets = origin == ColumnOrigin.SOURCE
+            && offsetsFieldName != null
+            && indexSettings.getMode().isStrictColumnar();
         Long nullSortableLong = nullValue != null ? type.toSortableLong(nullValue) : null;
         EscfColumnData outData = NumberColumnTransform.toSortableLongColumn(
             source,

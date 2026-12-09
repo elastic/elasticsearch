@@ -9,6 +9,7 @@ package org.elasticsearch.xpack.esql.usage;
 
 import org.elasticsearch.cluster.node.DiscoveryNode;
 import org.elasticsearch.common.settings.Setting;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Releasables;
 import org.elasticsearch.logging.LogManager;
 import org.elasticsearch.logging.Logger;
@@ -54,13 +55,14 @@ public class EsqlUsageReportingPlugin extends Plugin {
         // Second, independent protection against double metering: Serverless has its own collector, and the loader should never load
         // this plugin there (STATEFUL_ONLY). Whether to stay inactive depends on no setting of this plugin, so that no configuration can
         // switch it off.
-        if (DiscoveryNode.isStateless(services.environment().settings())) {
+        Settings nodeSettings = services.environment().settings();
+        if (DiscoveryNode.isStateless(nodeSettings)) {
             logger.error(
                 "{}",
                 UsageReportingLogs.line(
                     UsageReportingLogs.INACTIVE,
                     "deployment",
-                    UsageReportingSettings.DEPLOYMENT_ID.get(services.environment().settings()),
+                    UsageReportingSettings.DEPLOYMENT_ID.get(nodeSettings),
                     "reason",
                     "stateless",
                     "detail",
@@ -69,7 +71,7 @@ public class EsqlUsageReportingPlugin extends Plugin {
             );
             return List.of();
         }
-        UsageReportingSettings settings = UsageReportingSettings.of(services.environment().settings());
+        UsageReportingSettings settings = UsageReportingSettings.of(nodeSettings);
         if (settings.enabled() == false) {
             return List.of();
         }

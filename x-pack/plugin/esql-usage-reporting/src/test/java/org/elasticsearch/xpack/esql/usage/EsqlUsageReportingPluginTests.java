@@ -488,7 +488,7 @@ public class EsqlUsageReportingPluginTests extends ESTestCase {
     public void testStatelessNodeBuildsNothingAndLogsOneErrorWhateverTheSettings() throws Exception {
         Settings stateless = Settings.builder().put(DiscoveryNode.STATELESS_ENABLED_SETTING_NAME, true).build();
         Settings[] variants = new Settings[] {
-            Settings.builder().put(stateless).build(),
+            stateless,
             Settings.builder().put(stateless).put(UsageReportingSettings.ENABLED.getKey(), false).build(),
             Settings.builder().put(stateless).put(UsageReportingSettings.ENABLED.getKey(), true).build(),
             Settings.builder().put(stateless).put(complete().build()).put(UsageReportingSettings.REPORT_EXEMPT.getKey(), true).build() };

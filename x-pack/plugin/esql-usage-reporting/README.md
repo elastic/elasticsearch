@@ -8,10 +8,8 @@ enabled, because two meters would count the same queries twice.
 
 Serverless has its own collector, and two meters would meter every Data Federation query twice. Two independent protections:
 
-1. **The loader.** The plugin declares `deploymentTarget = 'STATEFUL_ONLY'`. At startup `Elasticsearch` computes
-   `DiscoveryNode.isStateless(settings)` (the `stateless.enabled` setting, `false` when absent) and passes it to
-   `PluginsLoader#loadModulesBundles` and `#loadPluginsBundles`, whose predicate keeps a `STATEFUL_ONLY` bundle only when it is
-   `false`. The bundle is then never loaded and the node logs `Excluded incompatible module bundles`.
+1. **The loader.** The plugin declares `deploymentTarget = 'STATEFUL_ONLY'` in `build.gradle`, so a node with `stateless.enabled`
+   set to `true` does not load it.
 2. **The guard.** If the plugin is loaded anyway, `EsqlUsageReportingPlugin#createComponents` checks `isStateless` first, before any
    of this plugin's settings decide anything (only the deployment id is read, for the log line): it builds nothing (no accumulator, no sink of any kind, no metric), the listener keeps its
    no-op accumulator, and one ERROR `usage-reporting inactive: ... reason="stateless"` is logged per node start, whether or not

@@ -44,7 +44,7 @@ public final class ReindexSettings {
     public static final Setting<ByteSizeValue> REINDEX_MEMORY_ACCOUNTING_THRESHOLD_SETTING = Setting.byteSizeSetting(
         "cluster.reindex.memory_accounting_threshold",
         ByteSizeValue.of(1, ByteSizeUnit.MB),
-        ByteSizeValue.of(1, ByteSizeUnit.MB),
+        ByteSizeValue.of(1, ByteSizeUnit.KB),
         ByteSizeValue.ofBytes(Long.MAX_VALUE),
         Property.Dynamic,
         Property.NodeScope

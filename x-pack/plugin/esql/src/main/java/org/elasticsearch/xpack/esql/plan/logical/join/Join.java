@@ -71,6 +71,7 @@ import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSUPPORTED;
 import static org.elasticsearch.xpack.esql.core.type.DataType.VERSION;
 import static org.elasticsearch.xpack.esql.expression.NamedExpressions.mergeOutputExpressions;
+import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.INNER;
 import static org.elasticsearch.xpack.esql.plan.logical.join.JoinTypes.LEFT;
 import static org.elasticsearch.xpack.esql.type.EsqlDataTypeConverter.commonType;
 
@@ -111,7 +112,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
         PARTIAL_AGG };
 
     private final JoinConfig config;
-    private List<Attribute> lazyOutput;
+    private volatile List<Attribute> lazyOutput;
     // Where this join executes — relevant only on the coordinating node, thus transient.
     private final transient ExecuteLocation mode;
 
@@ -237,9 +238,10 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
         JoinType joinType = config.type();
         List<NamedExpression> output;
         // TODO: make the other side nullable
-        if (LEFT.equals(joinType)) {
+        // An INNER join has the same columns as a LEFT one; it only drops the rows that match nothing.
+        if (LEFT.equals(joinType) || INNER.equals(joinType)) {
             if (config.joinOnConditions() == null) {
-                // right side becomes nullable and overrides left except for join keys, which we preserve from the left
+                // right side overrides left except for join keys, which we preserve from the left; for a LEFT join it becomes nullable
                 AttributeSet rightKeys = AttributeSet.of(config.rightFields());
                 List<? extends NamedExpression> rightOutputWithoutMatchFields = rightOutput.stream()
                     .filter(ne -> rightKeys.contains(ne.toAttribute()) == false)
@@ -375,7 +377,7 @@ public class Join extends BinaryPlan implements PostAnalysisVerificationAware, S
     }
 
     private void checkForRemoteJoinBlockers(LogicalPlan plan, Failures failures) {
-        if (plan instanceof AbstractSubqueryJoin subqueryJoin) {
+        if (plan instanceof IndependentSubqueryJoin subqueryJoin) {
             // The right side is an independent subquery; do not traverse into it.
             checkForRemoteJoinBlockers(subqueryJoin.left(), failures);
         } else {

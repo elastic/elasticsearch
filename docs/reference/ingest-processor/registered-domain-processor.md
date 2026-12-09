@@ -1,5 +1,8 @@
 ---
 navigation_title: "Registered domain"
+applies_to:
+  stack: ga
+  serverless: ga
 mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/registered-domain-processor.html
 ---

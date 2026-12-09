@@ -25,11 +25,14 @@ import org.apache.lucene.search.RegexpQuery;
 import org.apache.lucene.search.WildcardQuery;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.automaton.Operations;
+import org.elasticsearch.cluster.metadata.IndexMetadata;
+import org.elasticsearch.cluster.metadata.MappingMetadata;
 import org.elasticsearch.common.lucene.BytesRefs;
 import org.elasticsearch.common.lucene.Lucene;
 import org.elasticsearch.common.lucene.search.AutomatonQueries;
 import org.elasticsearch.common.unit.Fuzziness;
 import org.elasticsearch.index.IndexSettings;
+import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.index.SliceIndexing;
 import org.elasticsearch.index.analysis.NamedAnalyzer;
 import org.elasticsearch.index.fielddata.FieldData;
@@ -76,7 +79,7 @@ public class RoutingFieldMapper extends MetadataFieldMapper {
             this.requiredByDefault = requiredByDefault;
             this.docValuesEnabledByDefault = docValuesEnabledByDefault;
             this.required = Parameter.boolParam("required", false, requiredByDefault);
-            this.docValues = Parameter.boolParam("doc_values", false, docValuesEnabledByDefault);
+            this.docValues = Parameter.docValuesParam(docValuesEnabledByDefault, IndexVersions.ROUTING_DOC_VALUES_NO_OP_IN_COLUMNAR);
         }
 
         @Override
@@ -91,7 +94,7 @@ public class RoutingFieldMapper extends MetadataFieldMapper {
 
         @Override
         public RoutingFieldMapper build() {
-            return InstancesLookup.lookup(required.getValue(), docValues.getValue());
+            return InstancesLookup.lookup(required.getValue(), docValues.getValue(), requiredByDefault);
         }
     }
 
@@ -377,12 +380,19 @@ public class RoutingFieldMapper extends MetadataFieldMapper {
      */
     private final boolean docValues;
 
+    /**
+     * The default of {@code required} for the index, {@code true} on a slice-enabled index. Kept to tell a {@code required} that is
+     * written to the mapping source from one that is only the default, see {@link #requiredInSource()}.
+     */
+    private final boolean requiredByDefault;
+
     private static final Map<String, NamedAnalyzer> ANALYZERS = Map.of(NAME, Lucene.KEYWORD_ANALYZER);
 
-    private RoutingFieldMapper(boolean required, boolean docValues) {
+    private RoutingFieldMapper(boolean required, boolean docValues, boolean requiredByDefault) {
         super(docValues ? DOC_VALUES_FIELD_TYPE : FIELD_TYPE);
         this.required = required;
         this.docValues = docValues;
+        this.requiredByDefault = requiredByDefault;
     }
 
     @Override
@@ -395,6 +405,16 @@ public class RoutingFieldMapper extends MetadataFieldMapper {
      */
     public boolean required() {
         return this.required;
+    }
+
+    /**
+     * Whether the mapping source says that routing is required, that is, {@code required} is {@code true} and not merely its
+     * default: a parameter equal to its default is not written to the source. This is what a {@link MappingMetadata} built from
+     * the source would say, and so what one built from this mapper must say, as mappings are shared across indices by the hash of
+     * their source. The effective requirement of an index is {@link IndexMetadata#isRoutingRequired()}.
+     */
+    public boolean requiredInSource() {
+        return required && requiredByDefault == false;
     }
 
     /**
@@ -432,7 +452,7 @@ public class RoutingFieldMapper extends MetadataFieldMapper {
     private static final IndexableFieldType ROUTING_DV_FIELD_TYPE = SortedDocValuesField.indexedField("", new BytesRef()).fieldType();
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return true;
     }
 
@@ -467,20 +487,25 @@ public class RoutingFieldMapper extends MetadataFieldMapper {
 
     static final class InstancesLookup {
 
-        private record Key(boolean required, boolean docValues) {}
+        private record Key(boolean required, boolean docValues, boolean requiredByDefault) {}
 
-        static final Map<Key, RoutingFieldMapper> INSTANCES = new HashMap<>(4);
+        static final Map<Key, RoutingFieldMapper> INSTANCES = new HashMap<>(8);
 
         static {
             for (boolean required : new boolean[] { true, false }) {
                 for (boolean docValues : new boolean[] { true, false }) {
-                    INSTANCES.put(new Key(required, docValues), new RoutingFieldMapper(required, docValues));
+                    for (boolean requiredByDefault : new boolean[] { true, false }) {
+                        INSTANCES.put(
+                            new Key(required, docValues, requiredByDefault),
+                            new RoutingFieldMapper(required, docValues, requiredByDefault)
+                        );
+                    }
                 }
             }
         }
 
-        static RoutingFieldMapper lookup(boolean required, boolean docValues) {
-            var key = new Key(required, docValues);
+        static RoutingFieldMapper lookup(boolean required, boolean docValues, boolean requiredByDefault) {
+            var key = new Key(required, docValues, requiredByDefault);
             var routingFieldMapper = INSTANCES.get(key);
             assert routingFieldMapper != null;
             return routingFieldMapper;

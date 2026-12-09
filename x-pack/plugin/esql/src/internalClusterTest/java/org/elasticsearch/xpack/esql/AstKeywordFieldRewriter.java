@@ -133,7 +133,7 @@ public final class AstKeywordFieldRewriter {
      * {@code STATS}/{@code INLINE STATS BY} clause, so the wrapped grouping does not collide with
      * (and self-shadow) the input column of the same name within the same segment.
      */
-    private static final String BY_ALIAS_PREFIX = "__kw_";
+    private static final String BY_ALIAS_PREFIX = "kw_by_";
 
     /**
      * Resolves the initial flattened-field scope for an arbitrary (sub-)query text. Invoked once
@@ -248,7 +248,8 @@ public final class AstKeywordFieldRewriter {
         }
         LogicalPlan plan;
         try {
-            plan = EsqlTestUtils.TEST_PARSER.parseQuery(query);
+            // Parse without warnings: they would be recorded in the thread contexts of the running nodes and show up in later responses.
+            plan = EsqlTestUtils.TEST_PARSER.parseQuery(query, false);
         } catch (Exception e) {
             // The query uses grammar this parser configuration rejects (or relies on bound params);
             // leave it unmodified so the unmodified spec runs and any failure is attributable to the
@@ -730,7 +731,7 @@ public final class AstKeywordFieldRewriter {
 
         /**
          * Classifies one grouping or aggregate piece of a STATS body and applies the matching
-         * rewrite. Bare in-scope grouping keys are replaced by {@code __kw_<name> = field_extract(...)}
+         * rewrite. Bare in-scope grouping keys are replaced by {@code kw_by_<name> = field_extract(...)}
          * (recorded for a follow-up rename); explicit aliases whose name is in scope get the
          * {@link #BY_ALIAS_PREFIX} prefix (BY pieces) or are recorded as rebound (aggregate pieces);
          * unaliased expressions that mention an in-scope field are wrapped in an auto-name-preserving

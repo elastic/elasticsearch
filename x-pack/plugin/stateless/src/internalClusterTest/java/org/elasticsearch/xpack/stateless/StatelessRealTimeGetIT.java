@@ -7,8 +7,10 @@
 
 package org.elasticsearch.xpack.stateless;
 
+import org.apache.logging.log4j.Level;
 import org.elasticsearch.ElasticsearchException;
 import org.elasticsearch.ElasticsearchTimeoutException;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListenerResponseHandler;
 import org.elasticsearch.action.DocWriteResponse;
 import org.elasticsearch.action.NoShardAvailableActionException;
@@ -21,6 +23,7 @@ import org.elasticsearch.action.admin.indices.stats.IndicesStatsResponse;
 import org.elasticsearch.action.bulk.BulkItemResponse;
 import org.elasticsearch.action.bulk.BulkResponse;
 import org.elasticsearch.action.get.MultiGetItemResponse;
+import org.elasticsearch.action.get.MultiGetResponse;
 import org.elasticsearch.action.get.TransportGetAction;
 import org.elasticsearch.action.get.TransportGetFromTranslogAction;
 import org.elasticsearch.action.get.TransportShardMultiGetAction;
@@ -30,7 +33,11 @@ import org.elasticsearch.action.support.PlainActionFuture;
 import org.elasticsearch.action.support.RefCountingListener;
 import org.elasticsearch.action.update.UpdateRequest;
 import org.elasticsearch.cluster.routing.allocation.command.MoveAllocationCommand;
+import org.elasticsearch.common.ReferenceDocs;
 import org.elasticsearch.common.Strings;
+import org.elasticsearch.common.breaker.ChildMemoryCircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreaker;
+import org.elasticsearch.common.breaker.CircuitBreakingException;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.unit.ByteSizeUnit;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -44,7 +51,12 @@ import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.index.shard.ShardNotFoundException;
 import org.elasticsearch.indices.IndexingMemoryController;
 import org.elasticsearch.indices.IndicesService;
+import org.elasticsearch.indices.breaker.CircuitBreakerService;
+import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
+import org.elasticsearch.monitor.jvm.HotThreads;
+import org.elasticsearch.rest.RestStatus;
 import org.elasticsearch.test.hamcrest.ElasticsearchAssertions;
+import org.elasticsearch.test.junit.annotations.TestIssueLogging;
 import org.elasticsearch.test.transport.MockTransportService;
 import org.elasticsearch.transport.TransportService;
 import org.elasticsearch.xpack.stateless.action.NewCommitNotificationRequest;
@@ -186,6 +198,76 @@ public class StatelessRealTimeGetIT extends AbstractStatelessPluginIntegTestCase
         assertThat(getFromTranslogActionsSent.get(), equalTo(2));
         assertThat(shardRefreshActionsSent.get(), equalTo(1));
         assertThat(getResponse.getSource().get("field"), equalTo("value2"));
+    }
+
+    public void testMGetFailsDocumentWithoutRoomInSearchNodeBreaker() throws Exception {
+        final var indexNode = startIndexNode(disableIndexingDiskAndMemoryControllersNodeSettings());
+        // the indexing node has room for the large document, but the search node that receives it has not
+        startSearchNode(
+            Settings.builder()
+                .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_TYPE_SETTING.getKey(), "memory")
+                .put(HierarchyCircuitBreakerService.REQUEST_CIRCUIT_BREAKER_LIMIT_SETTING.getKey(), "2mb")
+                .build()
+        );
+        final String indexName = randomAlphaOfLength(10).toLowerCase(Locale.ROOT);
+        assertAcked(
+            prepareCreate(indexName).setSettings(indexSettings(1, 1).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), -1))
+                .setMapping("payload", "type=keyword,index=false,doc_values=false")
+        );
+        ensureGreen(indexName);
+        // A realtime get makes the indexing shard store translog locations, so that the documents indexed next are read from the translog
+        client().prepareIndex(indexName).setId("0").setSource("payload", "first").get();
+        assertTrue(client().prepareGet(indexName, "0").get().isExists());
+        client().prepareIndex(indexName).setId("large").setSource("payload", randomAlphaOfLength(3 * 1024 * 1024)).get();
+        client().prepareIndex(indexName).setId("small").setSource("payload", "small").get();
+
+        // The order of the steps matters. The translog steps need the documents unrefreshed, and the last one sees them only because of
+        // the refresh step.
+
+        // received from the translog of the indexing shard
+        assertLargeFailsAlone(client().prepareMultiGet().addIds(indexName, "large", "small").get());
+
+        // received from the translog after a retry
+        final var shardId = findIndexShard(indexName).shardId();
+        final var failNextAttempt = new AtomicBoolean(true);
+        MockTransportService.getInstance(indexNode)
+            .addRequestHandlingBehavior(TransportShardMultiGetFomTranslogAction.NAME, (handler, request, channel, task) -> {
+                if (failNextAttempt.compareAndSet(true, false)) {
+                    channel.sendResponse(new ShardNotFoundException(shardId));
+                    // the search shard retries once the cluster state changes
+                    indicesAdmin().preparePutMapping(indexName)
+                        .setSource("retry", "type=keyword")
+                        .execute(assertNoFailureListener(ignored -> {}));
+                } else {
+                    handler.messageReceived(request, channel, task);
+                }
+            });
+        assertLargeFailsAlone(client().prepareMultiGet().addIds(indexName, "large", "small").get());
+        assertFalse(failNextAttempt.get());
+
+        // loaded by the search shard after a refresh
+        assertLargeFailsAlone(
+            client().prepareMultiGet().addIds(indexName, "large", "small").setRefresh(true).setRealtime(randomBoolean()).get()
+        );
+
+        // loaded by the search shard without a refresh
+        assertLargeFailsAlone(client().prepareMultiGet().addIds(indexName, "large", "small").setRealtime(false).get());
+
+        for (CircuitBreakerService service : internalCluster().getInstances(CircuitBreakerService.class)) {
+            CircuitBreaker breaker = service.getBreaker(CircuitBreaker.REQUEST);
+            assertBusy(() -> assertThat(breaker.getUsed(), equalTo(0L)));
+        }
+    }
+
+    private static void assertLargeFailsAlone(MultiGetResponse response) {
+        var failure = response.getResponses()[0].getFailure();
+        assertNotNull("the large document should have failed", failure);
+        assertThat(ExceptionsHelper.status(failure.getFailure()), equalTo(RestStatus.TOO_MANY_REQUESTS));
+        assertThat(
+            ExceptionsHelper.unwrap(failure.getFailure(), CircuitBreakingException.class).getMessage(),
+            containsString("[" + ChildMemoryCircuitBreaker.CATEGORY_MGET + "[source]]")
+        );
+        assertTrue(response.getResponses()[1].getResponse().isExists());
     }
 
     public void testMGet() {
@@ -565,6 +647,10 @@ public class StatelessRealTimeGetIT extends AbstractStatelessPluginIntegTestCase
         }
     }
 
+    @TestIssueLogging(
+        value = "org.elasticsearch.action.get.TransportGetAction:DEBUG,org.elasticsearch.index.engine.Engine:TRACE",
+        issueUrl = "https://github.com/elastic/elasticsearch/issues/166620"
+    )
     public void testStress() throws Exception {
         int numOfShards = randomIntBetween(1, 3);
         int numOfReplicas = randomIntBetween(1, 2);
@@ -607,6 +693,7 @@ public class StatelessRealTimeGetIT extends AbstractStatelessPluginIntegTestCase
         var writersBusy = new CountDownLatch(writersCount);
         var readersCount = randomIntBetween(4, 5);
         var readersBusy = new CountDownLatch(readersCount);
+        var timeoutDiagnosticsLogged = new AtomicBoolean(false);
         var threads = new LinkedList<Thread>();
         Runnable writer = () -> {
             try {
@@ -643,11 +730,59 @@ public class StatelessRealTimeGetIT extends AbstractStatelessPluginIntegTestCase
                     try {
                         id = randomBoolean() ? ids.poll(1, TimeUnit.SECONDS) : ids.peek();
                         if (id != null) {
+                            final long startNanos = System.nanoTime();
                             var getResponse = client().prepareGet(indexName, id).get(timeValueSeconds(30));
+                            final long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+                            if (elapsedMillis > 1_000) {
+                                // just for debugging purposes to see how many GETs were relatively slow
+                                logger.warn("GET with id {} took {} ms", id, elapsedMillis);
+                            }
                             assertTrue(Strings.format("could not GET id '%s'", id), getResponse.isExists());
                             safeSleep(randomLongBetween(1, 100));
                         }
                     } catch (ElasticsearchTimeoutException e) {
+                        if (!timeoutDiagnosticsLogged.compareAndSet(false, true)) {
+                            throw new AssertionError(Strings.format("Unable to GET id '%s' due to timeout", id), e);
+                        }
+                        // in case of a timeout we log more info with the hope of figuring out why the timeout occurred
+                        for (IndicesService indicesService : internalCluster().getDataNodeInstances(IndicesService.class)) {
+                            var indexService = indicesService.indexService(resolveIndex(indexName));
+                            if (indexService == null) {
+                                continue;
+                            }
+                            for (IndexShard shard : indexService) {
+                                var engine = shard.getEngineOrNull();
+                                if (engine instanceof IndexEngine indexEngine) {
+                                    var map = indexEngine.getLiveVersionMap();
+                                    var archive = (StatelessLiveVersionMapArchive) getArchive(map);
+                                    logger.warn(
+                                        "shard {} on [{}] at generation [{}], last unsafe generation for gets [{}], "
+                                            + "version map unsafe for gets [{}], archive unsafe [{}], archive min safe generation [{}]",
+                                        shard.shardId(),
+                                        shard.routingEntry().currentNodeId(),
+                                        indexEngine.getCurrentGeneration(),
+                                        indexEngine.getLastUnsafeSegmentGenerationForGets(),
+                                        isUnsafeForGets(map),
+                                        archive.isUnsafe(),
+                                        archive.getMinSafeGeneration()
+                                    );
+                                } else {
+                                    logger.warn(
+                                        "{} shard {} on [{}] at generation [{}]",
+                                        shard.routingEntry().role(),
+                                        shard.shardId(),
+                                        shard.routingEntry().currentNodeId(),
+                                        engine == null ? "n/a" : engine.getLastCommittedSegmentInfos().getGeneration()
+                                    );
+                                }
+                            }
+                        }
+                        HotThreads.logLocalCurrentThreads(
+                            logger,
+                            Level.INFO,
+                            "threads after real-time GET of id [" + id + "] timed out",
+                            ReferenceDocs.LOGGING
+                        );
                         throw new AssertionError(Strings.format("Unable to GET id '%s' due to timeout", id), e);
                     } catch (InterruptedException e) {
                         throw new AssertionError(e);

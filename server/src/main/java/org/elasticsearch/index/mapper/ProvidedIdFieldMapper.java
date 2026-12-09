@@ -25,6 +25,8 @@ import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.logging.DeprecationCategory;
 import org.elasticsearch.common.logging.DeprecationLogger;
 import org.elasticsearch.common.util.BigArrays;
+import org.elasticsearch.common.xcontent.support.XContentMapValues;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.index.IndexSettings;
 import org.elasticsearch.index.fielddata.FieldData;
 import org.elasticsearch.index.fielddata.FieldDataContext;
@@ -50,6 +52,7 @@ import org.elasticsearch.sourcebatch.MappedColumns;
 
 import java.io.IOException;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -69,11 +72,21 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     static final ProvidedIdFieldMapper COLUMNAR_ID = new ProvidedIdFieldMapper(Mode.COLUMNAR);
 
     /**
-     * Builder for {@link ProvidedIdFieldMapper} that supports the {@code mode} mapping parameter.
+     * Builder for {@link ProvidedIdFieldMapper} that supports the {@code mode} and {@code bloom_filter} mapping parameters.
      */
     public static class Builder extends MetadataFieldMapper.Builder {
 
         private final Parameter<Mode> mode;
+        // Null if not set. The codec then selects the default.
+        private final Parameter<Boolean> bloomFilter = new Parameter<Boolean>(
+            "bloom_filter",
+            false,
+            () -> null,
+            (n, c, o) -> XContentMapValues.nodeBooleanValue(o),
+            (b, n, v) -> b.field(n, v),
+            v -> v == null ? "unset" : v.toString()
+        ).setSerializerCheck((includeDefaults, isConfigured, value) -> value != null)
+            .requiresFeatures(MapperFeatures.ID_FIELD_BLOOM_FILTER_MAPPING_ATTRIBUTE);
 
         Builder(boolean columnarIdByDefault) {
             super(NAME);
@@ -87,12 +100,29 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
 
         @Override
         protected Parameter<?>[] getParameters() {
-            return new Parameter<?>[] { mode };
+            return new Parameter<?>[] { mode, bloomFilter };
+        }
+
+        @Override
+        protected void mergeFromBuilder(FieldMapper.Builder incoming, Conflicts conflicts, MapperMergeContext mergeContext) {
+            // A mapping update keeps the current value of each parameter that it omits.
+            Builder incomingId = (Builder) incoming;
+            if (incomingId.mode.isSet() == false) {
+                incomingId.mode.setValue(mode.getValue());
+            }
+            if (incomingId.bloomFilter.isSet() == false) {
+                incomingId.bloomFilter.setValue(bloomFilter.getValue());
+            }
+            super.mergeFromBuilder(incoming, conflicts, mergeContext);
         }
 
         @Override
         public MetadataFieldMapper build() {
             var mode = this.mode.getValue();
+            var bloomFilter = this.bloomFilter.getValue();
+            if (bloomFilter != null) {
+                return new ProvidedIdFieldMapper(mode, bloomFilter);
+            }
             switch (mode) {
                 case COLUMNAR:
                     return COLUMNAR_ID;
@@ -307,10 +337,17 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     }
 
     private final Mode mode;
+    @Nullable
+    private final Boolean bloomFilter;
 
     public ProvidedIdFieldMapper(Mode mode) {
+        this(mode, null);
+    }
+
+    private ProvidedIdFieldMapper(Mode mode, @Nullable Boolean bloomFilter) {
         super(mode == Mode.COLUMNAR ? new ColumnarIdFieldType() : new IdFieldType());
         this.mode = mode;
+        this.bloomFilter = bloomFilter;
     }
 
     @Override
@@ -319,7 +356,12 @@ public class ProvidedIdFieldMapper extends IdFieldMapper {
     }
 
     @Override
-    protected boolean doSupportsColumnarParse(IndexSettings indexSettings) {
+    public Boolean bloomFilter() {
+        return bloomFilter;
+    }
+
+    @Override
+    protected boolean doSupportsColumnarParse(IndexSettings indexSettings, Set<SubFieldPath> relativePaths) {
         return true;
     }
 

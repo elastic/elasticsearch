@@ -46,6 +46,10 @@ import java.util.List;
  * client's spelling of each floating-point value whose canonical rendering differs from it, zero-length where it
  * does not (see {@link EscfColumnData#lexicalForms()}). It needs no length field of its own, its size follows from
  * its offsets.
+ *
+ * <p>An ARRAY column's {@code child_kind} may be {@link EscfColumnKind#FLOAT}, whose values are 4-byte slots. Nodes that
+ * predate that kind cannot read it, so encoders write it only once every node in the cluster supports it (see
+ * {@link EscfEncoder}).
  */
 final class EscfBatchCodec {
 
@@ -430,7 +434,11 @@ final class EscfBatchCodec {
             return EscfColumnData.ofVarWidth(EscfColumnKind.STRING, totalElems, null, childOffsets, childData);
         }
         BytesReference childData = data.slice(childBase, pos + dataLen - childBase);
-        return EscfColumnData.ofFixed64(childKind, totalElems, null, childData);
+        return switch (childKind) {
+            case EscfColumnKind.LONG, EscfColumnKind.DOUBLE -> EscfColumnData.ofFixed64(childKind, totalElems, null, childData);
+            case EscfColumnKind.FLOAT -> EscfColumnData.ofFloat(totalElems, null, childData);
+            default -> throw new IllegalStateException("Unknown ESCF array child kind: " + EscfColumnKind.name(childKind));
+        };
     }
 
     static void writeShortLE(byte[] buf, int offset, int value) {

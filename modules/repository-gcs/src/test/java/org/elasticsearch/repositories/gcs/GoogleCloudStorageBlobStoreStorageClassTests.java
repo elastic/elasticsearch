@@ -108,7 +108,12 @@ public class GoogleCloudStorageBlobStoreStorageClassTests extends ESTestCase {
         secureSettings.setFile(CREDENTIALS_FILE_SETTING.getConcreteSettingForNamespace(client).getKey(), createServiceAccount(random()));
         clientSettings.setSecureSettings(secureSettings);
 
-        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService, TestProjectResolvers.DEFAULT_PROJECT_ONLY);
+        var clientsManager = new GoogleCloudStorageClientsManager(
+            clusterService,
+            new GoogleCloudStorageClientBuilder(),
+            TestProjectResolvers.DEFAULT_PROJECT_ONLY.supportsMultipleProjects()
+        );
+        final GoogleCloudStorageService service = new GoogleCloudStorageService(clusterService.getSettings(), clientsManager);
         service.refreshAndClearCache(GoogleCloudStorageClientSettings.load(clientSettings.build()));
 
         final GoogleCloudStorageBlobStore blobStore = new GoogleCloudStorageBlobStore(

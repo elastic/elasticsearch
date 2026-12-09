@@ -29,8 +29,8 @@ import static org.elasticsearch.simdjson.internal.parsers.CharacterUtils.isStruc
  * {@link SimdJsonParser} and emits events to a {@link JsonDocumentHandler}, without
  * building an intermediate representation.
  *
- * <p>Strings go from the source buffer directly into the name cache or as raw byte slices
- * to the handler; numbers are parsed inline.
+ * <p>Field names go from the source buffer directly into the name cache. String values go to the
+ * handler unread, as {@link Utf8Value}s bounded by the next structural index; numbers are parsed inline.
  *
  * <p>Field name resolution uses a {@link FieldNameLookup} which freezes into a
  * compact hash table after the first document. Lookups use a prefix-8 fast
@@ -58,7 +58,7 @@ import static org.elasticsearch.simdjson.internal.parsers.CharacterUtils.isStruc
  */
 public final class SimdJsonDirectWalker {
 
-    private static final int DEFAULT_MAX_DEPTH = 64;
+    static final int DEFAULT_MAX_DEPTH = 64;
 
     private final FieldNameLookup nameCache;
     private final FieldNamePredictor namePredictor = new FieldNamePredictor();
@@ -96,6 +96,10 @@ public final class SimdJsonDirectWalker {
      * which are absolute offsets into {@code buffer}. The document does not need to start at
      * offset 0.
      *
+     * <p>String values and array elements are handed to the handler unread
+     * ({@link JsonDocumentHandler#rawStringField}, {@link JsonDocumentHandler#rawArrayElemString}): a malformed escape
+     * in one is reported by {@link Utf8Value#copyTo}, so during the walk only if the handler copies the value then.
+     *
      * @param buffer the contiguous byte buffer containing the JSON data
      * @param parser the batch parser with a prepared document window
      * @param handler receives parsed JSON events
@@ -118,7 +122,7 @@ public final class SimdJsonDirectWalker {
         try {
             walkDocumentBody(buffer, bitIndexes, handler);
         } catch (ArrayIndexOutOfBoundsException e) {
-            // Scalar scanning (numbers, literals, strings, escaped names) trusts that a well-formed
+            // Scalar scanning (numbers, literals, field names) trusts that a well-formed
             // document is terminated by a structural character, and so reads without bounds checks
             // beyond the value. A truncated document that ends exactly at the end of the buffer
             // violates that and runs off the array. Checking on every byte would cost the hot path,
@@ -175,11 +179,15 @@ public final class SimdJsonDirectWalker {
         namePredictor.clear();
     }
 
-    private void walkObject(byte[] buffer, BitIndexes bi, JsonDocumentHandler handler) {
+    /** Called for non-empty objects and arrays only: empty ones do not count towards {@link #maxDepth}. */
+    private void enterContainer() {
         if (++currentDepth > maxDepth) {
             throw new JsonParsingException("Document exceeds maximum nesting depth of " + maxDepth);
         }
+    }
 
+    private void walkObject(byte[] buffer, BitIndexes bi, JsonDocumentHandler handler) {
+        enterContainer();
         try {
             while (true) {
                 // This is the start of a member: the first one, or the one after a ','. The caller
@@ -215,19 +223,7 @@ public final class SimdJsonDirectWalker {
                         walkArray(buffer, bi, handler);
                         handler.endArray();
                     }
-                    case '"' -> {
-                        // One stringField call site on purpose. With a call in each branch, C2 inlines the handler twice,
-                        // which doubles the compiled size of this method and slows the field loop.
-                        byte[] strBuf = buffer;
-                        int strOff = valIdx + 1;
-                        int len = stringParser.scanUnescapedLength(buffer, valIdx);
-                        if (len < 0) {
-                            strBuf = unescapeString(buffer, valIdx);
-                            len = unescapedLength;
-                            strOff = 0;
-                        }
-                        handler.stringField(fieldName, strBuf, strOff, len);
-                    }
+                    case '"' -> handler.rawStringField(fieldName, rawString(buffer, valIdx, bi.peek()));
                     case 't' -> {
                         validateTrue(buffer, valIdx);
                         handler.booleanField(fieldName, true, buffer, valIdx, 4);
@@ -264,61 +260,56 @@ public final class SimdJsonDirectWalker {
             bi.advance();
             return;
         }
-        while (true) {
-            // The empty array was handled above, so a ']' here follows a comma and is a trailing
-            // comma, which is not valid JSON. It falls through to the default branch.
-            int idx = bi.getAndAdvance();
-            byte b = buffer[idx];
+        enterContainer();
+        try {
+            while (true) {
+                // The empty array was handled above, so a ']' here follows a comma and is a trailing
+                // comma, which is not valid JSON. It falls through to the default branch.
+                int idx = bi.getAndAdvance();
+                byte b = buffer[idx];
 
-            switch (b) {
-                case '"' -> {
-                    int len = stringParser.scanUnescapedLength(buffer, idx);
-                    if (len >= 0) {
-                        handler.arrayElemString(buffer, idx + 1, len);
-                    } else {
-                        int rawLen = scalarStringLength(buffer, idx + 1);
-                        byte[] unescaped = new byte[rawLen + StringParser.DESTINATION_PADDING];
-                        int parsed = stringParser.parseString(buffer, idx, unescaped);
-                        handler.arrayElemString(unescaped, 0, parsed);
+                switch (b) {
+                    case '"' -> handler.rawArrayElemString(rawString(buffer, idx, bi.peek()));
+                    case 't' -> {
+                        validateTrue(buffer, idx);
+                        handler.arrayElemBoolean(true);
                     }
-                }
-                case 't' -> {
-                    validateTrue(buffer, idx);
-                    handler.arrayElemBoolean(true);
-                }
-                case 'f' -> {
-                    validateFalse(buffer, idx);
-                    handler.arrayElemBoolean(false);
-                }
-                case 'n' -> {
-                    validateNull(buffer, idx);
-                    handler.arrayElemNull();
-                }
-                case '{' -> {
-                    handler.arrayElemStartObject();
-                    if (buffer[bi.peek()] == '}') {
-                        bi.advance();
-                    } else {
-                        walkObjectInArray(buffer, bi, handler);
+                    case 'f' -> {
+                        validateFalse(buffer, idx);
+                        handler.arrayElemBoolean(false);
                     }
-                    handler.arrayElemEndObject();
+                    case 'n' -> {
+                        validateNull(buffer, idx);
+                        handler.arrayElemNull();
+                    }
+                    case '{' -> {
+                        handler.arrayElemStartObject();
+                        if (buffer[bi.peek()] == '}') {
+                            bi.advance();
+                        } else {
+                            walkObjectInArray(buffer, bi, handler);
+                        }
+                        handler.arrayElemEndObject();
+                    }
+                    case '[' -> {
+                        handler.arrayElemStartArray();
+                        walkArray(buffer, bi, handler);
+                        handler.arrayElemEndArray();
+                    }
+                    case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
+                        handleArrayNumber(buffer, idx, handler);
+                    }
+                    default -> throw new JsonParsingException("Unexpected byte in array: " + (char) b);
                 }
-                case '[' -> {
-                    handler.arrayElemStartArray();
-                    walkArray(buffer, bi, handler);
-                    handler.arrayElemEndArray();
-                }
-                case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
-                    handleArrayNumber(buffer, idx, handler);
-                }
-                default -> throw new JsonParsingException("Unexpected byte in array: " + (char) b);
-            }
 
-            int sep = bi.getAndAdvance();
-            if (buffer[sep] == ']') return;
-            if (buffer[sep] != ',') {
-                throw new JsonParsingException("Expected ',' or ']' in array but got '" + (char) buffer[sep] + "'");
+                int sep = bi.getAndAdvance();
+                if (buffer[sep] == ']') return;
+                if (buffer[sep] != ',') {
+                    throw new JsonParsingException("Expected ',' or ']' in array but got '" + (char) buffer[sep] + "'");
+                }
             }
+        } finally {
+            currentDepth--;
         }
     }
 
@@ -327,82 +318,77 @@ public final class SimdJsonDirectWalker {
      * methods on the handler so the handler can serialize them appropriately.
      */
     private void walkObjectInArray(byte[] buffer, BitIndexes bi, JsonDocumentHandler handler) {
-        while (true) {
-            // As in walkObject: the empty object was handled by the caller, so '}' here is a trailing comma.
-            int keyIdx = bi.getAndAdvance();
-            if (buffer[keyIdx] != '"') {
-                throw new JsonParsingException("Expected field name in nested object");
-            }
+        enterContainer();
+        try {
+            while (true) {
+                // As in walkObject: the empty object was handled by the caller, so '}' here is a trailing comma.
+                int keyIdx = bi.getAndAdvance();
+                if (buffer[keyIdx] != '"') {
+                    throw new JsonParsingException("Expected field name in nested object");
+                }
 
-            int keyStart = keyIdx + 1;
-            int keyLen = scalarStringLength(buffer, keyStart);
-            boolean keyEscaped = containsBackslash(buffer, keyStart, keyLen);
-            String fieldName;
-            if (keyEscaped) {
-                int parsed = stringParser.parseString(buffer, keyIdx, ensureStringBuf(keyLen));
-                fieldName = new String(stringBuf, 0, parsed, StandardCharsets.UTF_8);
-            } else {
-                fieldName = new String(buffer, keyStart, keyLen, StandardCharsets.UTF_8);
-            }
+                int keyStart = keyIdx + 1;
+                int keyLen = scalarStringLength(buffer, keyStart);
+                boolean keyEscaped = containsBackslash(buffer, keyStart, keyLen);
+                String fieldName;
+                if (keyEscaped) {
+                    int parsed = stringParser.parseFieldName(buffer, keyIdx, ensureStringBuf(keyLen));
+                    fieldName = new String(stringBuf, 0, parsed, StandardCharsets.UTF_8);
+                } else {
+                    fieldName = new String(buffer, keyStart, keyLen, StandardCharsets.UTF_8);
+                }
 
-            int colonIdx = bi.getAndAdvance();
-            if (buffer[colonIdx] != ':') {
-                throw new JsonParsingException("Missing colon in nested object");
-            }
+                int colonIdx = bi.getAndAdvance();
+                if (buffer[colonIdx] != ':') {
+                    throw new JsonParsingException("Missing colon in nested object");
+                }
 
-            int valIdx = bi.getAndAdvance();
-            byte valByte = buffer[valIdx];
+                int valIdx = bi.getAndAdvance();
+                byte valByte = buffer[valIdx];
 
-            switch (valByte) {
-                case '"' -> {
-                    byte[] strBuf = buffer;
-                    int strOff = valIdx + 1;
-                    int len = stringParser.scanUnescapedLength(buffer, valIdx);
-                    if (len < 0) {
-                        strBuf = unescapeString(buffer, valIdx);
-                        len = unescapedLength;
-                        strOff = 0;
+                switch (valByte) {
+                    case '"' -> handler.rawStringField(fieldName, rawString(buffer, valIdx, bi.peek()));
+                    case 't' -> {
+                        validateTrue(buffer, valIdx);
+                        handler.booleanField(fieldName, true, buffer, valIdx, 4);
                     }
-                    handler.stringField(fieldName, strBuf, strOff, len);
-                }
-                case 't' -> {
-                    validateTrue(buffer, valIdx);
-                    handler.booleanField(fieldName, true, buffer, valIdx, 4);
-                }
-                case 'f' -> {
-                    validateFalse(buffer, valIdx);
-                    handler.booleanField(fieldName, false, buffer, valIdx, 5);
-                }
-                case 'n' -> {
-                    validateNull(buffer, valIdx);
-                    handler.nullField(fieldName);
-                }
-                case '{' -> {
-                    if (buffer[bi.peek()] == '}') {
-                        bi.advance();
-                        handler.emptyObject(fieldName);
-                    } else {
-                        handler.startObject(fieldName);
-                        walkObjectInArray(buffer, bi, handler);
-                        handler.endObject();
+                    case 'f' -> {
+                        validateFalse(buffer, valIdx);
+                        handler.booleanField(fieldName, false, buffer, valIdx, 5);
                     }
+                    case 'n' -> {
+                        validateNull(buffer, valIdx);
+                        handler.nullField(fieldName);
+                    }
+                    case '{' -> {
+                        if (buffer[bi.peek()] == '}') {
+                            bi.advance();
+                            handler.emptyObject(fieldName);
+                        } else {
+                            handler.startObject(fieldName);
+                            walkObjectInArray(buffer, bi, handler);
+                            handler.endObject();
+                        }
+                    }
+                    case '[' -> {
+                        handler.startArray(fieldName);
+                        walkArray(buffer, bi, handler);
+                        handler.endArray();
+                    }
+                    case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
+                        handleNumber(buffer, valIdx, fieldName, handler);
+                    }
+                    default -> throw new JsonParsingException("Unexpected byte in nested value: " + (char) valByte);
                 }
-                case '[' -> {
-                    handler.startArray(fieldName);
-                    walkArray(buffer, bi, handler);
-                    handler.endArray();
-                }
-                case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' -> {
-                    handleNumber(buffer, valIdx, fieldName, handler);
-                }
-                default -> throw new JsonParsingException("Unexpected byte in nested value: " + (char) valByte);
-            }
 
-            int sep = bi.getAndAdvance();
-            if (buffer[sep] == '}') return;
-            if (buffer[sep] != ',') {
-                throw new JsonParsingException("Expected ',' or '}' in nested object");
+                int sep = bi.getAndAdvance();
+                if (buffer[sep] == '}') return;
+                if (buffer[sep] != ',') {
+                    throw new JsonParsingException("Expected ',' or '}' in nested object");
+                }
             }
+        } finally {
+            currentDepth--;
         }
     }
 
@@ -1053,7 +1039,7 @@ public final class SimdJsonDirectWalker {
             if (buffer[end] == '\\') end += 2;
             else end++;
         }
-        int parsed = stringParser.parseString(buffer, quoteIdx, ensureStringBuf(end - start));
+        int parsed = stringParser.parseFieldName(buffer, quoteIdx, ensureStringBuf(end - start));
         int h = FieldNameHash.hashName(stringBuf, 0, parsed);
         String s = nameCache.lookup(stringBuf, 0, parsed, h);
         return s != null ? s : nameCache.insert(stringBuf, 0, parsed, h);
@@ -1080,14 +1066,20 @@ public final class SimdJsonDirectWalker {
     // String helpers
     // ------------------------------------------------------------------
 
-    private int unescapedLength;
-
-    /** Unescapes a string value into a new buffer, leaving the length in {@link #unescapedLength}. Kept out of the field loop. */
-    private byte[] unescapeString(byte[] buffer, int valIdx) {
-        int rawLen = scalarStringLength(buffer, valIdx + 1);
-        byte[] out = new byte[rawLen + StringParser.DESTINATION_PADDING];
-        unescapedLength = stringParser.parseString(buffer, valIdx, out);
-        return out;
+    /**
+     * Wraps the string value opening at {@code valIdx} without reading it. {@code nextStructural} is the index of
+     * the structural character after the string (the {@code ,}, {@code }} or {@code ]} following the closing quote), so
+     * {@code nextStructural - valIdx - 2} bounds its raw and therefore its unescaped length.
+     */
+    private static Utf8Value rawString(byte[] buffer, int valIdx, int nextStructural) {
+        int maxLength = nextStructural - valIdx - 2;
+        if (maxLength < 0) {
+            // nextStructural is the sentinel after the document's window, which points before the string: the document ends
+            // inside it, and its closing quote is in a later document of the batch stage 1 ran over.
+            // We reject it before a handler that copies the value is given a negative bound.
+            throw new JsonParsingException("Unexpected end of document");
+        }
+        return new RawJsonUtf8Value(buffer, valIdx, maxLength);
     }
 
     private static int scalarStringLength(byte[] buffer, int start) {
@@ -1110,8 +1102,8 @@ public final class SimdJsonDirectWalker {
      * A scratch buffer for unescaping values whose consumer copies the bytes out before the next call.
      */
     private byte[] ensureStringBuf(int minLen) {
-        if (stringBuf.length < minLen + StringParser.DESTINATION_PADDING) {
-            stringBuf = new byte[minLen + StringParser.DESTINATION_PADDING];
+        if (stringBuf.length < minLen + SimdJsonSupport.DESTINATION_PADDING) {
+            stringBuf = new byte[minLen + SimdJsonSupport.DESTINATION_PADDING];
         }
         return stringBuf;
     }

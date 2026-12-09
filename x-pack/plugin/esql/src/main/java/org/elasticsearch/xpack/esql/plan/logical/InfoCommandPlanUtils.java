@@ -20,6 +20,13 @@ import org.elasticsearch.xpack.esql.core.type.DataType;
  */
 public final class InfoCommandPlanUtils {
 
+    /**
+     * Start of the warning of a query whose info commands read less than the time range that it asked for, see
+     * {@code esql.query.metrics_info_max_time_range}. The limit follows in brackets. The APIs that are built on these
+     * commands recognize the warning by it, to report it the way that their clients expect.
+     */
+    public static final String TIME_RANGE_LIMIT_WARNING_PREFIX = "METRICS_INFO and TS_INFO are limited to the most recent ";
+
     private InfoCommandPlanUtils() {}
 
     /**

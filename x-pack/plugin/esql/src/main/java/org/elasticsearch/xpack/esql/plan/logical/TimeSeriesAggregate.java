@@ -28,8 +28,9 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sparkline;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.TimeSeriesAggregateFunction;
 import org.elasticsearch.xpack.esql.expression.function.grouping.Bucket;
-import org.elasticsearch.xpack.esql.plan.logical.join.AbstractSubqueryJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.IndependentSubqueryJoin;
 import org.elasticsearch.xpack.esql.plan.logical.join.LookupJoin;
+import org.elasticsearch.xpack.esql.plan.logical.join.SubqueryJoin;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -332,7 +333,7 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
 
     /**
      * Pre-order walk applying the restrictions on commands between the time-series source and the first aggregation, skipping the
-     * right branch of any {@link AbstractSubqueryJoin}: a SORT/LIMIT/etc. inside an IN subquery only shapes the independently executed
+     * right branch of any {@link IndependentSubqueryJoin}: a SORT/LIMIT/etc. inside an IN subquery only shapes the independently executed
      * subquery result, not the time-series source feeding this aggregation.
      * <p>
      * This runs from {@link #verify} before the aggregation is translated, not from {@link #postAnalysisVerification}. The translation
@@ -387,6 +388,18 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
                 )
             );
         }
+        // reject a JOIN on a subquery, e.g., `TS metrics | INNER JOIN (...) ON ... | STATS ...`: the join runs on the coordinator,
+        // away from the time series
+        if (p instanceof SubqueryJoin subqueryJoin) {
+            failures.add(
+                fail(
+                    subqueryJoin,
+                    "JOIN on a subquery [{}] in the time-series before the first aggregation [{}] is not allowed",
+                    subqueryJoin.sourceText(),
+                    this.sourceText()
+                )
+            );
+        }
         // reject `TS metrics | ENRICH ... | STATS ...`
         if (p instanceof Enrich enrich) {
             failures.add(
@@ -420,8 +433,18 @@ public class TimeSeriesAggregate extends Aggregate implements TimestampAware {
                 )
             );
         }
-        List<LogicalPlan> children = p instanceof AbstractSubqueryJoin subqueryJoin ? List.of(subqueryJoin.left()) : p.children();
-        for (LogicalPlan child : children) {
+        // reject `TS metrics | NESTED_EXPAND ... | STATS ...`
+        if (p instanceof NestedExpand nestedExpand) {
+            failures.add(
+                fail(
+                    nestedExpand,
+                    "nested_expand [{}] in the time-series before the first aggregation [{}] is not allowed",
+                    nestedExpand.sourceText(),
+                    this.sourceText()
+                )
+            );
+        }
+        for (LogicalPlan child : IndependentSubqueryJoin.mainScopeChildren(p)) {
             checkCommandsBeforeAggregation(child, failures);
         }
     }

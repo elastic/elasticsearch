@@ -6,9 +6,12 @@ mapped_pages:
   - https://www.elastic.co/guide/en/elasticsearch/reference/current/es-connectors-refs.html
 ---
 
-# Connectors references [es-connectors-refs]
+# Content crawlers references [es-connectors-refs]
 
-The following pages contain the reference documentation for each individual connector:
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
+
+The following pages contain the reference documentation for each individual content crawler:
 
 * [Azure Blob Storage](/reference/search-connectors/es-connectors-azure-blob.md)
 * [Box](/reference/search-connectors/es-connectors-box.md)

@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.datasources.spi;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.datasources.DeclaredReadSpec;
@@ -84,7 +85,11 @@ public record SplitDiscoveryContext(
     // True when a LIMIT sits behind a Filter: remaining matching rows are unknown until read, so
     // footer-planning a first wave and emitting the rest as whole-file splits is safe. Sort and
     // aggregate queries keep this false and plan every file.
-    boolean filteredLimit
+    boolean filteredLimit,
+    // Token and counters for the next listing page. Null on the first page and on the eager path.
+    @Nullable ListingResume resume,
+    // True when this call should list one page and return a resume rather than drain the iterator.
+    boolean pagedListing
 ) {
     /**
      * As the canonical constructor, with {@link TransportVersion#current()} as the minimum transport version.
@@ -128,6 +133,8 @@ public record SplitDiscoveryContext(
             listingMemory,
             taskConcurrency,
             TransportVersion.current(),
+            false,
+            null,
             false
         );
     }
@@ -175,6 +182,56 @@ public record SplitDiscoveryContext(
             listingMemory,
             taskConcurrency,
             minTransportVersion,
+            false,
+            null,
+            false
+        );
+    }
+
+    /**
+     * As the canonical constructor, with no resume and eager listing. Production callers that want
+     * paged listing must use the canonical constructor.
+     */
+    public SplitDiscoveryContext(
+        SourceMetadata metadata,
+        FileList fileList,
+        Map<StoragePath, SchemaReconciliation.FileSchemaInfo> schemaMap,
+        Map<String, Object> config,
+        PartitionMetadata partitionInfo,
+        List<Expression> filterHints,
+        ExternalSchema querySchema,
+        @Nullable ExternalSchema unifiedSchema,
+        int maxRecordBytes,
+        BooleanSupplier isCancelled,
+        DeclaredReadSpec declaredReadSpec,
+        Set<String> metadataColumnNames,
+        @Nullable Set<String> retainedPartitionKeys,
+        int rowLimit,
+        @Nullable PlanningMemory listingMemory,
+        int taskConcurrency,
+        TransportVersion minTransportVersion,
+        boolean filteredLimit
+    ) {
+        this(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            null,
             false
         );
     }
@@ -263,7 +320,90 @@ public record SplitDiscoveryContext(
             listingMemory,
             taskConcurrency,
             minTransportVersion,
-            filteredLimit
+            filteredLimit,
+            resume,
+            pagedListing
+        );
+    }
+
+    /** Same context with a new listing resume. Used to fetch the next page. */
+    public SplitDiscoveryContext withResume(@Nullable ListingResume newResume) {
+        return new SplitDiscoveryContext(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            newResume,
+            pagedListing
+        );
+    }
+
+    /** Same context requesting one listing page rather than an eager drain. */
+    public SplitDiscoveryContext withPagedListing(boolean newPagedListing) {
+        return new SplitDiscoveryContext(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            isCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            resume,
+            newPagedListing
+        );
+    }
+
+    /**
+     * Rebinds live cancel and listing-memory for a refill. Those two are query-lifetime objects,
+     * not values snapshotted into the continuation.
+     */
+    public SplitDiscoveryContext withLive(BooleanSupplier newIsCancelled, @Nullable PlanningMemory newListingMemory) {
+        return new SplitDiscoveryContext(
+            metadata,
+            fileList,
+            schemaMap,
+            config,
+            partitionInfo,
+            filterHints,
+            querySchema,
+            unifiedSchema,
+            maxRecordBytes,
+            newIsCancelled,
+            declaredReadSpec,
+            metadataColumnNames,
+            retainedPartitionKeys,
+            rowLimit,
+            newListingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            resume,
+            pagedListing
         );
     }
 
@@ -454,7 +594,7 @@ public record SplitDiscoveryContext(
         // when the survivor map is frozen. A provided set is authoritative aside from those three keys.
         retainedPartitionKeys = retainedPartitionKeys == null ? null : Set.copyOf(retainedPartitionKeys);
         if (taskConcurrency <= 0) {
-            taskConcurrency = ExternalLimitSplits.DEFAULT_TASK_CONCURRENCY;
+            taskConcurrency = ExternalLimitSplits.defaultTaskConcurrency(Settings.EMPTY);
         }
         if (minTransportVersion == null) {
             throw new IllegalArgumentException("minTransportVersion cannot be null");

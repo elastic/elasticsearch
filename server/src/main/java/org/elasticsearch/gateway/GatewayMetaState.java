@@ -31,8 +31,8 @@ import org.elasticsearch.cluster.version.CompatibilityVersions;
 import org.elasticsearch.common.settings.Settings;
 import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.EsExecutors;
-import org.elasticsearch.common.util.concurrent.EsThreadPoolExecutor;
 import org.elasticsearch.core.IOUtils;
+import org.elasticsearch.core.Nullable;
 import org.elasticsearch.env.BuildVersion;
 import org.elasticsearch.env.NodeMetadata;
 import org.elasticsearch.index.IndexVersions;
@@ -50,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
@@ -70,11 +71,13 @@ import static org.elasticsearch.common.util.concurrent.EsExecutors.daemonThreadF
 public class GatewayMetaState implements Closeable {
 
     /**
-     * Fake node ID for a voting configuration written by a master-ineligible data node to indicate that its on-disk state is potentially
-     * stale (since it is written asynchronously after application, rather than before acceptance). This node ID means that if the node is
-     * restarted as a master-eligible node then it does not win any elections until it has received a fresh cluster state.
+     * Fake node ID for a voting configuration written by a master-ineligible node to indicate that its on-disk state cannot be used to
+     * start as master. If the node restarts as master-eligible, it cannot win an election until it has received a fresh cluster state.
      */
     public static final String STALE_STATE_CONFIG_NODE_ID = "STALE_STATE_CONFIG";
+    static final CoordinationMetadata.VotingConfiguration STALE_STATE_CONFIGURATION = new CoordinationMetadata.VotingConfiguration(
+        Collections.singleton(STALE_STATE_CONFIG_NODE_ID)
+    );
 
     // Set by calling start()
     private final SetOnce<PersistedState> persistedState = new SetOnce<>();
@@ -157,7 +160,7 @@ public class GatewayMetaState implements Closeable {
             );
         }
 
-        return createInMemoryPersistedState(
+        return createCoordinatingOnlyPersistedState(
             settings,
             transportService,
             clusterService,
@@ -199,9 +202,8 @@ public class GatewayMetaState implements Closeable {
                 persistedState = new LucenePersistedState(persistedClusterStateService, currentTerm, clusterState);
             } else {
                 persistedState = new AsyncPersistedState(
-                    settings,
-                    transportService.getThreadPool(),
-                    new LucenePersistedState(persistedClusterStateService, currentTerm, clusterState)
+                    new LucenePersistedState(persistedClusterStateService, currentTerm, clusterState),
+                    createAsyncPersistedStateExecutor(settings, transportService.getThreadPool())
                 );
             }
             if (DiscoveryNode.canContainData(settings)) {
@@ -228,7 +230,7 @@ public class GatewayMetaState implements Closeable {
         return persistedState;
     }
 
-    private PersistedState createInMemoryPersistedState(
+    private PersistedState createCoordinatingOnlyPersistedState(
         Settings settings,
         TransportService transportService,
         ClusterService clusterService,
@@ -236,32 +238,23 @@ public class GatewayMetaState implements Closeable {
         PersistedClusterStateService persistedClusterStateService,
         CompatibilityVersions compatibilityVersions
     ) throws IOException {
-        final long currentTerm = 0L;
-        final ClusterState clusterState = prepareInitialClusterState(
+        final ClusterState emptyClusterState = prepareInitialClusterState(
             transportService,
             clusterService,
             ClusterState.builder(ClusterName.CLUSTER_NAME_SETTING.get(settings)).build(),
             compatibilityVersions
         );
         if (persistedClusterStateService.getDataPaths().length > 0) {
-            // write empty cluster state just so that we have a persistent node id. There is no need to write out global metadata with
-            // cluster uuid as coordinating-only nodes do not snap into a cluster as they carry no state
-            try (PersistedClusterStateService.Writer persistenceWriter = persistedClusterStateService.createWriter()) {
-                persistenceWriter.writeFullStateAndCommit(currentTerm, clusterState);
-            }
             // delete legacy cluster state files
             metaStateService.deleteAll();
-            // write legacy node metadata to prevent downgrades from spawning empty cluster state
-            NodeMetadata.FORMAT.writeAndCleanup(
-                new NodeMetadata(
-                    persistedClusterStateService.getNodeId(),
-                    BuildVersion.current(),
-                    clusterState.metadata().oldestIndexVersionAllProjects()
-                ),
-                persistedClusterStateService.getDataPaths()
-            );
+            final var onDiskState = persistedClusterStateService.loadBestOnDiskState();
+            if (onDiskState.empty()) {
+                // A fresh node needs an on-disk state to retain its persistent node ID.
+                persistedClusterStateService.writeFullStateAndLegacyNodeMetadata(0L, emptyClusterState);
+            }
+            return new CoordinatingOnlyPersistedState(onDiskState, emptyClusterState, persistedClusterStateService);
         }
-        return new InMemoryPersistedState(currentTerm, clusterState);
+        return new InMemoryPersistedState(0L, emptyClusterState);
     }
 
     // exposed so it can be overridden by tests
@@ -378,13 +371,85 @@ public class GatewayMetaState implements Closeable {
         IOUtils.close(persistedState.get());
     }
 
-    // visible for testing
-    public boolean allPendingAsyncStatesWritten() {
-        final PersistedState ps = persistedState.get();
-        if (ps instanceof AsyncPersistedState) {
-            return ((AsyncPersistedState) ps).allPendingAsyncStatesWritten();
-        } else {
-            return true;
+    /**
+     * Discards older metadata on the first commit, retaining the startup term and accepted position that constrain future votes.
+     * Persists the committed cluster UUID if the startup term is nonzero.
+     * <p>
+     * This is mostly to handle the (rare but possible) case of a master-eligible node being restarted as master-ineligible and then
+     * becoming master-eligible again later on. It might never join the cluster as a master-ineligible node, for instance if it was the only
+     * master-eligible node before the restart. In that case we need to keep hold of the on-disk state to allow the user to fix their
+     * configuration by restarting the node as master-eligible again. On the other hand if it _does_ join a cluster as a master-ineligible
+     * node then none of its votes count for anything and do not need to be persisted. We still need to keep a record of how it voted while
+     * it was master-eligible, i.e. the on-disk current term and last-accepted term and version. But once we've seen a fresher commit, this
+     * node knows it will never be able to use its on-disk state to become master, so it is ok to  discard everything apart from the voting
+     * record, and the cluster UUID.
+     * <p>
+     * NB we assume every node joins the cluster (i.e. applies at least one commit between major upgrades). Note in particular that if a
+     * node fails to join the cluster then it doesn't change this version-specific data on disk which means it can be downgraded back to
+     * its previous version, which might well help fix whatever is going wrong.
+     */
+    static final class CoordinatingOnlyPersistedState extends InMemoryPersistedState {
+        private final long startupTerm;
+        private final PersistedClusterStateService persistedClusterStateService;
+        @Nullable
+        private ClusterState stateForPersistence;
+
+        CoordinatingOnlyPersistedState(
+            PersistedClusterStateService.OnDiskState onDiskState,
+            ClusterState initialState,
+            PersistedClusterStateService persistedClusterStateService
+        ) {
+            super(
+                onDiskState.currentTerm,
+                ClusterState.builder(initialState).version(onDiskState.lastAcceptedVersion).metadata(onDiskState.metadata).build()
+            );
+            this.startupTerm = onDiskState.currentTerm;
+            this.persistedClusterStateService = persistedClusterStateService;
+            this.stateForPersistence = ClusterState.builder(initialState.getClusterName())
+                .version(onDiskState.lastAcceptedVersion)
+                .metadata(
+                    Metadata.builder()
+                        .coordinationMetadata(
+                            CoordinationMetadata.builder()
+                                .term(onDiskState.metadata.coordinationMetadata().term())
+                                .lastAcceptedConfiguration(STALE_STATE_CONFIGURATION)
+                                .lastCommittedConfiguration(STALE_STATE_CONFIGURATION)
+                                .build()
+                        )
+                )
+                .build();
+        }
+
+        @Override
+        public void markLastAcceptedStateAsCommitted() {
+            super.markLastAcceptedStateAsCommitted();
+            if (stateForPersistence != null) {
+                final ClusterState committedState = getLastAcceptedState();
+                // The master sends a commit only after this incarnation acknowledges the publication. Acknowledging it requires
+                // accepting a state strictly fresher than the startup state.
+                assert committedState.term() > stateForPersistence.term()
+                    || (committedState.term() == stateForPersistence.term() && committedState.version() > stateForPersistence.version());
+                final ClusterState stateToWrite;
+                if (startupTerm == 0L) {
+                    // A node with no recorded votes may join a different cluster after restarting.
+                    stateToWrite = stateForPersistence;
+                    assert stateToWrite.metadata().clusterUUIDCommitted() == false;
+                } else {
+                    stateToWrite = ClusterState.builder(stateForPersistence)
+                        .metadata(
+                            Metadata.builder(stateForPersistence.metadata())
+                                .clusterUUID(committedState.metadata().clusterUUID())
+                                .clusterUUIDCommitted(true)
+                        )
+                        .build();
+                }
+                try {
+                    persistedClusterStateService.writeFullStateAndLegacyNodeMetadata(startupTerm, stateToWrite);
+                } catch (IOException e) {
+                    throw new ElasticsearchException(e);
+                }
+                stateForPersistence = null;
+            }
         }
     }
 
@@ -394,26 +459,18 @@ public class GatewayMetaState implements Closeable {
 
         static final String THREAD_NAME = "AsyncLucenePersistedState#updateTask";
 
-        private final EsThreadPoolExecutor threadPoolExecutor;
         private final PersistedState persistedState;
+        private final ExecutorService threadPoolExecutor;
 
         boolean newCurrentTermQueued = false;
         boolean newStateQueued = false;
 
         private final Object mutex = new Object();
 
-        AsyncPersistedState(Settings settings, ThreadPool threadPool, PersistedState persistedState) {
+        AsyncPersistedState(PersistedState persistedState, ExecutorService threadPoolExecutor) {
             super(persistedState.getCurrentTerm(), persistedState.getLastAcceptedState());
-            final String nodeName = Objects.requireNonNull(Node.NODE_NAME_SETTING.get(settings));
-            threadPoolExecutor = EsExecutors.newFixed(
-                nodeName + "/" + THREAD_NAME,
-                1,
-                1,
-                daemonThreadFactory(nodeName, THREAD_NAME),
-                threadPool.getThreadContext(),
-                EsExecutors.TaskTrackingConfig.DO_NOT_TRACK
-            );
             this.persistedState = persistedState;
+            this.threadPoolExecutor = threadPoolExecutor;
         }
 
         @Override
@@ -450,7 +507,6 @@ public class GatewayMetaState implements Closeable {
 
         private void scheduleUpdate() {
             assert Thread.holdsLock(mutex);
-            assert threadPoolExecutor.getQueue().isEmpty() : "threadPoolExecutor queue not empty";
             threadPoolExecutor.execute(new AbstractRunnable() {
 
                 @Override
@@ -494,14 +550,10 @@ public class GatewayMetaState implements Closeable {
             });
         }
 
-        static final CoordinationMetadata.VotingConfiguration staleStateConfiguration = new CoordinationMetadata.VotingConfiguration(
-            Collections.singleton(STALE_STATE_CONFIG_NODE_ID)
-        );
-
         static ClusterState resetVotingConfiguration(ClusterState clusterState) {
             CoordinationMetadata newCoordinationMetadata = CoordinationMetadata.builder(clusterState.coordinationMetadata())
-                .lastAcceptedConfiguration(staleStateConfiguration)
-                .lastCommittedConfiguration(staleStateConfiguration)
+                .lastAcceptedConfiguration(STALE_STATE_CONFIGURATION)
+                .lastCommittedConfiguration(STALE_STATE_CONFIGURATION)
                 .build();
             return ClusterState.builder(clusterState)
                 .metadata(clusterState.metadata().withCoordinationMetadata(newCoordinationMetadata))
@@ -512,19 +564,24 @@ public class GatewayMetaState implements Closeable {
         public void close() throws IOException {
             try {
                 ThreadPool.terminate(threadPoolExecutor, 10, TimeUnit.SECONDS);
+                // doesn't matter if this drops a pending write on shutdown
             } finally {
                 persistedState.close();
             }
         }
+    }
 
-        boolean allPendingAsyncStatesWritten() {
-            synchronized (mutex) {
-                if (newCurrentTermQueued || newStateQueued) {
-                    return false;
-                }
-                return threadPoolExecutor.getActiveCount() == 0;
-            }
-        }
+    // exposed so it can be overridden by tests
+    ExecutorService createAsyncPersistedStateExecutor(Settings settings, ThreadPool threadPool) {
+        final String nodeName = Objects.requireNonNull(Node.NODE_NAME_SETTING.get(settings));
+        return EsExecutors.newFixed(
+            nodeName + "/" + AsyncPersistedState.THREAD_NAME,
+            1,
+            1,
+            daemonThreadFactory(nodeName, AsyncPersistedState.THREAD_NAME),
+            threadPool.getThreadContext(),
+            EsExecutors.TaskTrackingConfig.DO_NOT_TRACK
+        );
     }
 
     /**

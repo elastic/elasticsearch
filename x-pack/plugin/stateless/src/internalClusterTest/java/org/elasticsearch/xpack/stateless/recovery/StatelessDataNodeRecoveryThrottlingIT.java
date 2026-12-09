@@ -28,8 +28,12 @@ import org.elasticsearch.cluster.routing.allocation.decider.Decision;
 import org.elasticsearch.cluster.routing.allocation.decider.EnableAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.ShardsLimitAllocationDecider;
 import org.elasticsearch.cluster.routing.allocation.decider.ThrottlingAllocationDecider;
+import org.elasticsearch.cluster.service.ClusterService;
+import org.elasticsearch.common.blobstore.OperationPurpose;
+import org.elasticsearch.common.io.stream.InputStreamStreamInput;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.RatioValue;
 import org.elasticsearch.core.CheckedRunnable;
 import org.elasticsearch.core.TimeValue;
@@ -49,17 +53,21 @@ import org.elasticsearch.xpack.shutdown.PutShutdownNodeAction;
 import org.elasticsearch.xpack.shutdown.ShutdownPlugin;
 import org.elasticsearch.xpack.stateless.AbstractStatelessPluginIntegTestCase;
 import org.elasticsearch.xpack.stateless.allocation.StatelessThrottlingConcurrentRecoveriesAllocationDecider;
+import org.elasticsearch.xpack.stateless.engine.translog.CompoundTranslogHeader;
 import org.elasticsearch.xpack.stateless.reshard.ReshardIndexRequest;
 import org.elasticsearch.xpack.stateless.reshard.SplitSourceService;
 import org.elasticsearch.xpack.stateless.reshard.TransportReshardAction;
 import org.elasticsearch.xpack.stateless.reshard.TransportReshardSplitAction;
 import org.junit.After;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -69,11 +77,15 @@ import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import static org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type.SIGTERM;
+import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
+import static org.elasticsearch.xpack.stateless.commits.HollowShardsService.STATELESS_HOLLOW_INDEX_SHARDS_ENABLED;
 import static org.elasticsearch.xpack.stateless.recovery.TransportStatelessPrimaryRelocationHandoffAction.PRIMARY_CONTEXT_HANDOFF_ACTION_NAME;
+import static org.hamcrest.Matchers.anEmptyMap;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.greaterThan;
 import static org.hamcrest.Matchers.hasKey;
+import static org.hamcrest.Matchers.not;
 
 /// Integration tests for the data node recovery throttling limits on stateless indexing and search nodes.
 ///
@@ -86,13 +98,15 @@ public class StatelessDataNodeRecoveryThrottlingIT extends AbstractStatelessPlug
     /// The smallest allowed per-heap-GB ratio, which deterministically sets heap-based limit to 1.
     private static final double MIN_PER_HEAP_GB = Double.MIN_NORMAL;
 
-    /// Unthrottle master-side limits.
+    /// Unthrottle master-side allocation and data node limits. Each test customizes its own throttle.
     @Override
     protected Settings.Builder nodeSettings() {
         return super.nodeSettings().put(
             ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_RECOVERIES_SETTING.getKey(),
             Integer.MAX_VALUE
         )
+            .put(unthrottledIncomingRecoveryNodeSettings())
+            .put(unthrottledOutgoingRecoveryNodeSettings())
             .put(
                 ThrottlingAllocationDecider.CLUSTER_ROUTING_ALLOCATION_NODE_CONCURRENT_OUTGOING_RECOVERIES_SETTING.getKey(),
                 Integer.MAX_VALUE
@@ -108,7 +122,7 @@ public class StatelessDataNodeRecoveryThrottlingIT extends AbstractStatelessPlug
             .put(
                 StatelessThrottlingConcurrentRecoveriesAllocationDecider.MIN_HEAP_REQUIRED_FOR_CONCURRENT_PRIMARY_RECOVERIES_SETTING
                     .getKey(),
-                "0b"
+                ByteSizeValue.ZERO
             )
             .put(
                 StatelessThrottlingConcurrentRecoveriesAllocationDecider.CONCURRENT_PRIMARY_RECOVERIES_PER_HEAP_GB.getKey(),
@@ -586,184 +600,6 @@ public class StatelessDataNodeRecoveryThrottlingIT extends AbstractStatelessPlug
         internalCluster().stopNode(shuttingDownNode);
     }
 
-    /// Same as [#testRelocationsAwayFromShuttingDownNodeAreNotStarvedBySplitTargets], except that the relocations are created
-    /// before their source node is marked for shutdown, so the master assigns them a priority below the split targets. The
-    /// target node should then raise the priority of the queued relocations once their source node is marked for removal.
-    public void testRelocationsStartedBeforeSourceNodeShutdownAreNotStarvedBySplitTargets() throws Exception {
-        startMasterOnlyNode();
-        final int maxConcurrentRecoveries = between(1, 3);
-        final int queuedSplits = between(1, 3);
-        final int sourceShards = maxConcurrentRecoveries + queuedSplits;
-        final int relocations = between(1, maxConcurrentRecoveries);
-
-        final var shuttingDownNode = startIndexNode();
-        final var splitSourceNode = startIndexNode(
-            // The unowned documents grace period would otherwise delay the completion of the reshard by minutes
-            Settings.builder().put(SplitSourceService.RESHARD_SPLIT_DELETE_UNOWNED_GRACE_PERIOD.getKey(), TimeValue.ZERO).build()
-        );
-        final var targetNode = startIndexNode(incomingDataNodeThrottlingSettings(maxConcurrentRecoveries, 100, false));
-
-        final var evacuatedIndex = randomIndexName();
-        createIndex(
-            evacuatedIndex,
-            indexSettings(relocations, 0).put(
-                IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name",
-                splitSourceNode + "," + targetNode
-            ).build()
-        );
-        // All the split sources are allocated to the split source node. Limiting the index to sourceShards shards per
-        // node then keeps the split targets off the split source node, so they are all allocated to the target node.
-        final var reshardedIndex = randomIndexName();
-        createIndex(
-            reshardedIndex,
-            indexSettings(sourceShards, 0).put(
-                IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name",
-                shuttingDownNode + "," + targetNode
-            ).put(ShardsLimitAllocationDecider.INDEX_TOTAL_SHARDS_PER_NODE_SETTING.getKey(), sourceShards).build()
-        );
-        indexDocs(evacuatedIndex, between(1, 50));
-        indexDocs(reshardedIndex, between(1, 50));
-        flush(evacuatedIndex, reshardedIndex);
-        ensureGreen(evacuatedIndex, reshardedIndex);
-
-        // From now on, both the evacuated shards and the split targets may only be allocated to the target node. Rebalancing is
-        // disabled (see nodeSettings), so the existing shards stay where they are until the shutdown forces the evacuated ones to move.
-        updateIndexSettings(
-            Settings.builder().put(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name", splitSourceNode),
-            evacuatedIndex
-        );
-        updateIndexSettings(
-            Settings.builder().put(IndexMetadata.INDEX_ROUTING_EXCLUDE_GROUP_PREFIX + "._name", shuttingDownNode),
-            reshardedIndex
-        );
-
-        // Stall the splits on the source node, so that the split targets keep their recovery slots on the target node
-        final var stallSplits = new AtomicBoolean(true);
-        final var stalledSplits = new LinkedBlockingQueue<CheckedRunnable<Exception>>();
-        final var allRunningSplitsStalled = new CountDownLatch(maxConcurrentRecoveries);
-        MockTransportService.getInstance(splitSourceNode)
-            .addRequestHandlingBehavior(TransportReshardSplitAction.START_SPLIT_ACTION_NAME, (handler, request, channel, task) -> {
-                synchronized (stalledSplits) {
-                    if (stallSplits.get()) {
-                        stalledSplits.add(() -> handler.messageReceived(request, channel, task));
-                        allRunningSplitsStalled.countDown();
-                        return;
-                    }
-                }
-                handler.messageReceived(request, channel, task);
-            });
-        final var splitSourceExecutor = internalCluster().getInstance(ThreadPool.class, splitSourceNode).generic();
-        final Runnable releaseOneSplit = () -> {
-            final var stalledSplit = stalledSplits.poll();
-            assertNotNull(stalledSplit);
-            splitSourceExecutor.execute(() -> {
-                try {
-                    stalledSplit.run();
-                } catch (Exception e) {
-                    throw new AssertionError(e);
-                }
-            });
-        };
-
-        // Stall the handoffs of the relocations, so that the relocations keep their recovery slots once started.
-        final var stallHandoffs = new AtomicBoolean(true);
-        final var stalledHandoffs = new ConcurrentLinkedQueue<CheckedRunnable<Exception>>();
-        MockTransportService.getInstance(targetNode)
-            .addRequestHandlingBehavior(PRIMARY_CONTEXT_HANDOFF_ACTION_NAME, (handler, request, channel, task) -> {
-                synchronized (stalledHandoffs) {
-                    if (stallHandoffs.get()) {
-                        stalledHandoffs.add(() -> handler.messageReceived(request, channel, task));
-                        return;
-                    }
-                }
-                handler.messageReceived(request, channel, task);
-            });
-        final var targetExecutor = internalCluster().getInstance(ThreadPool.class, targetNode).generic();
-
-        safeGet(client().execute(TransportReshardAction.TYPE, new ReshardIndexRequest(reshardedIndex)));
-        awaitRecoveryCountStats(
-            Map.of(
-                targetNode,
-                stats -> stats.currentFromStore() == maxConcurrentRecoveries && stats.currentFromStoreQueued() == queuedSplits
-            )
-        );
-        safeAwait(allRunningSplitsStalled);
-        assertThat(stalledSplits.size(), equalTo(maxConcurrentRecoveries));
-
-        // The evacuated shards are not preferred on their node, so they relocate to the target node with a priority
-        // below the split targets, and queue behind them
-        NotPreferredToRemainDecider.nodeId = getNodeId(shuttingDownNode);
-        ClusterRerouteUtils.reroute(client());
-        awaitRecoveryCountStats(
-            Map.of(
-                targetNode,
-                stats -> stats.currentAsTarget() == 0
-                    && stats.currentAsTargetQueued() == relocations
-                    && stats.currentFromStore() == maxConcurrentRecoveries
-                    && stats.currentFromStoreQueued() == queuedSplits
-            )
-        );
-        // Before the shutdown, the relocations have the priority the master assigned to them, which is below the split targets
-        final var prioritiesBeforeShutdown = getRelocationPriorities(evacuatedIndex, targetNode, relocations);
-        assertThat(prioritiesBeforeShutdown.size(), equalTo(relocations));
-        assertThat(prioritiesBeforeShutdown.values(), everyItem(equalTo(RecoveryPriority.RELOCATION_CAN_REMAIN_NOT_PREFERRED)));
-
-        // Shut down the source node of the relocations, which are still queued on the target node behind the split targets.
-        // The put-shutdown response is only sent once every node has applied the shutdown, and the target node raises the
-        // priority of its queued relocations while applying it.
-        triggerSigtermShutdown(shuttingDownNode);
-        final var priorities = getRelocationPriorities(evacuatedIndex, targetNode, relocations);
-        assertThat(priorities.size(), equalTo(relocations));
-        assertThat(priorities.values(), everyItem(equalTo(RecoveryPriority.RELOCATION_CAN_REMAIN_NO)));
-        awaitRecoveryCountStats(
-            Map.of(
-                targetNode,
-                stats -> stats.currentAsTarget() == 0
-                    && stats.currentAsTargetQueued() == relocations
-                    && stats.currentFromStore() == maxConcurrentRecoveries
-                    && stats.currentFromStoreQueued() == queuedSplits
-            )
-        );
-
-        // Let some splits complete: the slots they free must go to the relocations, not to the queued splits
-        final int releasedSplits = between(1, relocations);
-        for (int i = 0; i < releasedSplits; i++) {
-            releaseOneSplit.run();
-        }
-        awaitRecoveryCountStats(
-            Map.of(
-                targetNode,
-                stats -> stats.currentAsTarget() == releasedSplits
-                    && stats.currentAsTargetQueued() == relocations - releasedSplits
-                    && stats.currentFromStore() == maxConcurrentRecoveries - releasedSplits
-                    && stats.currentFromStoreQueued() == queuedSplits
-            )
-        );
-
-        // Release everything and let the reshard and the evacuation complete
-        synchronized (stalledSplits) {
-            stallSplits.set(false);
-        }
-        while (stalledSplits.isEmpty() == false) {
-            releaseOneSplit.run();
-        }
-        synchronized (stalledHandoffs) {
-            stallHandoffs.set(false);
-        }
-        stalledHandoffs.forEach(handoff -> targetExecutor.execute(() -> {
-            try {
-                handoff.run();
-            } catch (Exception e) {
-                throw new AssertionError(e);
-            }
-        }));
-        awaitClusterState(state -> state.projectState().metadata().index(reshardedIndex).getReshardingMetadata() == null);
-        ensureGreen(evacuatedIndex, reshardedIndex);
-        final var state = internalCluster().clusterService().state();
-        assertThat(state.getRoutingNodes().node(getNodeId(shuttingDownNode)).size(), equalTo(0));
-        internalCluster().stopNode(shuttingDownNode);
-    }
-
     /// A relocation that starts before its source node is marked for removal keeps, in the routing table, the priority that
     /// the master assigned to it. Once its source node is marked for removal, the target node raises the priority of the
     /// relocations still queued on it, and the recovery API reports the raised priority. The relocation that had already
@@ -872,6 +708,164 @@ public class StatelessDataNodeRecoveryThrottlingIT extends AbstractStatelessPlug
         internalCluster().stopNode(sourceNode);
     }
 
+    /// See elastic/elasticsearch-serverless#8464
+    /// A shard registers with the translog replicator after its recovery starts (post `ThrottlingRecoveryService` queuing).
+    /// Otherwise, the translog files the node uploads for other shards in the meantime would contain an empty entry for the
+    /// shard, leading to potential data loss during translog recovery. Moving the registration post queuing reduces the
+    /// window but does not cover uploads between the start of the recovery and its post-replay commit.
+    public void testTranslogNotRegisteredUntilRecoveryStarts() throws Exception {
+        startMasterOnlyNode();
+        final var indexNode = startIndexNode(
+            Settings.builder()
+                .put(incomingDataNodeThrottlingSettings(1, 100, false))
+                .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+                // Hollow shards recover without replaying the translog. Keep them disabled.
+                .put(STATELESS_HOLLOW_INDEX_SHARDS_ENABLED.getKey(), false)
+                .build()
+        );
+        ensureStableCluster(2);
+        final var nodeEphemeralId = getNodeEphemeralId(indexNode);
+
+        final var blockedIndexName = randomIndexName();
+        final var queuedIndexName = randomIndexName();
+        final var otherIndexName = randomIndexName();
+        final var indexSettings = indexSettings(1, 0).put(IndexSettings.INDEX_REFRESH_INTERVAL_SETTING.getKey(), TimeValue.MINUS_ONE)
+            .build();
+        createIndex(blockedIndexName, indexSettings);
+        createIndex(queuedIndexName, indexSettings);
+        createIndex(otherIndexName, indexSettings);
+        ensureGreen(blockedIndexName, queuedIndexName, otherIndexName);
+
+        // Not flushed: these operations are only durable in the translog files of the index node
+        final int docs = between(1, 10);
+        indexDocs(queuedIndexName, docs);
+
+        // Hold the recovery of one shard so that it keeps the only recovery slot of the index node
+        final var releaseBlockedRecovery = new SubscribableListener<Void>();
+        internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, indexNode).setNewDelegate(new IndexEventListener() {
+            @Override
+            public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                if (indexShard.shardId().getIndexName().equals(blockedIndexName)) {
+                    releaseBlockedRecovery.addListener(listener);
+                } else {
+                    listener.onResponse(null);
+                }
+            }
+        });
+        try {
+            // The single index node gets both shards back, with the same node ephemeral id
+            findIndexShard(resolveIndex(blockedIndexName), 0).failShard("failure", new Exception("boom"));
+            awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1));
+            findIndexShard(resolveIndex(queuedIndexName), 0).failShard("failure", new Exception("boom"));
+            awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1 && stats.currentFromStoreQueued() == 1));
+
+            // The latest translog file holds operations of the previous copy of the queued shard
+            final var queuedShardId = new ShardId(resolveIndex(queuedIndexName), 0);
+            final var headersBeforeQueuedUploads = readTranslogHeaders(indexNode, nodeEphemeralId);
+            final var lastHeaderBeforeQueuedUploads = headersBeforeQueuedUploads.lastEntry().getValue();
+            assertThat(lastHeaderBeforeQueuedUploads.metadata(), hasKey(queuedShardId));
+            assertThat(lastHeaderBeforeQueuedUploads.metadata().get(queuedShardId).operations().totalOps(), greaterThan(0L));
+
+            // Upload translog files while the recovery of the recreated shard is queued
+            indexDocs(otherIndexName, between(1, 10));
+
+            // These translog files have no entry for the queued shard, so they do not hide the files of its previous copy
+            final var otherShardId = new ShardId(resolveIndex(otherIndexName), 0);
+            final var queuedUploadHeaders = readTranslogHeaders(indexNode, nodeEphemeralId).tailMap(
+                headersBeforeQueuedUploads.lastKey(),
+                false
+            );
+            assertThat(queuedUploadHeaders, not(anEmptyMap()));
+            for (final var header : queuedUploadHeaders.values()) {
+                assertThat(header.metadata(), hasKey(otherShardId));
+                assertThat(header.metadata(), not(hasKey(queuedShardId)));
+            }
+        } finally {
+            releaseBlockedRecovery.onResponse(null);
+        }
+
+        ensureGreen(blockedIndexName, queuedIndexName);
+        // The recreated shard recovered from the translog files of the same node ephemeral id
+        assertThat(getNodeEphemeralId(indexNode), equalTo(nodeEphemeralId));
+        final var seqNoStats = findIndexShard(resolveIndex(queuedIndexName), 0).seqNoStats();
+        assertThat(seqNoStats.getMaxSeqNo(), equalTo((long) docs - 1));
+        assertThat(seqNoStats.getLocalCheckpoint(), equalTo((long) docs - 1));
+    }
+
+    public void testShardClosedWhileRecoveryQueuedNeverRegistersWithTranslogReplicator() throws Exception {
+        startMasterOnlyNode();
+        final var indexNode = startIndexNode(
+            Settings.builder()
+                .put(incomingDataNodeThrottlingSettings(1, 100, false))
+                .put(disableIndexingDiskAndMemoryControllersNodeSettings())
+                .build()
+        );
+        ensureStableCluster(2);
+
+        final var blockedIndexName = randomIndexName();
+        final var queuedIndexName = randomIndexName();
+        final var indexSettings = indexSettings(1, 0).build();
+        createIndex(blockedIndexName, indexSettings);
+        createIndex(queuedIndexName, indexSettings);
+        ensureGreen(blockedIndexName, queuedIndexName);
+        indexDocs(queuedIndexName, between(1, 10));
+
+        final var translogReplicator = getTranslogReplicator(indexNode);
+        final var queuedShardId = new ShardId(resolveIndex(queuedIndexName), 0);
+        assertTrue(translogReplicator.isRegistered(queuedShardId));
+
+        // Hold the recovery of one shard so that it keeps the only recovery slot of the index node
+        final var releaseBlockedRecovery = new SubscribableListener<Void>();
+        internalCluster().getInstance(MockIndexEventListener.TestEventListener.class, indexNode).setNewDelegate(new IndexEventListener() {
+            @Override
+            public void beforeIndexShardRecovery(IndexShard indexShard, IndexSettings indexSettings, ActionListener<Void> listener) {
+                if (indexShard.shardId().getIndexName().equals(blockedIndexName)) {
+                    releaseBlockedRecovery.addListener(listener);
+                } else {
+                    listener.onResponse(null);
+                }
+            }
+        });
+        try {
+            findIndexShard(resolveIndex(blockedIndexName), 0).failShard("failure", new Exception("boom"));
+            awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1));
+            findIndexShard(resolveIndex(queuedIndexName), 0).failShard("failure", new Exception("boom"));
+            awaitRecoveryCountStats(Map.of(indexNode, stats -> stats.currentFromStore() == 1 && stats.currentFromStoreQueued() == 1));
+
+            // The previous copy unregistered when its store closed, and the recreated copy does not register while queued
+            assertFalse(translogReplicator.isRegistered(queuedShardId));
+
+            // Close the queued shard before its recovery starts
+            assertAcked(indicesAdmin().prepareDelete(queuedIndexName));
+            // The index node removes the index while applying the cluster state that deletes it
+            awaitClusterState(indexNode, state -> state.projectState().metadata().hasIndex(queuedShardId.getIndex()) == false);
+            assertFalse(translogReplicator.isRegistered(queuedShardId));
+        } finally {
+            releaseBlockedRecovery.onResponse(null);
+        }
+
+        ensureGreen(blockedIndexName);
+        assertTrue(translogReplicator.isRegistered(new ShardId(resolveIndex(blockedIndexName), 0)));
+        assertFalse(translogReplicator.isRegistered(queuedShardId));
+    }
+
+    private static String getNodeEphemeralId(String nodeName) {
+        return internalCluster().getInstance(ClusterService.class, nodeName).localNode().getEphemeralId();
+    }
+
+    /// Returns the header of each translog file uploaded by the node with the given ephemeral id, by translog file generation.
+    private static NavigableMap<Long, CompoundTranslogHeader> readTranslogHeaders(String nodeName, String nodeEphemeralId)
+        throws IOException {
+        final var blobContainer = getObjectStoreService(nodeName).getTranslogBlobContainer(nodeEphemeralId);
+        final NavigableMap<Long, CompoundTranslogHeader> headers = new TreeMap<>();
+        for (final var blobName : blobContainer.listBlobs(OperationPurpose.TRANSLOG).keySet()) {
+            try (var streamInput = new InputStreamStreamInput(blobContainer.readBlob(OperationPurpose.TRANSLOG, blobName))) {
+                headers.put(Long.parseLong(blobName), CompoundTranslogHeader.readFromStore(blobName, streamInput));
+            }
+        }
+        return headers;
+    }
+
     /// Registers a [org.elasticsearch.cluster.metadata.SingleNodeShutdownMetadata.Type#SIGTERM] shutdown for the given
     /// node, which marks it for removal.
     private void triggerSigtermShutdown(String nodeName) {
@@ -971,7 +965,7 @@ public class StatelessDataNodeRecoveryThrottlingIT extends AbstractStatelessPlug
         // `max(1, round(heapGb * 0))` allows a single concurrent primary relocation whatever the heap.
         settings.put(
             StatelessThrottlingConcurrentRecoveriesAllocationDecider.MIN_HEAP_REQUIRED_FOR_CONCURRENT_PRIMARY_RECOVERIES_SETTING.getKey(),
-            "0b"
+            ByteSizeValue.ZERO
         ).put(StatelessThrottlingConcurrentRecoveriesAllocationDecider.CONCURRENT_PRIMARY_RECOVERIES_PER_HEAP_GB.getKey(), 0.0);
         updateClusterSettings(settings);
 

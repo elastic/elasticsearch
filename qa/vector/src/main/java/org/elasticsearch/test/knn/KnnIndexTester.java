@@ -45,6 +45,7 @@ import org.elasticsearch.gpu.codec.ES92GpuHnswSQVectorsFormat;
 import org.elasticsearch.gpu.codec.ES92GpuHnswVectorsFormat;
 import org.elasticsearch.gpu.codec.ES97GpuHnswBBQVectorsFormat;
 import org.elasticsearch.index.SliceIndexing;
+import org.elasticsearch.index.codec.vectors.diskbbq.AshConfigResolver;
 import org.elasticsearch.index.codec.vectors.diskbbq.CalibrationAwareReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.ES920DiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.diskbbq.IvfAutoCalibration;
@@ -54,6 +55,7 @@ import org.elasticsearch.index.codec.vectors.diskbbq.IvfSegmentConfig;
 import org.elasticsearch.index.codec.vectors.diskbbq.QuantEncoding;
 import org.elasticsearch.index.codec.vectors.diskbbq.SegmentCalibrationParameters;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsFormat;
+import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskASHVectorsReader;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93BinaryQuantizedVectorsFormat;
 import org.elasticsearch.index.codec.vectors.es93.ES93FlatVectorFormat;
@@ -91,6 +93,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -235,13 +238,24 @@ public class KnnIndexTester {
                 suffix.add(isAsh ? "ash" : "ivf");
                 suffix.add(Integer.toString(args.ivfClusterSize()));
                 if (isAsh) {
-                    int bits = args.quantizeBits() != null ? args.quantizeBits() : 2;
-                    suffix.add(Integer.toString(bits));
+                    if (usesDimsDerivedAsh(args)) {
+                        // keep indices with the configuration derived from the vector dimension apart from fixed ones
+                        suffix.add("dims");
+                        if (args.quantizeBits() != null) {
+                            suffix.add(Integer.toString(args.quantizeBits()));
+                        }
+                    } else {
+                        int bits = args.quantizeBits() != null ? args.quantizeBits() : 2;
+                        suffix.add(Integer.toString(bits));
+                    }
                     if (args.queryQuantizeBits() != null && args.queryQuantizeBits() != 4) {
                         suffix.add("q" + args.queryQuantizeBits());
                     }
-                    if (args.projectedDimsFraction() != 0.5f) {
+                    if (args.projectedDimsFraction() != null && args.projectedDimsFraction() != 0.5f) {
                         suffix.add("p" + String.format(Locale.ROOT, "%.2f", args.projectedDimsFraction()));
+                    }
+                    if (args.maxProjectedDims() != null && args.maxProjectedDims() != 1024) {
+                        suffix.add("m" + args.maxProjectedDims());
                     }
                 } else {
                     suffix.add(
@@ -278,6 +292,29 @@ public class KnnIndexTester {
         return INDEX_DIR + "/" + args.docVectors().getFirst().getFileName() + "-" + String.join("-", suffix) + ".index";
     }
 
+    /**
+     * Whether ASH derives its bits and projected dims from the vector dimension, as the mapping does by default. That is
+     * the case unless the projection is configured, with {@code projected_dims_fraction} or {@code max_projected_dims}.
+     */
+    static boolean usesDimsDerivedAsh(TestConfiguration args) {
+        return args.projectedDimsFraction() == null && args.maxProjectedDims() == null;
+    }
+
+    static AshConfigResolver ashConfigResolver(TestConfiguration args) {
+        int queryBits = Objects.requireNonNullElse(args.queryQuantizeBits(), IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM);
+        if (usesDimsDerivedAsh(args)) {
+            return AshConfigResolver.dimsDerived(args.quantizeBits(), queryBits);
+        }
+        return AshConfigResolver.fixed(
+            IvfSegmentConfig.AshConfig.of(
+                Objects.requireNonNullElse(args.quantizeBits(), IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM),
+                queryBits,
+                Objects.requireNonNullElse(args.projectedDimsFraction(), IvfSegmentConfig.AshConfig.DEFAULT_PROJECTED_DIMS_FRACTION),
+                Objects.requireNonNullElse(args.maxProjectedDims(), IvfSegmentConfig.AshConfig.DEFAULT_MAX_PROJECTED_DIMS)
+            )
+        );
+    }
+
     static Codec createCodec(TestConfiguration args, ExecutorService mergeExec, ExecutorService quantExec) {
         final KnnVectorsFormat format;
         Integer quantizeBits = args.quantizeBits();
@@ -296,19 +333,8 @@ public class KnnIndexTester {
                 String sliceField = args.usesSlicedIvf() ? SliceIndexing.SLICE_KEY_FIELD_NAME : null;
 
                 if (isAsh) {
-                    int bitsPerDim = Objects.requireNonNullElse(args.quantizeBits(), IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM);
-                    int queryBits = Objects.requireNonNullElse(
-                        args.queryQuantizeBits(),
-                        IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM
-                    );
-                    var ashConfig = IvfSegmentConfig.AshConfig.of(
-                        bitsPerDim,
-                        queryBits,
-                        args.projectedDimsFraction(),
-                        args.maxProjectedDims()
-                    );
                     yield new ESNextDiskASHVectorsFormat(
-                        ashConfig,
+                        ashConfigResolver(args),
                         args.ivfClusterSize(),
                         centroidsPerParentCluster,
                         elementType,
@@ -880,13 +906,9 @@ public class KnnIndexTester {
         switch (args.indexType()) {
             case IVF:
                 if (QuantizationType.fromString(args.quantizationType()) == QuantizationType.ASH) {
-                    // AshConfig.of validates bitsPerDim, queryBitsPerDim, and projectedDimsFraction
-                    IvfSegmentConfig.AshConfig.of(
-                        Objects.requireNonNullElse(args.quantizeBits(), IvfSegmentConfig.AshConfig.DEFAULT_BITS_PER_DIM),
-                        Objects.requireNonNullElse(args.queryQuantizeBits(), IvfSegmentConfig.AshConfig.DEFAULT_QUERY_BITS_PER_DIM),
-                        args.projectedDimsFraction(),
-                        args.maxProjectedDims()
-                    );
+                    // resolving validates bitsPerDim, queryBitsPerDim and, when configured, the projection; the dimension may
+                    // only be known from the vector file (-1), and any dimension validates the bits
+                    ashConfigResolver(args).resolve(Math.max(1, args.dimensions()));
                 } else {
                     if (args.quantizeBits() == null) {
                         throw new IllegalArgumentException("IVF index type requires quantize_bits to be set");
@@ -918,6 +940,7 @@ public class KnnIndexTester {
     static void numSegments(Path indexPath, Results result) throws IOException {
         try (Directory dir = KnnIndexer.getDirectory(indexPath); IndexReader reader = DirectoryReader.open(dir)) {
             result.numSegments = reader.leaves().size();
+            logProjectionMatrices(reader);
         } catch (IOException e) {
             throw new IOException("Failed to get segment count for index at " + indexPath, e);
         }
@@ -926,8 +949,33 @@ public class KnnIndexTester {
     static void numSegments(Directory dir, Results result) throws IOException {
         try (IndexReader reader = DirectoryReader.open(dir)) {
             result.numSegments = reader.leaves().size();
+            logProjectionMatrices(reader);
         } catch (IOException e) {
             throw new IOException("Failed to get segment count for dir: " + dir, e);
+        }
+    }
+
+    /**
+     * Logs how many distinct ASH projection matrices the segments use, and how many segments use each, as a search projects
+     * its query once per distinct matrix.
+     */
+    private static void logProjectionMatrices(IndexReader reader) throws IOException {
+        if (logger.isInfoEnabled() == false) {
+            return;
+        }
+        // in the order the segments first use each matrix, which the logged counts follow
+        Map<UUID, Integer> segmentsById = new LinkedHashMap<>();
+        for (LeafReaderContext ctx : reader.leaves()) {
+            ESNextDiskASHVectorsReader.projectionMatrixId(ctx.reader(), KnnIndexer.VECTOR_FIELD)
+                .ifPresent(id -> segmentsById.merge(id, 1, Integer::sum));
+        }
+        if (segmentsById.isEmpty() == false) {
+            logger.info(
+                "ASH projection matrices: [{}] distinct across [{}] segments, segments per matrix {}",
+                segmentsById.size(),
+                reader.leaves().size(),
+                segmentsById.values()
+            );
         }
     }
 

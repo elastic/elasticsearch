@@ -28,6 +28,7 @@ import org.elasticsearch.index.query.QueryBuilder;
 import org.elasticsearch.index.query.TermQueryBuilder;
 import org.elasticsearch.test.ActivityLoggingUtils;
 import org.elasticsearch.test.ESIntegTestCase;
+import org.elasticsearch.xcontent.ToXContent;
 import org.elasticsearch.xpack.core.async.DeleteAsyncResultRequest;
 import org.elasticsearch.xpack.core.async.GetAsyncResultRequest;
 import org.elasticsearch.xpack.core.async.TransportDeleteAsyncResultAction;
@@ -52,9 +53,11 @@ import static org.elasticsearch.test.ActivityLoggingUtils.getMessageData;
 import static org.elasticsearch.test.hamcrest.ElasticsearchAssertions.assertAcked;
 import static org.elasticsearch.xcontent.XContentFactory.jsonBuilder;
 import static org.elasticsearch.xpack.eql.action.EqlSearchResponseIntegTestHelpers.decRef;
+import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.greaterThanOrEqualTo;
 import static org.hamcrest.Matchers.is;
+import static org.hamcrest.Matchers.not;
 
 @ESIntegTestCase.ClusterScope(minNumDataNodes = 2)
 public class EqlLoggingIT extends AbstractEqlBlockingIntegTestCase {
@@ -127,7 +130,10 @@ public class EqlLoggingIT extends AbstractEqlBlockingIntegTestCase {
             assertMessageSuccess(message, EqlCaptureContext.TYPE, query);
             assertThat(message.get(QUERY_FIELD_INDICES), equalTo("test"));
             assertThat(message.get(QUERY_FIELD_RESULT_COUNT), equalTo("5"));
-            assertThat(message.get(QUERY_FIELD_FILTER), equalTo(QueryCaptureContext.filterToLogString(filter).get()));
+            assertThat(
+                message.get(QUERY_FIELD_FILTER),
+                equalTo(QueryCaptureContext.filterToLogString(filter, ToXContent.EMPTY_PARAMS).get())
+            );
         } finally {
             decRef(response);
         }
@@ -174,7 +180,7 @@ public class EqlLoggingIT extends AbstractEqlBlockingIntegTestCase {
         EqlSearchResponse response = client().execute(EqlSearchAction.INSTANCE, request).get();
         try {
             assertThat(response.isRunning(), is(false));
-            assertThat(response.shardFailures().length, greaterThanOrEqualTo(1));
+            assertThat(response.shardFailures(), not(empty()));
 
             var event = appender.getLastEventAndReset();
             assertNotNull(event);

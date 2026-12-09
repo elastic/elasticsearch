@@ -5,7 +5,10 @@ mapped_pages:
 
 # Content extraction [es-connectors-content-extraction]
 
-Connectors use the [Elastic ingest attachment processor](/reference/ingest-processor/attachment.md) to extract file contents. The processor extracts files using the [Apache Tika](https://tika.apache.org) text extraction library. The logic for content extraction is defined in [utils.py](https://github.com/elastic/connectors/tree/main/connectors/utils.py).
+:::{include} _snippets/content-crawlers-rename-note.md
+:::
+
+Content crawlers use the [Elastic ingest attachment processor](/reference/ingest-processor/attachment.md) to extract file contents. The processor extracts files using the [Apache Tika](https://tika.apache.org) text extraction library. The logic for content extraction is defined in [utils.py](https://github.com/elastic/connectors/tree/main/connectors/utils.py).
 
 While intended primarily for PDF and Microsoft Office formats, you can use any of the [supported formats](#es-connectors-content-extraction-supported-file-types).
 
@@ -43,7 +46,7 @@ The following file types are supported:
 * `.doc`
 
 ::::{note}
-The ingest attachment processor does not support compressed files, e.g., an archive file containing a set of PDFs. Expand the archive file and make individual uncompressed files available for the connector to process.
+The ingest attachment processor does not support compressed files, e.g., an archive file containing a set of PDFs. Expand the archive file and make individual uncompressed files available for the content crawler to process.
 
 ::::
 
@@ -52,14 +55,14 @@ The ingest attachment processor does not support compressed files, e.g., an arch
 ## Extraction Service [es-connectors-content-extraction-local]
 
 ::::{note}
-Currently, content extraction from large files via the Extraction Service is available for a subset of our **self-managed connectors**. It is not available for Elastic managed connectors running on Elastic Cloud. This feature is in **beta**.
+Currently, content extraction from large files via the Extraction Service is available for a subset of our **self-managed content crawlers**. It is not available for Elastic managed content crawlers running on Elastic Cloud. This feature is in **beta**.
 
 ::::
 
 
-Standard content extraction is done via the Attachment Processor, through Elasticsearch Ingest Pipelines. The self-managed connector limits file sizes for pipeline extraction to 10MB per file (Elasticsearch also has a hard limit of 100MB per file).
+Standard content extraction is done via the Attachment Processor, through Elasticsearch Ingest Pipelines. The self-managed content crawler limits file sizes for pipeline extraction to 10MB per file (Elasticsearch also has a hard limit of 100MB per file).
 
-For use cases that require extracting content from files larger than these limits, the **self-managed extraction service** can be used for self-managed connectors. Instead of sending the file as an `attachment` to Elasticsearch, the file’s content is extracted at the edge by the extraction service before ingestion. The extracted text is then included as the `body` field of a document when it is ingested.
+For use cases that require extracting content from files larger than these limits, the **self-managed extraction service** can be used for self-managed content crawlers. Instead of sending the file as an `attachment` to Elasticsearch, the file’s content is extracted at the edge by the extraction service before ingestion. The extracted text is then included as the `body` field of a document when it is ingested.
 
 To use this feature, you will need to do the following:
 
@@ -74,9 +77,9 @@ The data extraction service code is now available in this public repository: [ht
 
 
 
-### Available connectors [es-connectors-content-extraction-available-connectors]
+### Available content crawlers [es-connectors-content-extraction-available-connectors]
 
-Local content extraction is available for the following self-managed connectors:
+Local content extraction is available for the following self-managed content crawlers:
 
 * [Azure Blob Storage](/reference/search-connectors/es-connectors-azure-blob.md)
 * [Confluence](/reference/search-connectors/es-connectors-confluence.md)
@@ -116,7 +119,7 @@ $ docker run \
 
 ### Configuring the extraction service [es-connectors-extraction-service-configuration]
 
-You can enable your self-managed connector to use the self-hosted extraction service by adding the required configuration. The self-managed connector determines if the extraction service is enabled by the presence of these fields in the configuration file.
+You can enable your self-managed content crawler to use the self-hosted extraction service by adding the required configuration. The self-managed content crawler determines if the extraction service is enabled by the presence of these fields in the configuration file.
 
 1. Open the `config.yml` configuration file in your text editor of choice.
 2. Add the following fields. They can be added anywhere in the file, so long as they begin at the root level.
@@ -128,16 +131,16 @@ extraction_service:
 ```
 
 ::::{note}
-There is no password protection between the self-managed connector and the extraction service. Self-hosted extraction should only be used if the two services are running on the same network and behind the same firewall.
+There is no password protection between the self-managed content crawler and the extraction service. Self-hosted extraction should only be used if the two services are running on the same network and behind the same firewall.
 
 ::::
 
 
 | Field | Description |
 | --- | --- |
-| `host` | The endpoint for the extraction service. `http://localhost:8090` can be used if it is running on the same server as your self-managed connector. |
+| `host` | The endpoint for the extraction service. `http://localhost:8090` can be used if it is running on the same server as your self-managed content crawler. |
 
-The self-managed connector will perform a preflight check against the configured `host` value at startup. The following line will be output to the log if the data extraction service was found and is running normally.
+The self-managed content crawler will perform a preflight check against the configured `host` value at startup. The following line will be output to the log if the data extraction service was found and is running normally.
 
 ```bash
 Data extraction service found at <HOST>.
@@ -164,18 +167,18 @@ extraction_service:
 | --- | --- |
 | `timeout` | Timeout limit in seconds for content extraction. Defaults to `30` if not set. Increase this if you have very large files that timeout during content extraction. In the event of a timeout, the indexed document’s `body` field will be an empty string. |
 | `use_file_pointers` | Whether or not to use file pointers instead of sending files to the extraction service. Defaults to `false`. Refer to [using file pointers](#es-connectors-content-extraction-data-extraction-service-file-pointers) for more details about this setting. |
-| `stream_chunk_size` | The size that files are chunked to facilitate streaming to extraction service, in bytes. Defaults to 65536 (64 KB). Only applicable if `use_file_pointers` is `false`. Increasing this value may speed up the connector, but will also increase memory usage. |
+| `stream_chunk_size` | The size that files are chunked to facilitate streaming to extraction service, in bytes. Defaults to 65536 (64 KB). Only applicable if `use_file_pointers` is `false`. Increasing this value may speed up the content crawler, but will also increase memory usage. |
 | `shared_volume_dir` | The shared volume from which the data extraction service will extract files. Defaults to `/app/files`. Only applicable if `use_file_pointers` is `true`. |
 
 
 ### Using file pointers [es-connectors-content-extraction-data-extraction-service-file-pointers]
 
-The self-hosted extraction service can be set up to use file pointers instead of sending files via HTTP requests. File pointers are faster than sending files and consume less memory, but require the connector framework and the extraction service to be able to share a file system. This can be set up with both a dockerized and non-dockerized self-managed connector.
+The self-hosted extraction service can be set up to use file pointers instead of sending files via HTTP requests. File pointers are faster than sending files and consume less memory, but require the connector framework and the extraction service to be able to share a file system. This can be set up with both a dockerized and non-dockerized self-managed content crawler.
 
 
-#### Configuration for non-dockerized self-managed connectors [es-connectors-content-extraction-data-extraction-service-file-pointers-configuration]
+#### Configuration for non-dockerized self-managed content crawlers [es-connectors-content-extraction-data-extraction-service-file-pointers-configuration]
 
-If you are running a non-dockerized version of the self-managed connector, you need to determine the local directory where you’ll download files for extraction. This can be anywhere on your file system that you are comfortable using. Be aware that the self-managed connector will download files with randomized filenames to this directory, so there is a chance that any files already present will be overwritten. For that reason, we recommend using a dedicated directory for self-hosted extraction.
+If you are running a non-dockerized version of the self-managed content crawler, you need to determine the local directory where you’ll download files for extraction. This can be anywhere on your file system that you are comfortable using. Be aware that the self-managed content crawler will download files with randomized filenames to this directory, so there is a chance that any files already present will be overwritten. For that reason, we recommend using a dedicated directory for self-hosted extraction.
 
 $$$es-connectors-content-extraction-data-extraction-service-file-pointers-configuration-example$$$
 **Example**
@@ -192,11 +195,11 @@ $$$es-connectors-content-extraction-data-extraction-service-file-pointers-config
     ```
 
     ::::{note}
-    Due to how this feature works in the codebase for non-dockerized setups, **the local filepath and the docker container’s filepath must be identical**. For example, if using `/app/files`, you must mount the directory as `-v /app/files:/app/files`. If either directory is different, the self-managed connector will be unable to provide an accurate file pointer for the extraction service. This is not a factor when using a dockerized self-managed connector.
+    Due to how this feature works in the codebase for non-dockerized setups, **the local filepath and the docker container’s filepath must be identical**. For example, if using `/app/files`, you must mount the directory as `-v /app/files:/app/files`. If either directory is different, the self-managed content crawler will be unable to provide an accurate file pointer for the extraction service. This is not a factor when using a dockerized self-managed content crawler.
 
     ::::
 
-2. Next, before running the self-managed connector, be sure to update the config file with the correct information.
+2. Next, before running the self-managed content crawler, be sure to update the config file with the correct information.
 
     ```yaml
     # data-extraction-service settings
@@ -206,15 +209,15 @@ $$$es-connectors-content-extraction-data-extraction-service-file-pointers-config
       shared_volume_dir: '/app/files'
     ```
 
-3. Then all that’s left is to start the self-managed connector and run a sync. If you encounter any unexpected errors, refer to [troubleshooting the self-hosted content extraction service](#es-connectors-content-extraction-troubleshooting).
+3. Then all that’s left is to start the self-managed content crawler and run a sync. If you encounter any unexpected errors, refer to [troubleshooting the self-hosted content extraction service](#es-connectors-content-extraction-troubleshooting).
 
 
-#### Configuration for dockerized self-managed connectors [es-connectors-content-extraction-data-extraction-service-file-pointers-configuration-dockerized]
+#### Configuration for dockerized self-managed content crawlers [es-connectors-content-extraction-data-extraction-service-file-pointers-configuration-dockerized]
 
-When using self-hosted extraction from a dockerized self-managed connector, there are a few extra steps required on top of [running the self-managed connector in docker](https://github.com/elastic/connectors/tree/main/docs/DOCKER.md).
+When using self-hosted extraction from a dockerized self-managed content crawler, there are a few extra steps required on top of [running the self-managed content crawler in docker](https://github.com/elastic/connectors/tree/main/docs/DOCKER.md).
 
-* The self-hosted extraction service will need to share the same network that the self-managed connector and Elasticsearch are sharing.
-* The self-managed connector and the extraction service will also need to share a volume. You can decide what directory inside these docker containers the volume will be mounted onto, but the directory must be the same for both docker containers.
+* The self-hosted extraction service will need to share the same network that the self-managed content crawler and Elasticsearch are sharing.
+* The self-managed content crawler and the extraction service will also need to share a volume. You can decide what directory inside these docker containers the volume will be mounted onto, but the directory must be the same for both docker containers.
 
 $$$es-connectors-content-extraction-data-extraction-service-file-pointers-configuration-dockerized-example$$$
 **Example**
@@ -243,7 +246,7 @@ $$$es-connectors-content-extraction-data-extraction-service-file-pointers-config
       docker.elastic.co/integrations/data-extraction-service:$EXTRACTION_SERVICE_VERSION
     ```
 
-4. Next, you can follow the instructions for [running the self-managed connector in docker](https://github.com/elastic/connectors/tree/main/docs/DOCKER.md) until step `4. Update the configuration file for your self-managed connector`. When setting up your configuration, be sure to add the following settings for the self-hosted content extraction service. Note that the `host` will now refer to an internal docker endpoint instead of localhost.
+4. Next, you can follow the instructions for [running the self-managed content crawler in docker](https://github.com/elastic/connectors/tree/main/docs/DOCKER.md) until step `4. Update the configuration file for your self-managed connector`. When setting up your configuration, be sure to add the following settings for the self-hosted content extraction service. Note that the `host` will now refer to an internal docker endpoint instead of localhost.
 
     ```yaml
     # data-extraction-service settings
@@ -267,7 +270,7 @@ $$$es-connectors-content-extraction-data-extraction-service-file-pointers-config
       -c /config/config.yml
     ```
 
-6. Now the self-managed connector and extraction service docker containers should be set up to share files. Run a test sync to make sure everything is configured correctly. If you encounter any unexpected errors, refer to [troubleshooting the self-hosted extraction service](#es-connectors-content-extraction-troubleshooting).
+6. Now the self-managed content crawler and extraction service docker containers should be set up to share files. Run a test sync to make sure everything is configured correctly. If you encounter any unexpected errors, refer to [troubleshooting the self-hosted extraction service](#es-connectors-content-extraction-troubleshooting).
 
 
 ### Self-hosted extraction service logs [es-connectors-content-extraction-local-logs]
@@ -314,7 +317,7 @@ The health check returned either a timeout or client connection error.
 Extraction service has been initialised but no extraction service configuration was found. No text will be extracted for this sync.
 ```
 
-You have enabled self-hosted extraction service for the connector, but the configuration file is missing the `extraction_service.host` field. Check that the configuration is formatted correctly and that the required field is present.
+You have enabled self-hosted extraction service for the content crawler, but the configuration file is missing the `extraction_service.host` field. Check that the configuration is formatted correctly and that the required field is present.
 
 ```bash
 Extraction service could not parse <FILENAME>. Status: <RESPONSE STATUS>; <ERROR NAME>: <ERROR MESSAGE>.

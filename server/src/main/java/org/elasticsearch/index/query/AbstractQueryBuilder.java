@@ -124,10 +124,14 @@ public abstract class AbstractQueryBuilder<QB extends AbstractQueryBuilder<QB>> 
             IndexSearcher.getMaxClauseCount(),
             context.getCircuitBreaker(),
             context::isQueryMemoryPreCharged,
-            MaxClauseCountQueryVisitor.segmentCountOrDefault(context.getIndexReader()),
-            context.getIndexReader()
+            MaxClauseCountQueryVisitor.segmentCountOrDefault(context.getIndexReader())
         );
-        Query query = toQuery(context, visitor);
+        Query query;
+        try {
+            query = toQuery(context, visitor);
+        } catch (IndexSearcher.TooManyClauses e) {
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
         if (query != null) {
             context.addCircuitBreakerMemory(visitor.getEstimatedBytes(), ChildMemoryCircuitBreaker.CATEGORY_QUERY);
         }

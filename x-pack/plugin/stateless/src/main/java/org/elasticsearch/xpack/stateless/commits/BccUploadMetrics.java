@@ -13,7 +13,6 @@ import org.elasticsearch.telemetry.TelemetryProvider;
 import org.elasticsearch.telemetry.metric.DoubleHistogram;
 import org.elasticsearch.telemetry.metric.LongCounter;
 import org.elasticsearch.telemetry.metric.LongHistogram;
-import org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.TimestampFieldValueRange;
 import org.elasticsearch.xpack.stateless.objectstore.UploadDurationBuckets;
 
 import java.util.Iterator;
@@ -37,7 +36,6 @@ public class BccUploadMetrics {
     static final String BCC_UPLOAD_GENERATION_QUEUE_DURATION_HISTOGRAM_METRIC = "es.bcc.upload.generation_queue.duration.histogram";
     public static final String BCC_OBJECT_STORE_UPLOAD_DURATION_HISTOGRAM_METRIC = "es.bcc.upload.object_store.duration.histogram";
     public static final String BCC_SIZE_ATTRIBUTE_KEY = "es_bcc_size";
-    public static final String BCC_UPLOAD_SUCCESS_ATTRIBUTE_KEY = "es_upload_success";
 
     private final LongHistogram bccSizeInMegabytesHistogram;
     private final LongHistogram bccHeadersSizeInBytesHistogram;
@@ -122,8 +120,8 @@ public class BccUploadMetrics {
     /// Records the total duration, the number of attempts and the generation queue wait of a successful BCC upload.
     public void recordBccUploadCompleted(long totalSizeInBytes, BccUploadResult result) {
         bccUploadDurationHistogram.record(result.totalUploadTimeMs(), Map.of(BCC_SIZE_ATTRIBUTE_KEY, bccSizeBucket(totalSizeInBytes)));
-        bccUploadAttemptsHistogram.record(result.attempts().getLast().attempt());
-        bccUploadGenerationQueueDurationHistogram.record(result.attempts().getLast().generationQueueWaitMs());
+        bccUploadAttemptsHistogram.record(result.timing().attempt());
+        bccUploadGenerationQueueDurationHistogram.record(result.timing().generationQueueWaitMs());
     }
 
     /// Records all BCC upload metrics: size, number of commits, age before freeze, and timestamp range.

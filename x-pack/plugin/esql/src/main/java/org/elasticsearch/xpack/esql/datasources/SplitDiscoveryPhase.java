@@ -28,6 +28,7 @@ import org.elasticsearch.xpack.esql.datasources.spi.ExternalSplit;
 import org.elasticsearch.xpack.esql.datasources.spi.FileList;
 import org.elasticsearch.xpack.esql.datasources.spi.FormatReader;
 import org.elasticsearch.xpack.esql.datasources.spi.SimpleSourceMetadata;
+import org.elasticsearch.xpack.esql.datasources.spi.SourceMetadata;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryContext;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitDiscoveryResult;
 import org.elasticsearch.xpack.esql.datasources.spi.SplitProvider;
@@ -39,6 +40,7 @@ import org.elasticsearch.xpack.esql.plan.logical.LogicalPlan;
 import org.elasticsearch.xpack.esql.plan.logical.Streaming;
 import org.elasticsearch.xpack.esql.plan.physical.ExternalSourceExec;
 import org.elasticsearch.xpack.esql.plan.physical.FilterExec;
+import org.elasticsearch.xpack.esql.plan.physical.LimitExec;
 import org.elasticsearch.xpack.esql.plan.physical.PhysicalPlan;
 import org.elasticsearch.xpack.esql.plan.physical.UnaryExec;
 
@@ -185,7 +187,8 @@ public final class SplitDiscoveryPhase {
     /**
      * Scan accounting collected while resolving splits, surfaced at the root of the query profile. The
      * counts reflect what survived coordinator-side pruning and is handed to the runtime, before any later
-     * split coalescing.
+     * split coalescing. They are planned, not opened: a {@code LIMIT} that reads one 8 KB range still reports
+     * the first listing page (or the whole listing on the eager path).
      *
      * @param plan          the split-enriched physical plan
      * @param filesScanned  distinct files contributing splits; a source that falls through to a whole-list read
@@ -193,7 +196,7 @@ public final class SplitDiscoveryPhase {
      * @param splitsScanned total number of discovered splits across all external sources; a source that falls
      *                      through to a whole-list read contributes one unit per file, matching how the runtime
      *                      reads it
-     * @param bytesScanned  sum of {@link ExternalSplit#estimatedSizeInBytes()} over the discovered splits, or the
+     * @param bytesPlanned  sum of {@link ExternalSplit#estimatedSizeInBytes()} over the discovered splits, or the
      *                      listed file sizes for a whole-list fall-through; either way only positive sizes are
      *                      summed
      */
@@ -201,7 +204,7 @@ public final class SplitDiscoveryPhase {
         PhysicalPlan plan,
         int filesScanned,
         int splitsScanned,
-        long bytesScanned,
+        long bytesPlanned,
         long cpuNanos,
         // What discovery has to tell the query's author, gathered from every relation it resolved. The caller
         // raises these on the request's own thread context; nothing here can.
@@ -209,16 +212,16 @@ public final class SplitDiscoveryPhase {
         int splitDiscoveryProbes
     ) {
         /** Backwards-compatible constructor without cpuNanos (defaults to 0). */
-        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesScanned) {
-            this(plan, filesScanned, splitsScanned, bytesScanned, 0L);
+        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesPlanned) {
+            this(plan, filesScanned, splitsScanned, bytesPlanned, 0L);
         }
 
-        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesScanned, long cpuNanos) {
-            this(plan, filesScanned, splitsScanned, bytesScanned, cpuNanos, List.of(), 0);
+        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesPlanned, long cpuNanos) {
+            this(plan, filesScanned, splitsScanned, bytesPlanned, cpuNanos, List.of(), 0);
         }
 
-        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesScanned, long cpuNanos, List<String> warnings) {
-            this(plan, filesScanned, splitsScanned, bytesScanned, cpuNanos, warnings, 0);
+        public Result(PhysicalPlan plan, int filesScanned, int splitsScanned, long bytesPlanned, long cpuNanos, List<String> warnings) {
+            this(plan, filesScanned, splitsScanned, bytesPlanned, cpuNanos, warnings, 0);
         }
     }
 
@@ -227,7 +230,7 @@ public final class SplitDiscoveryPhase {
         private final List<String> warnings = new ArrayList<>();
         private int filesScanned;
         private int splitsScanned;
-        private long bytesScanned;
+        private long bytesPlanned;
         private long cpuNanos;
         private int splitDiscoveryProbes;
     }
@@ -445,7 +448,7 @@ public final class SplitDiscoveryPhase {
             resolved,
             stats.filesScanned,
             stats.splitsScanned,
-            stats.bytesScanned,
+            stats.bytesPlanned,
             stats.cpuNanos,
             List.copyOf(stats.warnings),
             stats.splitDiscoveryProbes
@@ -597,6 +600,41 @@ public final class SplitDiscoveryPhase {
         Executor executor,
         ActionListener<Result> listener
     ) {
+        resolveExternalSplitsWithStatsAsync(
+            plan,
+            sourceFactories,
+            maxRecordBytes,
+            isCancelled,
+            seedFilters,
+            seedRowLimit,
+            listingMemory,
+            taskConcurrency,
+            minTransportVersion,
+            filteredLimit,
+            false,
+            executor,
+            listener
+        );
+    }
+
+    /**
+     * As above, and {@code pagedListing} requests one LIST page with a resume rather than an eager drain.
+     */
+    public static void resolveExternalSplitsWithStatsAsync(
+        PhysicalPlan plan,
+        Map<String, ExternalSourceFactory> sourceFactories,
+        int maxRecordBytes,
+        BooleanSupplier isCancelled,
+        List<Expression> seedFilters,
+        int seedRowLimit,
+        PlanningMemory listingMemory,
+        int taskConcurrency,
+        TransportVersion minTransportVersion,
+        boolean filteredLimit,
+        boolean pagedListing,
+        Executor executor,
+        ActionListener<Result> listener
+    ) {
         ActionListener.run(listener, l -> {
             ScanStats stats = new ScanStats();
             ExternalPlanningIo planningIo = ExternalPlanningIo.current();
@@ -612,7 +650,8 @@ public final class SplitDiscoveryPhase {
                     listingMemory,
                     taskConcurrency,
                     minTransportVersion,
-                    filteredLimit
+                    filteredLimit,
+                    pagedListing
                 ),
                 wrapPlanningIo(executor, planningIo),
                 l.map(
@@ -620,7 +659,7 @@ public final class SplitDiscoveryPhase {
                         resolved,
                         stats.filesScanned,
                         stats.splitsScanned,
-                        stats.bytesScanned,
+                        stats.bytesPlanned,
                         stats.cpuNanos,
                         List.copyOf(stats.warnings),
                         stats.splitDiscoveryProbes
@@ -659,8 +698,32 @@ public final class SplitDiscoveryPhase {
         PlanningMemory listingMemory,
         int taskConcurrency,
         TransportVersion minTransportVersion,
-        boolean filteredLimit
-    ) {}
+        boolean filteredLimit,
+        boolean pagedListing
+    ) {
+        Traversal(
+            Map<String, ExternalSourceFactory> sourceFactories,
+            int maxRecordBytes,
+            ScanStats stats,
+            BooleanSupplier isCancelled,
+            PlanningMemory listingMemory,
+            int taskConcurrency,
+            TransportVersion minTransportVersion,
+            boolean filteredLimit
+        ) {
+            this(
+                sourceFactories,
+                maxRecordBytes,
+                stats,
+                isCancelled,
+                listingMemory,
+                taskConcurrency,
+                minTransportVersion,
+                filteredLimit,
+                false
+            );
+        }
+    }
 
     private static void resolveRecursiveAsync(
         PhysicalPlan plan,
@@ -672,6 +735,21 @@ public final class SplitDiscoveryPhase {
     ) {
         if (plan instanceof ExternalSourceExec exec) {
             resolveExternalSourceAsync(exec, ancestorFilters, rowLimit, traversal, executor, listener);
+            return;
+        }
+        if (plan instanceof LimitExec limit && limit.limit() instanceof Literal literal && literal.value() instanceof Integer value) {
+            // Eager LimitExec→source also takes this rowLimit (parquet footer budget). Not paged-only.
+            int childLimit = rowLimit == FormatReader.NO_LIMIT ? value : Math.min(rowLimit, value);
+            // Limit is not row-preserving: a FilterExec above it must not prune the source.
+            List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
+            resolveRecursiveAsync(
+                limit.child(),
+                filtersForChildren,
+                childLimit,
+                traversal,
+                executor,
+                listener.map(resolved -> resolved == limit.child() ? plan : limit.replaceChild(resolved))
+            );
             return;
         }
 
@@ -749,6 +827,13 @@ public final class SplitDiscoveryPhase {
     private static PhysicalPlan resolveRecursive(PhysicalPlan plan, List<Expression> ancestorFilters, int rowLimit, Traversal traversal) {
         if (plan instanceof ExternalSourceExec exec) {
             return resolveExternalSource(exec, ancestorFilters, rowLimit, traversal);
+        }
+        if (plan instanceof LimitExec limit && limit.limit() instanceof Literal literal && literal.value() instanceof Integer value) {
+            // Eager LimitExec→source also takes this rowLimit (parquet footer budget). Not paged-only.
+            int childLimit = rowLimit == FormatReader.NO_LIMIT ? value : Math.min(rowLimit, value);
+            List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
+            PhysicalPlan resolved = resolveRecursive(limit.child(), filtersForChildren, childLimit, traversal);
+            return resolved == limit.child() ? plan : limit.replaceChild(resolved);
         }
 
         List<Expression> filtersForChildren = PartitionPruningRule.rowPreserving(plan) ? ancestorFilters : List.of();
@@ -836,7 +921,7 @@ public final class SplitDiscoveryPhase {
             traversal.taskConcurrency(),
             traversal.minTransportVersion(),
             traversal.filteredLimit()
-        );
+        ).withPagedListing(traversal.pagedListing());
 
         SplitDiscoveryResult result;
         try {
@@ -844,7 +929,7 @@ public final class SplitDiscoveryPhase {
         } catch (Exception e) {
             throw wrapDiscoveryFailure(exec, e);
         }
-        return applyDiscoveryResult(exec, result, traversal.stats(), fileList);
+        return applyDiscoveryResult(exec, result, traversal.stats(), fileList, context);
     }
 
     private static void resolveExternalSourceAsync(
@@ -893,11 +978,11 @@ public final class SplitDiscoveryPhase {
             traversal.taskConcurrency(),
             traversal.minTransportVersion(),
             traversal.filteredLimit()
-        );
+        ).withPagedListing(traversal.pagedListing());
 
         splitProvider.discoverSplitsAsync(context, executor, ActionListener.wrap(result -> {
             try {
-                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), fileList));
+                listener.onResponse(applyDiscoveryResult(exec, result, traversal.stats(), fileList, context));
             } catch (Exception e) {
                 listener.onFailure(wrapDiscoveryFailure(exec, e));
             }
@@ -907,15 +992,31 @@ public final class SplitDiscoveryPhase {
     /**
      * No {@link ExternalFailures#classify} runs between split discovery and the REST response, so this is where a
      * discovery failure is detached from storage-client causes, whose messages name the bucket and key.
+     * Package-visible so a paged refill uses the same wrapping.
      */
+    static RuntimeException wrapDiscoveryFailure(Exception e) {
+        return wrapDiscoveryFailure("external source", "file", e);
+    }
+
+    static RuntimeException wrapDiscoveryFailure(ListingContinuation continuation, Exception e) {
+        SourceMetadata metadata = continuation == null ? null : continuation.seed().metadata();
+        String label = metadata == null || metadata.location() == null ? "external source" : StoragePath.objectName(metadata.location());
+        String type = metadata == null || metadata.sourceType() == null ? "file" : metadata.sourceType();
+        return wrapDiscoveryFailure(label, type, e);
+    }
+
     private static RuntimeException wrapDiscoveryFailure(ExternalSourceExec exec, Exception e) {
+        return wrapDiscoveryFailure(sourceLabel(exec), exec.sourceType(), e);
+    }
+
+    private static RuntimeException wrapDiscoveryFailure(String sourceLabel, String sourceType, Exception e) {
         if (ExceptionsHelper.unwrap(e, TaskCancelledException.class) instanceof TaskCancelledException cancelled) {
             return ExternalFailures.detach(cancelled);
         }
         if (e instanceof ElasticsearchException ee) {
             return ExternalFailures.detach(ee);
         }
-        String context = "failed to discover splits for external source [" + sourceLabel(exec) + "] of type [" + exec.sourceType() + "]";
+        String context = "failed to discover splits for external source [" + sourceLabel + "] of type [" + sourceType + "]";
         if (e instanceof IllegalArgumentException) {
             String forwardable = ExternalFailures.forwardableDetail(e);
             ExternalFailures.logClientFailure(e);
@@ -939,7 +1040,8 @@ public final class SplitDiscoveryPhase {
         ExternalSourceExec exec,
         SplitDiscoveryResult result,
         ScanStats stats,
-        FileList fileList
+        FileList fileList,
+        SplitDiscoveryContext context
     ) {
         // A provider that discovered its own files says so here. Until this is applied the plan still holds the
         // listing resolution had - a prefix - and the fall-through below reads it as though it were the dataset.
@@ -950,12 +1052,22 @@ public final class SplitDiscoveryPhase {
                 exec = exec.withSchemaMap(result.schemaMap());
             }
         }
+        if (result.resume() != null) {
+            // Seed must list the next page without the copied fileList (dropCopiedListingState clears it).
+            SplitDiscoveryContext seed = context.withScanFileSet(FileList.EMPTY).withPagedListing(true);
+            exec = exec.withListingContinuation(new ListingContinuation(seed, result.resume()));
+        }
         // Before the branches, because what discovery warns about does not depend on whether it produced splits.
         // A partition value the dataset's own type cannot hold reads null in the answer, and that is as true of a
         // relation that was pruned or fell through as of one that was read - collecting these only where splits
         // exist dropped the warning on exactly the queries with nothing else to signal with.
         stats.warnings.addAll(result.warnings());
         List<ExternalSplit> splits = result.splits();
+        if (splits.isEmpty() && result.resume() != null) {
+            // Empty first page with more keys to list: keep the slice-queue path open. Do not fall through
+            // to a whole FileList read.
+            return exec;
+        }
         if (splits.isEmpty()) {
             // No splits because every file was eliminated by a row-count-preserving filter contradiction (see
             // SplitDiscoveryResult#exhaustivelyPruned). Swap in FileList.EMPTY so the read path scans nothing, and
@@ -982,12 +1094,7 @@ public final class SplitDiscoveryPhase {
                 int fileCount = fileList.fileCount();
                 stats.filesScanned += fileCount;
                 stats.splitsScanned += fileCount;
-                for (int i = 0; i < fileCount; i++) {
-                    long sizeInBytes = fileList.size(i);
-                    if (sizeInBytes > 0) {
-                        stats.bytesScanned += sizeInBytes;
-                    }
-                }
+                stats.bytesPlanned += fileList.totalSizeInBytes();
             }
             return exec;
         }
@@ -998,7 +1105,7 @@ public final class SplitDiscoveryPhase {
         for (ExternalSplit split : splits) {
             long sizeInBytes = split.estimatedSizeInBytes();
             if (sizeInBytes > 0) {
-                stats.bytesScanned += sizeInBytes;
+                stats.bytesPlanned += sizeInBytes;
             }
         }
         return exec.withSplits(splits);

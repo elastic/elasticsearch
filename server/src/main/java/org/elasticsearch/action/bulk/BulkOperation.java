@@ -501,8 +501,10 @@ final class BulkOperation extends ActionRunnable<BulkResponse> {
                         : indexingPressure.markCoordinatingOperationStarted(0, shardBatch.ramBytesUsed(), true);
                     undispatchedBatches.remove(shardId);
                     Releasable ref = bulkItemRequestCompleteRefCount.acquire();
-                    // Releases the batch when its shard request completes, ahead of the ref that may start the next phase.
-                    Releasable releaseOnFinish = Releasables.wrap(shardBatch, batchBytes, ref);
+                    Releasable releaseOnFinish = () -> {
+                        Releasables.closeExpectNoException(shardBatch, batchBytes);
+                        ref.close();
+                    };
                     executeBulkShardRequest(bulkShardRequest, project.id(), releaseOnFinish, redactSeqNo);
                 }
             }

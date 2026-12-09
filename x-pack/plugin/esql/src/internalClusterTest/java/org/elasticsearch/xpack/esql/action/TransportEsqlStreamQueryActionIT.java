@@ -313,16 +313,15 @@ public class TransportEsqlStreamQueryActionIT extends AbstractEsqlIntegTestCase 
         List<Map<String, Object>> stored = getPageDocuments(streamId);
         assertThat(stored, not(empty()));
 
-        int firstSeq = ((Number) stored.getFirst().get(PAGE_SEQ_FIELD)).intValue();
         long firstOffset = ((Number) stored.getFirst().get(PAGE_OFFSET_FIELD)).longValue();
         long firstSize = ((Number) stored.getFirst().get(PAGE_SIZE_FIELD)).longValue();
         assertThat("the first stored page must hold the first unsent row", firstOffset, lessThanOrEqualTo((long) maxRows));
         assertThat("the first stored page must hold the first unsent row", firstOffset + firstSize, greaterThan((long) maxRows));
-        assertThat("pages are stored up to the last one", firstSeq + stored.size(), equalTo(pages));
+        assertThat("the metadata counts the stored pages", stored.size(), equalTo(pages));
         long offset = firstOffset;
         for (int i = 0; i < stored.size(); i++) {
             Map<String, Object> page = stored.get(i);
-            assertThat(((Number) page.get(PAGE_SEQ_FIELD)).intValue(), equalTo(firstSeq + i));
+            assertThat(((Number) page.get(PAGE_SEQ_FIELD)).intValue(), equalTo(i));
             assertThat(((Number) page.get(PAGE_OFFSET_FIELD)).longValue(), equalTo(offset));
             assertNotNull(page.get(PAGE_FIELD));
             offset += ((Number) page.get(PAGE_SIZE_FIELD)).intValue();

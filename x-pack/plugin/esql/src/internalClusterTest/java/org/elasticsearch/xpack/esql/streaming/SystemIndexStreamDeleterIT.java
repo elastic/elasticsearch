@@ -550,11 +550,6 @@ public class SystemIndexStreamDeleterIT extends AbstractEsqlIntegTestCase {
         ).canceled();
     }
 
-    /** How many pages the bulks sent through this client delete. */
-    private static int pageDeletes(StreamIndexClient client) {
-        return client.bulks().stream().mapToInt(bulk -> bulk.requests().size()).sum();
-    }
-
     /** The response items of a bulk whose every item failed with {@code cause}. */
     private static BulkItemResponse[] failAll(BulkRequest request, Exception cause) {
         BulkItemResponse[] items = new BulkItemResponse[request.requests().size()];

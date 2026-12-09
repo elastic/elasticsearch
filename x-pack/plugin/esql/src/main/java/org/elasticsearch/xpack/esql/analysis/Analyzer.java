@@ -40,6 +40,7 @@ import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlight;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightFieldMappings;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveHighlightIndexKey;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvePromqlFunctions;
+import org.elasticsearch.xpack.esql.analysis.rules.ResolveTopSnippetsChunks;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolveUnmapped;
 import org.elasticsearch.xpack.esql.analysis.rules.ResolvedProjects;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
@@ -420,6 +421,8 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
                 new ResolveHighlightFieldMappings(),
                 // Must run before UnionTypesCleanup, which drops the synthetic key from the output.
                 new ResolveHighlightIndexKey(),
+                // After ResolvedProjects, to carry the chunk column through the projections. Before UnionTypesCleanup, which hides it.
+                new ResolveTopSnippetsChunks(),
                 new UnionTypesCleanup()
             )
         );
@@ -7225,7 +7228,7 @@ public class Analyzer extends ParameterizedRuleExecutor<LogicalPlan, AnalyzerCon
      * As {@link #carryOverSyntheticAttributesThroughProjects(LogicalPlan, boolean)}, but carrying over only the synthetic attributes
      * that {@code carried} accepts.
      */
-    private static LogicalPlan carryOverSyntheticAttributesThroughProjects(
+    public static LogicalPlan carryOverSyntheticAttributesThroughProjects(
         LogicalPlan plan,
         Predicate<Attribute> carried,
         boolean preserveResolvingProject

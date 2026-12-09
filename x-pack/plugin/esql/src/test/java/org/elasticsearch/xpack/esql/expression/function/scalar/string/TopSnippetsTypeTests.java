@@ -8,6 +8,7 @@
 package org.elasticsearch.xpack.esql.expression.function.scalar.string;
 
 import org.elasticsearch.Build;
+import org.elasticsearch.index.mapper.blockloader.BlockLoaderFunctionConfig.SemanticChunks.HighlightTags;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.xpack.esql.SerializationTestUtils;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
@@ -25,6 +26,7 @@ import java.util.List;
 import java.util.Locale;
 
 import static org.elasticsearch.xpack.esql.EsqlTestUtils.TEST_FUNCTION_REGISTRY;
+import static org.elasticsearch.xpack.esql.EsqlTestUtils.getFieldAttribute;
 import static org.hamcrest.Matchers.equalTo;
 import static org.hamcrest.Matchers.nullValue;
 
@@ -49,13 +51,21 @@ public class TopSnippetsTypeTests extends ESTestCase {
         }
     }
 
-    /** Reject semantic mode before a caller can fold a type-resolved function. */
-    public void testSemanticIsNotAvailableYet() {
+    /** A constant field has no stored chunks. It must fail type resolution, before a caller can fold the call lexically. */
+    public void testSemanticRejectsAConstantField() {
         assumeSemanticChunksCapability();
         assertThat(
             snippets(options("type", "semantic")).typeResolved().message(),
-            equalTo("'type' option value 'semantic' of [] is not available yet")
+            equalTo("[TOP_SNIPPETS] with \"type\": \"semantic\" cannot return the stored chunks of []: it is computed in the query.")
         );
+    }
+
+    /** Other fields are checked against the mapping by {@code ResolveTopSnippetsChunks}, so type resolution accepts them. */
+    public void testSemanticResolvesForAField() {
+        assumeSemanticChunksCapability();
+        TopSnippets snippets = snippets(getFieldAttribute("body", DataType.KEYWORD), options("type", "semantic"));
+        assertFalse(snippets.typeResolved().unresolved());
+        assertThat(snippets.type(), equalTo(Type.SEMANTIC));
     }
 
     public void testUnknownTypeValue() {
@@ -116,13 +126,61 @@ public class TopSnippetsTypeTests extends ESTestCase {
         assertThat(snippets.chunkOptions().numChunks(), equalTo(100_000));
     }
 
+    /** Only the analyzer is lexical-only: the tag options wrap each chunk on the semantic method. */
     public void testLexicalOnlyOptions() {
         assertFalse(snippets(null).hasLexicalOnlyOptions());
         assertFalse(snippets(options("num_snippets", 3, "num_words", 10, "order", "none")).hasLexicalOnlyOptions());
         assertFalse(snippets(options("highlight", false)).hasLexicalOnlyOptions());
-        assertTrue(snippets(options("highlight", true)).hasLexicalOnlyOptions());
-        assertTrue(snippets(options("highlight", true, "pre_tag", "<b>", "post_tag", "</b>")).hasLexicalOnlyOptions());
+        assertFalse(snippets(options("highlight", true)).hasLexicalOnlyOptions());
+        assertFalse(snippets(options("highlight", true, "pre_tag", "<b>", "post_tag", "</b>", "encoder", "html")).hasLexicalOnlyOptions());
         assertTrue(snippets(options("analyzer", "english")).hasLexicalOnlyOptions());
+        assertTrue(snippets(options("highlight", true, "analyzer", "english")).hasLexicalOnlyOptions());
+    }
+
+    public void testNoChunkTagsWithoutHighlight() {
+        assertThat(snippets(null).chunkTags(), nullValue());
+        assertThat(snippets(options("num_snippets", 3)).chunkTags(), nullValue());
+        assertThat(snippets(options("highlight", false)).chunkTags(), nullValue());
+    }
+
+    /** The tags default as they do for lexical snippets. */
+    public void testChunkTagsDefaults() {
+        assertThat(snippets(options("highlight", true)).chunkTags(), equalTo(new HighlightTags("<em>", "</em>", false)));
+        assertThat(
+            snippets(options("highlight", true, "encoder", "default")).chunkTags(),
+            equalTo(new HighlightTags("<em>", "</em>", false))
+        );
+    }
+
+    public void testChunkTagsFromOptions() {
+        assertThat(
+            snippets(options("highlight", true, "pre_tag", "[", "post_tag", "]")).chunkTags(),
+            equalTo(new HighlightTags("[", "]", false))
+        );
+        assertThat(snippets(options("highlight", true, "pre_tag", "<b>")).chunkTags(), equalTo(new HighlightTags("<b>", "</em>", false)));
+        assertThat(snippets(options("highlight", true, "encoder", "html")).chunkTags(), equalTo(new HighlightTags("<em>", "</em>", true)));
+    }
+
+    /** Lexical snippets print an explicit null tag as the text {@code null}, so the chunks do too, whichever method auto picks. */
+    public void testNullChunkTagsAreTheTextNullAsInLexicalSnippets() {
+        assertThat(
+            snippets(options("highlight", true, "pre_tag", null, "post_tag", null)).chunkTags(),
+            equalTo(new HighlightTags("null", "null", false))
+        );
+        assertThat(
+            snippets(options("highlight", true, "pre_tag", null, "encoder", null)).chunkTags(),
+            equalTo(new HighlightTags("null", "</em>", false))
+        );
+    }
+
+    /** Any set {@code num_words} rules out stored chunks, {@code 0} and the lexical default included; a null one is unset. */
+    public void testNumWordsSet() {
+        assertFalse(snippets(null).numWordsSet());
+        assertFalse(snippets(options("num_snippets", 3, "order", "none")).numWordsSet());
+        assertFalse(snippets(options("num_words", null)).numWordsSet());
+        assertTrue(snippets(options("num_words", 0)).numWordsSet());
+        assertTrue(snippets(options("num_words", 10)).numWordsSet());
+        assertTrue(snippets(options("num_words", 300)).numWordsSet());
     }
 
     /** Older nodes reject the key, and the method is settled before a plan is serialized, so the key is dropped on the way out. */
@@ -163,7 +221,11 @@ public class TopSnippetsTypeTests extends ESTestCase {
     }
 
     private static TopSnippets snippets(MapExpression options) {
-        return new TopSnippets(Source.EMPTY, Literal.keyword(Source.EMPTY, "some text"), Literal.keyword(Source.EMPTY, "query"), options);
+        return snippets(Literal.keyword(Source.EMPTY, "some text"), options);
+    }
+
+    private static TopSnippets snippets(Expression field, MapExpression options) {
+        return new TopSnippets(Source.EMPTY, field, Literal.keyword(Source.EMPTY, "query"), options);
     }
 
     /** Builds an options map from alternating names and {@link String}, {@link Integer}, {@link Boolean} or {@code null} values. */

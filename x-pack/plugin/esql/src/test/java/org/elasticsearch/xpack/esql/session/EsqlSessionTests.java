@@ -101,6 +101,7 @@ import org.elasticsearch.xpack.esql.expression.function.EsqlFunctionRegistry;
 import org.elasticsearch.xpack.esql.expression.function.UnresolvedFunction;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Count;
 import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
+import org.elasticsearch.xpack.esql.expression.function.scalar.string.TopSnippets;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.expression.promql.function.PromqlFunctionRegistry;
@@ -116,6 +117,7 @@ import org.elasticsearch.xpack.esql.optimizer.PhysicalPlanOptimizer;
 import org.elasticsearch.xpack.esql.parser.EsqlConfig;
 import org.elasticsearch.xpack.esql.plan.EsqlStatement;
 import org.elasticsearch.xpack.esql.plan.IndexPattern;
+import org.elasticsearch.xpack.esql.plan.LinkedIndexPattern;
 import org.elasticsearch.xpack.esql.plan.QuerySetting;
 import org.elasticsearch.xpack.esql.plan.QuerySettings;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
@@ -520,6 +522,28 @@ public class EsqlSessionTests extends ESTestCase {
         );
 
         assertThat(resolution, sameInstance(originalResolution));
+    }
+
+    /**
+     * A linked index pattern that matched indices brings down the minimum version on snapshot builds, where analysis reads it to
+     * decide whether the linked project can return semantic chunks. Release builds and unmatched patterns keep it.
+     */
+    public void testLinkedResolutionLowersTheMinimumVersionWhenItMatched() {
+        TransportVersion older = TransportVersionUtils.getPreviousVersion(TransportVersion.current());
+        LinkedIndexPattern pattern = new LinkedIndexPattern(LinkedIndexPattern.Kind.OPTIONAL, new IndexPattern(EMPTY, "logs"));
+
+        EsqlSession.PreAnalysisResult matched = new EsqlSession.PreAnalysisResult(Set.of(), Set.of()).withWithLinkedIndices(
+            pattern,
+            new Versioned<>(resolvedIndex("logs"), older)
+        );
+        EsqlSession.PreAnalysisResult unmatched = new EsqlSession.PreAnalysisResult(Set.of(), Set.of()).withWithLinkedIndices(
+            pattern,
+            new Versioned<>(IndexResolution.empty("logs"), older)
+        );
+
+        assertThat(matched.linkedResolution().keySet(), contains(pattern));
+        assertThat(matched.minimumTransportVersion(), equalTo(TopSnippets.TYPE_OPTION_ENABLED ? older : TransportVersion.current()));
+        assertThat(unmatched.minimumTransportVersion(), equalTo(TransportVersion.current()));
     }
 
     public void testExtractExternalSourceSpecsThrowsOnNonLiteralTablePath() {

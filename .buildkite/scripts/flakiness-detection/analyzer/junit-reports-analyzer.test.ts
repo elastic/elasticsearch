@@ -556,6 +556,7 @@ ${cases}
           { name: "testListed {seed=[AAAA:3]}", message: "listed kaboom" },
         ],
         exemptReason: "Leaves an index behind.",
+        iterationDependent: true,
       });
     });
 
@@ -576,6 +577,7 @@ ${cases}
         failureKinds: [],
         exampleFailures: [],
         exemptReason: "Leaves an index behind.",
+        iterationDependent: false,
       });
     });
 

@@ -131,6 +131,7 @@ public abstract class TcpTransport extends AbstractLifecycleComponent implements
     private final TransportKeepAlive keepAlive;
     private final HandlingTimeTracker outboundHandlingTimeTracker = new HandlingTimeTracker();
     private final OutboundHandler outboundHandler;
+    private final NamedWriteableRegistry namedWriteableRegistry;
     private final InboundHandler inboundHandler;
     private final ResponseHandlers responseHandlers = new ResponseHandlers();
     private final RequestHandlers requestHandlers = new RequestHandlers();
@@ -168,6 +169,7 @@ public abstract class TcpTransport extends AbstractLifecycleComponent implements
         );
 
         ignoreDeserializationErrors = IGNORE_DESERIALIZATION_ERRORS_SETTING.get(settings);
+        this.namedWriteableRegistry = namedWriteableRegistry;
 
         this.handshaker = new TransportHandshaker(
             version,
@@ -206,6 +208,14 @@ public abstract class TcpTransport extends AbstractLifecycleComponent implements
 
     public ThreadPool getThreadPool() {
         return threadPool;
+    }
+
+    /**
+     * Registry {@link InboundHandler} uses to read inbound requests. A test transport that clones a request and reads
+     * the clone must use this same registry, or a request that carries named writeables cannot be read.
+     */
+    public NamedWriteableRegistry getNamedWriteableRegistry() {
+        return namedWriteableRegistry;
     }
 
     public Supplier<CircuitBreaker> getInflightBreaker() {

@@ -481,8 +481,9 @@ public abstract class AbstractExternalSourceSpecTestCase extends EsqlSpecTestCas
 
     /**
      * Resolve and cache the local path to the fixtures directory.
-     * Writes generated compressed variants (.gz, .zst, .zstd, .bz2, .bz) alongside the
-     * source fixtures so the LOCAL storage backend can access them from the same path.
+     * Gradle generates the compressed variants (.gz, .zst, .zstd, .bz2, .bz) alongside the
+     * source fixtures so the LOCAL storage backend can access them from the same path; any
+     * missing ones (e.g. when run from an IDE) are written here.
      * When fixtures are packaged in a JAR, the local path is unavailable and LOCAL backend
      * tests will be skipped.
      */

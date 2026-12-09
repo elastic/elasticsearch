@@ -21,7 +21,9 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.OptionalInt;
+import java.util.Random;
 import java.util.concurrent.Executors;
 
 public class TestUUIDSourceTests extends ESTestCase {
@@ -37,6 +39,65 @@ public class TestUUIDSourceTests extends ESTestCase {
         } finally {
             assertTrue(terminate(worker));
         }
+    }
+
+    public void testOrdinaryUUIDsAvoidCaseOnlyCollisions() {
+        final long seed = randomLong();
+        final var originalSource = seededTimeBasedSource(seed);
+        final var originalIds = new ArrayList<String>();
+        final var hashedIds = new ArrayList<String>();
+        try (var ignored = TestUUIDSource.withSeed(seed)) {
+            for (int i = 0; i < 512; i++) {
+                originalIds.add(originalSource.base64UUID());
+                hashedIds.add(UUIDs.base64UUID());
+            }
+        }
+
+        // With the timestamp fixed, Y and y in the leading Base64 character can be just 104 sequence increments apart.
+        int first = 0;
+        while (originalIds.get(first).charAt(0) != 'Y') {
+            first++;
+            assertTrue("must reach the colliding sequence within 256 allocations", first < 256);
+        }
+        final int second = first + 104;
+        assertNotEquals(originalIds.get(first), originalIds.get(second));
+        assertEquals(originalIds.get(first).toLowerCase(Locale.ROOT), originalIds.get(second).toLowerCase(Locale.ROOT));
+        assertNotEquals(hashedIds.get(first).toLowerCase(Locale.ROOT), hashedIds.get(second).toLowerCase(Locale.ROOT));
+        assertEquals(hashedIds.size(), hashedIds.stream().map(id -> id.toLowerCase(Locale.ROOT)).distinct().count());
+
+        // Resetting the source must reproduce the entire hashed sequence, without relying on wall-clock time.
+        try (var ignored = TestUUIDSource.withSeed(seed)) {
+            for (String expected : hashedIds) {
+                assertEquals(expected, UUIDs.base64UUID());
+            }
+        }
+    }
+
+    public void testKOrderedUUIDsAreUnchanged() {
+        final long seed = randomLong();
+        final var originalSource = seededTimeBasedSource(seed);
+        try (var ignored = TestUUIDSource.withSeed(seed)) {
+            for (int i = 0; i < 100; i++) {
+                // Ordinary UUIDs have an independent sequence and must not affect either K-ordered format.
+                for (int j = randomIntBetween(0, 5); j > 0; j--) {
+                    UUIDs.base64UUID();
+                }
+                assertEquals(
+                    originalSource.base64TimeBasedKOrderedUUIDWithHash(OptionalInt.empty()),
+                    UUIDs.base64TimeBasedKOrderedUUIDWithHash(OptionalInt.empty())
+                );
+                final var hash = OptionalInt.of(randomInt());
+                assertEquals(originalSource.base64TimeBasedKOrderedUUIDWithHash(hash), UUIDs.base64TimeBasedKOrderedUUIDWithHash(hash));
+            }
+        }
+    }
+
+    private static UUIDSource seededTimeBasedSource(long seed) {
+        final var random = new Random(seed);
+        final long timestamp = random.nextLong(1L << 48);
+        final byte[] macAddress = new byte[6];
+        random.nextBytes(macAddress);
+        return new TimeBasedUUIDSource(() -> timestamp, random::nextInt, () -> macAddress);
     }
 
     public void testNestedRulesRestoreSuiteSequence() throws Exception {

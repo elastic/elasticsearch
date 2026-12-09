@@ -612,9 +612,11 @@ final class FileSourceFactory implements ExternalSourceFactory {
             StoragePath path = context.path();
             Map<String, Object> config = context.config();
 
-            // Enforce the file:// allowlist confinement at execution time on the data node, before either branch.
-            // The bare-read branch (provider(path)) checks this internally, but the config-bearing branch goes through
-            // createProvider, which only enforces the scheme-level on/off gate; checking here keeps both paths uniform.
+            // Check the source path against the file:// allowlist before either branch. The bare-read branch (provider(path))
+            // checks it internally, but the config-bearing branch goes through createProvider, which only enforces the
+            // scheme-level on/off gate; checking here keeps both paths uniform. The splits' own paths are not checked: this
+            // node runs the read as the coordinator planned it, after the coordinator checked this same source path, and only
+            // a sender holding this cluster's transport certificate can send other splits (see ReceivedExternalPlans).
             localFileAccess.check(path);
 
             StorageProvider storage;

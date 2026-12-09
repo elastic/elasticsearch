@@ -60,7 +60,6 @@ import org.elasticsearch.index.Index;
 import org.elasticsearch.index.IndexVersion;
 import org.elasticsearch.index.shard.ShardId;
 import org.elasticsearch.snapshots.SnapshotShardSizeInfo;
-import org.elasticsearch.telemetry.metric.MeterRegistry;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.xpack.stateless.StatelessPlugin;
 import org.elasticsearch.xpack.stateless.allocation.StatelessShardRoutingRoleStrategy;
@@ -346,7 +345,6 @@ public class DesiredBalanceDrainBenchmark {
             () -> ClusterInfo.EMPTY,
             () -> SnapshotShardSizeInfo.EMPTY,
             new StatelessShardRoutingRoleStrategy(),
-            MeterRegistry.NOOP,
             clusterSettings
         );
         final RoutingAllocation routingAllocation = allocationService.createAllocationQueryContext(

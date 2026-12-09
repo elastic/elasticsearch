@@ -221,7 +221,9 @@ public class ExternalPartitionStatsFoldIT extends AbstractExternalDataSourceIT {
             1024,
             (g, i) -> g.add("id", 7 + i)
         );
-        return registerDataset("partition_stats", StoragePath.fileUri(root) + "/**/*.parquet", Map.of("partition_detection", "hive"));
+        @SuppressWarnings("checkstyle:EmptyJavadoc") // the glob's '/**/' is misread as Javadoc
+        String glob = StoragePath.fileUri(root) + "/**/*.parquet";
+        return registerDataset("partition_stats", glob, Map.of("partition_detection", "hive"));
     }
 
     private static void writeRows(Path target, long[] ts, int[] ids) throws IOException {

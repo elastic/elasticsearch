@@ -16,6 +16,7 @@ import org.elasticsearch.logging.Logger;
 import org.elasticsearch.xpack.esql.core.expression.Alias;
 import org.elasticsearch.xpack.esql.core.expression.Attribute;
 import org.elasticsearch.xpack.esql.core.expression.AttributeMap;
+import org.elasticsearch.xpack.esql.core.expression.AttributeSet;
 import org.elasticsearch.xpack.esql.core.expression.Expression;
 import org.elasticsearch.xpack.esql.core.expression.NamedExpression;
 import org.elasticsearch.xpack.esql.core.expression.ReferenceAttribute;
@@ -262,14 +263,20 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
         List<Object> values = new ArrayList<>(aggregates.size());
         List<DataType> dataTypes = new ArrayList<>(aggregates.size());
 
+        AttributeSet sourceOutput = externalExec.outputSet();
         for (Expression aggExpr : resolvedAggExprs) {
+            // resolveFromStats looks columns up by name. A computed alias can reuse a source name
+            // (EVAL age = COALESCE(age, 0)); identity-alias resolution does not rewrite it.
+            if (referencesOutsideSource(aggExpr, sourceOutput)) {
+                return aggregateExec;
+            }
             Object value = ExternalSourceAggregatePushdown.resolveFromStats(
                 aggExpr,
                 stats,
                 implicitNullsForAbsentColumn,
                 pathDerivedColumns
             );
-            if (value == null && noValuesExtremum(aggExpr, stats, pathDerivedColumns) == false) {
+            if (value == null && noValuesExtremum(aggExpr, stats, pathDerivedColumns, sourceOutput) == false) {
                 return aggregateExec;
             }
             values.add(value);
@@ -303,9 +310,16 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
     /**
      * {@code true} when {@code MIN}/{@code MAX} over {@code stats} is SQL null: the split has no rows, or the
      * column was observed and every value is null. An absent column on a non-empty split is not this case
-     * (the stat may simply be unharvested). A null from {@code resolveFromStats} is otherwise "do not fold".
+     * (the stat may simply be unharvested). The field must be a source attribute: a computed alias can share
+     * the column's name ({@code EVAL age = COALESCE(age, 0)}) and must not inherit its null count.
+     * A null from {@code resolveFromStats} is otherwise "do not fold".
      */
-    private static boolean noValuesExtremum(Expression aggExpr, SplitStats stats, Set<String> pathDerivedColumns) {
+    private static boolean noValuesExtremum(
+        Expression aggExpr,
+        SplitStats stats,
+        Set<String> pathDerivedColumns,
+        AttributeSet sourceOutput
+    ) {
         Expression field = switch (aggExpr) {
             case Min min -> min.field();
             case Max max -> max.field();
@@ -318,11 +332,22 @@ public class PushStatsToExternalSource extends PhysicalOptimizerRules.Parameteri
             if (stats.rowCount() == 0) {
                 return true;
             }
-            if (stats.hasColumn(ref.name()) == false) {
+            // Identity, not name: EVAL age = COALESCE(age, 0) reuses the name and is not this column.
+            if (sourceOutput.contains(ref) == false || stats.hasColumn(ref.name()) == false) {
                 return false;
             }
             long nulls = stats.columnNullCount(ref.name());
             return nulls >= 0 && nulls == stats.rowCount();
+        }
+        return false;
+    }
+
+    /** True when {@code expr} mentions an attribute that is not a column of the external source. */
+    private static boolean referencesOutsideSource(Expression expr, AttributeSet sourceOutput) {
+        for (Attribute attribute : expr.references()) {
+            if (sourceOutput.contains(attribute) == false) {
+                return true;
+            }
         }
         return false;
     }

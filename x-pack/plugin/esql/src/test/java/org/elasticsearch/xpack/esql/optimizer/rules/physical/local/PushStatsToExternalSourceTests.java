@@ -54,6 +54,7 @@ import org.elasticsearch.xpack.esql.expression.function.aggregate.Sum;
 import org.elasticsearch.xpack.esql.expression.function.scalar.math.Abs;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvContains;
 import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvInRange;
+import org.elasticsearch.xpack.esql.expression.function.scalar.multivalue.MvIntersects;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.ToLower;
 import org.elasticsearch.xpack.esql.expression.function.scalar.string.regex.WildcardLike;
 import org.elasticsearch.xpack.esql.expression.predicate.logical.And;
@@ -1381,6 +1382,44 @@ public class PushStatsToExternalSourceTests extends ESTestCase {
         assertSame(scan, applyRule(scan));
         AggregateExec scanNot = countOnly(ext, new Not(Source.EMPTY, self));
         assertSame(scanNot, applyRule(scanNot));
+    }
+
+    public void testMvIntersectsOfNullPartition() {
+        Map<String, Object> hiveDefault = new HashMap<>();
+        hiveDefault.put("date", null);
+        ExternalSourceExec ext = partitionedSource(partitionedSplit(0, buildSplitStatsWithMinMax("age", 10, 20, 40L, 0L), hiveDefault));
+        // mv_intersects(p, p) is true for the same block, including a null partition. Do not drop the file.
+        AggregateExec self = countOnly(ext, new MvIntersects(Source.EMPTY, DATE, DATE));
+        assertSame(self, applyRule(self));
+
+        Expression literal = new MvIntersects(Source.EMPTY, DATE, Literal.keyword(Source.EMPTY, "2026-12-01"));
+        LocalSourceExec missed = as(applyRule(countOnly(ext, literal)), LocalSourceExec.class);
+        assertEquals(0L, as(missed.supplier().get().getBlock(0), LongBlock.class).getLong(0));
+    }
+
+    public void testComputedAliasOfSameNameDoesNotUseFooter() {
+        // A real minimum would be served by name. ABS(age) is not that column.
+        SplitStats partial = buildSplitStatsWithMinMax("age", 5, 9, 10L, 1L);
+        ExternalSourceExec ext = externalSourceWithSplits(Map.of(), partial);
+        Alias computed = alias("age", new Abs(Source.EMPTY, AGE));
+        AggregateExec agg = aggregateExec(
+            new EvalExec(Source.EMPTY, ext, List.of(computed)),
+            alias("mn", new Min(Source.EMPTY, computed.toAttribute()))
+        );
+        assertSame(agg, applyRule(agg));
+
+        LocalSourceExec direct = as(applyRule(aggregateExec(ext, alias("mn", new Min(Source.EMPTY, AGE)))), LocalSourceExec.class);
+        assertEquals(5, as(direct.supplier().get().getBlock(0), IntBlock.class).getInt(0));
+
+        // All-null footer is SQL null for the physical column only.
+        SplitStats allNull = buildSplitStatsWithMinMax("age", null, null, 10L, 10L);
+        ExternalSourceExec nullExt = externalSourceWithSplits(Map.of(), allNull);
+        Alias computedNull = alias("age", new Abs(Source.EMPTY, AGE));
+        AggregateExec nullAgg = aggregateExec(
+            new EvalExec(Source.EMPTY, nullExt, List.of(computedNull)),
+            alias("mn", new Min(Source.EMPTY, computedNull.toAttribute()))
+        );
+        assertSame(nullAgg, applyRule(nullAgg));
     }
 
     public void testPartitionMissOrScansTheUndecidedSplit() {

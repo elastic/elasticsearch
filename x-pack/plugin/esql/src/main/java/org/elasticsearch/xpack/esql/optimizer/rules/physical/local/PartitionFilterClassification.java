@@ -31,6 +31,7 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.In;
 import org.elasticsearch.xpack.esql.optimizer.rules.physical.local.SplitFilterClassifier.SplitMatch;
 
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -41,9 +42,10 @@ import java.util.Set;
  * ({@link FileSplitProvider#evaluateFilter}). A null partition value makes a bare comparison
  * UNKNOWN, and WHERE drops UNKNOWN, so that subtree is a MISS — including under {@code NOT}.
  * The serialized map omits explicit nulls, so a missing key on a file split is the same null.
- * {@code mv_intersects}, {@code mv_in_range} and {@code mv_compare} read a null field as the empty
- * set, so they are false. {@code mv_contains} is not: the empty set contains the empty set, so a
- * null subset is true, and a subset that is not a literal stays undecided. A shape the matcher
+ * {@code mv_in_range} and {@code mv_compare} read a null field as the empty set, so they are false.
+ * {@code mv_contains} is not: the empty set contains the empty set, so a null subset is true, and a
+ * subset that is not a literal stays undecided. {@code mv_intersects(p, p)} is true for the same
+ * block before the null check, so a non-literal right side stays undecided too. A shape the matcher
  * does not decide (a function of the column, a kind mismatch) is AMBIGUOUS and the split is
  * scanned. Data-column subtrees use {@link SplitFilterClassifier}. A split whose data side needs
  * stats it does not have is scanned on its own; sibling folds stand.
@@ -252,11 +254,18 @@ final class PartitionFilterClassification {
             return Tri.FALSE;
         }
         // mv_contains(null, null) is true (empty contains empty). A non-literal subset can itself
-        // be null, which is also true, so only a non-null literal is false. The other mv_* functions
-        // are false on an empty field.
+        // be null, which is also true, so only a non-null literal is false.
         if (expr instanceof MvContains mvContains && mvContains.left() instanceof Attribute) {
             if (mvContains.right() instanceof Literal literal) {
                 return literal.value() == null ? Tri.TRUE : Tri.FALSE;
+            }
+            return Tri.UNDECIDED;
+        }
+        // mv_intersects(p, p) is true (identical blocks) before the null check. A non-null literal
+        // does not intersect the empty set; any other right side is scanned.
+        if (expr instanceof MvIntersects mvIntersects && mvIntersects.left() instanceof Attribute) {
+            if (mvIntersects.right() instanceof Literal literal && literal.value() != null && literal.value() instanceof List == false) {
+                return Tri.FALSE;
             }
             return Tri.UNDECIDED;
         }
@@ -322,11 +331,8 @@ final class PartitionFilterClassification {
         return false;
     }
 
-    /** {@code mv_intersects} / {@code mv_in_range} / {@code mv_compare} are false on an empty field. */
+    /** {@code mv_in_range} / {@code mv_compare} are false on an empty field. */
     private static boolean mvOnAttribute(Expression expr) {
-        if (expr instanceof MvIntersects mvIntersects) {
-            return mvIntersects.left() instanceof Attribute;
-        }
         if (expr instanceof MvInRange mvInRange) {
             return mvInRange.field() instanceof Attribute;
         }

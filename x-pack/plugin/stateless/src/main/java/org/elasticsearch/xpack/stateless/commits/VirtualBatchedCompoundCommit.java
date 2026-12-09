@@ -42,6 +42,7 @@ import org.elasticsearch.index.store.Store;
 import org.elasticsearch.threadpool.ThreadPool;
 import org.elasticsearch.transport.Transports;
 import org.elasticsearch.xpack.stateless.StatelessThreadPools;
+import org.elasticsearch.xpack.stateless.engine.LuceneSegmentsMetadata;
 import org.elasticsearch.xpack.stateless.engine.PrimaryTermAndGeneration;
 import org.elasticsearch.xpack.stateless.lucene.IndexDirectory;
 import org.elasticsearch.xpack.stateless.lucene.StatelessCommitRef;
@@ -59,6 +60,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
@@ -99,7 +101,7 @@ import static org.elasticsearch.xpack.stateless.commits.StatelessCompoundCommit.
  *
  * <p>
  *     This class facilitates the appending of multiple compound commits via
- *     {@link #appendCommit(StatelessCommitRef, boolean, TimestampFieldValueRange)}.
+ *     {@link #appendCommit(StatelessCommitRef, boolean, LuceneSegmentsMetadata)}.
  *     When the caller intends to write these commits to the blob store it should use {@link #getFrozenInputStreamForUpload()}.
  * </p>
  *
@@ -280,11 +282,11 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     public boolean appendCommit(
         StatelessCommitRef reference,
         boolean useInternalFilesReplicatedContent,
-        @Nullable TimestampFieldValueRange timestampFieldValueRange
+        LuceneSegmentsMetadata segmentsMetadata
     ) {
         assert assertCompareAndSetFreezeOrAppendingCommitThread(null, Thread.currentThread());
         try {
-            return doAppendCommit(reference, useInternalFilesReplicatedContent, timestampFieldValueRange);
+            return doAppendCommit(reference, useInternalFilesReplicatedContent, segmentsMetadata);
         } catch (IOException e) {
             throw new UncheckedIOException(
                 "Unable to append commit [" + reference.getPrimaryTerm() + ", " + reference.getGeneration() + "]",
@@ -306,7 +308,7 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     private boolean doAppendCommit(
         StatelessCommitRef reference,
         boolean useInternalFilesReplicatedContent,
-        @Nullable TimestampFieldValueRange timestampFieldValueRange
+        LuceneSegmentsMetadata segmentsMetadata
     ) throws IOException {
         assert primaryTermAndGeneration.primaryTerm() == reference.getPrimaryTerm();
         assert (pendingCompoundCommits.isEmpty() && primaryTermAndGeneration.generation() == reference.getGeneration())
@@ -330,8 +332,11 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
 
         long initialOffset = currentOffset.get();
 
-        // Ordered set of compound commit (CC) internal files
-        var internalFiles = new TreeSet<InternalFile>();
+        // Ordered set of the files stored in the compound commit (CC): the new files of the commit, and the copies of generational files
+        final var internalFiles = new TreeSet<InternalFile>();
+
+        // Set of the files stored in the compound commit (CC), without copies of generational files
+        final var internalFilesExcludingCopies = new HashSet<String>();
 
         // Map of compound commit (CC) referenced files
         var referencedFiles = new HashMap<String, BlobLocation>();
@@ -346,9 +351,11 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                 var fileLength = directory.fileLength(commitFile);
                 internalFiles.add(new InternalFile(commitFile, fileLength));
                 internalFilesSize += fileLength;
-
-                if (isAdditionalFile == false && shouldCopyGenerationalFile) {
-                    // We are only interested in copies of generational files.
+                if (isAdditionalFile) {
+                    internalFilesExcludingCopies.add(commitFile);
+                } else {
+                    // A file that is not new is only internal as a copy of a generational file, and we are only interested in these copies.
+                    assert shouldCopyGenerationalFile : commitFile;
                     copiedGenerationalFilesSize += fileLength;
                 }
             } else {
@@ -383,6 +390,8 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                 }
             }
         }
+
+        final var timestampFieldValueRange = segmentsMetadata.timestampFieldValueRange();
 
         var headerReader = new InternalHeaderReader(
             reference,
@@ -485,7 +494,6 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
 
         var pendingCompoundCommit = new PendingCompoundCommit(
             headerLength,
-            reference,
             reference.isHollow()
                 ? StatelessCompoundCommit.newHollowStatelessCompoundCommit(
                     shardId,
@@ -511,8 +519,20 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
                     Collections.unmodifiableMap(extraContent),
                     timestampFieldValueRange
                 ),
-            Long.parseLong(reference.getIndexCommit().getUserData().get(SequenceNumbers.MAX_SEQ_NO))
+            Long.parseLong(reference.getIndexCommit().getUserData().get(SequenceNumbers.MAX_SEQ_NO)),
+            reference.getTranslogReleaseEndFile(),
+            Collections.unmodifiableSet(internalFilesExcludingCopies),
+            // releases the Lucene commit, which keeps the Lucene files and the store alive
+            reference
         );
+
+        assert pendingCompoundCommit.statelessCompoundCommit.hollow() == reference.isHollow()
+            : "stateless compound commit hollow flag ["
+                + pendingCompoundCommit.statelessCompoundCommit.hollow()
+                + "] does not match a hollow reference ["
+                + reference.isHollow()
+                + "]";
+
         pendingCompoundCommits.add(pendingCompoundCommit);
         assert currentOffset.get() == headerOffset + pendingCompoundCommit.getSizeInBytes()
             : "current offset "
@@ -538,6 +558,14 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         while (it.hasNext()) {
             var pendingCompoundCommit = it.next();
             final var cc = pendingCompoundCommit.getStatelessCompoundCommit();
+            // Assert that the internal files of the compound commit are all stored in this BCC
+            assert cc.internalFiles().stream().allMatch(file -> bccBlob.equals(cc.commitFiles().get(file).blob()))
+                : "the internal files "
+                    + cc.internalFiles()
+                    + " must all be located in "
+                    + bccBlob
+                    + " but are located in "
+                    + cc.commitFiles();
             // Assert that compound commits have padding to be page-aligned, except for the last compound commit
             assert it.hasNext() == false || pendingCompoundCommit.getSizeInBytes() == BlobCacheUtils.toPageAlignedSize(cc.sizeInBytes())
                 : "intermediate statelessCompoundCommit size in bytes "
@@ -1104,9 +1132,11 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
     // TODO: make package-private ES-13786
     public static class PendingCompoundCommit implements Closeable, Comparable<PendingCompoundCommit> {
         private final int headerSize;
-        private final StatelessCommitRef reference;
         private final StatelessCompoundCommit statelessCompoundCommit;
         private final long maxSeqNo;
+        private final long translogReleaseEndFile;
+        private final Set<String> internalFilesExcludingCopies;
+        private final Closeable closeable;
         // No need to be volatile because writing is synchronized at higher level in StatelessCommitService
         // and reading is dispatched to another thread after a second synchronization
         private int padding = 0;
@@ -1115,25 +1145,27 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
          * Creates a new pending to upload compound commit. Note that the last pending compound commit should not have padding. The
          * padding is added to the previous pending compound commit when appending a new pending compound commit.
          * @param headerSize the size of materialized compound commit header
-         * @param reference the lucene commit reference
          * @param statelessCompoundCommit the associated compound commit that will be uploaded
+         * @param maxSeqNo the max sequence number of the commit
+         * @param translogReleaseEndFile the translog files before this one can be released once the commit is uploaded
+         * @param internalFilesExcludingCopies the internal files of the compound commit without the copies of generational files, i.e. the
+         *                                     new files of the commit that are stored in the compound commit
+         * @param closeable closes the lucene commit when the pending compound commit is closed
          */
         PendingCompoundCommit(
             int headerSize,
-            StatelessCommitRef reference,
             StatelessCompoundCommit statelessCompoundCommit,
-            long maxSeqNo
+            long maxSeqNo,
+            long translogReleaseEndFile,
+            Set<String> internalFilesExcludingCopies,
+            Closeable closeable
         ) {
             this.headerSize = headerSize;
-            this.reference = reference;
             this.statelessCompoundCommit = statelessCompoundCommit;
             this.maxSeqNo = maxSeqNo;
-            assert statelessCompoundCommit.hollow() == reference.isHollow()
-                : "stateless compound commit hollow flag ["
-                    + statelessCompoundCommit.hollow()
-                    + "] does not match a hollow reference ["
-                    + reference.isHollow()
-                    + "]";
+            this.translogReleaseEndFile = translogReleaseEndFile;
+            this.internalFilesExcludingCopies = internalFilesExcludingCopies;
+            this.closeable = closeable;
         }
 
         void setPadding(int padding) {
@@ -1142,15 +1174,26 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
         }
 
         public long getGeneration() {
-            return reference.getGeneration();
+            return statelessCompoundCommit.generation();
         }
 
         long getMaxSeqNo() {
             return maxSeqNo;
         }
 
-        public StatelessCommitRef getCommitReference() {
-            return reference;
+        /**
+         * @return the translog file which must be kept once the commit is uploaded, the ones before it can be released
+         */
+        public long getTranslogReleaseEndFile() {
+            return translogReleaseEndFile;
+        }
+
+        /**
+         * @return the internal files of the compound commit without the copies of generational files, i.e. the new files of the commit
+         * that are stored in the compound commit rather than referenced from another blob
+         */
+        public Set<String> getInternalFilesExcludingCopies() {
+            return internalFilesExcludingCopies;
         }
 
         /**
@@ -1181,10 +1224,10 @@ public class VirtualBatchedCompoundCommit extends AbstractRefCounted implements 
             logger.debug(
                 "{} releasing Lucene commit [term={}, gen={}]",
                 statelessCompoundCommit.shardId(),
-                reference.getPrimaryTerm(),
-                reference.getGeneration()
+                statelessCompoundCommit.primaryTerm(),
+                statelessCompoundCommit.generation()
             );
-            reference.close();
+            closeable.close();
         }
     }
 

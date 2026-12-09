@@ -13,6 +13,7 @@ import org.elasticsearch.index.analysis.AnalysisRegistry;
 import org.elasticsearch.index.mapper.flattened.FlattenedFieldMapper;
 import org.elasticsearch.license.XPackLicenseState;
 import org.elasticsearch.xpack.esql.LicenseAware;
+import org.elasticsearch.xpack.esql.VerificationException;
 import org.elasticsearch.xpack.esql.action.EsqlCapabilities;
 import org.elasticsearch.xpack.esql.analysis.rules.ReplaceAnyParams;
 import org.elasticsearch.xpack.esql.analysis.rules.ViewUtils;
@@ -52,6 +53,8 @@ import org.elasticsearch.xpack.esql.expression.predicate.operator.arithmetic.Neg
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.Equals;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.EsqlBinaryComparison;
 import org.elasticsearch.xpack.esql.expression.predicate.operator.comparison.NotEquals;
+import org.elasticsearch.xpack.esql.into.IntoDestinationMapping;
+import org.elasticsearch.xpack.esql.into.IntoMappingCheck;
 import org.elasticsearch.xpack.esql.plan.logical.Aggregate;
 import org.elasticsearch.xpack.esql.plan.logical.BranchPlan;
 import org.elasticsearch.xpack.esql.plan.logical.ChangePoint;
@@ -68,6 +71,7 @@ import org.elasticsearch.xpack.esql.plan.logical.Fork;
 import org.elasticsearch.xpack.esql.plan.logical.Grok;
 import org.elasticsearch.xpack.esql.plan.logical.Highlight;
 import org.elasticsearch.xpack.esql.plan.logical.InlineStats;
+import org.elasticsearch.xpack.esql.plan.logical.Into;
 import org.elasticsearch.xpack.esql.plan.logical.Keep;
 import org.elasticsearch.xpack.esql.plan.logical.Limit;
 import org.elasticsearch.xpack.esql.plan.logical.LimitBy;
@@ -102,6 +106,7 @@ import org.elasticsearch.xpack.esql.plugin.EsqlFlags;
 import org.elasticsearch.xpack.esql.plugin.QueryPragmas;
 import org.elasticsearch.xpack.esql.session.FieldNameUtils;
 import org.elasticsearch.xpack.esql.telemetry.FeatureMetric;
+import org.elasticsearch.xpack.esql.telemetry.FillNullMetric;
 import org.elasticsearch.xpack.esql.telemetry.Metrics;
 import org.elasticsearch.xpack.esql.view.ViewQuerySettings;
 
@@ -109,6 +114,7 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -231,6 +237,8 @@ public class Verifier {
             checkBucketIncludeEmptyBucketsNotInInlineStats(p, failures);
         });
 
+        checkIntoMapping(plan, context, failures, warnings);
+
         if (failures.hasFailures() == false) {
             licenseCheck(plan, failures);
         }
@@ -244,16 +252,35 @@ public class Verifier {
     }
 
     /**
-     * Rejects a query whose {@code FILLNULL} commands fill more columns than {@link EsqlFlags#ESQL_MAX_FILLNULL_FIELDS} allows. It must run
-     * before optimization rewrites each FILLNULL into a Project over an Eval. Columns a command cannot fill do not count.
+     * Checks the columns {@code INTO} writes against the destination's mapping in the coordinator's cluster metadata, so that a
+     * query the destination could never take fails before writing anything. A destination whose mapping cannot be known yet,
+     * such as a missing index that no template matches, is left to the destination.
      */
-    private static void checkFillNullFieldCount(LogicalPlan plan, Failures failures, int maxFields) {
+    private static void checkIntoMapping(LogicalPlan plan, AnalyzerContext context, Failures failures, Consumer<String> warnings) {
+        if (context.projectMetadata() == null) {
+            return;
+        }
+        plan.forEachDown(Into.class, into -> {
+            IntoDestinationMapping mapping = IntoDestinationMapping.resolve(context.projectMetadata(), into.destination());
+            if (mapping != null) {
+                IntoMappingCheck.check(into, mapping, failures, warnings);
+            }
+        });
+    }
+
+    /**
+     * Rejects a query whose {@code FILLNULL} commands fill more columns than {@link EsqlFlags#ESQL_MAX_FILLNULL_FIELDS} allows. It must run
+     * before optimization rewrites each FILLNULL into a Project over an Eval. Columns a command cannot fill do not count. The failure is a
+     * {@link FillNullLimitFailure}, which is how the query is counted as rejected once it fails for good, see
+     * {@code EsqlSession#analyzeWithRetry}: this check runs for every analysis attempt of a query.
+     */
+    private void checkFillNullFieldCount(LogicalPlan plan, Failures failures, int maxFields) {
         Holder<Long> total = new Holder<>(0L);
         Holder<FillNull> overflowing = new Holder<>();
         countFillNullFields(plan, failures, maxFields, total, overflowing);
         if (overflowing.get() != null) {
             failures.add(
-                fail(
+                new FillNullLimitFailure(
                     overflowing.get(),
                     "FILLNULL would fill {} columns in this query, counting each FORK branch and view reference that runs one, exceeding"
                         + " the limit of {} set by the [{}] cluster setting. Name only the columns that need filling instead of matching"
@@ -268,13 +295,7 @@ public class Verifier {
 
     // Children first, so the failure points at the first-written command that crosses the cap. An IN subquery runs as a query of its
     // own, so it gets a cap of its own, as UnionAll#checkNestedSubqueryLimits does for branches.
-    private static void countFillNullFields(
-        LogicalPlan plan,
-        Failures failures,
-        int maxFields,
-        Holder<Long> total,
-        Holder<FillNull> overflowing
-    ) {
+    private void countFillNullFields(LogicalPlan plan, Failures failures, int maxFields, Holder<Long> total, Holder<FillNull> overflowing) {
         if (plan instanceof IndependentSubqueryJoin subqueryJoin) {
             countFillNullFields(subqueryJoin.left(), failures, maxFields, total, overflowing);
             checkFillNullFieldCount(subqueryJoin.right(), failures, maxFields);
@@ -288,6 +309,38 @@ public class Verifier {
             if (total.get() > maxFields) {
                 overflowing.setIfAbsent(fillNull);
             }
+        }
+    }
+
+    /**
+     * Records finer-grained FILLNULL usage from the pre-analysis plan, where a target pattern is still told apart from an explicit name:
+     * analysis resolves both to plain attributes. Call once per query, after verification succeeds, so only valid queries are counted -
+     * the way {@link #gatherMetrics} counts the coarse feature. Each label is counted at most once per query, however many FILLNULL
+     * commands contribute it. A no-op for a {@link #withoutMetrics()} verifier, whose diagnostic walks must not count as usage.
+     */
+    public void recordFillNullUsage(LogicalPlan preAnalysisPlan) {
+        if (metrics == null) {
+            return;
+        }
+        EnumSet<FillNullMetric> used = EnumSet.noneOf(FillNullMetric.class);
+        preAnalysisPlan.forEachDown(p -> {
+            if (p instanceof FillNull fillNull) {
+                used.addAll(FillNullMetric.usageOf(fillNull));
+            }
+        });
+        used.forEach(metrics::incFillNull);
+    }
+
+    /**
+     * Counts, once, a query that the {@code esql.query.max_fillnull_fields} cap rejected, as it fails for good. Called from
+     * {@code EsqlSession#analyzeWithRetry} rather than from the cap check in {@link #verify}: the verifier runs for every analysis
+     * attempt, and a query with an index filter is analyzed again without it, so counting at the check would count it once per attempt.
+     * A no-op for a {@link #withoutMetrics()} verifier, whose diagnostic walks - the analyze-only view-definition pass - must not count
+     * as usage, just as {@link #recordFillNullUsage} is.
+     */
+    public void recordFillNullRejection(VerificationException failure) {
+        if (metrics != null && failure.failures().stream().anyMatch(FillNullLimitFailure.class::isInstance)) {
+            metrics.incFillNull(FillNullMetric.REJECTED);
         }
     }
 

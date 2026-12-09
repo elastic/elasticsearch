@@ -124,6 +124,7 @@ public class IntoAnalysisTests extends AnalyzerTestCase {
             | INTO dst
             """;
         as(analyzer().addIndex("books", "mapping-books.json").addAnalysisTestsInferenceResolution().query(query), Into.class);
+        assertWarnings("INTO dropped metadata column [_score] from the rows it writes");
     }
 
     public void testUnsupportedSourcesBelowDescribeAreRejected() {

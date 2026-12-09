@@ -70,7 +70,11 @@ import org.elasticsearch.indices.breaker.CircuitBreakerService;
 import org.elasticsearch.indices.breaker.HierarchyCircuitBreakerService;
 import org.elasticsearch.node.NodeMocksPlugin;
 import org.elasticsearch.plugins.Plugin;
+import org.elasticsearch.plugins.ScriptPlugin;
 import org.elasticsearch.rest.RestStatus;
+import org.elasticsearch.script.LongFieldScript;
+import org.elasticsearch.script.ScriptContext;
+import org.elasticsearch.script.ScriptEngine;
 import org.elasticsearch.search.SearchHit;
 import org.elasticsearch.search.aggregations.bucket.terms.Terms;
 import org.elasticsearch.search.aggregations.bucket.terms.TermsAggregationBuilder;
@@ -152,7 +156,8 @@ public class BatchBulkIT extends ESIntegTestCase {
             super.nodePlugins(),
             DataStreamsPlugin.class,
             MapperExtrasPlugin.class,
-            MockTransportService.TestPlugin.class
+            MockTransportService.TestPlugin.class,
+            LongScriptPlugin.class
         );
     }
 
@@ -168,6 +173,179 @@ public class BatchBulkIT extends ESIntegTestCase {
         Set<Class<? extends Plugin>> mocks = new LinkedHashSet<>(super.getMockPlugins());
         mocks.add(NodeMocksPlugin.class);
         return mocks;
+    }
+
+    /**
+     * Index-time scripts for the tests of scripted fields, as {@code MockScriptEngine} cannot give a long field script any behaviour
+     * of its own. The script {@code copy} emits the value of the long field {@code src}, and fails for the value
+     * {@link #FAILING_VALUE}.
+     */
+    public static class LongScriptPlugin extends Plugin implements ScriptPlugin {
+        static final String LANG = "long-copy";
+        static final long FAILING_VALUE = 13;
+
+        @Override
+        public ScriptEngine getScriptEngine(Settings settings, Collection<ScriptContext<?>> contexts) {
+            return new ScriptEngine() {
+                @Override
+                public String getType() {
+                    return LANG;
+                }
+
+                @Override
+                public <FactoryType> FactoryType compile(
+                    String name,
+                    String code,
+                    ScriptContext<FactoryType> context,
+                    Map<String, String> params
+                ) {
+                    if (context.factoryClazz != LongFieldScript.Factory.class) {
+                        throw new IllegalArgumentException("unsupported context [" + context.name + "]");
+                    }
+                    LongFieldScript.Factory factory = (field, scriptParams, lookup, onScriptError) -> ctx -> new LongFieldScript(
+                        field,
+                        scriptParams,
+                        lookup,
+                        onScriptError,
+                        ctx
+                    ) {
+                        @Override
+                        public void execute() {
+                            for (Object value : getDoc().get("src")) {
+                                if ((Long) value == FAILING_VALUE) {
+                                    throw new IllegalStateException("failing value");
+                                }
+                                emit((Long) value);
+                            }
+                        }
+                    };
+                    return context.factoryClazz.cast(factory);
+                }
+
+                @Override
+                public Set<ScriptContext<?>> getSupportedContexts() {
+                    return Set.of(LongFieldScript.CONTEXT);
+                }
+            };
+        }
+    }
+
+    private void createScriptedIndex(String index) throws IOException {
+        XContentBuilder mapping = JsonXContent.contentBuilder();
+        mapping.startObject().startObject("_doc").field("dynamic", "strict").startObject("properties");
+        mapping.startObject("src").field("type", "long").endObject();
+        mapping.startObject("out").field("type", "long");
+        mapping.startObject("script").field("source", "copy").field("lang", LongScriptPlugin.LANG).endObject();
+        mapping.endObject();
+        mapping.endObject().endObject().endObject();
+        assertAcked(
+            indicesAdmin().prepareCreate(index)
+                .setSettings(
+                    Settings.builder()
+                        .put("index.number_of_shards", 2)
+                        .put("index.number_of_replicas", 1)
+                        .put(IndexSettings.MODE.getKey(), IndexMode.COLUMNAR.getName())
+                        .put(IndexSettings.RECOVERY_USE_SYNTHETIC_SOURCE_SETTING.getKey(), true)
+                )
+                .setMapping(mapping)
+        );
+        ensureGreen(index);
+    }
+
+    /** A field that an index-time script computes is mapped by the batch path, on the primary and on its replica, as the trace logs show. */
+    public void testScriptedFieldBatchMode() throws IOException {
+        String index = "test-scripted";
+        createScriptedIndex(index);
+        int numDocs = randomIntBetween(20, 100);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; i < numDocs; i++) {
+            bulkRequest.add(
+                new IndexRequest(index).id("doc-" + i).source(XContentType.JSON, "src", i + 100).opType(DocWriteRequest.OpType.CREATE)
+            );
+        }
+
+        final Logger batchLogger = LogManager.getLogger(ShardBatchIndexer.class);
+        final Level origLevel = batchLogger.getLevel();
+        Loggers.setLevel(batchLogger, Level.TRACE);
+        try (var mockLog = MockLog.capture(ShardBatchIndexer.class)) {
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "batch indexed on primary",
+                    ShardBatchIndexer.class.getName(),
+                    Level.TRACE,
+                    "batch indexed * operations on primary shard *"
+                )
+            );
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "batch indexed on replica",
+                    ShardBatchIndexer.class.getName(),
+                    Level.TRACE,
+                    "batch indexed * operations on replica shard *"
+                )
+            );
+            assertNoFailures(client(findCoordinatingNode()).bulk(bulkRequest).actionGet());
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            Loggers.setLevel(batchLogger, origLevel);
+        }
+        refresh(index);
+
+        for (int i : new int[] { 0, numDocs / 2, numDocs - 1 }) {
+            long expected = i + 100;
+            assertResponse(prepareSearch(index).setQuery(QueryBuilders.termQuery("out", expected)).setTrackTotalHits(true), response -> {
+                assertThat(response.getHits().getTotalHits().value(), equalTo(1L));
+                assertThat(response.getHits().getAt(0).getSourceAsMap().get("src"), equalTo((int) expected));
+            });
+        }
+        var stats = indicesAdmin().prepareStats(index).clear().setIndexing(true).get();
+        assertThat(stats.getTotal().getIndexing().getTotal().getIndexCount(), equalTo(numDocs * 2L));
+    }
+
+    /**
+     * A script that fails for one document, with the default {@code on_script_error: fail}, fails that document alone: the chunk
+     * falls back to the sequential path, which reports the failure for the document it concerns.
+     */
+    public void testScriptFailureFailsOnlyItsDocument() throws IOException {
+        String index = "test-scripted-failure";
+        createScriptedIndex(index);
+        int numDocs = randomIntBetween(20, 100);
+        int failing = randomIntBetween(0, numDocs - 1);
+        BulkRequest bulkRequest = new BulkRequest();
+        for (int i = 0; i < numDocs; i++) {
+            long value = i == failing ? LongScriptPlugin.FAILING_VALUE : i + 100;
+            bulkRequest.add(
+                new IndexRequest(index).id("doc-" + i).source(XContentType.JSON, "src", value).opType(DocWriteRequest.OpType.CREATE)
+            );
+        }
+        final Logger mapperLogger = LogManager.getLogger(ShardBatchMapper.class);
+        final Level origLevel = mapperLogger.getLevel();
+        Loggers.setLevel(mapperLogger, Level.DEBUG);
+        final BulkResponse response;
+        try (var mockLog = MockLog.capture(ShardBatchMapper.class)) {
+            // the batch path was tried, and handed the chunk to the sequential path because of the script
+            mockLog.addExpectation(
+                new MockLog.SeenEventExpectation(
+                    "chunk needs the row path",
+                    ShardBatchMapper.class.getName(),
+                    Level.DEBUG,
+                    "columnar batch mapping on * needs the row path: *"
+                )
+            );
+            response = client(findCoordinatingNode()).bulk(bulkRequest).actionGet();
+            mockLog.assertAllExpectationsMatched();
+        } finally {
+            Loggers.setLevel(mapperLogger, origLevel);
+        }
+        assertTrue(response.hasFailures());
+        for (int i = 0; i < numDocs; i++) {
+            assertThat("doc-" + i, response.getItems()[i].isFailed(), equalTo(i == failing));
+        }
+        refresh(index);
+        assertResponse(
+            prepareSearch(index).setQuery(QueryBuilders.matchAllQuery()).setSize(0).setTrackTotalHits(true),
+            searchResponse -> assertThat(searchResponse.getHits().getTotalHits().value(), equalTo(numDocs - 1L))
+        );
     }
 
     private void createBatchIndex(String index, int shards, int replicas) throws IOException {

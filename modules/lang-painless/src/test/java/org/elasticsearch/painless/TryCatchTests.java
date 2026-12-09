@@ -10,6 +10,10 @@
 package org.elasticsearch.painless;
 
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+
+import static org.hamcrest.Matchers.instanceOf;
 
 /** tests for throw/try/catch in painless */
 public class TryCatchTests extends ScriptTestCase {
@@ -86,6 +90,33 @@ public class TryCatchTests extends ScriptTestCase {
                     + " return 0;"
             )
         );
+    }
+
+    /**
+     * A script's {@code catch (Exception e)} swallows a {@link RuntimeException} thrown by a Java method that the script calls. An
+     * embedder therefore cannot use a RuntimeException as an abort signal from a call made on a script's behalf (for example a
+     * {@code doc[...]} lookup): a script that wraps the call in try/catch finishes normally and the signal is lost.
+     */
+    public void testCatchExceptionThrownByJavaCall() {
+        Map<String, Object> throwing = new HashMap<>() {
+            @Override
+            public Object get(Object key) {
+                throw new IllegalStateException("thrown from a Java call");
+            }
+        };
+        assertEquals(1, exec("try { params.m.get('x'); return 2; } catch (Exception e) { return 1; }", Map.of("m", throwing), true));
+    }
+
+    /**
+     * An {@link Error} such as {@link PainlessError} is not an {@link Exception}, so a script cannot catch it. This is the only
+     * kind of throwable that gets out of a script that guards the call with {@code catch (Exception e)}.
+     */
+    public void testErrorIsNotCaughtByCatchException() {
+        ErrorCauseWrapper e = expectScriptThrows(
+            ErrorCauseWrapper.class,
+            () -> exec("try { boolean x = true; while (x) {} return 2; } catch (Exception e) { return 1; }")
+        );
+        assertThat(e.realCause, instanceOf(PainlessError.class));
     }
 
     public void testMultiCatch() {

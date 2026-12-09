@@ -9,8 +9,12 @@
 
 package org.elasticsearch.entitlement.runtime.policy;
 
+import org.elasticsearch.entitlement.bridge.NotEntitledException;
+import org.elasticsearch.entitlement.runtime.policy.entitlements.Entitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.FilesEntitlement;
 import org.elasticsearch.entitlement.runtime.policy.entitlements.FilesEntitlement.FileData;
+import org.elasticsearch.entitlement.runtime.policy.entitlements.WriteAllSystemPropertiesEntitlement;
+import org.elasticsearch.entitlement.runtime.policy.entitlements.WriteSystemPropertiesEntitlement;
 import org.elasticsearch.test.ESTestCase;
 
 import java.io.IOException;
@@ -77,28 +81,7 @@ public class PolicyCheckerImplTests extends ESTestCase {
         Files.createFile(allegedDir); // Not a dir!
         Files.createSymbolicLink(symlink, target);
 
-        PathLookup testPathLookup = new PathLookup() {
-            @Override
-            public Path pidFile() {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Stream<Path> getBaseDirPaths(BaseDir baseDir) {
-                return Stream.empty();
-            }
-
-            @Override
-            public Stream<Path> resolveSettingPaths(BaseDir baseDir, String settingName) {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public boolean isPathOnDefaultFilesystem(Path path) {
-                // We need this to be on the default filesystem or it will be trivially allowed
-                return true;
-            }
-        };
+        PathLookup testPathLookup = emptyPathLookup();
 
         var policyManager = new TestPolicyManager(
             createEmptyTestServerPolicy(),
@@ -120,6 +103,70 @@ public class PolicyCheckerImplTests extends ESTestCase {
 
         var checker = checker(NO_ENTITLEMENTS_MODULE, policyManager, testPathLookup);
         var exception = assertThrows(IOException.class, () -> checker.checkFileRead(getClass(), symlink, true));
+    }
+
+    /**
+     * The entitlement for some properties must not be enough to write all of them.
+     */
+    public void testWriteAllSystemPropertiesNeedsItsOwnEntitlement() {
+        var someProperties = new WriteSystemPropertiesEntitlement(List.of("allowed.property"));
+
+        var someOnly = systemPropertiesChecker(someProperties);
+        someOnly.checkWriteProperty(getClass(), "allowed.property");
+        assertThrows(NotEntitledException.class, () -> someOnly.checkWriteAllSystemProperties(getClass()));
+
+        systemPropertiesChecker(someProperties, new WriteAllSystemPropertiesEntitlement()).checkWriteAllSystemProperties(getClass());
+    }
+
+    /**
+     * The entitlement for all properties must be enough to write one property that is not listed.
+     */
+    public void testWriteAllSystemPropertiesAllowsAnyProperty() {
+        var someOnly = systemPropertiesChecker(new WriteSystemPropertiesEntitlement(List.of("allowed.property")));
+        assertThrows(NotEntitledException.class, () -> someOnly.checkWriteProperty(getClass(), "other.property"));
+
+        systemPropertiesChecker(new WriteAllSystemPropertiesEntitlement()).checkWriteProperty(getClass(), "other.property");
+    }
+
+    private static PathLookup emptyPathLookup() {
+        return new PathLookup() {
+            @Override
+            public Path pidFile() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public Stream<Path> getBaseDirPaths(BaseDir baseDir) {
+                return Stream.empty();
+            }
+
+            @Override
+            public Stream<Path> resolveSettingPaths(BaseDir baseDir, String settingName) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public boolean isPathOnDefaultFilesystem(Path path) {
+                // We need this to be on the default filesystem or it will be trivially allowed
+                return true;
+            }
+        };
+    }
+
+    private static PolicyCheckerImpl systemPropertiesChecker(Entitlement... entitlements) {
+        PathLookup pathLookup = emptyPathLookup();
+        var policyManager = new TestPolicyManager(
+            createEmptyTestServerPolicy(),
+            List.of(),
+            Map.of("testComponent", new Policy("testPolicy", List.of(new Scope("testModule", List.of(entitlements))))),
+            c -> PolicyManager.PolicyScope.plugin("testComponent", "testModule"),
+            pathLookup,
+            List.of(),
+            List.of()
+        );
+        policyManager.setActive(true);
+        policyManager.setTriviallyAllowingTestCode(false);
+        return checker(NO_ENTITLEMENTS_MODULE, policyManager, pathLookup);
     }
 
     private static PolicyCheckerImpl checker(Module entitlementsModule) {

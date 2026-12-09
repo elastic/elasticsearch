@@ -48,6 +48,7 @@ import org.elasticsearch.search.SearchService;
 import org.elasticsearch.search.SearchShardTarget;
 import org.elasticsearch.search.builder.PointInTimeBuilder;
 import org.elasticsearch.search.dfs.AggregatedDfs;
+import org.elasticsearch.search.fetch.FetchSearchResult;
 import org.elasticsearch.search.internal.AliasFilter;
 import org.elasticsearch.search.internal.SearchContext;
 import org.elasticsearch.search.internal.ShardSearchContextId;
@@ -203,6 +204,21 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
 
     @Override
     protected void onShardResult(SearchPhaseResult result) {
+        FetchSearchResult fetchResult = result.fetchResult();
+        if (fetchResult != null) {
+            // The single shard ran the fetch too. If it is on this node, it releases its charge once this returns, which can be
+            // before the fetch phase reserves the hits, so take the charge over here. That relies on the query response handler
+            // running on the direct executor.
+            try {
+                FetchSearchPhaseResults.takeOverLocalShardCharge(fetchResult, circuitBreaker());
+            } catch (CircuitBreakingException e) {
+                // A shard failure would retry the shard or drop its hits. The result isn't consumed, so failing the search doesn't
+                // free its context.
+                failOnCoordinatorTrip(getName(), e);
+                releaseSearchContext(result, null);
+                return;
+            }
+        }
         QuerySearchResult queryResult = result.queryResult();
         if (queryResult.isNull() == false
             // disable sort optims for scroll requests because they keep track of the last bottom doc locally (per shard)

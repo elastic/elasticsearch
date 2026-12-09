@@ -194,13 +194,12 @@ public class GcsConfiguration extends FileDataSourceConfiguration {
         return hasStoredSecret(CREDENTIALS.name()) || hasStoredSecret(ACCESS_TOKEN.name());
     }
 
-    public static final String UNRESOLVED_AUTH_MESSAGE =
-        "GCS data source requires credentials: set credentials (a service-account JSON key) "
-            + "or access_token for short-lived OAuth credentials; "
-            + "set auth=anonymous for public buckets; "
-            + "set auth=managed_identity to use the node's metadata-server credentials "
-            + "(requires the esql.external.managed_identity.enabled cluster setting); "
-            + "or configure federated authentication with sts_audience";
+    static final String UNRESOLVED_AUTH_MESSAGE = "GCS data source requires credentials: set credentials (a service-account JSON key) "
+        + "or access_token for short-lived OAuth credentials; "
+        + "set auth=anonymous for public buckets; "
+        + "set auth=managed_identity to use the node's metadata-server credentials "
+        + "(requires the esql.external.managed_identity.enabled cluster setting); "
+        + "or configure federated authentication with sts_audience";
 
     @Override
     public String unresolvedAuthMessage() {

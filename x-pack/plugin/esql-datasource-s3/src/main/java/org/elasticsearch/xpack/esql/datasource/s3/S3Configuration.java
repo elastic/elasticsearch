@@ -286,7 +286,7 @@ public class S3Configuration extends FileDataSourceConfiguration {
         return hasStoredSecret(ACCESS_KEY.name()) && hasStoredSecret(SECRET_KEY.name());
     }
 
-    public static final String UNRESOLVED_AUTH_MESSAGE = "S3 data source requires credentials: set access_key and secret_key "
+    static final String UNRESOLVED_AUTH_MESSAGE = "S3 data source requires credentials: set access_key and secret_key "
         + "(optionally session_token for STS temporary credentials); "
         + "set auth=anonymous for public buckets; "
         + "set auth=managed_identity to use the node's instance role "

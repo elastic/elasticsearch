@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.esql.datasource.azure;
 
+import org.elasticsearch.common.ValidationException;
 import org.elasticsearch.xpack.esql.datasources.metadata.DataSourceSetting;
 import org.elasticsearch.xpack.esql.datasources.spi.AbstractDataSourceValidatorTests;
 import org.elasticsearch.xpack.esql.datasources.spi.DataSourceValidator;
@@ -89,6 +90,14 @@ public class AzureDataSourceValidatorTests extends AbstractDataSourceValidatorTe
             org.elasticsearch.common.ValidationException.class,
             () -> validator.validateDatasource(Map.of("auth", "managed_identity"))
         );
+    }
+
+    public void testValidateDatasourceEmptyAcceptedWhenConnectionStringCarriedForward() {
+        assertTrue(validator.validateDatasource(Map.of(), Set.of("connection_string")).isEmpty());
+    }
+
+    public void testValidateDatasourceEmptyRejectedWhenOnlyAccountKeyCarriedForward() {
+        expectThrows(ValidationException.class, () -> validator.validateDatasource(Map.of(), Set.of("key")));
     }
 
     public void testValidateDatasourceAnonymousNeedsNoCredentials() {

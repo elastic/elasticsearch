@@ -24,7 +24,8 @@ import static org.hamcrest.Matchers.containsString;
  * <p>The base enforces the universal validator contract: secret-flag classification flows
  * correctly through both the validator output and the {@code Configuration.toStoredSettings()}
  * path; secret values arrive as {@code String} so the code that encrypts them at PUT time works;
- * the masked display value is wired to the secret flag; null and empty inputs are tolerated;
+ * the masked display value is wired to the secret flag; null and empty inputs are either tolerated or
+ * rejected with the message from {@link #emptySettingsRejectionMessage()};
  * dataset resources are required and scheme-checked; dataset validation errors accumulate rather
  * than fail-fast.
  *

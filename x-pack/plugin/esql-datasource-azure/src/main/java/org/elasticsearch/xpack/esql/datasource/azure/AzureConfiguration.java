@@ -172,13 +172,12 @@ public class AzureConfiguration extends FileDataSourceConfiguration {
         return hasExplicitCredentials();
     }
 
-    public static final String UNRESOLVED_AUTH_MESSAGE =
-        "Azure data source requires credentials: set connection_string, or account and key, "
-            + "or account and sas_token; "
-            + "set auth=anonymous for public containers; "
-            + "set auth=managed_identity to use the node's managed identity "
-            + "(requires the esql.external.managed_identity.enabled cluster setting); "
-            + "or configure federated authentication with tenant_id and client_id";
+    static final String UNRESOLVED_AUTH_MESSAGE = "Azure data source requires credentials: set connection_string, or account and key, "
+        + "or account and sas_token; "
+        + "set auth=anonymous for public containers; "
+        + "set auth=managed_identity to use the node's managed identity "
+        + "(requires the esql.external.managed_identity.enabled cluster setting); "
+        + "or configure federated authentication with tenant_id and client_id";
 
     @Override
     public String unresolvedAuthMessage() {
